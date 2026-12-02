@@ -164,19 +164,30 @@ echo "$CHILD_ID" >> ~/.ai/runs/$RUN_ID/subagent
 **不需要预估任务时长。** 默认行为（不加 `--timeout`）是**等待 turn 完成后自动退出**——这是最推荐的用法：
 
 ```bash
-# ✅ 推荐：默认模式（等待 _turn_end 自动退出，无需手动管理超时）
-ai watch --id "$CHILD_ID" --follow --pretty
+# ✅ 推荐：输出重定向到文件，保留完整日志 + 正确的 exit code
+ai watch --id "$CHILD_ID" --follow --pretty > /tmp/watch-$CHILD_ID.log 2>&1
+WATCH_EXIT=$?
+tail -10 /tmp/watch-$CHILD_ID.log
+echo "watch_exit=$WATCH_EXIT"
 
 # 如果确实需要硬上限（如 CI 场景），可以用 --timeout：
-# ai watch --id "$CHILD_ID" --follow --pretty --timeout 15m
+# ai watch --id "$CHILD_ID" --follow --pretty --timeout 15m > /tmp/watch-$CHILD_ID.log 2>&1
 
-# watch 返回后（turn 完成或 timeout），检查子 agent 状态：
-# - watch 输出以 "ai: turn complete" 结尾 → 完成 → cleanup
-# - watch 输出以 "watch timeout" 结尾 → 超时 → git diff 检查产出
-# - watch output ends with "agent process <id> exited without completing turn" → process exited abnormally
-# - watch output ends with "agent stream closed but process <id> still alive" → connection lost; process may still be running
-
+# ⛔ 禁止：2>&1 | tail -5 或 2>&1 | tail -60
+# 三个问题：(1) 丢失大量上下文 (2) $? 取的是 tail 的 exit code 不是 ai watch 的 (3) bash tool 超时时 pipe 里的 partial output 全部丢失
 ```
+
+**watch 返回后，判断子 agent 状态：**
+
+| watch 输出特征 | exit code | 含义 | 行动 |
+|---|---|---|---|
+| 以 `ai: turn complete` 结尾（无 `ai: error:` 行） | 0 | turn 成功完成 | → cleanup |
+| 以 `ai: turn ended with error` 结尾 | 3 | turn 以 **error** 结束（网络错误、LLM 报错等） | → 见下方"瞬时错误处理" |
+| 以 `--- watch timeout after ...` 结尾 | 2 | 超时，子 agent 可能还在跑 | → git diff 检查产出 |
+| 以 `agent process <id> exited` 结尾 | 1 | 进程异常退出 | → 检查产出 + /resume |
+| 以 `agent stream closed but process <id> still alive` 结尾 | 1 | 连接断开，进程可能还活着 | → 重新 watch |
+
+> exit code 对照：0 = 成功完成，1 = 流断开/进程退出，2 = watch 超时（子 agent 可能还在跑），3 = turn 以 error 结束。
 
 **`--timeout` 两种模式：**
 
@@ -330,14 +341,18 @@ done
 **默认不加 `--timeout`**（等待 `_turn_end` 自动退出）。只在需要硬上限兜底时才设值：
 
 ```bash
-# ✅ 推荐：默认模式
-ai watch --id "$CHILD_ID" --follow --pretty 2>&1 | tail -5
+# ✅ 推荐：默认模式（输出重定向到文件）
+ai watch --id "$CHILD_ID" --follow --pretty > /tmp/watch-$CHILD_ID.log 2>&1
+WATCH_EXIT=$?; tail -5 /tmp/watch-$CHILD_ID.log; echo "watch_exit=$WATCH_EXIT"
 
 # ✅ 需要硬上限时（如 CI 卡死兜底）
-ai watch --id "$CHILD_ID" --follow --pretty --timeout 15m 2>&1 | tail -5
+ai watch --id "$CHILD_ID" --follow --pretty --timeout 15m > /tmp/watch-$CHILD_ID.log 2>&1
+WATCH_EXIT=$?; tail -5 /tmp/watch-$CHILD_ID.log; echo "watch_exit=$WATCH_EXIT"
 
 # ❌ 避免：5m 硬超时导致频繁重试循环
 ai watch --id "$CHILD_ID" --follow --pretty --timeout 5m
+
+# ⛔ 禁止：2>&1 | tail -5（丢失上下文 + exit code 被 pipe 吞 + bash 超时时输出全丢）
 ```
 
 **⚠️ 禁止短轮询（<40s）。** 短轮询会让上下文被大量"无进展"输出填满——每次 watch 的 toolResult 都进 context，是 compaction 次数暴涨和 token 浪费的主因。
@@ -423,6 +438,26 @@ cat ~/.ai/runs/$RUN_ID/subagent
 3. 全部重试耗尽后发出 `error` + `agent_end`
 
 **主 agent 应对：** 看到 `llm_retry (rate_limit)` → 等待即可，子 agent 在自动处理。最终失败则报告给用户。
+
+### 瞬时网络错误（connection reset / timeout）
+
+子 agent 的 LLM 请求因网络问题中断时，watch 输出会以 exit 3 结束，包含：
+```
+ai: error: LLM stream read error: read tcp ...: connection reset by peer
+ai: turn ended with error
+```
+
+**关键认知：这不是任务失败，是网络抖动。** 子 agent 进程通常还活着，上下文还在。处理流程：
+
+1. 确认进程还活着：`ai ls --all | grep <id>` 或 `ps aux | grep 'ai serve'`
+2. 如果活着 → 用 `ai send` 让它从断点继续：
+   ```bash
+   ai send --id "$CHILD_ID" "网络中断了一次，你的 turn 已结束。请从上次断点继续：先说明当前进度，然后继续推进。"
+   ```
+3. 再 watch 等待完成（重定向到文件，同上）
+4. 如果反复中断（≥3 次）→ 可能是网络环境不稳定，报告给用户
+
+**不要 kill 后重做**——子 agent 的 context 和已做的工作都在，send 续上比重新 spawn 便宜得多。
 
 ### 子 agent 完成但进程不退出
 

@@ -533,8 +533,45 @@ func machineWatch(eventsPath string, offset int64) {
 
 // followWatchResult describes why a follow watch stopped.
 type followWatchResult struct {
-	ended    bool
-	timedOut bool
+	ended     bool
+	timedOut  bool
+	endReason string
+}
+
+// turnEndReason reads the completion reason from a _turn_end payload. Serve
+// versions that do not send an explicit reason report failures via success
+// and error instead.
+func turnEndReason(u protocol.ACPUpdate) string {
+	meta, ok := u.Meta.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if reason, _ := meta["reason"].(string); reason != "" {
+		return reason
+	}
+	if errMsg, _ := meta["error"].(string); errMsg != "" {
+		return "error"
+	}
+	if success, ok := meta["success"].(bool); ok && !success {
+		return "error"
+	}
+	return ""
+}
+
+// prettyEvent formats an ACP update for --pretty output. A failed turn must
+// never be reported as "turn complete".
+func prettyEvent(u protocol.ACPUpdate) *tui.FormattedEvent {
+	if u.SessionUpdate == "_turn_end" && turnEndReason(u) == "error" {
+		errMsg := ""
+		if meta, ok := u.Meta.(map[string]any); ok {
+			errMsg, _ = meta["error"].(string)
+		}
+		if errMsg != "" {
+			return &tui.FormattedEvent{Kind: tui.KindMeta, Role: "ai", Text: "ai: turn ended with error: " + errMsg}
+		}
+		return &tui.FormattedEvent{Kind: tui.KindMeta, Role: "ai", Text: "ai: turn ended with error"}
+	}
+	return tui.ParseACPUpdate(u)
 }
 
 func followWatchExitCode(result followWatchResult) int {
@@ -543,6 +580,9 @@ func followWatchExitCode(result followWatchResult) int {
 	}
 	if !result.ended {
 		return 1
+	}
+	if result.endReason == "error" {
+		return 3
 	}
 	return 0
 }
@@ -588,11 +628,11 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 			<-timerDone
 		})
 	}
-	finish := func(ended bool) followWatchResult {
+	finish := func(ended bool, endReason string) followWatchResult {
 		// Stop and drain the timer before reading timedOut, so a completion
 		// event racing with the deadline is not reported as a timeout.
 		stopTimer()
-		return followWatchResult{ended: ended, timedOut: timedOut.Load()}
+		return followWatchResult{ended: ended, timedOut: timedOut.Load(), endReason: endReason}
 	}
 	defer stopTimer()
 
@@ -607,14 +647,15 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 	}
 
 	if summary {
-		ended := followWatchSummaryWithReplay(updates, fromSeq, replayLoaded)
-		return finish(ended)
+		ended, endReason := followWatchSummaryWithReason(updates, fromSeq, replayLoaded)
+		return finish(ended, endReason)
 	}
 
 	if !pretty {
 		// Raw JSONL mode: re-emit updates as ACP session/update envelopes.
 		seq := fromSeq
 		ended := false
+		endReason := ""
 		for u := range updates {
 			if u.SessionUpdate == protocol.ACPUpdateSessionLoadEnd {
 				if replayLoaded {
@@ -639,6 +680,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 			seq++
 			if u.SessionUpdate == "_turn_end" {
 				ended = true
+				endReason = turnEndReason(u)
 				break
 			}
 		}
@@ -650,7 +692,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 			}
 		}
 		fmt.Fprintf(os.Stderr, "__seq:%d\n", seq)
-		return finish(ended)
+		return finish(ended, endReason)
 	}
 
 	// Pretty mode: stream formatted output in real-time using ParseACPUpdate.
@@ -659,6 +701,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 	lastKind := tui.EventKind("")
 	lastTextRole := ""
 	ended := false
+	endReason := ""
 	for u := range updates {
 		if u.SessionUpdate == protocol.ACPUpdateSessionLoadEnd {
 			if replayLoaded {
@@ -670,7 +713,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 
 		seq++
 
-		evt := tui.ParseACPUpdate(u)
+		evt := prettyEvent(u)
 		if evt == nil {
 			continue
 		}
@@ -712,6 +755,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 		// finish, not how long to wait after it finishes.
 		if u.SessionUpdate == "_turn_end" {
 			ended = true
+			endReason = turnEndReason(u)
 			fmt.Println()
 			break
 		}
@@ -724,7 +768,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 		}
 	}
 	fmt.Fprintf(os.Stderr, "__seq:%d\n", seq)
-	return finish(ended)
+	return finish(ended, endReason)
 }
 
 // followWatchSummary accumulates events and only prints the final assistant text
@@ -735,10 +779,17 @@ func followWatchSummary(updates <-chan protocol.ACPUpdate, fromSeq uint64) bool 
 }
 
 func followWatchSummaryWithReplay(updates <-chan protocol.ACPUpdate, fromSeq uint64, stopOnReplay bool) bool {
+	ended, _ := followWatchSummaryWithReason(updates, fromSeq, stopOnReplay)
+	return ended
+}
+
+// followWatchSummaryWithReason also reports why the turn ended.
+func followWatchSummaryWithReason(updates <-chan protocol.ACPUpdate, fromSeq uint64, stopOnReplay bool) (bool, string) {
 	var lastAssistantText strings.Builder
 	var currentAssistantText strings.Builder
 	seq := fromSeq
 	ended := false
+	endReason := ""
 
 	for u := range updates {
 		if u.SessionUpdate == protocol.ACPUpdateSessionLoadEnd {
@@ -756,6 +807,7 @@ func followWatchSummaryWithReplay(updates <-chan protocol.ACPUpdate, fromSeq uin
 		seq++
 		if u.SessionUpdate == "_turn_end" {
 			ended = true
+			endReason = turnEndReason(u)
 			if currentAssistantText.Len() > 0 {
 				lastAssistantText.Reset()
 				lastAssistantText.WriteString(currentAssistantText.String())
@@ -783,7 +835,7 @@ func followWatchSummaryWithReplay(updates <-chan protocol.ACPUpdate, fromSeq uin
 		}
 	}
 	fmt.Fprintf(os.Stderr, "__seq:%d\n", seq)
-	return ended
+	return ended, endReason
 }
 
 // --- Run resolution ---
