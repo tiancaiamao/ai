@@ -178,6 +178,10 @@ func TestFollowWatchExitCode(t *testing.T) {
 		want   int
 	}{
 		{name: "completed", result: followWatchResult{ended: true}, want: 0},
+		{name: "done reason", result: followWatchResult{ended: true, endReason: "done"}, want: 0},
+		{name: "max turns reason", result: followWatchResult{ended: true, endReason: "max_turns"}, want: 0},
+		{name: "error reason", result: followWatchResult{ended: true, endReason: "error"}, want: 3},
+		{name: "timeout wins over error reason", result: followWatchResult{timedOut: true, ended: true, endReason: "error"}, want: 2},
 		{name: "timeout", result: followWatchResult{timedOut: true}, want: 2},
 		{name: "stream closed", result: followWatchResult{}, want: 1},
 	}
@@ -187,6 +191,88 @@ func TestFollowWatchExitCode(t *testing.T) {
 				t.Fatalf("followWatchExitCode(%+v) = %d, want %d", tt.result, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestTurnEndReason(t *testing.T) {
+	tests := []struct {
+		name string
+		meta any
+		want string
+	}{
+		{name: "reason error", meta: map[string]any{"reason": "error"}, want: "error"},
+		{name: "reason done", meta: map[string]any{"reason": "done"}, want: "done"},
+		{name: "reason max turns", meta: map[string]any{"reason": "max_turns"}, want: "max_turns"},
+		{name: "success false", meta: map[string]any{"success": false}, want: "error"},
+		{name: "error message", meta: map[string]any{"error": "network failure"}, want: "error"},
+		{name: "success true", meta: map[string]any{"success": true}, want: ""},
+		{name: "missing meta", meta: nil, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u := protocol.ACPUpdate{SessionUpdate: "_turn_end", Meta: tt.meta}
+			if got := turnEndReason(u); got != tt.want {
+				t.Fatalf("turnEndReason(%v) = %q, want %q", tt.meta, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPrettyEvent(t *testing.T) {
+	tests := []struct {
+		name string
+		meta any
+		want string
+	}{
+				{name: "error", meta: map[string]any{"reason": "error"}, want: "ai: turn ended with error"},
+		{name: "error with message", meta: map[string]any{"reason": "error", "error": "connection reset by peer"}, want: "ai: turn ended with error: connection reset by peer"},
+		{name: "done", meta: map[string]any{"reason": "done"}, want: "ai: turn complete"},
+		{name: "max turns", meta: map[string]any{"reason": "max_turns"}, want: "ai: turn complete"},
+		{name: "failed without reason", meta: map[string]any{"success": false, "error": "network failure"}, want: "ai: turn ended with error: network failure"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u := protocol.ACPUpdate{SessionUpdate: "_turn_end", Meta: tt.meta}
+			evt := prettyEvent(u)
+			if evt == nil {
+				t.Fatal("prettyEvent returned nil")
+			}
+			if evt.Kind != tui.KindMeta {
+				t.Fatalf("prettyEvent kind = %q, want %q", evt.Kind, tui.KindMeta)
+			}
+			if evt.Text != tt.want {
+				t.Fatalf("prettyEvent text = %q, want %q", evt.Text, tt.want)
+			}
+		})
+	}
+}
+
+func TestPrettyEvent_NonTurnEndWithReasonUnaffected(t *testing.T) {
+	u := protocol.ACPUpdate{SessionUpdate: "_loop_guard", Meta: map[string]any{"reason": "error"}}
+	if got := prettyEvent(u); got == nil || got.Text == "ai: turn ended with error" {
+		t.Fatalf("non-turn-end event was overridden: %+v", got)
+	}
+}
+
+func TestFollowWatchSummaryWithReason_ErrorTurnEnd(t *testing.T) {
+	updates := updateChan(
+		textChunk("partial "),
+		textChunk("answer"),
+		protocol.ACPUpdate{SessionUpdate: "_turn_end", Meta: map[string]any{"reason": "error"}},
+		textChunk("should not appear"),
+	)
+
+	stdout, _, restore := captureStd(t)
+	ended, reason := followWatchSummaryWithReason(updates, 0, true)
+	restore()
+	if !ended {
+		t.Fatal("followWatchSummaryWithReason did not report ended")
+	}
+	if reason != "error" {
+		t.Fatalf("end reason = %q, want error", reason)
+	}
+	if got := stdout.String(); got != "partial answer\n" {
+		t.Fatalf("summary output = %q, want %q", got, "partial answer\n")
 	}
 }
 
