@@ -224,7 +224,7 @@ func TestPrettyEvent(t *testing.T) {
 		meta any
 		want string
 	}{
-				{name: "error", meta: map[string]any{"reason": "error"}, want: "ai: turn ended with error"},
+		{name: "error", meta: map[string]any{"reason": "error"}, want: "ai: turn ended with error"},
 		{name: "error with message", meta: map[string]any{"reason": "error", "error": "connection reset by peer"}, want: "ai: turn ended with error: connection reset by peer"},
 		{name: "done", meta: map[string]any{"reason": "done"}, want: "ai: turn complete"},
 		{name: "max turns", meta: map[string]any{"reason": "max_turns"}, want: "ai: turn complete"},
