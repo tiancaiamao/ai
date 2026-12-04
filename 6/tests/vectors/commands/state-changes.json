@@ -1,0 +1,165 @@
+{
+  "id": "commands/state-changes",
+  "module": "commands",
+  "source": "原项目 pkg/app/rpc_config_handlers.go:403-480,482-518,519-545（/set 子键、/model、/toggle、/show）、pkg/app/rpc_session_handlers.go:441-465（/new、/resume）、pkg/app/rpc_message_handlers.go:162（/compact）、pkg/app/render.go:487-545（设置/模型输出）；W6-F3c 三态回复形状锚点：/Users/genius/project/ai/pkg/app/rpc_message_handlers.go:17-30,37-111；docs/design/context-management.md §7",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "effects": {
+      "model:0": {
+        "ok": "Model: opencode/hy4-flash-free (hy4 flash free)"
+      },
+      "model:9": {
+        "err": "model index out of range"
+      },
+      "set:": {
+        "ok": "usage: /set <key> [value]\nsettings:\n  thinking-level <off|minimal|low|medium|high|xhigh>"
+      },
+      "set:thinking-level low": {
+        "ok": "thinking-level: low"
+      },
+      "set:bad-key x": {
+        "err": "unknown setting: bad-key (use /set help for available settings)"
+      },
+      "toggle:prefix": {
+        "ok": "prefix: off"
+      },
+      "thinking:high": {
+        "ok": "thinking-level: high"
+      },
+      "trace:on": {
+        "ok": "trace-events: on"
+      },
+      "show:": {
+        "ok": "Display Settings:\n  thinking: on\n  prefix: off"
+      },
+      "new:": {
+        "ok": "New session: session-r2"
+      },
+      "resume:": {
+        "ok": "Sessions:\n  session-r1 - default"
+      },
+      "compact:": {
+        "ok": "{\n  \"tokensBefore\": 123,\n  \"tokensAfter\": 45\n}"
+      },
+      "compact:queued": {
+        "ok": "{\n  \"status\": \"queued\"\n}"
+      },
+      "compact:fail": {
+        "err": "compact failed: compact-llm-failed"
+      }
+    },
+    "steps": [
+      {
+        "line": "/model 0",
+        "outcome": "Reply",
+        "contains": [
+          "Model: opencode/hy4-flash-free (hy4 flash free)"
+        ]
+      },
+      {
+        "line": "/model 9",
+        "outcome": "Fail",
+        "contains": [
+          "/model failed: model index out of range"
+        ]
+      },
+      {
+        "line": "/set",
+        "outcome": "Reply",
+        "contains": [
+          "usage: /set <key> [value]",
+          "thinking-level <off|minimal|low|medium|high|xhigh>"
+        ]
+      },
+      {
+        "line": "/set thinking-level low",
+        "outcome": "Reply",
+        "contains": [
+          "thinking-level: low"
+        ]
+      },
+      {
+        "line": "/set bad-key x",
+        "outcome": "Fail",
+        "contains": [
+          "/set failed: unknown setting: bad-key (use /set help for available settings)"
+        ]
+      },
+      {
+        "line": "/toggle prefix",
+        "outcome": "Reply",
+        "contains": [
+          "prefix: off"
+        ]
+      },
+      {
+        "line": "/thinking high",
+        "outcome": "Reply",
+        "contains": [
+          "thinking-level: high"
+        ]
+      },
+      {
+        "line": "/trace-events on",
+        "outcome": "Reply",
+        "contains": [
+          "trace-events: on"
+        ]
+      },
+      {
+        "line": "/show",
+        "outcome": "Reply",
+        "contains": [
+          "Display Settings:",
+          "thinking: on"
+        ]
+      },
+      {
+        "line": "/new",
+        "outcome": "Reply",
+        "contains": [
+          "New session: session-r2"
+        ]
+      },
+      {
+        "line": "/resume",
+        "outcome": "Reply",
+        "contains": [
+          "Sessions:",
+          "session-r1 - default"
+        ]
+      },
+      {
+        "line": "/compact",
+        "outcome": "Reply",
+        "contains": [
+          "\"tokensBefore\": 123",
+          "\"tokensAfter\": 45"
+        ]
+      },
+      {
+        "line": "/compact queued",
+        "outcome": "Reply",
+        "contains": [
+          "\"status\": \"queued\""
+        ],
+        "absent": [
+          "tokensBefore"
+        ]
+      },
+      {
+        "line": "/compact fail",
+        "outcome": "Fail",
+        "contains": [
+          "/compact failed: compact failed: compact-llm-failed"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "catalog_names": [],
+    "available_last": ""
+  }
+}

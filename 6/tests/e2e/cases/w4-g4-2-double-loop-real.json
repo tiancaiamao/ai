@@ -1,0 +1,36 @@
+{
+  "id": "w4-g4-2-double-loop-real",
+  "mode": "acp",
+  "kind": "double_loop",
+  "trace_sentinels": [
+    "ai6-e2e-g42/a.txt",
+    "ALPHA-42-A"
+  ],
+  "origin": "用户验收场景：.pge/tasks/task-W4-6-real-vectors.md G4.2（双层循环边界：_turn_end=1、三组 tool_call/tool_call_update、四轮 llm_request_json）",
+  "timeout_sec": 300,
+  "expect": {
+    "turn_end": 1
+  },
+  "fixture": {
+    "/Users/genius/ai6-e2e-g42/a.txt": "ALPHA-42-A\n",
+    "/Users/genius/ai6-e2e-g42/b.txt": "BRAVO-42-B\n",
+    "/Users/genius/ai6-e2e-g42/c.txt": "CHARLIE-42-C\n"
+  },
+  "cleanup_files": [
+    "/Users/genius/ai6-e2e-g42/a.txt",
+    "/Users/genius/ai6-e2e-g42/b.txt",
+    "/Users/genius/ai6-e2e-g42/c.txt"
+  ],
+  "prompts": [
+    "依次精确调用三个工具：read(path=\"/Users/genius/ai6-e2e-g42/a.txt\")、read(path=\"/Users/genius/ai6-e2e-g42/b.txt\")、read(path=\"/Users/genius/ai6-e2e-g42/c.txt\")。严格约束：每一轮只调用一次 read，顺序必须是 a 然后 b 然后 c；每次工具结果返回后才进入下一轮，禁止并行、禁止省略 path、禁止读其他文件。三个文件各只报一行原文内容，最后回答不超过 80 字。"
+  ],
+  "soft_answer_contains": [
+    "ALPHA-42-A",
+    "BRAVO-42-B",
+    "CHARLIE-42-C"
+  ],
+  "answer": {
+    "must_contain": [],
+    "must_not_contain": []
+  }
+}

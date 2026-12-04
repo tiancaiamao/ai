@@ -1,0 +1,24 @@
+{
+  "id": "session/format/sanitize",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/session.go:815-824 sanitizeSessionPath；规格推导 docs/design/session-and-resume.md §2（git 根 / worktree / 非 git 回退）",
+  "normalize": [],
+  "input": {
+    "paths": [
+      "/Users/genius/project/ai6",
+      "/Users/genius/project/ai6/",
+      "/Users/genius/project/ai6/../ai6/./",
+      "/private/tmp/demo//sub/..",
+      "C:\\Users\\genius\\project"
+    ]
+  },
+  "expect": {
+    "paths": [
+      "--Users-genius-project-ai6--",
+      "--Users-genius-project-ai6--",
+      "--Users-genius-project-ai6--",
+      "--private-tmp-demo--",
+      "--C--Users-genius-project--"
+    ]
+  }
+}

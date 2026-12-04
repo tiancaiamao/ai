@@ -1,0 +1,178 @@
+// tests/fake_conn.ta — W2-1：内存双向 Conn（假 stdio / 假 socket 共用同一份 framing）。
+// 只用于 L1：测试从 client 侧喂字节/EOF，server 侧经 Conn 读一行；server 写出的帧进内存日志。
+// 本文件不做真实 IO，也不复制分帧逻辑：scan/flush/frame_text/write_line 都委托 modules/transport/framing。
+
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/framing" as framing
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/time" as time
+
+type FeedBytes { FeedBytes(chunk : String, reply : Pid) }
+type FeedEof { FeedEof(reply : Pid) }
+type ReadReq { ReadReq(target : Pid, reply : Pid) }
+type WriteReq { WriteReq(frame : String, reply : Pid) }
+type FetchWrites { FetchWrites(reply : Pid) }
+type FetchClosed { FetchClosed(reply : Pid) }
+type FailWrites { FailWrites(fail : Bool, reply : Pid) }
+type CloseConn { CloseConn }
+type WriteReply { WriteReply(code : Int) }
+type Ack { Ack }
+type WritesReply { WritesReply(lines : List(String)) }
+type ClosedReply { ClosedReply(closed : Bool) }
+
+pub type FakeConn {
+  FakeConn(conn : conn.Conn, pid : Pid)
+}
+
+fn deliver(rest, target, queued, eof, writes, closed, fail_writes) {
+  match target {
+    option.Some(t) -> match queued {
+      cons(line, more) -> {
+        let _ = send(t, conn.Line(line))
+        conn_loop(rest, option.None, more, eof, writes, closed, fail_writes)
+      }
+      nil -> if eof {
+        let _ = send(t, 'eof)
+        conn_loop(rest, option.None, nil, eof, writes, closed, fail_writes)
+      } else {
+        conn_loop(rest, target, queued, eof, writes, closed, fail_writes)
+      }
+    }
+    option.None -> conn_loop(rest, target, queued, eof, writes, closed, fail_writes)
+  }
+}
+
+fn conn_loop(rest, target, queued, eof, writes, closed, fail_writes) {
+  receive {
+    ReadReq(t, reply) -> {
+      let _ = send(reply, Ack)
+      deliver(rest, option.Some(t), queued, eof, writes, closed, fail_writes)
+    }
+    FeedBytes(chunk, reply) -> {
+      let _ = send(reply, Ack)
+      match framing.scan(rest, chunk) {
+        framing.Scan(lines, next) ->
+          deliver(next, target, list.append(queued, lines), eof, writes, closed, fail_writes)
+      }
+    }
+    FeedEof(reply) -> {
+      let _ = send(reply, Ack)
+      let tail = framing.flush(rest)
+      deliver("", target, list.append(queued, tail), true, writes, closed, fail_writes)
+    }
+    WriteReq(frame, reply) -> {
+      let code = framing.write_line(fn(_bytes) {
+        if fail_writes { -1 } else { 0 }
+      }, frame)
+      let _ = send(reply, WriteReply(code))
+      if fail_writes {
+        conn_loop(rest, target, queued, eof, writes, closed, fail_writes)
+      } else {
+        // 写日志用 framing 生成的字节：唯一「行 → 字节流」实现仍在 framing。
+        conn_loop(rest, target, queued, eof, cons(framing.bytes(frame), writes), closed, fail_writes)
+      }
+    }
+    FetchWrites(reply) -> {
+      let _ = send(reply, WritesReply(list.reverse(writes)))
+      conn_loop(rest, target, queued, eof, writes, closed, fail_writes)
+    }
+    FetchClosed(reply) -> {
+      let _ = send(reply, ClosedReply(closed))
+      conn_loop(rest, target, queued, eof, writes, closed, fail_writes)
+    }
+    FailWrites(fail, reply) -> {
+      let _ = send(reply, Ack)
+      conn_loop(rest, target, queued, eof, writes, closed, fail)
+    }
+    CloseConn -> conn_loop(rest, target, queued, eof, writes, true, fail_writes)
+    _ -> conn_loop(rest, target, queued, eof, writes, closed, fail_writes)
+  }
+}
+
+pub fn new(id) {
+  let pid = spawn(fn { conn_loop("", option.None, nil, false, nil, false, false) })
+  let read = fn(target) {
+    let _ = send(pid, ReadReq(target, self()))
+    match recv() { Ack -> 0 }
+  }
+  let write = fn(frame) {
+    let _ = send(pid, WriteReq(frame, self()))
+    match recv() { WriteReply(code) -> code }
+  }
+  let close = fn() {
+    let _ = send(pid, CloseConn)
+    0
+  }
+  FakeConn(conn.Conn(id, read, write, close), pid)
+}
+
+pub fn conn_of(fc) {
+  match fc { FakeConn(c, _) -> c }
+}
+
+pub fn feed_bytes(fc, chunk) {
+  match fc {
+    FakeConn(_, pid) -> {
+      let _ = send(pid, FeedBytes(chunk, self()))
+      match recv() { Ack -> 0 }
+    }
+  }
+}
+
+pub fn feed_eof(fc) {
+  match fc {
+    FakeConn(_, pid) -> {
+      let _ = send(pid, FeedEof(self()))
+      match recv() { Ack -> 0 }
+    }
+  }
+}
+
+pub fn writes(fc) {
+  match fc {
+    FakeConn(_, pid) -> {
+      let _ = send(pid, FetchWrites(self()))
+      match recv() { WritesReply(lines) -> lines }
+    }
+  }
+}
+
+pub fn closed(fc) {
+  match fc {
+    FakeConn(_, pid) -> {
+      let _ = send(pid, FetchClosed(self()))
+      match recv() { ClosedReply(value) -> value }
+    }
+  }
+}
+
+pub fn fail_writes(fc, fail) {
+  match fc {
+    FakeConn(_, pid) -> {
+      let _ = send(pid, FailWrites(fail, self()))
+      match recv() { Ack -> 0 }
+    }
+  }
+}
+
+// wait_writes: 给 actor 消息留出到达时间；只等计数，不修改任何期望值。
+pub fn wait_writes(fc, want, tries) {
+  if tries == 0 { writes(fc) } else {
+    let got = writes(fc)
+    if list.length(got) >= want { got } else {
+      let _ = time.sleep(5)
+      wait_writes(fc, want, tries - 1)
+    }
+  }
+}
+
+// wait_closed: EOF 后 server 经 Conn.close 关闭连接；轮询只等状态，不掩盖失败。
+pub fn wait_closed(fc, tries) {
+  if tries == 0 { closed(fc) } else {
+    if closed(fc) { true } else {
+      let _ = time.sleep(5)
+      wait_closed(fc, tries - 1)
+    }
+  }
+}

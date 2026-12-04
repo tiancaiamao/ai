@@ -1,0 +1,22 @@
+{
+  "id": "agent/empty-response",
+  "module": "agent",
+  "source": "规格推导 docs/modules/06-agent.md §6（Start+Done 空响应写空 assistant + empty_response meta）、§5 R6.8、§7；原源码 /Users/genius/project/ai/pkg/agent/loop.go:303-311 与 338-358 原版空响应会内部重试（ai6 有意不重试，见 ORIGIN 备注）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-empty", "text": "say nothing", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "llm_script": ["start", "done"]
+  },
+  "expect": {
+    "events": ["TurnStart", "TokenUsage", "TurnEnd(done)"],
+    "wal_messages": ["user", "assistant"],
+    "wal_details": ["user|say nothing||", "assistant|||"],
+    "wal_meta": ["", "empty_response"],
+    "llm_calls": 1,
+    "tool_calls": [],
+    "turn_start_count": 1,
+    "turn_end_reasons": ["done"]
+  }
+}

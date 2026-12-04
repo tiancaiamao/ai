@@ -1,0 +1,676 @@
+// tests/acp_server_test.ta — L1：ACP server actor 的 fake Conn + fake agent 集成测试（ACP-2）。
+// 只验证 actor 层的可观察行为：写出的 NDJSON 帧、Runtime 能力调用、prompt 延迟响应、
+// cancel / load / 顺序 / EOF。所有 IO 与 agent 驱动都经注入，不碰真实 fd/进程/文件。
+// 暴露 run_all() 供 tests/acp_test.ta 汇总进 make test-module M=acp。
+
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/acp/server" as server
+import "ai6:modules/agent/types" as types
+import "ai6:modules/transport/conn" as transport_conn
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/down" as down
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// ---- fake Conn：read_line(target) 异步投递一行或 'eof；write_line 记录帧 ----
+
+type Feed { Feed(line : String) }
+type FeedEof { FeedEof }
+type ReadReq { ReadReq(target : Pid) }
+
+type RecordWrite { RecordWrite(line : String) }
+type RecordCall { RecordCall(kind : String, detail : String) }
+type RecordAgent { RecordAgent(pid : Pid) }
+type FetchWrites { FetchWrites(reply : Pid) }
+type FetchCalls { FetchCalls(reply : Pid) }
+type FetchAgent { FetchAgent(reply : Pid) }
+type WritesReply { WritesReply(lines : List(String)) }
+type CallsReply { CallsReply(calls : List(String)) }
+type AgentReply { AgentReply(pid : option.Option(Pid)) }
+type BoolReply { BoolReply(ok : Bool) }
+
+fn conn_loop(target : option.Option(Pid), queued : List(String), eof : Bool) {
+  receive {
+    ReadReq(t) -> {
+      match queued {
+        nil -> {
+          if eof {
+            let _ = send(t, 'eof)
+            conn_loop(target, nil, false)
+          } else {
+            conn_loop(option.Some(t), nil, false)
+          }
+        }
+        cons(first, rest) -> {
+          let _ = send(t, transport_conn.Line(first))
+          conn_loop(target, rest, eof)
+        }
+      }
+    }
+    Feed(line) -> {
+      match target {
+        option.Some(t) -> {
+          let _ = send(t, transport_conn.Line(line))
+          conn_loop(option.None, nil, eof)
+        }
+        option.None -> conn_loop(target, list.append(queued, [line]), eof)
+      }
+    }
+    FeedEof -> {
+      match target {
+        option.Some(t) -> {
+          let _ = send(t, 'eof)
+          conn_loop(option.None, nil, false)
+        }
+        option.None -> conn_loop(target, queued, true)
+      }
+    }
+    _ -> conn_loop(target, queued, eof)
+  }
+}
+
+fn recorder(writes, calls, agent) {
+  receive {
+    RecordWrite(line) -> recorder(cons(line, writes), calls, agent)
+    RecordCall(kind, detail) ->
+      recorder(writes, cons(str.concat(kind, str.concat(":", detail)), calls), agent)
+    RecordAgent(pid) -> recorder(writes, calls, option.Some(pid))
+    FetchWrites(reply) -> {
+      let _ = send(reply, WritesReply(list.reverse(writes)))
+      recorder(writes, calls, agent)
+    }
+    FetchCalls(reply) -> {
+      let _ = send(reply, CallsReply(list.reverse(calls)))
+      recorder(writes, calls, agent)
+    }
+    FetchAgent(reply) -> {
+      let _ = send(reply, AgentReply(agent))
+      recorder(writes, calls, agent)
+    }
+    _ -> recorder(writes, calls, agent)
+  }
+}
+
+// 假 agent：收到 Emit 才把脚本事件送进 sink，保证事件/输入行顺序可控。
+type Emit { Emit(events : List(types.TurnEvent)) }
+type AgentCancel { AgentCancel }
+type AgentEnqueue { AgentEnqueue(text : String, source : String) }
+
+fn fake_agent(sink, rec) {
+  receive {
+    Emit(events) -> {
+      list.each(fn(ev) { let _ = send(sink, types.TurnEventValue(ev)); 0 }, events)
+      fake_agent(sink, rec)
+    }
+    AgentCancel -> {
+      let _ = send(rec, RecordCall("agent_cancel", ""))
+      fake_agent(sink, rec)
+    }
+    AgentEnqueue(text, source) -> {
+      let _ = send(rec, RecordCall("agent_enqueue", str.concat(text, str.concat(":", source))))
+      fake_agent(sink, rec)
+    }
+    _ -> fake_agent(sink, rec)
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jint(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jbool(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn jobj(v, key) { json.object_get(v, key) }
+
+fn jparse(text) {
+  match json.try_parse(str.trim(text)) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn write_value(line) { jparse(line) }
+
+fn method(msg) { js(msg, "method", "") }
+
+fn is_response(msg) { null?(json.object_get(msg, "result")) == false }
+
+fn result(msg) { jobj(msg, "result") }
+
+fn error(msg) { jobj(msg, "error") }
+
+fn err_code(msg) { jint(error(msg), "code", -1) }
+
+fn update(msg) { jobj(jobj(msg, "params"), "update") }
+
+fn variant(msg) { js(update(msg), "sessionUpdate", "") }
+
+fn variants(msgs) { list.map(variant, list.filter(fn(m) { method(m) == "session/update" }, msgs)) }
+
+fn drop_n(n, xs) {
+  if n <= 0 { xs } else {
+    match xs {
+      nil -> nil
+      cons(_, rest) -> drop_n(n - 1, rest)
+    }
+  }
+}
+
+fn catalog_models(msg) {
+  json.array_items(jobj(json.array_get(jobj(result(msg), "configOptions"), 0), "options"))
+}
+
+fn current_model(msg) {
+  js(json.array_get(jobj(result(msg), "configOptions"), 0), "currentValue", "")
+}
+
+fn request(id, method, params) {
+  str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("jsonrpc", json.JStr("2.0")),
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ]))), "\n")
+}
+
+fn notify(method, params) {
+  str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("jsonrpc", json.JStr("2.0")),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ]))), "\n")
+}
+
+fn prompt_line(id, sid, text) {
+  prompt_line_behavior(id, sid, text, "")
+}
+
+fn prompt_line_behavior(id, sid, text, behavior) {
+  request(id, "session/prompt", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr(sid)),
+    dict.Entry("streamingBehavior", json.JStr(behavior)),
+    dict.Entry("prompt", json.JArr([json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")),
+      dict.Entry("text", json.JStr(text))
+    ]))]))
+  ])))
+}
+
+fn empty_obj() { json.JObj(dict.str_new()) }
+
+fn fake_history(sid) {
+  if sid == "sess-old" {
+    [acp.HistoryUser("old user"), acp.HistoryThought("old thought"),
+      acp.HistoryAgent("old agent"),
+      acp.HistoryTool("old tool", "bash", jparse("{\"command\":\"ls\"}"), "old out", true),
+      acp.CommandEntry("help", "Show help")]
+  } else {
+    nil
+  }
+}
+
+type Fixture {
+  Fixture(conn : Pid, rec : Pid, server : Pid)
+}
+
+fn fixture() { fixture_with("steer") }
+
+fn fixture_with(busy_mode) {
+  let rec = spawn(fn { recorder(nil, nil, option.None) })
+  let conn = spawn(fn { conn_loop(option.None, nil, false) })
+  let read = fn(target) { let _ = send(conn, ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, RecordWrite(line)); 0 }
+  let new_session = fn() {
+    let _ = send(rec, RecordCall("new_session", ""))
+    "sess-1"
+  }
+  let models = fn() { [acp.ModelSpec("m1", "Model 1", ""), acp.ModelSpec("m2", "Model 2", "")] }
+  let commands = fn() { [acp.Command("help", "Show help"), acp.Command("set", "Set option")] }
+  let has_session = fn(sid) { sid == "sess-1" || sid == "sess-old" }
+  let hydrate = fn(sid, _sink) {
+    let _ = send(rec, RecordCall("hydrate", sid))
+    true
+  }
+  let load_history = fn(sid) {
+    let _ = send(rec, RecordCall("history", sid))
+    fake_history(sid)
+  }
+    let start_turn = fn(_sid, text, sink) {
+    let agent = spawn(fn { fake_agent(sink, rec) })
+    let _ = send(rec, RecordAgent(agent))
+    let _ = send(rec, RecordCall("start_turn", text))
+    agent
+  }
+  let cancel = fn(agent) {
+    let _ = send(rec, RecordCall("cancel", ""))
+    let _ = send(agent, AgentCancel)
+    0
+  }
+  let enqueue = fn(agent, text, source) {
+    let _ = send(rec, RecordCall("agent_enqueue", str.concat(text, str.concat(":", source))))
+    let _ = send(agent, AgentEnqueue(text, source))
+    0
+  }
+  let set_model = fn(id, value) {
+    let _ = send(rec, RecordCall("set_model", str.concat(id, str.concat("=", value))))
+    value
+  }
+  let run_command = fn(name, args) {
+    let _ = send(rec, RecordCall("run_command", name))
+    if name == "help" { acp.CommandOk("Commands:\n[slash] help", json.JNull) }
+    else { acp.CommandFail(str.concat("unknown command: ", name)) }
+  }
+  let shutdown = fn() {
+    let _ = send(rec, RecordCall("shutdown", ""))
+    0
+  }
+  let get_config = fn(key, default) {
+    if key == "busy-mode" { busy_mode } else { default }
+  }
+  let rt = server.Runtime(new_session, models, commands, has_session, load_history,
+    hydrate, start_turn, cancel, enqueue, set_model, run_command, shutdown, get_config)
+  let c = transport_conn.Conn("acp-server-test", read, write, fn() { 0 })
+  Fixture(conn, rec, server.start(rt, c))
+}
+
+fn feed(fx, line) {
+  match fx {
+    Fixture(conn, _, _) -> {
+      let _ = send(conn, Feed(line))
+      0
+    }
+  }
+}
+
+fn feed_eof(fx) {
+  match fx {
+    Fixture(conn, _, _) -> {
+      let _ = send(conn, FeedEof)
+      0
+    }
+  }
+}
+
+fn writes_now(fx) {
+  match fx {
+    Fixture(_, rec, _) -> {
+      let _ = send(rec, FetchWrites(self()))
+      match recv() {
+        WritesReply(lines) -> lines
+        _ -> nil
+      }
+    }
+  }
+}
+
+fn call_index(want, xs, i) {
+  match xs {
+    nil -> -1
+    cons(x, rest) -> if x == want { i } else { call_index(want, rest, i + 1) }
+  }
+}
+
+fn calls_now(fx) {
+  match fx {
+    Fixture(_, rec, _) -> {
+      let _ = send(rec, FetchCalls(self()))
+      match recv() {
+        CallsReply(calls) -> calls
+        _ -> nil
+      }
+    }
+  }
+}
+
+fn agent_now(fx) {
+  match fx {
+    Fixture(_, rec, _) -> {
+      let _ = send(rec, FetchAgent(self()))
+      match recv() {
+        AgentReply(agent) -> agent
+        _ -> option.None
+      }
+    }
+  }
+}
+
+// 轮询Recorder直到至少 n 帧；超时后返回当前帧，让断言给出真实 got/want。
+fn wait_writes(fx, n, tries) {
+  let got = writes_now(fx)
+  if list.length(got) >= n || tries <= 1 { got } else {
+    let _ = recv_after(5)
+    wait_writes(fx, n, tries - 1)
+  }
+}
+
+fn msgs(fx, n) { list.map(write_value, wait_writes(fx, n, 30)) }
+
+fn new_session(fx, n) {
+  feed(fx, request(1, "session/new", empty_obj()))
+  msgs(fx, n + 2)
+}
+
+fn assert_count(id, what, got, want) {
+  harness.expect_int(lab(id, str.concat("actor: ", what)), list.length(got), want)
+}
+
+fn lab(id, what) { str.concat(id, str.concat(" (tests/acp_server_test.ta): ", what)) }
+
+
+fn resp_ids(msgs) {
+  list.map(fn(m) { jint(m, "id", -1) },
+    list.filter(fn(m) { is_response(m) }, msgs))
+}
+
+fn run_methods() {
+  let id = "acp/actor-dispatch"
+  let fx = fixture()
+  feed(fx, request(1, "initialize", json.JObj(dict.str_from_list([
+    dict.Entry("protocolVersion", json.JInt(99))
+  ]))))
+  let m1 = msgs(fx, 1)
+  let f1 = harness.expect_bool(lab(id, "initialize response"),
+    jint(result(list.nth(m1, 0)), "protocolVersion", 0) == 1 &&
+    jbool(jobj(result(list.nth(m1, 0)), "agentCapabilities"), "loadSession", false), true)
+
+  let after_new = drop_n(1, new_session(fx, 1))
+  let f2 = harness.expect_bool(lab(id, "session/new + commands"),
+    js(result(list.nth(after_new, 0)), "sessionId", "") == "sess-1" &&
+    current_model(list.nth(after_new, 0)) == "m1" &&
+    variant(list.nth(after_new, 1)) == "available_commands_update", true)
+
+  feed(fx, request(3, "session/set_config_option", json.JObj(dict.str_from_list([
+    dict.Entry("option_id", json.JStr("model")),
+    dict.Entry("model_id", json.JStr("m2"))
+  ]))))
+  let after_cfg = msgs(fx, 4)
+  let f3 = harness.expect_bool(lab(id, "set_config returns catalog"),
+    current_model(list.nth(after_cfg, 3)) == "m2" &&
+    list.member("set_model:model=m2", calls_now(fx)), true)
+
+  feed(fx, request(4, "fs/read_text_file", empty_obj()))
+  let f4 = err_code(list.nth(msgs(fx, 5), 4))
+
+  feed(fx, "this is not json\n")
+  let f5 = err_code(list.nth(msgs(fx, 6), 5))
+
+  feed(fx, notify("session/cancel", empty_obj()))
+  let f6 = assert_count(id, "cancel notification writes nothing", writes_now(fx), 6)
+
+  feed(fx, request(7, "session/set_config_option", empty_obj()))
+  let f7 = err_code(list.nth(msgs(fx, 7), 6))
+
+  f1 + f2 + f3 + harness.expect_int(lab(id, "unknown method"), f4, -32601) +
+    harness.expect_int(lab(id, "malformed json"), f5, -32600) + f6 +
+    harness.expect_int(lab(id, "bad set_config params"), f7, -32602)
+}
+
+fn run_deferred() {
+  let id = "acp/prompt-deferred"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let echo = msgs(fx, 3)
+  let f1 = harness.expect_bool(lab(id, "user echo before agent"),
+    variant(list.nth(echo, 2)) == "user_message_chunk" &&
+    list.foldl(fn(ok, m) { ok && is_response(m) == false }, true,
+      drop_n(2, echo)), true)
+  let agent = option.unwrap(agent_now(fx))
+  let _ = send(agent, Emit([
+    types.TextDelta("hello "),
+    types.ToolStart("c1", "bash"),
+    types.ToolEnd("c1", true, "file1.txt"),
+    types.TokenUsage(12, 100)
+  ]))
+  let chunk = msgs(fx, 7)
+  let f2 = harness.expect_list_str(lab(id, "event order"),
+    variants(drop_n(3, chunk)),
+    ["agent_message_chunk", "tool_call", "tool_call_update", "usage_update"])
+  let f3 = assert_count(id, "no deferred result before TurnEnd",
+    list.filter(fn(m) { is_response(m) }, drop_n(2, chunk)), 0)
+  let _ = send(agent, Emit([types.TurnEnd("done")]))
+  let done = msgs(fx, 9)
+  let f4 = harness.expect_list_str(lab(id, "_turn_end before response"),
+    variants(drop_n(7, done)), ["_turn_end"])
+  let f5 = harness.expect_bool(lab(id, "deferred result stopReason"),
+    is_response(list.nth(done, 8)) &&
+    js(result(list.nth(done, 8)), "stopReason", "") == acp.STOP_END_TURN, true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_cancel() {
+  let id = "acp/cancel"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  let agent = option.unwrap(agent_now(fx))
+  feed(fx, notify("session/cancel", empty_obj()))
+  let _ = recv_after(20)
+  let f1 = assert_count(id, "cancel notification silent", writes_now(fx), 3)
+  let f2 = harness.expect_bool(lab(id, "runtime.cancel + agent.cancel"),
+    list.member("cancel:", calls_now(fx)) && list.member("agent_cancel:", calls_now(fx)), true)
+  let _ = send(agent, Emit([types.TurnEnd("cancelled")]))
+  let done = msgs(fx, 5)
+  let f3 = harness.expect_bool(lab(id, "cancelled stopReason after _turn_end"),
+    variant(list.nth(done, 3)) == "_turn_end" && is_response(list.nth(done, 4)) &&
+    js(result(list.nth(done, 4)), "stopReason", "") == acp.STOP_CANCELLED, true)
+  f1 + f2 + f3
+}
+
+fn run_load() {
+  let id = "acp/session-load"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  feed(fx, request(3, "session/load", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr("sess-old"))
+  ]))))
+  let busy = err_code(list.nth(msgs(fx, 4), 3))
+  let agent = option.unwrap(agent_now(fx))
+  let _ = send(agent, Emit([types.TurnEnd("done")]))
+  let _ = msgs(fx, 6)
+  feed(fx, request(4, "session/load", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr("sess-old"))
+  ]))))
+  let loaded = msgs(fx, 13)
+  let f1 = harness.expect_int(lab(id, "load busy rejected"), busy, -32600)
+  let f2 = harness.expect_list_str(lab(id, "replay order"),
+    variants(drop_n(6, loaded)),
+    ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call",
+      "tool_call_update", "available_commands_update"])
+  let f3 = harness.expect_bool(lab(id, "load response catalog"),
+    is_response(list.nth(loaded, 12)) &&
+    js(result(list.nth(loaded, 12)), "stopReason", "") == "end_turn" &&
+    current_model(list.nth(loaded, 12)) == "m1", true)
+  feed(fx, request(5, "session/load", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr("bogus"))
+  ]))))
+  let f4 = err_code(list.nth(msgs(fx, 14), 13))
+  feed(fx, request(6, "session/load", empty_obj()))
+  let f5 = err_code(list.nth(msgs(fx, 15), 14))
+  let calls = calls_now(fx)
+  let f6 = harness.expect_bool(lab(id, "水合先于 UI replay"),
+    call_index("hydrate:sess-old", calls, 0) >= 0 &&
+    call_index("hydrate:sess-old", calls, 0) < call_index("history:sess-old", calls, 0), true)
+    let f7 = harness.expect_int(lab(id, "成功 load 才水合（忙时拒绝不计）"),
+    list.length(list.filter(fn(c) { c == "hydrate:sess-old" }, calls)), 1)
+  let f8 = harness.expect_bool(lab(id, "未知 sid 不触发水合"),
+    list.member("hydrate:bogus", calls) == false, true)
+  f1 + f2 + f3 + harness.expect_int(lab(id, "unknown sessionId"), f4, -32602) +
+    harness.expect_int(lab(id, "missing sessionId"), f5, -32602) + f6 + f7 + f8
+}
+
+fn run_eof() {
+  let id = "acp/eof-shutdown"
+  let fx = fixture()
+  feed(fx, request(1, "initialize", empty_obj()))
+  let _ = msgs(fx, 1)
+  let pid = match fx {
+    Fixture(_, _, server_pid) -> server_pid
+  }
+  let ref = monitor(pid)
+  feed_eof(fx)
+  let stopped = receive {
+    down.Down(down_ref, _, reason) -> down_ref == ref && match reason {
+      down.Normal -> true
+      _ -> false
+    }
+  }
+  let f1 = harness.expect_bool(lab(id, "actor exits on EOF"), stopped, true)
+  let f2 = assert_count(id, "EOF emits no extra frames", writes_now(fx), 1)
+  let f3 = harness.expect_bool(lab(id, "runtime shutdown"),
+    list.member("shutdown:", calls_now(fx)), true)
+  f1 + f2 + f3
+}
+
+
+fn run_queue() {
+  let id = "acp/prompt-queue"
+  let fx = fixture_with("follow-up")
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "first"))
+  let _ = msgs(fx, 3)
+  feed(fx, prompt_line(3, "sess-1", "second"))
+  let echoes = msgs(fx, 4)
+  let f1 = harness.expect_list_str(lab(id, "one echo per prompt"),
+    variants(drop_n(2, echoes)), ["user_message_chunk", "user_message_chunk"])
+  let agent1 = option.unwrap(agent_now(fx))
+  let _ = send(agent1, Emit([types.TurnEnd("done")]))
+  let first_end = msgs(fx, 7)
+  let f2 = harness.expect_list_str(lab(id, "no duplicate echo on dequeue"),
+    variants(drop_n(4, first_end)), ["_turn_end"])
+  let f3 = harness.expect_bool(lab(id, "first prompt answered"),
+    list.length(resp_ids(drop_n(4, first_end))) == 1 &&
+    list.nth(resp_ids(drop_n(4, first_end)), 0) == 2, true)
+  let _ = recv_after(20)
+  let agent2 = option.unwrap(agent_now(fx))
+  let f4 = harness.expect_bool(lab(id, "queued prompt starts a new turn"),
+    agent2 != agent1 && list.member("start_turn:second", calls_now(fx)), true)
+  let _ = send(agent2, Emit([types.TurnEnd("done")]))
+  let second_end = msgs(fx, 9)
+  let f5 = harness.expect_bool(lab(id, "queued prompt answered"),
+    list.length(resp_ids(drop_n(7, second_end))) == 1 &&
+    list.nth(resp_ids(drop_n(7, second_end)), 0) == 3, true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_streaming_behavior() {
+  let id = "acp/streaming-behavior"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "first"))
+  let _ = msgs(fx, 3)
+  feed(fx, prompt_line_behavior(3, "sess-1", "no", "reject"))
+  let rejected = msgs(fx, 4)
+  let f1 = harness.expect_bool(lab(id, "reject error text"),
+    list.length(rejected) == 4 &&
+    err_code(list.nth(rejected, 3)) == -32602 &&
+    js(error(list.nth(rejected, 3)), "message", "") ==
+      "agent is streaming; rejected by busy-mode policy", true)
+  feed(fx, prompt_line_behavior(4, "sess-1", "bad", "bogus"))
+  let invalid = msgs(fx, 5)
+  let f2 = harness.expect_bool(lab(id, "invalid behavior text"),
+    js(error(list.nth(invalid, 4)), "message", "") ==
+      "invalid streamingBehavior: bogus", true)
+  feed(fx, prompt_line_behavior(5, "sess-1", "steer-now", "steer"))
+  let steered = msgs(fx, 6)
+  let f3 = harness.expect_bool(lab(id, "steer cancel + enqueue"),
+        list.member("cancel:", calls_now(fx)) &&
+    list.member("agent_enqueue:steer-now:steer", calls_now(fx)) &&
+    list.length(steered) == 6, true)
+  let fx2 = fixture_with("reject")
+  new_session(fx2, 0)
+  feed(fx2, prompt_line(2, "sess-1", "first"))
+  let _ = msgs(fx2, 3)
+  feed(fx2, prompt_line(3, "sess-1", "default"))
+  let defaulted = msgs(fx2, 4)
+  let f4 = harness.expect_bool(lab(id, "empty behavior uses busyMode"),
+    js(error(list.nth(defaulted, 3)), "message", "") ==
+      "agent is streaming; rejected by busy-mode policy", true)
+  f1 + f2 + f3 + f4
+}
+
+// P1-1：内层失败必须穿透 ACP server，_turn_end 不能再报 success=true。
+fn run_error_visible() {
+  let id = "acp/turn-end-error-visible"
+  let v = harness.load_vector("tests/vectors/acp/turn-end-error-visible.json")
+  let expect = json.object_get(v, "expect")
+  let msg = js(json.object_get(v, "input"), "error", "")
+  let stack = js(json.object_get(v, "input"), "stack", "")
+  let reason = js(json.object_get(v, "input"), "reason", "")
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  let agent = option.unwrap(agent_now(fx))
+  let _ = send(agent, Emit([types.Error(msg, stack), types.TurnEnd(reason)]))
+  let got = msgs(fx, 6)
+  let updates = drop_n(3, got)
+  let f1 = harness.expect_list_str(lab(id, "failure updates"),
+    variants(updates),
+        list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+      json.array_items(json.object_get(expect, "variants"))))
+  let meta = jobj(update(list.nth(updates, 1)), "_meta")
+  let f2 = harness.expect_bool(lab(id, "success flag"),
+        jbool(meta, "success", true), jbool(expect, "success", true))
+  let f3 = harness.expect_str(lab(id, "error detail"), js(meta, "error", ""), msg)
+  let f4 = harness.expect_int(lab(id, "single turn end"),
+    list.length(list.filter(fn(m) { variant(m) == "_turn_end" }, updates)), 1)
+  f1 + f2 + f3 + f4
+}
+
+// D19：ContextUsage 的 ACP 映射必须产出原版 usage_update 的字节形状。
+fn run_context_usage_update() {
+  let id = "acp/context-usage-update"
+  let v = harness.load_vector("tests/vectors/acp/context-usage-update.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let used = jint(input, "used", 0)
+  let size = jint(input, "size", 0)
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  let agent = option.unwrap(agent_now(fx))
+  let _ = send(agent, Emit([types.ContextUsage(used, size)]))
+  let got = drop_n(3, msgs(fx, 4))
+  let f1 = harness.expect_list_str(lab(id, "single update"),
+    variants(got), [js(expect, "variant", "")])
+  let f2 = harness.expect_str(lab(id, "wire bytes"),
+    json.write(update(list.nth(got, 0))), js(expect, "wire", ""))
+  f1 + f2
+}
+
+pub fn run_all() {
+  run_methods() + run_deferred() + run_cancel() + run_load() +
+    run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
+    run_context_usage_update()
+}
+
+fn main() {
+  let failures = run_all()
+  if failures == 0 {
+    print("acp server: PASS (8 actor scenarios)")
+
+    0
+  } else {
+    print(str.concat("acp server: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("acp server", failures)
+  }
+}

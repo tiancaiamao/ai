@@ -1,0 +1,36 @@
+{
+  "id": "acp/env-command-path",
+  "module": "acp",
+  "source": "契约 docs/design/env-and-slash.md I3/I7/I8 + security-and-simplification.md S4；帧形 W7-D4（W7-1 已落地 slash_messages，原版 pkg/protocol/acp.go dispatchACPCommand）；/env 解析与文案锚点 pkg/app/rpc_env_handlers.go；表状态 W7-2 box（modules/tools/env.ta）。全链路：真实 commands.run + 真 box，非 fake handler",
+  "normalize": [
+    "sort:fields",
+    "replace:sessionId"
+  ],
+  "input": {
+    "session": "sess-1",
+    "set_command": "/env set SECRET_TOKEN abc123",
+    "get_command": "/env get SECRET_TOKEN"
+  },
+  "expect": {
+    "set_chunk_text": "set SECRET_TOKEN",
+    "set_meta": {
+      "commandResult": {
+        "action": "set",
+        "name": "SECRET_TOKEN",
+        "value": ""
+      }
+    },
+    "get_chunk_text": "abc123",
+    "get_meta": {
+      "commandResult": {
+        "action": "get",
+        "name": "SECRET_TOKEN",
+        "value": "abc123"
+      }
+    },
+    "result_stop_reason": "end_turn",
+    "no_agent_turn": true,
+    "replay_frame_count": 3,
+    "replay_contains_command_text": false
+  }
+}

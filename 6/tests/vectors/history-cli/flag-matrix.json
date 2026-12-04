@@ -1,0 +1,35 @@
+{
+  "id": "history-cli/flag-matrix",
+  "module": "history-cli",
+  "source": "共享 skill ~/.ai/skills/session-history/SKILL.md flag 矩阵逐字比对（D5：不改共享副本，ai6 CLI 侧对齐）；契约 docs/design/history-cli.md §2 flag 支持矩阵、§5 错误信息（只列本 action 注册 flag 并指向 ai history help，O10）；search 多词 positional 合成整串 query（strings.Join 同口径）",
+  "normalize": [],
+  "input": {
+    "cases": [
+      {"case": "windows-ok", "action": "windows", "args": ["--id", "cbbcf4", "--limit", "5", "--oldest-first"],
+       "ok": true, "check": {"id": "cbbcf4", "limit": "5", "oldest-first": true}},
+      {"case": "windows-flag-not-in-action", "action": "windows", "args": ["--max-chars", "10"], "ok": false,
+       "err_contains": "accepted flags: --id --session --json --limit --oldest-first"},
+      {"case": "list-all-flags", "action": "list",
+       "args": ["--id", "r1", "--window", "c-1", "--role", "user", "--no-tool", "--entry", "e-1",
+                "--limit", "3", "--max-chars", "500", "--oldest-first", "--json"],
+       "ok": true, "check": {"window": "c-1", "role": "user", "entry": "e-1", "limit": "3",
+                             "max-chars": "500", "no-tool": true, "json": true}},
+      {"case": "read-offset-max", "action": "read",
+       "args": ["--entry", "e-1", "--offset-chars", "10", "--max-chars", "100", "--json"],
+       "ok": true, "check": {"entry": "e-1", "offset-chars": "10", "max-chars": "100", "json": true}},
+      {"case": "read-window-rejected", "action": "read", "args": ["--window", "c-1"], "ok": false,
+       "err_contains": "--window"},
+      {"case": "search-positional-multiword", "action": "search",
+       "args": ["multi", "word", "query", "--id", "r1", "--case-sensitive"],
+       "ok": true, "check": {"query": "multi word query", "case-sensitive": true}},
+      {"case": "search-role-flag", "action": "search",
+       "args": ["q", "--role", "assistant", "--no-tool", "--limit", "7"],
+       "ok": true, "check": {"role": "assistant", "no-tool": true, "limit": "7"}},
+      {"case": "unknown-flag-lists-action-set", "action": "list", "args": ["--bogus"], "ok": false,
+       "err_contains": "unknown or unsupported flag for list: --bogus"},
+      {"case": "value-flag-missing-arg", "action": "windows", "args": ["--limit"], "ok": false,
+       "err_contains": "--limit"}
+    ]
+  },
+  "expect": {}
+}

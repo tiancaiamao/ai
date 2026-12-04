@@ -1,0 +1,11 @@
+{
+  "id": "transport/hub-write-failure-isolation",
+  "module": "transport",
+  "source": "规格推导：任务书 W2-2 行为 4「每连接写失败隔离」；原版 hub.go:broadcast/removeConn 只记日志不中断其他连接",
+  "normalize": [],
+  "input": {"conn_ids": ["A", "B"], "failed_conn": "A", "method": "session/update"},
+  "expect": {
+    "frame": "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n",
+    "response_frame_b": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"ok\"}\n"
+  }
+}

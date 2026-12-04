@@ -1,0 +1,36 @@
+{
+  "id": "hydrate/reasoning",
+  "module": "agent/hydrate",
+  "source": "原版 /Users/genius/project/ai/pkg/context/message.go:44-49（ThinkingContent）；原版 /Users/genius/project/ai/pkg/llm/types.go:64-107（reasoning_content 同层回送）；ai6 modules/llm/types.ta:41-59",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "r1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "think-1"
+            },
+            {
+              "type": "text",
+              "text": "answer"
+            }
+          ],
+          "timestamp": 1,
+          "stopReason": "stop"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "assistant|answer|||think-1|stop=stop|tool=|err=false/false|kind=message|summary=|unknown=0"
+    ]
+  }
+}

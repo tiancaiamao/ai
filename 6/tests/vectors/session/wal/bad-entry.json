@@ -1,0 +1,22 @@
+{
+  "id": "session/wal/bad-entry",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §3/§5/§7；docs/design.md §4 D5、§5 P0 Feature 6、§6 边界条件；新格式不兼容旧 session §6；合法 JSON 缺 type 字段报 bad-entry(seq=3)，不跳过该行",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/home/ai6-append\",\"id\":\"s-bad\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"m1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"m2\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e3\",\"parentId\":\"e2\",\"payload\":{\"role\":\"user\"},\"seq\":3,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n"
+    ]
+  },
+  "expect": {
+    "error": {
+      "kind": "bad-entry",
+      "detail_contains": "message"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "id": "ctl/serve-input-file",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.1/R7.2（serve 读 input-file 并取得初始 prompt）；锚点 /Users/genius/project/ai/subcommand/run/run.go:87-99（input-file 内容经 PromptAsync 发出，无 source 字段）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "id": "run-input",
+    "port": 47001,
+    "pid": 4101,
+    "now": "2026-11-22T00:00:00Z",
+    "id_file": "/tmp/ai6-home/.ai/runs/run-input/id.json",
+    "input_file": "/tmp/ai6-task.md",
+    "files": {
+      "/tmp/ai6-task.md": "hello"
+    },
+    "argv": [
+      "--id",
+      "run-input",
+      "--id-file",
+      "/tmp/ai6-home/.ai/runs/run-input/id.json",
+      "--input-file",
+      "/tmp/ai6-task.md"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "agent_calls": [
+      "prompt|hello|user"
+    ],
+    "input_file_read": "/tmp/ai6-task.md",
+    "id_written": true
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "id": "config/model-lookup",
+  "module": "config",
+  "source": "实测 ~/.ai/models.json（providers.<name>.models[]）2026-11-21；docs/modules/01-config.md §5 R1.6/§7",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6"},
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{\"other\":{\"models\":[{\"id\":\"other-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"apiKey\":\"MUST_NOT_LEAK\"}]},\"zai\":{\"models\":[{\"id\":\"zai-glm-4.7\",\"baseUrl\":\"https://api.z.ai/api/coding/paas/v4\",\"api\":\"openai-completions\",\"contextWindow\":131072,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\",\"image\"],\"apiKey\":\"MUST_NOT_LEAK\"}]}}}"
+    }
+  },
+  "expect": {
+    "models.count": 2,
+    "found.id": "zai-glm-4.7",
+    "found.provider": "zai",
+    "found.baseUrl": "https://api.z.ai/api/coding/paas/v4",
+    "found.api": "openai-completions",
+    "found.contextWindow": 131072,
+    "found.maxTokens": 40000,
+    "found.reasoning": true,
+    "found.input": ["text", "image"]
+  }
+}

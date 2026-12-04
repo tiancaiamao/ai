@@ -1,0 +1,18 @@
+{
+  "id": "llm/error/mid-stream-eof",
+  "module": "llm",
+  "source": "规格推导：docs/modules/02-llm.md §5 R2.9、§7；docs/design.md §5 P0 Feature 2(5)。SSE 正文取自 tests/vectors/llm/sse/simple-delta.json 的原版事件形状（/Users/genius/project/ai/pkg/llm/types.go:181-220），末帧人为截断以模拟半帧断开",
+  "normalize": ["drop:error_message", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "apiKey": "sk-integration-secret",
+    "script_file": "tests/vectors/llm/responses/mid-stream-eof.sse",
+    "mode": "eof"
+  },
+  "expect": {
+    "events": ["start", "text_delta:h", "text_delta:e", "text_delta:l", "error:transport"],
+    "starts": 1,
+    "terminals": 1,
+    "has_done": false
+  }
+}

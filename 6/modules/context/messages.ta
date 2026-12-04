@@ -1,0 +1,165 @@
+// modules/context/messages.ta — R5.10 可见性过滤与 LLM 消息视图。
+// 只做纯转换：visible:false 的消息不进入 LLM 视图，但调用方仍可把它交给 session 日志。
+
+import "ai6:modules/context/types" as types
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+pub type LLMMessage {
+  LLMMessage(role : String, content : String)
+}
+
+fn block_text(block) {
+  match block {
+    types.Text(s) -> s
+    types.Thinking(s) -> s
+    types.ToolCall(name, args) -> str.concat(name, args)
+    types.Image -> "[image]"
+  }
+}
+
+pub fn message_text(m) {
+  match m {
+    types.Message(_, blocks, _) -> str.join(list.map(block_text, blocks), "")
+  }
+}
+
+pub fn visible(m) {
+  match m {
+    types.Message(_, _, v) -> v
+  }
+}
+
+// role / blocks: compact 的配对修复只看这两个字段，不改变 build_llm_messages 的语义。
+pub fn role(m) {
+  match m {
+    types.Message(r, _, _) -> r
+  }
+}
+
+pub fn blocks(m) {
+  match m {
+    types.Message(_, b, _) -> b
+  }
+}
+
+fn after_prefix(prefix, s) {
+  let n = str.length(prefix)
+  if str.length(s) > n && str.substr(s, 0, n) == prefix {
+    str.substr(s, n, str.length(s) - n)
+  } else {
+    ""
+  }
+}
+
+// 测试与 compact 的编码约定：id 放在 role 前缀里，Content 仍保持原四种 block。
+pub fn tool_call_id(m) { after_prefix("assistant:", role(m)) }
+pub fn tool_result_id(m) { after_prefix("toolResult:", role(m)) }
+
+pub fn with_visibility(m, v) {
+  match m {
+    types.Message(r, b, _) -> types.Message(r, b, v)
+  }
+}
+
+
+// 特殊 user 消息用正文哨兵编码 kind（types.Message 没有 metadata 字段）：
+// 这样 normal turn 的 role/system/tools 逐字复用，读取方只需一个纯函数。
+const CANARY_HEAD = "<agent:canary value=\""
+const HINT_HEAD = "<agent:hint>"
+const SUMMARY_HEAD = "The conversation history before this point was compacted into the following summary:"
+
+pub fn canary_head() { CANARY_HEAD }
+pub fn hint_head() { HINT_HEAD }
+pub fn summary_head() { SUMMARY_HEAD }
+
+pub fn canary_message(value) {
+  types.Message("user", cons(types.Text(str.concat(CANARY_HEAD,
+    str.concat(value, "\"/>"))), nil), true)
+}
+
+pub fn hint_message(text) {
+  types.Message("user", cons(types.Text(str.concat(HINT_HEAD,
+    str.concat(text, "</agent:hint>"))), nil), true)
+}
+
+// canary_value: 从消息正文读回期望值（唯一真源是消息，不是内存）。
+pub fn canary_value(m) {
+  let text = message_text(m)
+  let start = str.index_of(text, CANARY_HEAD)
+  if start < 0 {
+    ""
+  } else {
+    let from = start + str.length(CANARY_HEAD)
+    let tail = str.substr(text, from, str.length(text) - from)
+    let end = str.index_of(tail, "\"/>")
+    if end < 0 { "" } else { str.substr(tail, 0, end) }
+  }
+}
+
+pub fn kind(m) {
+  let text = message_text(m)
+  if str.index_of(text, CANARY_HEAD) >= 0 {
+    "canary"
+  } else if str.index_of(text, HINT_HEAD) >= 0 {
+    "compaction_hint"
+  } else if str.index_of(text, SUMMARY_HEAD) >= 0 {
+    "compactionSummary"
+  } else {
+    ""
+  }
+}
+
+// agent_only: canary/hint 都是 agent-visible / user-hidden（I4/I8）。
+pub fn agent_only(m) {
+  let k = kind(m)
+  k == "canary" || k == "compaction_hint"
+}
+
+pub fn is_canary(m) { kind(m) == "canary" }
+pub fn is_hint(m) { kind(m) == "compaction_hint" }
+
+pub fn without_canaries(messages) {
+  list.filter(fn(m) {
+    if is_canary(m) { false } else { true }
+  }, messages)
+}
+
+
+
+// build_llm_messages: system 非空时作为第一条 system 消息，其余只取 agent-visible 消息。
+
+pub fn build_llm_messages(messages, system) {
+  let body = list.map(fn(m) {
+    match m {
+      types.Message(role, _, _) -> LLMMessage(role, message_text(m))
+    }
+  }, list.filter(visible, messages))
+  if str.length(system) == 0 { body } else { cons(LLMMessage("system", system), body) }
+}
+
+// build_request_messages: 与正常 turn 同序的 [system?, prefix as user, visible messages, instruction]。
+pub fn build_request_messages(msgs, system, prefix, instruction) {
+  let head = if str.length(system) == 0 { nil } else { cons(LLMMessage("system", system), nil) }
+  let withPrefix = if str.length(prefix) == 0 {
+    head
+  } else {
+    list.append(head, cons(LLMMessage("user", prefix), nil))
+  }
+  let body = list.append(withPrefix, build_llm_messages(msgs, ""))
+  if str.length(instruction) == 0 {
+    body
+  } else {
+    list.append(body, cons(LLMMessage("user", instruction), nil))
+  }
+}
+
+// render: 测试用的确定性展示（role|text），仅拼接已过滤后的消息。
+
+pub fn render(messages) {
+  str.join(list.map(fn(m) {
+    match m {
+      LLMMessage(role, content) -> str.concat(role, str.concat("|", content))
+    }
+  }, messages), "\n")
+}

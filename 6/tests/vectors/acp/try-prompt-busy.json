@@ -1,0 +1,20 @@
+{
+  "id": "acp/try-prompt-busy",
+  "module": "acp",
+  "source": "规格推导：.pge/tasks/task-W4-3-sid-actor.md「忙时行为必须与现在一致，回落旧行为」；.pge/w4-decisions.md D7（先加不删，TryPromptAgent 是附加入口）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "sessionId": "sid-w43-busy-4d2",
+    "system": "sys-w43-busy",
+    "prompts": ["W43-BUSY-FIRST", "W43-BUSY-SECOND"],
+    "llm_script": [
+      ["text_delta:W43-BUSY-REPLY", "done:9:1"]
+    ]
+  },
+  "expect": {
+        "first_accepted": true,
+    "turn_started": true,
+    "second_accepted": false,
+    "settled": true
+  }
+}

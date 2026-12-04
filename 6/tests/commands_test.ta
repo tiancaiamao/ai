@@ -1,0 +1,320 @@
+// tests/commands_test.ta — L1：斜杠命令面 parity 向量（R3 分段门）。
+// 断言只读向量、命令目录/输出/错误；所有副作用由 Deps 的 fake 闭包提供。
+
+import "ai6:modules/commands" as commands
+import "ai6:modules/tools/env" as env_lib
+import "ai6:modules/tools/types" as tools_types
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn strings(v) { list.map(json.string_value, json.array_items(v)) }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn contains_all(label, text, needles) {
+  let ok = list.foldl(fn(acc, needle) { acc && str.index_of(text, needle) >= 0 }, true, needles)
+  let _ = harness.check(label, ok)
+    if ok { 0 } else {
+    let _ = print(str.concat("  got: ", str.replace(text, "\n", "\\n")))
+    1
+  }
+}
+
+fn absent_all(label, text, needles) {
+  let ok = list.foldl(fn(acc, needle) { acc && str.index_of(text, needle) < 0 }, true, needles)
+  harness.check(label, ok)
+}
+
+fn ordered_positions(positions, prev) {
+  match positions {
+    nil -> true
+    cons(p, rest) -> p >= 0 && p >= prev && ordered_positions(rest, p)
+  }
+}
+
+// 原版 /session 字段顺序是渲染契约；断言各字段首次出现位置递增。
+fn ordered_all(label, text, needles) {
+  let positions = list.map(fn(needle) { str.index_of(text, needle) }, needles)
+  harness.check(label, ordered_positions(positions, 0))
+}
+
+fn model_from(v) {
+  commands.ModelInfo(index: ji(v, "index", 0), ref: js(v, "ref", ""),
+    name: js(v, "name", ""), current: jb(v, "current", false))
+}
+
+fn skill_from(v) {
+  commands.SkillInfo(name: js(v, "name", ""), description: js(v, "description", ""))
+}
+
+fn msg_from(v) {
+  commands.MessageInfo(index: ji(v, "index", 0), role: js(v, "role", ""),
+    preview: js(v, "preview", ""))
+}
+
+fn deps_from(v) {
+  let input = json.object_get(v, "input")
+  let models = list.map(model_from, json.array_items(json.object_get(input, "models")))
+  let skills = list.map(skill_from, json.array_items(json.object_get(input, "skills")))
+  let sv = json.object_get(input, "session")
+  let session = commands.SessionInfo(id: js(sv, "id", ""), name: js(sv, "name", ""),
+    role: js(sv, "role", ""), file: js(sv, "file", ""),
+    ai_pid: js(sv, "ai-pid", ""), ai_log: js(sv, "ai-log", ""),
+    ai_cwd: js(sv, "ai-cwd", ""), model: js(sv, "model", ""),
+    context_window: ji(sv, "context-window", 0),
+    compaction_limit: ji(sv, "compaction-limit", 0),
+    compaction_reserve: ji(sv, "compaction-reserve", 0),
+    compaction_keep_recent: ji(sv, "compaction-keep-recent-tokens", 0),
+    thinking_level: js(sv, "thinking-level", ""),
+    auto_compaction: jb(sv, "auto-compaction", false),
+    messages: ji(sv, "messages", 0), pending: ji(sv, "pending", 0),
+    streaming: jb(sv, "streaming", false), compacting: jb(sv, "compacting", false))
+  let messages = list.map(msg_from, json.array_items(json.object_get(input, "messages")))
+  let st = json.object_get(input, "stats")
+  let stats = commands.Stats(tokensUsed: ji(st, "tokensUsed", 0),
+    tokensMax: ji(st, "tokensMax", 1), systemTokens: ji(st, "systemTokens", 0),
+    toolsTokens: ji(st, "toolsTokens", 0), messagesTokens: ji(st, "messagesTokens", 0),
+    totalMessages: ji(st, "totalMessages", 0),
+    userMessages: ji(st, "userMessages", 0), assistantMessages: ji(st, "assistantMessages", 0),
+    toolCalls: ji(st, "toolCalls", 0), toolResults: ji(st, "toolResults", 0),
+    compactions: ji(st, "compactions", 0), autoCompaction: jb(st, "autoCompaction", false),
+    streaming: jb(st, "streaming", false))
+  let unused = fn(_a, _b) { result.Err("unused") }
+  commands.Deps(
+    commands.Read(fn() { models }, fn() { skills }, fn() { session },
+      fn() { messages }, fn() { stats }, fn() { nil }),
+    commands.Effects(unused, fn() { unused("", "") }, unused, unused, unused,
+      unused, unused, fn() { unused("", "") }, unused, unused, unused,
+            unused, unused, unused, unused, fn() { unused("", "") }, fn(name, args) {
+        if name == "tmux" {
+          result.Ok(str.concat("<skill name=\"tmux\">\n", args))
+        } else { result.Err(str.concat("skill not found: ", name)) }
+      }, fn() { false }, fn(_, default) { default },
+      fn(_op) { result.Err("unused") }))
+}
+
+fn outcome_kind(outcome) {
+  match outcome {
+    commands.Reply(_) -> "Reply"
+    commands.ReplyValue(_, _) -> "ReplyValue"
+    commands.Fail(_) -> "Fail"
+    commands.Prompt(_) -> "Prompt"
+    commands.Quit -> "Quit"
+  }
+}
+
+fn outcome_text(outcome) {
+  match outcome {
+    commands.Reply(t) -> t
+    commands.ReplyValue(t, _) -> t
+    commands.Fail(t) -> t
+    commands.Prompt(t) -> t
+    commands.Quit -> "quit"
+  }
+}
+
+fn run_step(v, deps, step) {
+  let line = js(step, "line", "")
+  let got = commands.run(deps, line)
+    let expect = js(step, "outcome", "")
+  let text = outcome_text(got)
+  let want_rv = json.object_get(step, "result_json")
+  let rv_fail = if json.is_object(want_rv) {
+    match got {
+      commands.ReplyValue(_, value) ->
+        if json.write(value) == json.write(want_rv) { 0 } else {
+          let _ = harness.check(label(v, line, "result_json"), false)
+          let _ = print(str.concat("  got: ", json.write(value)))
+          1
+        }
+      _ -> 0
+    }
+  } else {
+    0
+  }
+  harness.check(label(v, line, "outcome"), outcome_kind(got) == expect)
+    + contains_all(label(v, line, "output"), text, strings(json.object_get(step, "contains")))
+    + absent_all(label(v, line, "absent"), text, strings(json.object_get(step, "absent")))
+    + ordered_all(label(v, line, "order"), text, strings(json.object_get(step, "order")))
+    + rv_fail
+}
+
+fn last_string(xs) {
+  list.foldl(fn(_acc, x) { x }, "", xs)
+}
+
+fn run_vector(v) {
+  let deps = deps_from(v)
+  let names = list.map(fn(c) { match c { commands.CommandInfo(n, _, _) -> n } }, commands.catalog())
+  let expect_names = strings(json.object_get(json.object_get(v, "expect"), "catalog_names"))
+        let skills = list.map(skill_from, json.array_items(json.object_get(json.object_get(v, "input"), "skills")))
+  let available = list.map(fn(c) { match c { commands.CommandInfo(n, _, _) -> n } }, commands.available(skills))
+  let failures = harness.expect_list_str(label(v, "catalog", "names"), names, expect_names)
+    + harness.expect_str(label(v, "available", "last"),
+      last_string(available), js(json.object_get(v, "expect"), "available_last", ""))
+  list.foldl(fn(n, step) { n + run_step(v, deps, step) }, failures,
+    json.array_items(json.object_get(json.object_get(v, "input"), "steps")))
+}
+
+// 状态变更向量：effects 表按 "<name>:<args>" 返回 ok/err 文案。
+fn effect_result(v, key) {
+  let table = json.object_get(json.object_get(v, "input"), "effects")
+  let entry = json.object_get(table, key)
+  let ok = json.object_get(entry, "ok")
+  let err = json.object_get(entry, "err")
+  if json.is_string(ok) { result.Ok(json.string_value(ok))
+  } else if json.is_string(err) { result.Err(json.string_value(err))
+  } else { result.Err(str.concat("unexpected effect: ", key)) }
+}
+
+// W7-3：env 效果的 fake 与 src/deps.ta env_effect 同构：真 box actor + 纯视图合成。
+fn env_pairs_json(pairs) {
+  json.JArr(list.map(fn(p) {
+    match p {
+      commands.EnvPair(n, v) ->
+        json.JObj(dict.str_from_list([dict.Entry("name", json.JStr(n)),
+          dict.Entry("value", json.JStr(v))]))
+    }
+  }, pairs))
+}
+
+fn env_fake_effect(box, base, op) {
+  let conv = fn(pairs) {
+    list.map(fn(p) {
+      match p { tools_types.EnvPair(n, v) -> commands.EnvPair(n, v) }
+    }, pairs)
+  }
+  match op {
+    commands.EnvSet(name, value) -> { env_lib.box_set(box, name, value); result.Ok(json.JNull) }
+    commands.EnvUnset(name) -> { env_lib.box_unset(box, name); result.Ok(json.JNull) }
+    commands.EnvGet(name) ->
+      match env_lib.box_snapshot(box) {
+        tools_types.EnvTable(overrides, deletions) ->
+          result.Ok(json.JStr(commands.env_lookup(base, conv(overrides), deletions, name)))
+      }
+    commands.EnvList ->
+      match env_lib.box_snapshot(box) {
+        tools_types.EnvTable(overrides, deletions) ->
+          result.Ok(env_pairs_json(commands.env_view(base, conv(overrides), deletions)))
+      }
+  }
+}
+
+fn effects_from_env(v, box, base) {
+  let e = fn(key) { effect_result(v, key) }
+  commands.Effects(
+    fn(args) { e(str.concat("model:", args)) },
+    fn(args) { e(str.concat("compact:", args)) },
+    fn(args) { e(str.concat("set:", args)) },
+    fn(args) { e(str.concat("show:", args)) },
+    fn(args) { e(str.concat("toggle:", args)) },
+    fn(args) { e(str.concat("thinking:", args)) },
+    fn(args) { e(str.concat("trace:", args)) },
+    fn(args) { e(str.concat("new:", args)) },
+    fn(args) { e(str.concat("resume:", args)) },
+    fn(args) { e(str.concat("rewind:", args)) },
+    fn(args) { e(str.concat("fork:", args)) },
+    fn(args) { e(str.concat("steer:", args)) },
+    fn(args) { e(str.concat("follow-up:", args)) },
+    fn(args) { e(str.concat("abort:", args)) },
+    fn(args) { e(str.concat("export_html:", args)) },
+    fn(args) { e(str.concat("quit:", args)) },
+    fn(name, args) { e(str.concat("skill:", str.concat(name, str.concat(" ", args)))) },
+    fn() { false },
+    fn(_, default) { default },
+    fn(op) { env_fake_effect(box, base, op) })
+}
+
+fn effects_from(v) { effects_from_env(v, env_lib.box_new(), nil) }
+
+fn deps_with_effects(v) {
+  match deps_from(v) {
+    commands.Deps(read, _) -> commands.Deps(read, effects_from(v))
+  }
+}
+
+
+fn run_state_vector(v) {
+  list.foldl(fn(n, step) { n + run_step(v, deps_with_effects(v), step) }, 0,
+    json.array_items(json.object_get(json.object_get(v, "input"), "steps")))
+}
+
+// W7-3 /env 向量：env 效果接真 box，启动底表来自向量 input.env_base。
+fn run_env_vector(v) {
+  let input = json.object_get(v, "input")
+  let base = list.map(fn(p) { commands.EnvPair(js(p, "name", ""), js(p, "value", "")) },
+    json.array_items(json.object_get(input, "env_base")))
+  let box = env_lib.box_new()
+  let deps = match deps_from(v) {
+    commands.Deps(read, _) -> commands.Deps(read, effects_from_env(v, box, base))
+  }
+  list.foldl(fn(n, step) { n + run_step(v, deps, step) }, 0,
+    json.array_items(json.object_get(input, "steps")))
+}
+
+// AC2：日志只记名字，值永不出现。
+fn env_log_unit() {
+  harness.expect_str("env_log_line set 只记名字",
+    commands.env_log_line(commands.EnvSet("SECRET_TOKEN", "abc123")), "env set SECRET_TOKEN") +
+    harness.expect_str("env_log_line unset 只记名字",
+      commands.env_log_line(commands.EnvUnset("SECRET_TOKEN")), "env unset SECRET_TOKEN") +
+    (if str.index_of(commands.env_log_line(commands.EnvSet("K", "sekret-value")), "sekret-value") < 0 {
+      0
+    } else {
+      let _ = harness.check("env_log_line 不含值", false)
+      1
+    })
+}
+
+// 有效视图合成：base + overrides − deletions，按名字排序；unset 名字不出现。
+fn env_view_unit() {
+  let b = cons(commands.EnvPair("PATH", "/bin"), cons(commands.EnvPair("HOME", "/Users/t"), nil))
+  let o = cons(commands.EnvPair("PATH", "/usr/bin"), nil)
+  let d = cons("HOME", nil)
+  let name_pair = fn(p) { match p { commands.EnvPair(n, v) -> str.concat(n, str.concat("=", v)) } }
+  harness.expect_list_str("env_view 排序且删 unset",
+    list.map(name_pair, commands.env_view(b, o, d)), ["PATH=/usr/bin"]) +
+    harness.expect_str("env_lookup 命中 override", commands.env_lookup(b, o, d, "PATH"), "/usr/bin") +
+    harness.expect_str("env_lookup 删除优先于 base", commands.env_lookup(b, o, d, "HOME"), "") +
+    harness.expect_str("env_lookup 未命中为空串", commands.env_lookup(b, o, d, "NOPE"), "")
+}
+
+pub fn main() {
+  let failures =
+    run_vector(harness.load_vector("tests/vectors/commands/discovery-readonly.json"))
+    + run_vector(harness.load_vector("tests/vectors/commands/model-align.json"))
+    + run_state_vector(harness.load_vector("tests/vectors/commands/state-changes.json"))
+    + run_state_vector(harness.load_vector("tests/vectors/commands/plan-branch.json"))
+    + run_state_vector(harness.load_vector("tests/vectors/commands/r5-slash-guards.json"))
+    + run_env_vector(harness.load_vector("tests/vectors/commands/env.json"))
+    + env_log_unit()
+    + env_view_unit()
+  if failures == 0 {
+    0
+  } else {
+    let _ = print(str.concat("FAILURES: ", str.from_int(failures)))
+    harness.finish("commands", failures)
+  }
+}

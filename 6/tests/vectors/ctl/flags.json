@@ -1,0 +1,33 @@
+{
+  "id": "ctl/flags",
+  "module": "ctl",
+  "source": "原项目 subcommand/run/watch_model.go:413-415（--follow/--pretty/--timeout）；subcommand/send/send.go:24（send --wait --timeout）；docs/modules/07-ctl-subagent.md §7 首个向量",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "argv": [
+      "watch",
+      "--id",
+      "run-abc",
+      "--follow",
+      "--pretty",
+      "--timeout",
+      "3s"
+    ],
+    "unknown_argv": [
+      "watch",
+      "--nope"
+    ]
+  },
+  "expect": {
+    "known_flags": {
+      "id": "run-abc",
+      "follow": true,
+      "pretty": true,
+      "timeout": "3s"
+    },
+    "unknown_flag_error": "unknown flag: --nope",
+    "exit_code": 0
+  }
+}

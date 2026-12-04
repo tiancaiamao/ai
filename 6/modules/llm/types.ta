@@ -1,0 +1,95 @@
+// modules/llm/types.ta — llm 纯函数层的 ADT（P2-T1：SSE 解码 + 事件映射）。
+// 不依赖 agent/context/tools/session/ctl/trace；事件名与原版 GetEventType() 一致。
+
+import "ai6:modules/config" as config
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/sse" as sse
+import "tinyactor:lib/tcp" as tcp
+import "tinyactor:lib/tls" as tls
+
+// Cancel：caller 发给 stream actor 的取消消息（R2.10）。
+pub type Cancel {
+  Cancel
+}
+
+// Socket：连接句柄的统一形状。connect/read/write/close 由 LLMDeps 注入，
+// 因此 client 不需要知道 TLS 与明文的具体实现。
+pub type Socket {
+  Plain(tcp.TcpConn)
+  Secure(tls.TlsConn)
+}
+
+// LLMDeps：stream actor 的窄接口。connect/read/write/close 是与 Socket 配套的
+// socket 操作；测试可整体替换为 fake。
+// connect(scheme,host,port,timeout_ms)：timeout_ms<=0 表示用实现自身的
+// 默认连接上限（生产 3s）；>0 表示本次连接剩余预算。
+// read(conn,n,timeout_ms)：带 deadline（chunk 间隔 / 总时限剩余）；超时 → Err("timeout")。
+// write(conn,text,timeout_ms)：整段请求体写出带 deadline；超时 → Err("timeout")。
+// now() 返回毫秒时钟；chunkTimeoutMs/totalTimeoutMs 是 R2.11 的流超时
+// 上限（0 = 不限；默认 120000/600000，来源 pkg/agent/loop.go:24-25）。
+pub type LLMDeps {
+  LLMDeps(connect, read, write, close, sleep, now, apiKey : String,
+    baseDelayMs : Int, chunkTimeoutMs : Int, totalTimeoutMs : Int)
+}
+
+
+
+
+// P2-T2：请求编码所需的 ADT。Model 复用 config.Model（不含 apiKey），
+// 凭据只由后续 stream actor 注入 HTTP 头，不进入这些值。
+pub type ToolCall {
+  ToolCall(id : String, name : String, argsJson : String)
+}
+
+pub type ToolSpec {
+  ToolSpec(name : String, description : String, schema : json.Json)
+}
+
+pub type Message {
+  Message(role : String, content : String, toolCallId : String,
+    toolCalls : List(ToolCall), reasoningContent : String)
+}
+
+pub type LLMRequest {
+  LLMRequest(model : config.Model, system : String, messages : List(Message),
+    tools : List(ToolSpec), thinking : String, sessionId : String)
+}
+
+// EncodedRequest：body 是 JSON 文本；warnings 是 R2.1 的未知 api 警告数据。
+pub type EncodedRequest {
+  EncodedRequest(body : String, warnings : List(String))
+}
+
+
+
+pub type Usage {
+  // cachedTokens = -1 表示 provider 未上报；显式 0 必须保留。
+  Usage(inputTokens : Int, outputTokens : Int, cachedTokens : Int)
+}
+
+pub type LLMEvent {
+  Start
+  TextDelta(s : String)
+  ThinkingDelta(s : String)
+  ToolCallDelta(index : Int, id : String, name : String, argsDelta : String)
+  Done(usage : Usage)
+  Error(kind : String, message : String)
+}
+
+// SseState：基础库状态 + 连续坏帧计数 + 终止标志 + 已见 usage。
+// TA 无原生元组，contract 中的 (frames, st) 用 Decoded ADT 承载。
+pub type SseState {
+  SseState(raw : sse.SseState, fails : Int, terminal : Bool, usage : Usage)
+}
+
+// LlmFrame：SSE 帧解码后的可观察结果；Data 保留原始 data 文本，argsDelta 不在此解析。
+pub type LlmFrame {
+  Data(text : String)
+  DoneFrame(usage : Usage)
+  ErrorFrame(kind : String, message : String)
+}
+
+pub type Decoded {
+  Decoded(frames : List(LlmFrame), st : SseState)
+}

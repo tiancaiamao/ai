@@ -1,0 +1,218 @@
+{
+  "id": "tools/find-skill/rank",
+  "module": "tools",
+  "source": "原项目 pkg/tools/find_skill.go:113-140,160-196,209-227,245-287,305-367；docs/design/prompt-injection.md:130-143（P13/A7）；.pge/w5-decisions.md W5-D5；W5-2 stats 接口 modules/tools/skill_stats.ta:record_usage",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "clock": 7,
+    "files": {
+      "/skills/exact/SKILL.md": "# exact-target\n\nNo frontmatter here.\n",
+      "/home/tester/.ai/skills/disk-only/SKILL.md": "---\nname: disk-only\ndescription: from disk\n---\n# disk-only\n\nKept verbatim.\n"
+    },
+    "skills": [
+      {"name": "exact-target", "description": "generic one", "path": "/skills/exact/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "alias-hit", "description": "plain beta", "path": "/skills/alias/SKILL.md", "aliases": ["Alias-Token"], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "keyword-hit", "description": "plain gamma", "path": "/skills/keyword/SKILL.md", "aliases": [], "keywords": ["keyword-token"], "useWhen": [], "categories": []},
+      {"name": "category-hit", "description": "plain delta", "path": "/skills/category/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": ["category-token"]},
+      {"name": "usewhen-hit", "description": "plain epsilon", "path": "/skills/usewhen/SKILL.md", "aliases": [], "keywords": [], "useWhen": ["usewhen-token"], "categories": []},
+      {"name": "desc-hit", "description": "description prose here", "path": "/skills/desc/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "my-substr-token", "description": "unrelated prose", "path": "/skills/substr/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "tie-zulu", "description": "shared widget", "path": "/skills/tiez/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "tie-alpha", "description": "shared widget", "path": "/skills/tiea/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "cap-six", "description": "cap-token six", "path": "/skills/c6/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "cap-four", "description": "cap-token four", "path": "/skills/c4/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "cap-two", "description": "cap-token two", "path": "/skills/c2/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "cap-five", "description": "cap-token five", "path": "/skills/c5/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "cap-one", "description": "cap-token one", "path": "/skills/c1/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "cap-three", "description": "cap-token three", "path": "/skills/c3/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "mixed-desc", "description": "mix-token prose here", "path": "/skills/mixdesc/SKILL.md", "aliases": [], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "mixed-alias", "description": "unrelated filler here", "path": "/skills/mixalias/SKILL.md", "aliases": ["mix-token"], "keywords": [], "useWhen": [], "categories": []},
+      {"name": "index-loaded", "description": "index loaded prose", "path": "/skills/indexloaded/SKILL.md", "aliases": [], "keywords": ["index-token"], "useWhen": [], "categories": []},
+      {"name": "index-only", "description": "index only prose", "path": "", "aliases": ["index-token"], "keywords": [], "useWhen": [], "categories": []}
+    ],
+    "cases": [
+      {
+        "name": "rank-0-exact-name",
+        "args": {"query": "exact-target"},
+        "expect": {
+          "ok": true,
+          "output": "- exact-target: generic one\n  Path: /skills/exact/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"exact-target": 1}
+        }
+      },
+      {
+        "name": "rank-1-alias-case-insensitive",
+        "args": {"query": "ALIAS-TOKEN"},
+        "expect": {
+          "ok": true,
+          "output": "- alias-hit: plain beta\n  Path: /skills/alias/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"alias-hit": 1}
+        }
+      },
+      {
+        "name": "rank-2-keyword",
+        "args": {"query": "keyword-token"},
+        "expect": {
+          "ok": true,
+          "output": "- keyword-hit: plain gamma\n  Path: /skills/keyword/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"keyword-hit": 1}
+        }
+      },
+      {
+        "name": "rank-3-category",
+        "args": {"query": "category-token"},
+        "expect": {
+          "ok": true,
+          "output": "- category-hit: plain delta\n  Path: /skills/category/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"category-hit": 1}
+        }
+      },
+      {
+        "name": "rank-4-use-when",
+        "args": {"query": "usewhen-token"},
+        "expect": {
+          "ok": true,
+          "output": "- usewhen-hit: plain epsilon\n  Path: /skills/usewhen/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"usewhen-hit": 1}
+        }
+      },
+      {
+        "name": "rank-5-description-all-tokens",
+        "args": {"query": "description prose"},
+        "expect": {
+          "ok": true,
+          "output": "- desc-hit: description prose here\n  Path: /skills/desc/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"desc-hit": 1}
+        }
+      },
+      {
+        "name": "rank-6-name-substring",
+        "args": {"query": "substr-token"},
+        "expect": {
+          "ok": true,
+          "output": "- my-substr-token: unrelated prose\n  Path: /skills/substr/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"my-substr-token": 1}
+        }
+      },
+      {
+        "name": "stable-tie-keeps-input-order",
+        "args": {"query": "shared widget"},
+        "expect": {
+          "ok": true,
+          "output": "- tie-zulu: shared widget\n  Path: /skills/tiez/SKILL.md\n- tie-alpha: shared widget\n  Path: /skills/tiea/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"tie-zulu": 1, "tie-alpha": 1}
+        }
+      },
+      {
+        "name": "limit-five-and-only-returned-count",
+        "args": {"query": "cap-token"},
+        "expect": {
+          "ok": true,
+          "output": "- cap-six: cap-token six\n  Path: /skills/c6/SKILL.md\n- cap-four: cap-token four\n  Path: /skills/c4/SKILL.md\n- cap-two: cap-token two\n  Path: /skills/c2/SKILL.md\n- cap-five: cap-token five\n  Path: /skills/c5/SKILL.md\n- cap-one: cap-token one\n  Path: /skills/c1/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"cap-six": 1, "cap-four": 1, "cap-two": 1, "cap-five": 1, "cap-one": 1, "cap-three": 0}
+        }
+      },
+      {
+        "name": "usage-accumulates-over-stored-count",
+        "args": {"query": "cap-token"},
+        "stats": {"version": 1, "topN": 10, "decayStep": 0, "entries": [{"name": "cap-six", "count": 2, "score": 2.0, "lastDecay": 0, "lastUsed": 3, "lastShown": 0}]},
+        "expect": {
+          "ok": true,
+          "counts": {"cap-six": 3, "cap-four": 1}
+        }
+      },
+      {
+        "name": "missing-query-error",
+        "args": {},
+        "expect": {
+          "ok": false,
+          "output": "query parameter is required",
+          "fs_calls": []
+        }
+      },
+      {
+        "name": "no-result-text",
+        "args": {"query": "zzz-no-such"},
+        "expect": {
+          "ok": true,
+          "output": "No skills found matching 'zzz-no-such'. Try a different keyword.",
+          "fs_calls": [],
+          "counts": {"exact-target": 0}
+        }
+      },
+      {
+        "name": "name-only-hint",
+        "args": {"name": "exact-target"},
+        "expect": {
+          "ok": true,
+          "output": "- exact-target: generic one\n  Path: /skills/exact/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": []
+        }
+      },
+      {
+        "name": "load-loaded-skill-with-location-header",
+        "args": {"name": "exact-target", "load": true},
+        "expect": {
+          "ok": true,
+          "output": "> Skill location: /skills/exact\n> Replace {baseDir} in the content below with that directory.\n\n# exact-target\n\nNo frontmatter here.\n",
+          "fs_calls": ["read:/skills/exact/SKILL.md"],
+          "counts": {"exact-target": 1}
+        }
+      },
+      {
+        "name": "load-disk-fallback-keeps-frontmatter",
+        "args": {"query": "disk-only", "load": true},
+        "expect": {
+          "ok": true,
+          "output": "> Skill location: /home/tester/.ai/skills/disk-only\n> Replace {baseDir} in the content below with that directory.\n\n---\nname: disk-only\ndescription: from disk\n---\n# disk-only\n\nKept verbatim.\n",
+          "fs_calls": ["read:/home/tester/.ai/skills/disk-only/SKILL.md"],
+          "counts": {"disk-only": 1}
+        }
+      },
+      {
+        "name": "load-missing-skill",
+        "args": {"name": "missing-skill", "load": true},
+        "expect": {
+          "ok": false,
+          "output": "skill 'missing-skill' not found",
+          "fs_calls": ["read:/home/tester/.ai/skills/missing-skill/SKILL.md"]
+        }
+      },
+      {
+        "name": "rank-direction-lower-rank-first-across-layers",
+        "args": {"query": "mix-token"},
+        "expect": {
+          "ok": true,
+          "output": "- mixed-alias: unrelated filler here\n  Path: /skills/mixalias/SKILL.md\n- mixed-desc: mix-token prose here\n  Path: /skills/mixdesc/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"mixed-alias": 1, "mixed-desc": 1}
+        }
+      },
+      {
+        "name": "pathless-from-index-marker",
+        "args": {"query": "index-token"},
+        "expect": {
+          "ok": true,
+          "output": "- index-only: index only prose\n  (from index — skill may not be currently loaded)\n- index-loaded: index loaded prose\n  Path: /skills/indexloaded/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [],
+          "counts": {"index-only": 0, "index-loaded": 1}
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "id": "ctl/r5-busy-reject-invalid",
+  "module": "ctl",
+  "source": "原源码 pkg/app/rpc_app.go:382-387（reject / invalid streamingBehavior 逐字错误）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5-reject-cli",
+    "config": {
+      "busy-mode": "steer",
+      "steering-mode": "all",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "work"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "no",
+            "streamingBehavior": "reject"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 3,
+          "method": "prompt",
+          "params": {
+            "text": "bad",
+            "streamingBehavior": "bogus"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": "prompt_failed",
+          "message": "agent is streaming; rejected by busy-mode policy"
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "prompt_failed",
+          "message": "invalid streamingBehavior: bogus"
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|work|user"
+    ],
+    "close_calls": 0
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "id": "ctl/watch-timeout",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.8；锚点 /Users/genius/project/ai/subcommand/run/watch_model.go:539-546（timedOut → 退出码 2）与 :412-415（--timeout duration 字符串）。L1 用注入 fake tick，不真实 sleep",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "timeout-cli",
+    "from_seq": 1,
+    "follow": true,
+    "timeout": "1s",
+    "events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "before timeout"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "exit_code": 2,
+    "nonzero": true,
+    "printed_seqs": [
+      1,
+      2
+    ],
+    "printed_types": [
+      "TurnStart",
+      "TextDelta"
+    ],
+    "timer_ms": 1000
+  }
+}

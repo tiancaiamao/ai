@@ -1,0 +1,13 @@
+{
+  "id": "llm/sse/malformed-3",
+  "module": "llm",
+  "source": "原项目 pkg/llm/client.go:314-315、pkg/llm/anthropic.go:196-198（坏 JSON 帧 continue 跳过）；docs/modules/02-llm.md §5 R2.5、§6（连续 3 帧失败了结）、§7",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "sse": "data: not-json-1\r\n\r\ndata: not-json-2\r\n\r\ndata: not-json-3\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"never\"}}]}\n\ndata: [DONE]"
+  },
+  "expect": {
+    "events": ["start", "error:transport|malformed sse"]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "id": "ctl/registry-isolation",
+  "module": "ctl",
+  "source": "规格推导：docs/design.md §4.1/§4.2、docs/modules/07-ctl-subagent.md §5 R7.12；原版 subcommand/run/tui/meta.go:47-67 使用 ~/.ai/runs，ai6 改用 ~/.ai/runs 且旧目录零访问",
+  "normalize": [
+    "sort:fields",
+    "replace:HOME",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/home/new-home",
+    "old_home": "/home/old-home",
+    "files": {
+      "/home/old-home/.ai/runs/old-a/run.json": "{\"id\":\"old-a\",\"status\":\"running\"}"
+    },
+    "id": "run-iso",
+    "pid": 6100,
+    "port": 23001,
+    "now": "2026-11-22T01:12:00Z",
+    "id_file": "/tmp/ai6-iso.id",
+    "argv": [
+      "serve",
+      "--id-file",
+      "/tmp/ai6-iso.id",
+      "--id",
+      "run-iso"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "forbidden_prefix": "/home/old-home/.ai/runs",
+    "registry_file": "/home/new-home/.ai/runs/registry.json",
+    "run_dir_prefix": "/home/new-home/.ai/runs/",
+    "old_file_unchanged": "/home/old-home/.ai/runs/old-a/run.json"
+  }
+}

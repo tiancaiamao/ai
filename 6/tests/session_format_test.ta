@@ -1,0 +1,249 @@
+// tests/session_format_test.ta — L1：原版兼容会话磁盘格式纯函数层（A1）。
+// 向量只做证据；本测试不打开真实 ~/.ai 会话，只读 tests/vectors/session/format/*.json。
+// 断言失败时 label 携带 vector id + 字段路径 + got/want（复用 tests/harness.ta）。
+
+import "ai6:modules/session/format" as format
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+
+fn label(v, what) {
+  str.concat(harness.vector_id(v), str.concat(": ", what))
+}
+
+fn vec_str(v, what, got, want) {
+  harness.expect_str(label(v, what), got, want)
+}
+
+fn vec_int(v, what, got, want) {
+  harness.expect_int(label(v, what), got, want)
+}
+
+fn vec_bool(v, what, got, want) {
+  harness.expect_bool(label(v, what), got, want)
+}
+
+
+fn vec_json(v, what, got, want) {
+  vec_str(v, what, json.write(got), json.write(want))
+}
+
+fn vec_err(v, what, got, want) {
+  vec_str(v, what, got, want)
+}
+
+fn vec_list(v, what, got, want) {
+  harness.expect_list_str(label(v, what), got, want)
+}
+
+fn load(name) {
+  harness.load_vector(str.concat("tests/vectors/session/format/",
+    str.concat(name, ".json")))
+}
+
+fn input_of(v) { json.object_get(v, "input") }
+fn expect_of(v) { json.object_get(v, "expect") }
+
+fn lines_of(v) {
+  list.map(json.string_value, json.array_items(json.object_get(input_of(v), "lines")))
+}
+
+fn tail(items) {
+  match items {
+    nil -> nil
+    cons(_, rest) -> rest
+  }
+}
+
+
+fn run_header(path) {
+  let v = harness.load_vector(path)
+  let want = expect_of(v)
+  let h = json.object_get(input_of(v), "header")
+  match format.encode_header(h) {
+    result.Err(err) -> vec_err(v, "encode header error", err, "")
+    result.Ok(line) ->
+      vec_str(v, "encoded header line", line,
+        json.string_value(json.object_get(want, "line"))) +
+      match format.decode_header(line) {
+        result.Err(err) -> vec_err(v, "decode header error", err, "")
+        result.Ok(got) -> vec_json(v, "decoded header", got,
+          json.object_get(want, "header"))
+      }
+  }
+}
+
+fn run_bad_version(path) {
+  let v = harness.load_vector(path)
+  match format.decode_header(json.string_value(json.object_get(input_of(v), "line"))) {
+    result.Ok(got) -> vec_err(v, "unknown version rejected", json.write(got), "Err")
+    result.Err(err) -> vec_err(v, "error kind", format.error_kind(err),
+      json.string_value(json.object_get(expect_of(v), "error_kind")))
+  }
+}
+
+fn run_entry(path) {
+  let v = harness.load_vector(path)
+  match format.decode_entry(json.string_value(json.object_get(input_of(v), "line"))) {
+    result.Err(err) -> vec_err(v, "decode entry error", err, "")
+    result.Ok(got) -> vec_json(v, "decoded entry", got,
+      json.object_get(expect_of(v), "entry"))
+  }
+}
+
+// branch_summary 只读兼容：解码成功，但 encode_entry 拒绝产出。
+fn check_branch_not_written() {
+  let v = load("entry-branch-summary")
+  let line = json.string_value(json.object_get(input_of(v), "line"))
+  match format.decode_entry(line) {
+    result.Err(err) -> harness.expect_str("branch_summary decode error", err, "")
+    result.Ok(entry) -> match format.encode_entry(entry) {
+      result.Ok(text) -> harness.expect_str("branch_summary must not be written", text, "Err")
+      result.Err(err) -> harness.expect_str("branch_summary encode rejected",
+        format.error_kind(err), "bad-entry")
+    }
+  }
+}
+
+fn run_seq(path) {
+  let v = harness.load_vector(path)
+  match format.encode_entry(json.object_get(input_of(v), "entry")) {
+    result.Err(err) -> vec_err(v, "encode entry error", err, "")
+    result.Ok(line) -> vec_str(v, "encoded entry line", line,
+      json.string_value(json.object_get(expect_of(v), "line"))) +
+      match format.decode_entry(line) {
+        result.Err(err) -> vec_err(v, "decode entry error", err, "")
+        result.Ok(entry) -> vec_int(v, "seq preserved",
+          json.int_value(json.object_get(entry, "seq")),
+          json.int_value(json.object_get(expect_of(v), "seq")))
+      }
+  }
+}
+
+fn run_meta(path) {
+  let v = harness.load_vector(path)
+  let want = expect_of(v)
+  match format.encode_meta(json.object_get(input_of(v), "meta")) {
+    result.Err(err) -> vec_err(v, "encode meta error", err, "")
+    result.Ok(line) -> vec_str(v, "encoded meta line", line,
+      json.string_value(json.object_get(want, "line"))) +
+      match format.decode_meta(line) {
+        result.Err(err) -> vec_err(v, "decode meta error", err, "")
+        result.Ok(got) -> vec_json(v, "decoded meta", got,
+          json.object_get(want, "meta"))
+      }
+  }
+  match format.encode_meta(json.object_get(input_of(v), "empty")) {
+    result.Err(err) -> vec_err(v, "encode empty meta error", err, "")
+    result.Ok(line) -> match format.decode_meta(line) {
+      result.Err(err) -> vec_err(v, "decode empty meta error", err, "")
+      result.Ok(got) -> vec_json(v, "omitempty fields", got,
+        json.object_get(want, "empty"))
+    }
+  }
+}
+
+fn run_sanitize(path) {
+  let v = harness.load_vector(path)
+  let paths = list.map(json.string_value,
+    json.array_items(json.object_get(input_of(v), "paths")))
+  let want = list.map(json.string_value, json.array_items(json.object_get(expect_of(v), "paths")))
+  vec_list(v, "sanitized directories", list.map(format.sanitize, paths), want)
+}
+
+// 公共字段链从 decode_entry 直接取；replay 另外断言 lastEntryId。
+fn run_parent_chain(path) {
+  let v = harness.load_vector(path)
+  let lines = tail(lines_of(v))
+  let entries = list.map(fn(line) {
+    match format.decode_entry(line) {
+      result.Err(err) -> {
+        let _ = harness.expect_str(label(v, "decode entry error"), err, "")
+        json.JNull
+      }
+      result.Ok(entry) -> entry
+    }
+  }, lines)
+  let ids = list.map(fn(e) { json.string_value(json.object_get(e, "id")) }, entries)
+  let parents = list.map(fn(e) { json.write(json.object_get(e, "parentId")) }, entries)
+  let want = expect_of(v)
+  vec_list(v, "entry ids", ids,
+    list.map(json.string_value, json.array_items(json.object_get(want, "ids")))) +
+  vec_list(v, "parentId chain", parents,
+    list.map(json.write, json.array_items(json.object_get(want, "parentIds")))) +
+  match format.replay(lines_of(v)) {
+    result.Err(err) -> vec_err(v, "replay error", err, "")
+    result.Ok(s) -> vec_str(v, "lastEntryId",
+      json.string_value(json.object_get(s, "lastEntryId")),
+      json.string_value(json.object_get(want, "lastEntryId")))
+  }
+}
+
+fn run_replay(path) {
+  let v = harness.load_vector(path)
+  let want = expect_of(v)
+  match format.replay(lines_of(v)) {
+    result.Err(err) -> vec_err(v, "replay error", err, "")
+    result.Ok(s) -> vec_json(v, "messages", json.object_get(s, "messages"),
+      json.object_get(want, "messages")) +
+      vec_json(v, "lastCompaction", json.object_get(s, "lastCompaction"),
+        json.object_get(want, "lastCompaction")) +
+      vec_int(v, "lastSeq", json.int_value(json.object_get(s, "lastSeq")),
+        json.int_value(json.object_get(want, "lastSeq"))) +
+      vec_str(v, "lastEntryId", json.string_value(json.object_get(s, "lastEntryId")),
+        json.string_value(json.object_get(want, "lastEntryId"))) +
+      vec_int(v, "line count", list.length(lines_of(v)),
+        json.int_value(json.object_get(want, "lineCount")))
+  }
+}
+
+// replay 缺少 header 时也必须拒绝（S2）。
+fn check_missing_header() {
+  let v = load("replay-entry-id")
+  let lines = tail(lines_of(v))
+  match format.replay(lines) {
+    result.Ok(s) -> harness.expect_str("replay without header", json.write(s), "Err")
+    result.Err(err) -> harness.expect_str("replay without header error kind",
+      format.error_kind(err), "bad-header")
+  }
+}
+
+fn run_vector(path, run) {
+  let v = harness.load_vector(path)
+  let shape = json.is_object(json.object_get(v, "input")) &&
+    json.is_object(json.object_get(v, "expect")) &&
+    json.is_array(json.object_get(v, "normalize"))
+  let shape_fails = vec_bool(v, "vector has input/expect/normalize", shape, true)
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  shape_fails + run(path)
+}
+
+fn main() {
+  let failures =
+    run_vector("tests/vectors/session/format/header-roundtrip.json", run_header) +
+    run_vector("tests/vectors/session/format/header-bad-version.json", run_bad_version) +
+    run_vector("tests/vectors/session/format/entry-message.json", run_entry) +
+    run_vector("tests/vectors/session/format/entry-compaction.json", run_entry) +
+    run_vector("tests/vectors/session/format/entry-session-info.json", run_entry) +
+    run_vector("tests/vectors/session/format/entry-branch-summary.json", run_entry) +
+    check_branch_not_written() +
+    run_vector("tests/vectors/session/format/parent-chain.json", run_parent_chain) +
+    run_vector("tests/vectors/session/format/entry-seq.json", run_seq) +
+    run_vector("tests/vectors/session/format/meta-roundtrip.json", run_meta) +
+    run_vector("tests/vectors/session/format/sanitize.json", run_sanitize) +
+    run_vector("tests/vectors/session/format/replay-entry-id.json", run_replay) +
+    run_vector("tests/vectors/session/format/replay-compaction.json", run_replay) +
+    check_missing_header()
+  if failures == 0 {
+    print("session_format: PASS (12 vectors)")
+    0
+  } else {
+    print(str.concat("session_format: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("session_format", failures)
+  }
+}

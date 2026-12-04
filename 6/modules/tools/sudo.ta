@@ -1,0 +1,294 @@
+// modules/tools/sudo.ta — W7-4：bash 命令的 sudo rewrite（GAPS G7.3/G7.7，契约 I10）。
+// 逐字等价原版 /Users/genius/project/ai/pkg/tools/sudo.go:43-230 的纯函数语义：
+// transformSudoCommand / readShellToken / rewriteSudoInvocations / hasSudoFailure / SudoHint。
+// 纯函数层：不读写文件/网络/时钟/进程环境；密码写 stdin 的副作用留在 exec/deps 层
+// （ProcCall.stdin，deps raw_run 经 stdin pipe 注入，不进 argv/命令行）。
+// secret 边界：SUDO_PASSWORD 值不出现在本模块任何返回文本里（hint 是静态文案）。
+// 依赖方向：只 import types 与 tinyactor lib，不依赖 commands/ctl。
+
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+// transformSudoCommand 的返回（原版 sudoResult）：rewrite 后的命令 + 每个 sudo
+// 调用一行的 stdin 密码（password + "\n" × count）。无密码需求时 passwordLines 为空串。
+pub type SudoResult {
+  SudoResult(command : String, passwordLines : String)
+}
+
+// rewriteSudoInvocations 的返回：transformed 命令 + rewrite 次数。
+pub type RewriteResult {
+  RewriteResult(command : String, count : Int)
+}
+
+// readShellToken 的返回：token 文本 + 下一个下标。
+type Token {
+  Token(text : String, next : Int)
+}
+
+// 两种 rewrite 形态（原版常量 sudoStdinRewrite / sudoNonInteractiveRewrite）：
+// 有密码 → `sudo -S -p ''`（密码走 stdin）；无密码 → `sudo -n`（快速失败、
+// 不清 timestamp cache、不用 sudo -k）。
+fn stdin_replacement() { "sudo -S -p ''" }
+
+fn non_interactive_replacement() { "sudo -n" }
+
+fn repeat_lines(password, n) {
+  if n <= 0 {
+    ""
+  } else {
+    str.concat(password, str.concat("\n", repeat_lines(password, n - 1)))
+  }
+}
+
+// ---- readShellToken（sudo.go:86-152 逐字移植；字符按码点比较，acc 逐字符重建）----
+
+// 单引号：内容字面保留，遇闭引号结束；字符串在引号前截断（未闭合）也按原样返回。
+fn read_single_loop(command, n, idx, acc) {
+  if idx >= n {
+    Token(acc, idx)
+  } else {
+    let c = str.char_at(command, idx)
+    let acc2 = str.concat(acc, str.chr(c))
+    if c == 39 {
+      Token(acc2, idx + 1)
+    } else {
+      read_single_loop(command, n, idx + 1, acc2)
+    }
+  }
+}
+
+// 双引号：`\` 转义下一字符（含 `\"`）。
+fn read_double_loop(command, n, idx, acc) {
+  if idx >= n {
+    Token(acc, idx)
+  } else {
+    let c = str.char_at(command, idx)
+    let acc1 = str.concat(acc, str.chr(c))
+    if c == 34 {
+      Token(acc1, idx + 1)
+    } else if c == 92 && idx + 1 < n {
+      let c2 = str.char_at(command, idx + 1)
+      read_double_loop(command, n, idx + 2, str.concat(acc1, str.chr(c2)))
+    } else {
+      read_double_loop(command, n, idx + 1, acc1)
+    }
+  }
+}
+
+// $() 内层引号跳过：镜像原版内层 for 循环——返回的 idx 与 Go 循环变量同义
+// （指向最后一个已写入字符；未闭合时停在开引号处），调用方再 idx++ 前进。
+fn skip_quote(command, n, idx, quote, acc) {
+  if idx + 1 < n {
+    let next = idx + 1
+    let c = str.char_at(command, next)
+    let acc1 = str.concat(acc, str.chr(c))
+    if c == quote {
+      Token(acc1, next)
+    } else if c == 92 && next + 1 < n {
+      let c2 = str.char_at(command, next + 1)
+      skip_quote(command, n, next + 1, quote, str.concat(acc1, str.chr(c2)))
+    } else {
+      skip_quote(command, n, next, quote, acc1)
+    }
+  } else {
+    Token(acc, idx)
+  }
+}
+
+// $() 子 shell：读到配对 `)` 为止，嵌套深度计数，引号内不动。
+fn read_dollar_paren_loop(command, n, idx, depth, acc) {
+  if idx < n && depth > 0 {
+    let c = str.char_at(command, idx)
+    let acc1 = str.concat(acc, str.chr(c))
+    if c == 40 {
+      read_dollar_paren_loop(command, n, idx + 1, depth + 1, acc1)
+    } else if c == 41 {
+      read_dollar_paren_loop(command, n, idx + 1, depth - 1, acc1)
+    } else if c == 39 || c == 34 {
+      match skip_quote(command, n, idx, c, acc1) {
+        Token(acc2, go_idx) -> read_dollar_paren_loop(command, n, go_idx + 1, depth, acc2)
+      }
+    } else {
+      read_dollar_paren_loop(command, n, idx + 1, depth, acc1)
+    }
+  } else {
+    Token(acc, idx)
+  }
+}
+
+// 裸词：停在空格/tab/换行/;|&()。
+fn read_word_loop(command, n, idx, acc) {
+  if idx >= n {
+    Token(acc, idx)
+  } else {
+    let c = str.char_at(command, idx)
+    if c == 32 || c == 9 || c == 10 || c == 59 || c == 124 || c == 38 || c == 40 || c == 41 {
+      Token(acc, idx)
+    } else {
+      read_word_loop(command, n, idx + 1, str.concat(acc, str.chr(c)))
+    }
+  }
+}
+
+fn read_shell_token(command, start) {
+  let n = str.length(command)
+  if start >= n {
+    Token("", start)
+  } else {
+    let c = str.char_at(command, start)
+    if c == 39 {
+      read_single_loop(command, n, start + 1, "'")
+    } else if c == 34 {
+      read_double_loop(command, n, start + 1, "\"")
+    } else if start + 1 < n && c == 36 && str.char_at(command, start + 1) == 40 {
+      read_dollar_paren_loop(command, n, start + 2, 1, "$(")
+    } else {
+      read_word_loop(command, n, start, "")
+    }
+  }
+}
+
+// ---- rewriteSudoInvocations（sudo.go:156-218 逐字移植）----
+// 只 rewrite 命令边界的裸 `sudo`：命令开头、; | & && || \n ( 之后；
+// 引号内/注释内/别的词一部分/afterPipe（紧随单个 | 之后）不动。
+fn rewrite_loop(command, replacement, n, i, out, count, command_start, after_pipe) {
+  if i >= n {
+    RewriteResult(out, count)
+  } else {
+    let c = str.char_at(command, i)
+    if c == 32 || c == 9 {
+      rewrite_loop(command, replacement, n, i + 1, str.concat(out, str.chr(c)),
+        count, command_start, after_pipe)
+    } else if c == 10 {
+      rewrite_loop(command, replacement, n, i + 1, str.concat(out, str.chr(c)),
+        count, true, false)
+    } else if c == 35 && command_start {
+      // 注释：# 之后整段原样保留（含换行，到命令串结尾）。
+      RewriteResult(str.concat(out, str.substr(command, i, n - i)), count)
+    } else if i + 1 < n && ((c == 38 && str.char_at(command, i + 1) == 38) ||
+        (c == 124 && str.char_at(command, i + 1) == 124) ||
+        (c == 59 && str.char_at(command, i + 1) == 59)) {
+      // 组合算符 && || ;;
+      let acc = str.concat(out, str.concat(str.chr(c), str.chr(str.char_at(command, i + 1))))
+      rewrite_loop(command, replacement, n, i + 2, acc, count, true, false)
+    } else if c == 59 || c == 124 || c == 38 {
+      // 单字符分隔符 ; | &
+      rewrite_loop(command, replacement, n, i + 1, str.concat(out, str.chr(c)),
+        count, true, c == 124)
+    } else if c == 40 {
+      rewrite_loop(command, replacement, n, i + 1, str.concat(out, str.chr(c)),
+        count, true, false)
+    } else if c == 41 {
+      rewrite_loop(command, replacement, n, i + 1, str.concat(out, str.chr(c)),
+        count, false, false)
+    } else {
+      match read_shell_token(command, i) {
+        Token(token, next) -> {
+                    if command_start && token == "sudo" && after_pipe == false {
+            rewrite_loop(command, replacement, n, next, str.concat(out, replacement),
+              count + 1, false, false)
+          } else {
+            rewrite_loop(command, replacement, n, next, str.concat(out, token),
+              count, false, false)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn rewrite(command, replacement) {
+  match rewrite_loop(command, replacement, str.length(command), 0, "", 0, true, false) {
+    RewriteResult(out, count) -> RewriteResult(out, count)
+  }
+}
+
+// ---- transformSudoCommand（sudo.go:55-82 逐字移植）----
+// 决策树：无 sudo → 原样返回、无密码；有密码 → `sudo -S -p ''` 且
+// passwordLines = password+"\n" × count；无密码 → `sudo -n` 快速失败。
+pub fn transform(command, password) {
+  if command == "" {
+    SudoResult(command, "")
+  } else if password != "" {
+    match rewrite(command, stdin_replacement()) {
+      RewriteResult(transformed, count) -> {
+        if count == 0 {
+          SudoResult(command, "")
+        } else {
+          SudoResult(transformed, repeat_lines(password, count))
+        }
+      }
+    }
+  } else {
+    match rewrite(command, non_interactive_replacement()) {
+      RewriteResult(transformed, count) -> {
+        if count == 0 {
+          SudoResult(command, "")
+        } else {
+          SudoResult(transformed, "")
+        }
+      }
+    }
+  }
+}
+
+// ---- 有效视图中的 SUDO_PASSWORD 读取（原版 envinject.go Lookup 可观察等价）----
+// 规范名只有 SUDO_PASSWORD（I10，不认别名）；删除表优先隐藏（含继承底表的
+// 同名变量，§4.5「不可见、不是回退」），其次覆盖表，最后回退启动继承底表——
+// 与原版 Lookup 的 set → deleted → os.LookupEnv 顺序一致。
+fn find_pair(pairs, name) {
+  match pairs {
+    nil -> ""
+    cons(head, rest) -> match head {
+      types.EnvPair(n, v) -> {
+        if n == name {
+          v
+        } else {
+          find_pair(rest, name)
+        }
+      }
+    }
+  }
+}
+
+pub fn lookup_password(table, base) {
+  match table {
+    types.EnvTable(overrides, deletions) -> {
+      if list.member("SUDO_PASSWORD", deletions) {
+        ""
+      } else {
+        let overridden = find_pair(overrides, "SUDO_PASSWORD")
+        if str.length(overridden) > 0 {
+          overridden
+        } else {
+          find_pair(base, "SUDO_PASSWORD")
+        }
+      }
+    }
+  }
+}
+
+// ---- sudo 失败检测（sudo.go:224-249 逐字移植）----
+fn failure_markers() {
+  cons("sudo: a password is required",
+    cons("sudo: no tty present",
+      cons("sudo: a terminal is required",
+        cons("sudo: interactive authentication is required", nil))))
+}
+
+pub fn has_failure(output) {
+  let lower = str.lower(output)
+  list.foldl(fn(found, marker) {
+    found || str.index_of(lower, marker) >= 0
+  }, false, failure_markers())
+}
+
+// SudoHint：输出含 sudo 需密码/无 tty 类错误时给模型的静态提示，否则空串。
+pub fn hint(output) {
+  if has_failure(output) {
+    "\n\n💡 Tip: Ask the human operator to run `/env set SUDO_PASSWORD <password>` in the client, or use a narrowly scoped NOPASSWD sudoers rule. Do not put the password in a prompt or a plaintext file."
+  } else {
+    ""
+  }
+}

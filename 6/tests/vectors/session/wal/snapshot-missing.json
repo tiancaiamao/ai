@@ -1,0 +1,29 @@
+{
+  "id": "session/wal/snapshot-missing",
+  "module": "session",
+  "source": "规格推导 + 契约：docs/design/session-and-resume.md §5.1 step 3（snapshotRef 缺失退化为 summary 前缀重建）、§3.3；原项目 pkg/context/message.go:151 的 \"[Previous conversation summary]\\n\\n%s\"。A3 旧断言期望完整回放 m1/m2/m3，与 A4 契约冲突，升级为更强的可见序列断言（summary 前缀 + 原 seq 不变 + 一次 warn）。",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/home/u\",\"id\":\"s-missing\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"m1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"m2\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e3\",\"message\":{\"content\":[{\"text\":\"m3\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e2\",\"seq\":3,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"c4\",\"parentId\":\"e3\",\"seq\":4,\"snapshotRef\":\"compactions/compaction_does-not-exist.jsonl\",\"summary\":\"S\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"compaction\"}\n"
+    ],
+    "bad_lines": [
+      "{\"id\":\"c4\",\"parentId\":\"e3\",\"seq\":4,\"snapshotRef\":\"compactions/compaction_does-not-exist.jsonl\",\"summary\":\"S\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"compaction\"}\n"
+    ]
+  },
+  "expect": {
+    "lastSeq": 4,
+    "message_count": 1,
+    "equal": true,
+    "fallback_error_kind": "ok",
+    "messages": [
+      "[Previous conversation summary]\n\nS"
+    ]
+  }
+}

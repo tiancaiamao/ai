@@ -1,0 +1,60 @@
+{
+  "id": "session/runtime-state-kind",
+  "module": "session",
+  "source": "设计契约推导：docs/design/prompt-injection.md:30 P7、:156-162 §6（Kind=runtimeState 的持久化 user 消息）、docs/design/session-and-resume.md:98（metadata.kind 已知取值含 runtimeState/canary）；.pge/w5-decisions.md W5-D12（不改 llm.Message，kind 走语义 payload 的 meta.kind）；任务书 W5-11a。canary 分支沿用 agent/empty-response 既有 meta.empty_response=true → metadata.kind=canary 行为。",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-kind",
+    "sessionId": "s-runtime-kind",
+    "now": "2026-11-21T00:00:00Z",
+    "snapshotInterval": -1,
+    "appends": [
+      {
+        "payload": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "identity"
+            }
+          ],
+          "meta": {
+            "kind": "runtimeState"
+          }
+        }
+      },
+      {
+        "payload": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "canary"
+            }
+          ],
+          "meta": {
+            "empty_response": true
+          }
+        }
+      },
+      {
+        "payload": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "plain"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expect": {
+    "lines": 4,
+    "seq": [1, 2, 3],
+    "appended_order": ["user:identity", "assistant:canary", "user:plain"],
+    "file_text": "{\"cwd\":\"/home/ai6-kind\",\"id\":\"s-runtime-kind\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"identity\",\"type\":\"text\"}],\"metadata\":{\"kind\":\"runtimeState\"},\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"canary\",\"type\":\"text\"}],\"metadata\":{\"kind\":\"canary\"},\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n{\"id\":\"e3\",\"message\":{\"content\":[{\"text\":\"plain\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e2\",\"seq\":3,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+    "parent_chain": ["", "e1", "e2"]
+  }
+}

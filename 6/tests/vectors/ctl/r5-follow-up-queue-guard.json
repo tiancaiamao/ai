@@ -1,0 +1,75 @@
+{
+  "id": "ctl/r5-follow-up-queue-guard",
+  "module": "ctl",
+  "source": "原源码 pkg/app/rpc_app.go:373-381（followUpMode=one-at-a-time && pending>0 → follow-up queue already has a pending message）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5-follow-guard-cli",
+    "config": {
+      "busy-mode": "follow-up",
+      "steering-mode": "all",
+      "follow-up-mode": "one-at-a-time"
+    },
+    "steps": [
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "work"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "follow-A",
+            "streamingBehavior": "followUp"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 3,
+          "method": "prompt",
+          "params": {
+            "text": "follow-B",
+            "streamingBehavior": "follow_up"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 2,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "prompt_failed",
+          "message": "follow-up queue already has a pending message"
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|work|user"
+    ],
+    "close_calls": 0
+  }
+}

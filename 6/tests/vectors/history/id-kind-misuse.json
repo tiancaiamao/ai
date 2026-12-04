@@ -1,0 +1,26 @@
+{
+  "id": "history/id-kind-misuse",
+  "module": "history",
+  "source": "原项目 pkg/session/history.go:295-320（historyIDErrorLocked / isHistoryWindowIDLocked：header id 与 compaction id 都是 window id，喂给 read --entry 要指出正确 action，不是裸 not found）；契约 docs/design/history-cli.md H5、§5「把 window_id 喂给 read --entry」；docs/modules/04-session.md §3 entryId 注入；本层只给结构化 kind/hint，文案留 W8-4",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-history",
+    "gitRoot": "/repo",
+    "sessionId": "sess-h",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+      "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"compact\",\"tokensBefore\":1000}\n",
+      "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":3,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after\"}],\"timestamp\":0}}\n"
+    ],
+    "cases": [
+      {"id": "sess-h", "kind": "window", "error_kind": "window-id-as-entry", "hint": "list --window", "target_kind": "window"},
+      {"id": "c-1", "kind": "window", "error_kind": "window-id-as-entry", "hint": "list --window", "target_kind": "window"},
+      {"id": "e-2", "kind": "entry", "lookup_entry_id": "e-2"},
+      {"id": "no-such-id", "kind": "unknown", "error_kind": "entry-not-found", "target_kind": "entry"}
+    ]
+  },
+  "expect": {
+    "kinds": ["window", "window", "entry", "unknown"]
+  }
+}

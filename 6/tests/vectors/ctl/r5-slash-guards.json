@@ -1,0 +1,169 @@
+{
+  "id": "ctl/r5-slash-guards",
+  "module": "ctl",
+  "source": "R5 原版实测（F-GS11-3，ai send --wait 逐字文案/exit）+ 原源码 pkg/app/rpc_help_handlers.go:14-40,42-68,70-83；W6-F3c /compact 三态 JSON-RPC 回包：docs/design/context-management.md §7；/Users/genius/project/ai/pkg/app/rpc_message_handlers.go:17-30",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5-slash-cli",
+    "config": {
+      "busy-mode": "steer",
+      "steering-mode": "one-at-a-time",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "/steer"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "/follow-up hi"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 3,
+          "method": "prompt",
+          "params": {
+            "text": "/abort"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 4,
+          "method": "prompt",
+          "params": {
+            "text": "/steer GO"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 5,
+          "method": "prompt",
+          "params": {
+            "text": "/follow-up hi"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 6,
+          "method": "prompt",
+          "params": {
+            "text": "/abort"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 7,
+          "method": "prompt",
+          "params": {
+            "text": "/compact busy"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 8,
+          "method": "prompt",
+          "params": {
+            "text": "/compact ok"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 9,
+          "method": "prompt",
+          "params": {
+            "text": "/compact fail"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "error": {
+          "code": "command_failed",
+          "message": "usage: /steer <message>"
+        }
+      },
+      {
+        "id": 2,
+        "error": {
+          "code": "command_failed",
+          "message": "agent is not busy"
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "command_failed",
+          "message": "agent is not streaming"
+        }
+      },
+      {
+        "id": 4,
+        "result": {
+          "status": "steered"
+        }
+      },
+      {
+        "id": 5,
+        "error": {
+          "code": "command_failed",
+          "message": "follow-up mode is 'all', not enabled"
+        }
+      },
+      {
+        "id": 6,
+        "result": {
+          "status": "aborting"
+        }
+      },
+      {
+        "id": 7,
+        "result": {
+          "status": "queued"
+        }
+      },
+      {
+        "id": 8,
+        "result": {
+          "tokensBefore": 123,
+          "tokensAfter": 45
+        }
+      },
+      {
+        "id": 9,
+        "error": {
+          "code": "command_failed",
+          "message": "compact failed"
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|GO|user",
+      "cancel"
+    ],
+    "close_calls": 0
+  }
+}

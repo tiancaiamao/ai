@@ -1,0 +1,31 @@
+{
+  "id": "config/skill-discovery-symlink",
+  "module": "config",
+  "source": "原项目 pkg/skill/loader.go:60-90（EvalSymlinks 去重，重复静默跳过）；用户 R4 验收 5",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "env": {
+      "HOME": "/home/ai6",
+      "AI_SKILL_ALIASES": "/home/ai6/.ai/skills/zzz-link/SKILL.md=/home/ai6/.ai/skills/real/SKILL.md"
+    },
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+      "/home/ai6/.ai/skills/real/SKILL.md": "---\nname: via-link\ndescription: Desc via-link\n---\nbody\n",
+      "/home/ai6/.ai/skills/zzz-link/SKILL.md": "---\nname: via-link\ndescription: Desc via-link\n---\nbody\n"
+    }
+  },
+  "expect": {
+    "skills.count": 1,
+    "skills.names": [
+      "via-link"
+    ],
+    "skills.paths": [
+      "/home/ai6/.ai/skills/real/SKILL.md"
+    ],
+    "warnings": []
+  }
+}

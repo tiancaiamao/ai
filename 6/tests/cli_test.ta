@@ -1,0 +1,733 @@
+// tests/cli_test.ta — P5-T2a：真实 TCP loopback 往返 + CLI 分发可观察检查。
+// 只使用真实 tcp.listen/connect；断言包含连接数、收发内容与显式清理后的计数。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/client" as client
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/send" as sendctl
+
+import "ai6:modules/ctl/server" as server
+import "ai6:modules/ctl/types" as ctl
+import "ai6:src/main" as cli
+import "ai6:src/transport" as transport
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/tcp" as tcp
+import "tinyactor:lib/time" as time
+import "tinyactor:lib/timer" as timer
+
+// B3.2：定时器超时消息用一次性 Pid 作 token，避免上一轮残留超时误伤后续等待。
+type WaitTimeout { WaitTimeout(token : Pid) }
+
+// ---------- 断言 helpers ----------
+
+fn label(what) { str.concat("cli/", what) }
+
+fn expect_str(what, got, want) { harness.expect_str(label(what), got, want) }
+fn expect_int(what, got, want) { harness.expect_int(label(what), got, want) }
+fn expect_bool(what, got, want) { harness.expect_bool(label(what), got, want) }
+
+
+fn transport_ctl_pid(t) {
+  match t { transport.Transport(pid, _) -> pid }
+}
+
+fn transport_conns_pid(t) {
+  match t { transport.Transport(_, pid) -> pid }
+}
+
+// transport 的每个「发请求 + 等回执」API 都经此包装：actor 不回时有限时间判 FAIL，
+// 失败计数由调用方累加到 harness.finish，绝不静默继续。
+fn bounded_reserve(t) {
+  harness.wait_call("cli/transport reserve", 2000, transport_ctl_pid(t),
+    "TReserve sent", -1, fn { transport.reserve(t) })
+}
+fn bounded_listen(t, addr, srv) {
+  harness.wait_call("cli/transport listen", 2000, transport_ctl_pid(t),
+    str.concat("listen addr=", addr), -1, fn { transport.listen(t, addr, srv) })
+}
+fn bounded_stop(t) {
+  harness.wait_call("cli/transport stop", 2000, transport_ctl_pid(t),
+    "TStop sent", -1, fn { transport.stop(t) })
+}
+fn bounded_connect(t, addr, tag) {
+  harness.wait_call(str.concat("cli/transport connect ", tag), 4000,
+    transport_conns_pid(t), str.concat("connect addr=", addr), ctl.Socket(""),
+    fn { transport.connect(t, addr, tag) })
+}
+fn bounded_send_line(t, id, line) {
+  harness.wait_call("cli/transport send_line", 2000, transport_conns_pid(t),
+    str.concat("send id=", id), -1, fn { transport.send_line(t, id, line) })
+}
+fn bounded_write_failures(t) {
+  harness.wait_call("cli/transport write_failures", 2000, transport_conns_pid(t),
+    "TWriteFailures sent", -1, fn { transport.write_failures(t) })
+}
+fn bounded_close_all(t) {
+    harness.wait_call("cli/transport close_all", 2000, transport_conns_pid(t),
+        "TCloseAll sent", -1, fn { transport.close_all(t) })
+}
+fn bounded_conn_count(t) {
+  harness.wait_call("cli/transport conn_count", 2000, transport_conns_pid(t),
+    "TCount sent", -1, fn { transport.conn_count(t) })
+}
+
+// ---------- CLI 分发：假 handler 记录路由，不触发真实副作用 ----------
+
+type Record { Record(call : String, reply : Pid) }
+type Calls { Calls(reply : Pid) }
+type CallList { CallList(calls : List(String)) }
+
+fn recorder_loop(calls) {
+  match recv_after(1000) {
+    Record(call, reply) -> {
+      let _ = send(reply, 0)
+      recorder_loop(list.append(calls, cons(call, nil)))
+    }
+    Calls(reply) -> {
+      let _ = send(reply, CallList(calls))
+      recorder_loop(calls)
+    }
+    nil -> recorder_loop(calls)
+    _ -> recorder_loop(calls)
+  }
+}
+fn record(pid, call) {
+  // 有界：recorder actor 不回复时 2s 内判 FAIL，sentinel=1 让 exit 断言同时失败。
+  let w = harness.wait_call("cli/dispatch record", 2000, pid, "Record sent", 1, fn {
+    let _ = send(pid, Record(call, self()))
+    recv()
+  })
+  harness.value(w)
+}
+
+fn calls_of(pid) {
+  // 有界：返回 Bounded，调用方必须把 harness.failed 计入测试失败数。
+  harness.wait_call("cli/dispatch calls", 2000, pid, "Calls sent", nil, fn {
+    let _ = send(pid, Calls(self()))
+    match recv() { CallList(xs) -> xs }
+  })
+}
+
+fn handlers(rec) {
+  cli.CliHandlers(
+  fn(args) { record(rec, str.concat("serve|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("watch|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("send|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("kill|", str.join(args, ","))); 0 },
+    fn(args) { record(rec, str.concat("ls|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("history|", str.join(args, ","))); 0 },
+  fn(cmd) { record(rec, str.concat("help|", cmd)); 0 },
+  fn(name) { record(rec, str.concat("unknown|", name)); 2 })
+}
+
+fn test_dispatch() {
+  let rec = spawn(fn { recorder_loop(nil) })
+  let h = handlers(rec)
+  let f1 = expect_int("dispatch help exit", cli.dispatch(cons("--help", nil), h), 0) +
+  expect_int("dispatch -h exit", cli.dispatch(cons("-h", nil), h), 0) +
+  expect_int("dispatch unknown exit", cli.dispatch(cons("nope", nil), h), 2) +
+  expect_int("dispatch empty exit", cli.dispatch(nil, h), 2)
+  let code = cli.dispatch(cons("serve", cons("--id-file", cons("/tmp/x.id", nil))), h) +
+  cli.dispatch(cons("watch", cons("--follow", nil)), h) +
+  cli.dispatch(cons("send", cons("--wait", cons("hi", nil))), h) +
+  cli.dispatch(cons("kill", cons("run-1", nil)), h) +
+  cli.dispatch(cons("ls", nil), h)
+    let c1 = calls_of(rec)
+  let c2 = calls_of(rec)
+  let c3 = calls_of(rec)
+  let got = str.join(harness.value(c1), "|")
+  let want = str.join(["help|--help", "help|-h", "unknown|nope", "serve|--id-file,/tmp/x.id",
+  "watch|--follow", "send|--wait,hi", "kill|run-1", "ls|"], "|")
+  f1 + harness.failed(c1) + harness.failed(c2) + harness.failed(c3) +
+  expect_int("dispatch command exits", code, 0) +
+  expect_str("dispatch routes", got, want)
+}
+
+// 项 1：子命令 --help 走 usage 快路径，不触发任何 handler/副作用。
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+}
+
+fn test_help() {
+  let v = harness.load_vector("tests/vectors/ctl/subcommand-help.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let cmds = strings(json.object_get(input, "commands"))
+  let flags_json = json.object_get(input, "flags")
+  let rec = spawn(fn { recorder_loop(nil) })
+  let h = handlers(rec)
+  let all_needles = list.foldl(fn(acc, cmd) {
+    let usage_text = flags.usage(cmd)
+    let needles = strings(json.object_get(flags_json, cmd))
+    acc + list.foldl(fn(failed, needle) {
+      failed + harness.check(str.concat(str.concat("help/", cmd), str.concat(" usage contains ", needle)),
+        str.index_of(usage_text, needle) >= 0)
+    }, 0, needles) + harness.check(str.concat(str.concat("help/", cmd), " includes command name"),
+      str.index_of(usage_text, cmd) >= 0)
+  }, 0, cmds)
+  let dispatched = list.foldl(fn(failed, arg) {
+    let code = cli.dispatch(list.append(["serve"], [arg]), h)
+    failed + harness.expect_int(str.concat("help/serve ", str.concat(arg, " exit")),
+      code, ji(expect, "exit_code", 0))
+  }, 0, strings(json.object_get(input, "help_args")))
+    let c1 = calls_of(rec)
+  let c2 = calls_of(rec)
+  let c3 = calls_of(rec)
+  let routes = str.join(harness.value(c1), "|")
+  let command_calls = list.foldl(fn(n, call) {
+    n + if str.index_of(call, "serve|") == 0 { 1 } else { 0 }
+  }, 0, harness.value(c2))
+  all_needles + dispatched + harness.failed(c1) + harness.failed(c2) + harness.failed(c3) +
+  harness.expect_bool("help/no command handler called", command_calls == 0, true) +
+  harness.expect_int("help/route count", list.length(harness.value(c3)),
+    list.length(strings(json.object_get(input, "help_args"))))
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+// 协议 seq 从 1 开始；CLI 默认 fromSeq 必须归一，否则订阅回放报 gap。
+fn test_subscription_from() {
+  let defaults = match flags.parse(nil) {
+    result.Ok(f) -> f
+    result.Err(_) -> flags.parse(nil)
+  }
+  let explicit = match flags.parse(cons("--session", cons("3", nil))) {
+    result.Ok(f) -> f
+    result.Err(_) -> defaults
+  }
+  expect_int("subscription default", cli.subscription_from(defaults), 1) +
+  expect_int("subscription explicit", cli.subscription_from(explicit), 3)
+}
+
+// ---------- 真实 loopback：server 回写一行，client observer 收到 ----------
+
+
+fn echo_loop(t, n) {
+  match recv_after(1000) {
+    server.ServerLine(socket, line, reply) -> {
+      let _ = transport.send_line(t, ctl.socket_id(socket), str.concat("echo:", line))
+      let _ = send(reply, server.ServerAck(n + 1))
+      echo_loop(t, n + 1)
+    }
+    nil -> echo_loop(t, n)
+    _ -> echo_loop(t, n)
+  }
+}
+type Observe { Observe(reply : Pid) }
+type LineReply { LineReply(lines : List(String)) }
+
+fn observer_loop(lines) {
+  match recv_after(1000) {
+    client.ClientLine(line) -> observer_loop(list.append(lines, cons(line, nil)))
+    Observe(reply) -> {
+      let _ = send(reply, LineReply(lines))
+      observer_loop(lines)
+    }
+    nil -> observer_loop(lines)
+    _ -> observer_loop(lines)
+  }
+}
+fn wait_line_recv(pid, tries) {
+  let me = self()
+  let _ = send(pid, Observe(me))
+  receive {
+    LineReply(lines) -> if null?(lines) {
+      if tries <= 0 { "" } else {
+        let _ = time.sleep(20)
+        wait_line_recv(pid, tries - 1)
+      }
+    } else { car(lines) }
+  }
+}
+
+fn wait_line(pid, tries) {
+  harness.wait_call("cli/loopback wait_line", 2000, pid, "Observe sent", "", fn {
+    wait_line_recv(pid, tries)
+  })
+}
+
+fn test_loopback() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  let addr = paths.socket_address(port)
+  let echo = spawn(fn { echo_loop(t, 0) })
+  let wb = bounded_listen(t, addr, echo)
+  let bound = harness.value(wb)
+  let observer = spawn(fn { observer_loop(nil) })
+  let wc = bounded_connect(t, addr, "cli-test")
+  let socket = harness.value(wc)
+  let sid = ctl.socket_id(socket)
+  let registered = transport.register(t, "cli-test", observer)
+  let wwr = bounded_send_line(t, sid, "ping-json")
+  let written = harness.value(wwr)
+  let wl = wait_line(observer, 20)
+  let got = harness.value(wl)
+  let wf = bounded_write_failures(t)
+  let failures = harness.value(wf)
+  let wn = bounded_conn_count(t)
+  let count = harness.value(wn)
+  let wcl = bounded_close_all(t)
+  let closed = harness.value(wcl)
+  let ws = bounded_stop(t)
+  let stopped = harness.value(ws)
+  let wl2 = bounded_conn_count(t)
+  harness.failed(wr) + harness.failed(wb) + harness.failed(wc) +
+  harness.failed(wwr) + harness.failed(wl) + harness.failed(wf) +
+  harness.failed(wn) + harness.failed(wcl) + harness.failed(ws) + harness.failed(wl2) +
+  expect_str("listen result", str.from_int(bound), "0") +
+  expect_bool("register result", registered == 0, true) +
+  expect_bool("client connected", str.length(sid) > 0, true) +
+  expect_int("write bytes", written, 10) +
+  expect_int("loopback write failures", failures, 0) +
+  expect_str("roundtrip line", got, "echo:ping-json") +
+  expect_int("two live connections", count, 2) +
+  expect_bool("close all", closed == 0, true) +
+  expect_bool("stop listener", stopped == 0, true) +
+  expect_int("no connection leak", harness.value(wl2), 0)
+}// 用真实 loopback 制造背压：先向不读的 socket 写满缓冲，再断言另一个 socket 仍收到行。
+fn double_n(s, n) {
+  if n <= 0 { s } else { double_n(str.concat(s, s), n - 1) }
+}
+
+type BroadcastDone { BroadcastDone() }
+
+fn fd_of(c) { match c { tcp.Conn(f) -> f } }
+
+
+// bounded_accept: 直接用 TinyActor 的带 deadline accept，不再把 tcp.accept 放进 worker。
+// 超时走与 wait_call 相同的 wait_fail 出口，调用方的 failed 累加与既有断言不变；
+// 没有迟到 worker，也就没有进程退出前的残留 actor。
+fn bounded_accept(listener, what) {
+  let start = time.monotonic_ms()
+  match tcp.accept_after(listener, 3000) {
+    result.Ok(option.Some(conn)) -> harness.wait_ok(result.Ok(conn))
+    _ -> harness.wait_fail(what, time.monotonic_ms() - start,
+      str.concat("listener fd=", str.from_int(fd_of(listener))),
+      "tcp.accept_after pending", result.Err(tcp.IoErr(-1)))
+  }
+}
+
+fn bounded_tcp_write(conn, text, what) {
+  harness.wait_call(what, 2000,
+    str.concat("socket fd=", str.from_int(fd_of(conn))),
+    "tcp.write pending", -1, fn {
+      match tcp.write(conn, text) {
+        result.Ok(n) -> n
+        result.Err(_) -> -1
+      }
+    })
+}
+
+fn ok_conn(r) {
+  match r {
+    result.Ok(c) -> c
+    result.Err(_) -> tcp.Conn(-1)
+  }
+}
+
+fn broadcast_actor(t, slow_id, fast_id, reply) {
+    // 16MiB > loopback 默认缓冲；旧实现让广播 actor 在此等到对端可读。
+  let _ = transport.send_line(t, slow_id, double_n("0123456789abcdef", 20))
+  let _ = transport.send_line(t, fast_id, "second-client-turn-end")
+  let _ = send(reply, BroadcastDone())
+  0
+}
+
+fn read_fast_poll(conn, tries, acc) {
+  if tries <= 0 { acc } else {
+    match tcp.read_timeout(conn, 65536, 100) {
+      result.Ok(option.Some(s)) ->
+        if str.index_of(s, "\n") >= 0 { str.concat(acc, s) } else {
+          read_fast_poll(conn, tries - 1, str.concat(acc, s))
+        }
+      _ -> read_fast_poll(conn, tries - 1, acc)
+    }
+  }
+}
+
+fn read_fast(conn, tries, acc) {
+  harness.wait_call("cli/read_fast", 3000, self(), "tcp.read_timeout poll", "", fn {
+    read_fast_poll(conn, tries, acc)
+  })
+}
+
+fn test_write_backpressure() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  // 释放 transport 预占的端口，再用裸 socket 做「对端不读」的背压。
+  let ws = bounded_stop(t)
+  let listener = ok_conn(tcp.listen(port))
+  let wcs = bounded_connect(t, paths.socket_address(port), "bp-slow")
+  let wcf = bounded_connect(t, paths.socket_address(port), "bp-fast")
+  let slow = harness.value(wcs)
+  let fast = harness.value(wcf)
+  let wa = bounded_accept(listener, "cli/backpressure accept slow")
+  let wb = bounded_accept(listener, "cli/backpressure accept fast")
+  let slow_conn = ok_conn(harness.value(wa))
+  let fast_conn = ok_conn(harness.value(wb))
+  let base = harness.failed(wr) + harness.failed(ws) + harness.failed(wcs) +
+    harness.failed(wcf) + harness.failed(wa) + harness.failed(wb)
+  if fd_of(listener) < 0 || fd_of(slow_conn) < 0 || fd_of(fast_conn) < 0 {
+    let _ = tcp.close(listener)
+    base + expect_bool("backpressure listen/accept", false, true)
+  } else {
+    let reply = self()
+    let _ = spawn(fn {
+      broadcast_actor(t, ctl.socket_id(slow), ctl.socket_id(fast), reply)
+    })
+    let wg = read_fast(fast_conn, 20, "")
+    let got = harness.value(wg)
+    let wd = harness.wait_recv("cli/backpressure broadcast done", 2500, self(),
+      "BroadcastDone pending", false, fn(msg) {
+        match msg { BroadcastDone() -> option.Some(true); _ -> option.None }
+      })
+    let done = harness.value(wd)
+    let _ = transport.close_line(t, ctl.socket_id(slow))
+    let _ = transport.close_line(t, ctl.socket_id(fast))
+    let _ = tcp.close(slow_conn)
+    let _ = tcp.close(fast_conn)
+    let _ = tcp.close(listener)
+    base + harness.failed(wg) + harness.failed(wd) +
+    expect_bool("backpressure other subscriber still served",
+      str.index_of(got, "second-client-turn-end") >= 0, true) +
+    expect_bool("backpressure broadcaster not blocked", done, true)
+  }
+}// 同时让失败计数可见，避免 writer 真实写失败时广播方完全无感知。
+fn test_writer_stop_is_visible() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  let addr = paths.socket_address(port)
+  let ws = bounded_stop(t)
+  let listener = ok_conn(tcp.listen(port))
+  let wc = bounded_connect(t, paths.socket_address(port), "bp3-stop")
+  let slow = harness.value(wc)
+  let wa = bounded_accept(listener, "cli/writer-stop accept")
+  let peer = ok_conn(harness.value(wa))
+  let sid = ctl.socket_id(slow)
+  let base = harness.failed(wr) + harness.failed(ws) + harness.failed(wc) + harness.failed(wa)
+  if fd_of(listener) < 0 || fd_of(peer) < 0 {
+    let _ = tcp.close(listener)
+    let _ = tcp.close(peer)
+    base + expect_bool("writer-stop listen/accept", false, true)
+  } else {
+    let wsub = bounded_send_line(t, sid, "before-stop")
+    let subscribed = harness.value(wsub)
+    let stopped = transport.close_line(t, sid)
+    let wafter = bounded_send_line(t, sid, "after-stop")
+    let after = harness.value(wafter)
+    let wf = bounded_write_failures(t)
+    let failures = harness.value(wf)
+    let _ = tcp.close(peer)
+    let _ = tcp.close(listener)
+    base + harness.failed(wsub) + harness.failed(wafter) + harness.failed(wf) +
+    expect_int("writer-stop accepted before close", subscribed, 12) +
+    expect_bool("writer-stop close queued", stopped == 0, true) +
+    expect_bool("writer-stop write not silent", after < 0, true) +
+    expect_int("writer-stop failure counted", failures, 1)
+  }
+}
+type FillSlowDone { FillSlowDone(ok : Bool) }
+type AgentFill { AgentFill(reply : Pid, left : Int) }
+
+// 通过真实 server 广播连写 1MiB×16：旧同步写会把 server 广播栈卡在 POLLOUT。
+fn fill_broadcast(reply, srv, left, acc) {
+  if left <= 0 {
+    let _ = send(reply, FillSlowDone(acc))
+    acc
+  } else {
+    let ok = emit_server_event(srv, types.TextDelta(double_n("0123456789abcdef", 16)))
+    fill_broadcast(reply, srv, left - 1, acc && ok)
+  }
+}
+
+type AgentServerMsg { AgentServerMsg(pid : Pid) }
+type AgentEventsDone { AgentEventsDone(started : Bool, delta : Bool, ended : Bool) }
+
+fn emit_server_event(srv, event) {
+  // ServerAck 由 worker 收，避免把 ack 当作后续等待的杂项消息留在主邮箱。
+  let w = harness.wait_call("cli/server event ack", 2000, srv, "ServerEvent sent", false, fn {
+    let reply = self()
+    let _ = send(srv, server.ServerEvent(event, reply))
+    receive { server.ServerAck(_) -> true }
+  })
+  harness.value(w)
+}
+fn event_agent(reply, srv) {
+  // 长生命周期 actor 的每次收信也用 recv_after 限时，避免裸 receive 永久占用 worker。
+  match recv_after(1000) {
+    AgentServerMsg(s) -> event_agent(reply, s)
+    AgentFill(rep, left) -> {
+      let _ = fill_broadcast(rep, srv, left, true)
+      event_agent(reply, srv)
+    }
+    types.Prompt(_, _, _, _, _) -> {
+      let started = emit_server_event(srv, types.TurnStart)
+      let delta = emit_server_event(srv, types.TextDelta("ok"))
+      let ended = emit_server_event(srv, types.TurnEnd("done"))
+      let _ = send(reply, AgentEventsDone(started, delta, ended))
+      event_agent(reply, srv)
+    }
+    nil -> event_agent(reply, srv)
+    _ -> event_agent(reply, srv)
+  }
+}
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn observer_has_recv(pid, needle, tries) {
+  let me = self()
+  let _ = send(pid, Observe(me))
+  receive {
+    LineReply(lines) -> {
+      let hit = list.foldl(fn(found, line) {
+        found || str.index_of(line, needle) >= 0
+      }, false, lines)
+      if hit { true } else if tries <= 0 { false } else {
+        let _ = time.sleep(20)
+        observer_has_recv(pid, needle, tries - 1)
+      }
+    }
+  }
+}
+
+fn observer_has(pid, needle, tries) {
+  harness.wait_call(str.concat("cli/observer_has ", needle), 2000, pid,
+    str.concat("needle=", needle), false, fn { observer_has_recv(pid, needle, tries) })
+}
+
+fn raw_has_poll(conn, needle, tries) {
+  if tries <= 0 { false } else {
+    match tcp.read_timeout(conn, 65536, 100) {
+      result.Ok(option.Some(s)) ->
+        if str.index_of(s, needle) >= 0 { true } else { raw_has_poll(conn, needle, tries - 1) }
+      _ -> raw_has_poll(conn, needle, tries - 1)
+    }
+  }
+}
+
+fn raw_has(conn, needle, tries) {
+  harness.wait_call(str.concat("cli/raw_has ", needle), 4000, self(),
+    "tcp.read_timeout poll", false, fn { raw_has_poll(conn, needle, tries) })
+}
+
+type WarnLine { WarnLine(text : String) }
+
+fn subscribe_params(from_seq) {
+  obj([dict.Entry("fromSeq", json.JInt(from_seq))])
+}
+
+fn server_broadcast_deps(t, agent, warn_to) {
+  let fs = ctl.Fs(fn(_) { "" }, fn(_, _) { 0 }, fn(_) { 0 }, fn(_, _) { 0 },
+    fn(_) { nil })
+  let proc = ctl.Proc(fn(_) {
+    ctl.ProcOutcome(code: 1, stdout: "", stderr: "", timedOut: false)
+  })
+  ctl.CtlDeps("", fs, proc,
+    fn() { 0 }, fn() { 0 }, fn() { "" }, fn(_) { 0 },
+    fn() { "bp3-id" }, fn() { 0 }, fn() { 0 }, fn(_) { 0 },
+    fn(a, p) { let _ = send(a, p); 0 },
+    fn(_) { 0 }, fn(_) { 0 }, fn(_, _) { 0 }, fn(_) { 0 },
+    fn(_, _) { ctl.Socket("") },
+    fn(target, line) { transport.send_line(t, target, line) },
+    fn(target) { transport.close_line(t, target) },
+    ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, fn(_) { false },
+      fn(_, _) { false }, fn(_) { 0 }, fn(_) { 0 }, fn(_) { "" },
+      fn(text) { let _ = send(warn_to, WarnLine(text)); 0 }))
+}
+
+fn wait_send_result(pid, tries) {
+  // 超时 sentinel 会让 send exit / done / reason 三条断言同时失败。
+  harness.wait_call("cli/send result", 2000, pid, "SendProbe sent",
+    sendctl.SendResult(1, false, "", "wait timeout"), fn {
+      let _ = send(pid, sendctl.SendProbe(self()))
+      receive { sendctl.SendReply(r) -> r }
+    })
+}// B3：真实 server.ta 的 subscribe/broadcast/TurnEnd 路径，三订阅者中有一个慢 socket。
+fn test_three_subscriber_backpressure() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  let addr = paths.socket_address(port)
+  let reply = self()
+  let agent = spawn(fn { event_agent(reply, nil) })
+  let deps = server_broadcast_deps(t, agent, reply)
+  let srv = server.start(agent, deps, nil, "bp3-session")
+  let _ = send(agent, AgentServerMsg(srv))
+  let wb = bounded_listen(t, addr, srv)
+  let bound = harness.value(wb)
+  let base = harness.failed(wr) + harness.failed(wb)
+  if bound != 0 {
+    let ws = bounded_stop(t)
+    base + harness.failed(ws) + expect_int("three-subscriber listen", bound, 0)
+  } else {
+    // 裸 socket：不经过 transport.reader_loop，确保慢订阅者真的不读。
+    let slow = ok_conn(tcp.connect("127.0.0.1", port, 1000))
+    let wslow = bounded_tcp_write(slow,
+      str.concat(protocol.request_line(1, "subscribe", subscribe_params(1)), "\n"),
+      "cli/three-subscriber slow subscribe write")
+    let slow_sub = harness.value(wslow)
+    let wsreply = raw_has(slow, "\"id\":1", 20)
+    let slow_reply = harness.value(wsreply)
+    let watch_obs = spawn(fn { observer_loop(nil) })
+    let wwatch = bounded_connect(t, addr, "bp3-watch")
+    let watch = harness.value(wwatch)
+    let _ = transport.register(t, "bp3-watch", watch_obs)
+    let watch_sid = ctl.socket_id(watch)
+    let wwsub = bounded_send_line(t, watch_sid,
+      protocol.request_line(2, "subscribe", subscribe_params(1)))
+    let watch_sub = harness.value(wwsub)
+    let wwreply = observer_has(watch_obs, "\"id\":2", 20)
+    let watch_reply = harness.value(wwreply)
+    let _ = send(agent, AgentFill(self(), 16))
+    let wfill = harness.wait_recv("cli/three-subscriber fill", 4000, agent,
+      "FillSlowDone pending", false, fn(msg) {
+        match msg { FillSlowDone(ok) -> option.Some(ok); _ -> option.None }
+      })
+    let filled = harness.value(wfill)
+    let _ = time.sleep(100)
+    let wsc = bounded_connect(t, addr, "bp3-send")
+    let send_sid = ctl.socket_id(harness.value(wsc))
+    let send_pid = sendctl.start(send_sid, "hello", true, false, "bp3-run", 10, 0, deps)
+    let _ = transport.register(t, "bp3-send", send_pid)
+    let wevents = harness.wait_recv("cli/three-subscriber agent events", 4000, agent,
+      "AgentEventsDone pending", [false, false, false], fn(msg) {
+        match msg {
+          AgentEventsDone(s, d, e) -> option.Some([s, d, e])
+          _ -> option.None
+        }
+      })
+    let event_flags = harness.value(wevents)
+    let events_ok = list.foldl(fn(acc, ok) { acc && ok }, true, event_flags)
+    let wf = bounded_write_failures(t)
+    let write_failures = harness.value(wf)
+    let wwseen = observer_has(watch_obs, "\"reason\":\"done\"", 30)
+    let watch_seen = harness.value(wwseen)
+    let wres = wait_send_result(send_pid, 20)
+    let _ = tcp.close(slow)
+    let wstop = bounded_stop(t)
+    base + harness.failed(wslow) + harness.failed(wsreply) + harness.failed(wwatch) +
+    harness.failed(wwsub) + harness.failed(wwreply) + harness.failed(wfill) +
+    harness.failed(wsc) + harness.failed(wevents) + harness.failed(wf) +
+    harness.failed(wwseen) + harness.failed(wres) + harness.failed(wstop) +
+    expect_int("three-subscriber listen", bound, 0) +
+    expect_bool("three-subscriber slow subscribed", slow_reply, true) +
+    expect_bool("three-subscriber watch subscribed", watch_reply, true) +
+    expect_bool("three-subscriber slow subscribe not empty", slow_sub > 0, true) +
+    expect_bool("three-subscriber slow buffer filled", filled, true) +
+    expect_bool("three-subscriber watch subscribe not empty", watch_sub > 0, true) +
+    expect_bool("three-subscriber broadcast acks", events_ok, true) +
+    expect_bool("three-subscriber TurnStart ack", list.nth(event_flags, 0), true) +
+    expect_bool("three-subscriber TextDelta ack", list.nth(event_flags, 1), true) +
+    expect_bool("three-subscriber TurnEnd ack", list.nth(event_flags, 2), true) +
+    expect_int("three-subscriber write failures", write_failures, 0) +
+    expect_bool("three-subscriber watch sees TurnEnd", watch_seen, true) +
+    (match harness.value(wres) {
+      sendctl.SendResult(code, done, reason, _) ->
+        expect_int("three-subscriber send exit", code, 0) +
+        expect_bool("three-subscriber send done", done, true) +
+        expect_str("three-subscriber send reason", reason, "done")
+    })
+  }
+}// B3b：一个订阅者 writer 已停时，广播仍服务其他订阅者，且失败必须可观测（stderr warn + 累计计数）。
+fn test_delivery_failure_visible() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  let addr = paths.socket_address(port)
+  let reply = self()
+  let agent = spawn(fn { event_agent(reply, nil) })
+  let deps = server_broadcast_deps(t, agent, reply)
+  let srv = server.start(agent, deps, nil, "wf-session")
+  let _ = send(agent, AgentServerMsg(srv))
+  let wb = bounded_listen(t, addr, srv)
+  let bound = harness.value(wb)
+  let base = harness.failed(wr) + harness.failed(wb)
+  if bound != 0 {
+    let ws = bounded_stop(t)
+    base + harness.failed(ws) + expect_int("delivery-failure listen", bound, 0)
+  } else {
+    let a_obs = spawn(fn { observer_loop(nil) })
+    let wa = bounded_connect(t, addr, "wf-a")
+    let a = harness.value(wa)
+    let _ = transport.register(t, "wf-a", a_obs)
+    let a_sid = ctl.socket_id(a)
+    let was = bounded_send_line(t, a_sid,
+      protocol.request_line(1, "subscribe", subscribe_params(1)))
+    let a_sub = harness.value(was)
+    let waready = observer_has(a_obs, "\"id\":1", 20)
+    let a_ready = harness.value(waready)
+    let b_obs = spawn(fn { observer_loop(nil) })
+    let wbc = bounded_connect(t, addr, "wf-b")
+    let b = harness.value(wbc)
+    let _ = transport.register(t, "wf-b", b_obs)
+    let b_sid = ctl.socket_id(b)
+    let wbs = bounded_send_line(t, b_sid,
+      protocol.request_line(2, "subscribe", subscribe_params(1)))
+    let b_sub = harness.value(wbs)
+    let wbread = observer_has(b_obs, "\"id\":2", 20)
+    let b_ready = harness.value(wbread)
+    let closed = transport.close_line(t, a_sid)
+    // 先探测 A 的 writer 确实已停；负值本身也会计入 transport 失败数，作为广播前的基线。
+    let wprobe = bounded_send_line(t, a_sid, "wf-probe")
+    let probe = harness.value(wprobe)
+    let wbefore = bounded_write_failures(t)
+    let before = harness.value(wbefore)
+    let acked = emit_server_event(srv, types.TextDelta("wf-line"))
+    let wbseen = observer_has(b_obs, "wf-line", 20)
+    let b_seen = harness.value(wbseen)
+    let waseen = observer_has(a_obs, "wf-line", 5)
+    let a_seen = harness.value(waseen)
+    let wafter = bounded_write_failures(t)
+    let after = harness.value(wafter)
+    let wwarn = harness.wait_recv("cli/delivery-failure warn", 1000, self(),
+      "no WarnLine seen", "", fn(msg) {
+        match msg { WarnLine(text) -> option.Some(text); _ -> option.None }
+      })
+    let warn_text = harness.value(wwarn)
+    let wstop = bounded_stop(t)
+    base + harness.failed(wa) + harness.failed(was) + harness.failed(waready) +
+    harness.failed(wbc) + harness.failed(wbs) + harness.failed(wbread) +
+    harness.failed(wprobe) + harness.failed(wbefore) + harness.failed(wbseen) +
+    harness.failed(waseen) + harness.failed(wafter) + harness.failed(wwarn) +
+    harness.failed(wstop) +
+    expect_int("delivery-failure listen", bound, 0) +
+    expect_bool("delivery-failure A subscribed", a_ready, true) +
+    expect_bool("delivery-failure B subscribed", b_ready, true) +
+    expect_bool("delivery-failure subscribe not empty", a_sub > 0 && b_sub > 0, true) +
+    expect_bool("delivery-failure close queued", closed == 0, true) +
+    expect_bool("delivery-failure A writer stopped", probe < 0, true) +
+    expect_bool("delivery-failure broadcast acked", acked, true) +
+    expect_bool("delivery-failure B still served", b_seen, true) +
+    expect_bool("delivery-failure A not delivered", a_seen, false) +
+    expect_bool("delivery-failure counted", after > before, true) +
+    expect_bool("delivery-failure warn session",
+      str.index_of(warn_text, "session=wf-session") >= 0, true) +
+    expect_bool("delivery-failure warn failed count",
+      str.index_of(warn_text, "failed_now=1") >= 0, true)
+  }
+}
+fn main() {
+  let failed = test_dispatch() + test_help() + test_subscription_from() + test_loopback() +
+    test_write_backpressure() + test_three_subscriber_backpressure() +
+    test_writer_stop_is_visible() + test_delivery_failure_visible()
+  if failed != 0 { harness.finish("cli", failed) } else { print("cli: PASS") }
+}

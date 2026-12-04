@@ -1,0 +1,110 @@
+{
+  "id": "history-cli/addressing",
+  "module": "history-cli",
+  "source": "原版 internal/history CLI 寻址语义：--id 精确优先再唯一前缀、歧义列有界候选不猜测（helpers.go:91-119 bounded list）、无 cwd 自动选择/--latest；--session 逃生门优先于 --id（O16）；run.json 无 session 字段时指向 --session（契约 docs/design/history-cli.md H2/§5）；命中 running/done/failed 全状态；H1 只读不经 registry.load()（会写穿 failed，ai6 实现选择，登记 ORIGIN W8-4a）",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-histcli",
+    "gitRoot": "/repo",
+    "runs": {
+      "cbbcf4": {
+        "session": "sess-a",
+        "status": "running"
+      },
+      "cb99aa": {
+        "session": "sess-b",
+        "status": "done"
+      },
+      "ff1122": {
+        "session": "sess-c",
+        "status": "failed"
+      },
+      "ff1129": {
+        "session": "",
+        "status": "failed"
+      },
+      "dd4401": {
+        "session": "sess-d",
+        "status": "done",
+        "cwd": "/repo-d"
+      },
+      "nojson": "broken"
+    },
+    "cases": [
+      {
+        "case": "exact",
+        "id": "cbbcf4",
+        "want_sid": "sess-a",
+        "want_root": "/repo",
+        "want_err": ""
+      },
+      {
+        "case": "prefix-unique-done",
+        "id": "cb99",
+        "want_sid": "sess-b",
+        "want_err": "",
+        "want_root": "/repo"
+      },
+      {
+        "case": "exact-failed",
+        "id": "ff1122",
+        "want_sid": "sess-c",
+        "want_err": "",
+        "want_root": "/repo"
+      },
+      {
+        "case": "run-cwd-root",
+        "id": "dd4401",
+        "want_sid": "sess-d",
+        "want_root": "/repo-d",
+        "want_err": ""
+      },
+      {
+        "case": "prefix-ambiguous",
+        "id": "ff11",
+        "want_err_contains": "ambiguous --id prefix: ff11",
+        "want_candidates": [
+          "ff1122",
+          "ff1129"
+        ]
+      },
+      {
+        "case": "no-match",
+        "id": "zz9",
+        "want_err_contains": "no run matches --id zz9"
+      },
+      {
+        "case": "broken-run-json-skipped",
+        "id": "nojs",
+        "want_err_contains": "no run matches --id nojs"
+      },
+      {
+        "case": "no-addressing",
+        "id": "",
+        "want_err_contains": "--id is required"
+      },
+      {
+        "case": "session-precedence",
+        "id": "cbbcf4",
+        "session": "/sessions/x/sess-z",
+        "want_sid": "sess-z",
+        "want_dir": "/sessions/x/sess-z",
+        "want_root": "",
+        "want_err": ""
+      },
+      {
+        "case": "session-only",
+        "session": "/sessions/x/sess-w9",
+        "want_sid": "sess-w9",
+        "want_dir": "/sessions/x/sess-w9",
+        "want_err": ""
+      },
+      {
+        "case": "run-without-session",
+        "id": "ff1129",
+        "want_err_contains": "has no session in run.json; use --session <session-dir>"
+      }
+    ]
+  },
+  "expect": {}
+}

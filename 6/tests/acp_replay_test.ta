@@ -1,0 +1,461 @@
+// tests/acp_replay_test.ta — L1：session/load WAL→HistoryMessage 适配 + set_model 非回显（ACP-4b）。
+// 来源：原版 /Users/genius/project/ai/pkg/protocol/acp.go:350-443 replayHistory /
+// sendReplayText、acp_config.go:68-90 handleSetConfig；docs/modules/10-acp.md R10.8/R10.12。
+
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/acp/server" as acp_server
+import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/prompt" as prompt
+import "ai6:modules/config" as config
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/llm/providers" as providers
+import "ai6:modules/context/types" as ctx_types
+
+import "ai6:modules/tools/types" as tools
+import "ai6:src/deps" as deps
+import "ai6:src/main" as main
+import "ai6:src/deps" as deps
+import "ai6:tests/fake_agent" as fake_agent
+import "ai6:tests/harness" as harness
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const SID = "acp-replay-1"
+
+fn lab(id, what) { str.concat(id, str.concat(" (", str.concat(what, ")"))) }
+fn e_str(id, what, got, want) { harness.expect_str(lab(id, what), got, want) }
+fn e_bool(id, what, got, want) { harness.expect_bool(lab(id, what), got, want) }
+fn e_int(id, what, got, want) { harness.expect_int(lab(id, what), got, want) }
+
+fn jparse(text) {
+  match json.try_parse(text) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jobj(v, key) { json.object_get(v, key) }
+
+fn block(text) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("text")),
+    dict.Entry("text", json.JStr(text))
+  ]))
+}
+
+fn thought(text) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("thinking")),
+    dict.Entry("thinking", json.JStr(text))
+  ]))
+}
+
+fn call(id, name, args) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("name", json.JStr(name)),
+    dict.Entry("argumentsJson", json.JStr(args))
+  ]))
+}
+
+fn wal(role, blocks, calls, tool_id, meta_kind) {
+  let fields = [
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("content", json.JArr(blocks)),
+    dict.Entry("toolCallId", json.JStr(tool_id)),
+    dict.Entry("toolCalls", json.JArr(calls))
+  ]
+  if meta_kind == "" {
+    json.JObj(dict.str_from_list(fields))
+  } else {
+    json.JObj(dict.str_from_list(list.append(fields, [dict.Entry("meta", json.JObj(dict.str_from_list([
+      dict.Entry("kind", json.JStr(meta_kind))
+    ])))])) )
+  }
+}
+
+fn state(messages) { json.JObj(dict.str_from_list([dict.Entry("messages", json.JArr(messages))])) }
+
+fn variant(msg) {
+  let up = jobj(jobj(msg, "params"), "update")
+  js(up, "sessionUpdate", "")
+}
+
+fn variants(items) { list.map(variant, items) }
+
+fn update_at(items, i) {
+  let up = jobj(jobj(list.nth(items, i), "params"), "update")
+  js(up, "status", "")
+}
+
+fn update_text(items, i, key) {
+  let up = jobj(jobj(list.nth(items, i), "params"), "update")
+  js(jobj(up, key), "text", "")
+}
+
+fn full_wal() {
+  state([
+    wal("user", [block("list the files")], nil, "", ""),
+    wal("assistant", [thought("user wants a listing"), block("sure, checking")],
+      [call("call-1", "bash", "{\"command\":\"ls\"}")], "", ""),
+    wal("tool", [block("file1.txt")], nil, "call-1", ""),
+    wal("user", [block("ignored summary")], nil, "", "compactionSummary"),
+    wal("user", [block("ignored runtime")], nil, "", "runtimeState")
+  ])
+}
+
+fn run_replay_adapter() {
+  let id = "acp/replay-adapter"
+  let history = main.acp_history_from_wal(full_wal())
+  let ups = acp.replay(SID, history)
+  let want = ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk",
+    "tool_call", "tool_call_update", "available_commands_update"]
+  let f1 = harness.expect_list_str(lab(id, "update order"), variants(ups), want)
+  let f2 = e_str(id, "user text", update_text(ups, 0, "content"), "list the files")
+  let f3 = e_str(id, "thought text", update_text(ups, 1, "content"), "user wants a listing")
+  let f4 = e_str(id, "agent text", update_text(ups, 2, "content"), "sure, checking")
+  let f5 = e_str(id, "tool status", update_at(ups, 4), "completed")
+  let f6 = e_bool(id, "result text", str.index_of(json.write(list.nth(ups, 4)), "file1.txt") >= 0, true)
+  let f7 = e_bool(id, "raw args", str.index_of(json.write(list.nth(ups, 3)), "ls") >= 0, true)
+  f1 + f2 + f3 + f4 + f5 + f6 + f7
+}
+
+// W5-11a：带 runtimeState kind 的历史消息被 ACP replay 按既有规则跳过；
+// 同一 WAL 中的普通 user 消息仍逐条回放。
+fn check_runtime_state_skip() {
+  let id = "acp/runtime-state-kind-skip"
+  let history = main.acp_history_from_wal(state([
+    wal("user", [block("visible head")], nil, "", ""),
+    wal("user", [block("hidden runtime")], nil, "", "runtimeState"),
+    wal("user", [block("visible tail")], nil, "", "")
+  ]))
+  let ups = acp.replay(SID, history)
+  let f1 = harness.expect_list_str(lab(id, "update order"), variants(ups),
+    ["user_message_chunk", "user_message_chunk", "available_commands_update"])
+    let f2 = e_bool(id, "runtime text absent",
+    str.index_of(json.write(json.JArr(ups)), "hidden runtime") < 0, true)
+  f1 + f2
+}
+
+// W5-11a-fix：真实 session store 消息形状——kind 在 message.metadata.kind。
+// 造消息时 metadata 传 json.JNull 表示无 metadata，传空对象表示有空 metadata。
+fn store_msg(text, metadata) {
+  let fields = [
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("content", json.JArr([block(text)]))
+  ]
+  if json.is_null(metadata) { json.JObj(dict.str_from_list(fields)) }
+  else {
+    json.JObj(dict.str_from_list(list.append(fields, [dict.Entry("metadata", metadata)])))
+  }
+}
+
+fn store_kind(kind) { json.JObj(dict.str_from_list([dict.Entry("kind", json.JStr(kind))])) }
+
+// W5-11a-fix：acp_history_from_messages 走 cmd_full_messages 的 store 路径，
+// metadata.kind="runtimeState"/"compactionSummary" 都不展示；空 metadata 不得误跳过。
+fn check_store_metadata_kind_skip() {
+  let id = "acp/runtime-state-kind-store-shape"
+  let messages = [
+    store_msg("visible head", json.JNull),
+    store_msg("hidden runtime", store_kind("runtimeState")),
+    store_msg("visible plain", json.JObj(dict.str_new())),
+    store_msg("hidden summary", store_kind("compactionSummary")),
+    store_msg("visible tail", json.JNull)
+  ]
+  let ups = acp.replay(SID, main.acp_history_from_messages(messages))
+  let f1 = harness.expect_list_str(lab(id, "update order"), variants(ups),
+    ["user_message_chunk", "user_message_chunk", "user_message_chunk",
+      "available_commands_update"])
+  let f2 = e_str(id, "head text", update_text(ups, 0, "content"), "visible head")
+  let f3 = e_str(id, "plain text", update_text(ups, 1, "content"), "visible plain")
+  let f4 = e_str(id, "tail text", update_text(ups, 2, "content"), "visible tail")
+  let blob = json.write(json.JArr(ups))
+  let f5 = e_bool(id, "runtime text absent", str.index_of(blob, "hidden runtime") < 0, true)
+  let f6 = e_bool(id, "summary text absent", str.index_of(blob, "hidden summary") < 0, true)
+  f1 + f2 + f3 + f4 + f5 + f6
+}
+
+// W5-11b：真实身份快照文本在 store 形状回放中不展示，前后普通消息顺序不变。
+fn check_injected_runtime_skip() {
+  let id = "acp/runtime-state-injected"
+  let v = harness.load_vector("tests/vectors/agent/runtime-state.json")
+  let step = list.nth(json.array_items(json.object_get(json.object_get(v, "input"),
+    "runtime_identity_steps")), 0)
+  let snapshot = prompt.runtime_state_snapshot(json.string_value(json.object_get(step, "run_id")),
+    json.string_value(json.object_get(step, "role")),
+    json.string_value(json.object_get(step, "current_workdir")),
+    json.string_value(json.object_get(step, "startup_path")))
+  let messages = [
+    store_msg("visible head", json.JNull),
+    store_msg(snapshot, store_kind("runtimeState")),
+    store_msg("q1", json.JNull)
+  ]
+  let ups = acp.replay(SID, main.acp_history_from_messages(messages))
+  let f1 = harness.expect_list_str(lab(id, "update order"), variants(ups),
+    ["user_message_chunk", "user_message_chunk", "available_commands_update"])
+  let f2 = e_str(id, "head text", update_text(ups, 0, "content"), "visible head")
+  let f3 = e_str(id, "user text", update_text(ups, 1, "content"), "q1")
+  let f4 = e_bool(id, "snapshot absent",
+    str.index_of(json.write(json.JArr(ups)), "<agent:runtime_state/>") < 0, true)
+  f1 + f2 + f3 + f4
+}
+
+fn run_dangling() {
+  let id = "acp/replay-dangling"
+  let history = main.acp_history_from_wal(state([
+    wal("user", [block("do it")], nil, "", ""),
+    wal("assistant", [block("working")], [call("call-x", "bash", "{}")], "", "")
+  ]))
+  let ups = acp.replay(SID, history)
+  let want = ["user_message_chunk", "agent_message_chunk", "tool_call",
+    "tool_call_update", "available_commands_update"]
+  let f1 = harness.expect_list_str(lab(id, "dangling order"), variants(ups), want)
+  let f2 = e_str(id, "dangling status", update_at(ups, 3), "completed")
+  f1 + f2
+}
+
+fn strings(items) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, items)
+}
+
+
+
+fn update_obj(items, i) { jobj(jobj(list.nth(items, i), "params"), "update") }
+
+// 真实 WAL 的 toolCall 在 content 块里；已完成的 turn 回放末尾还要有 _turn_end，
+// 否则 watch --follow 在 turn 已经结束后无法收敛（W2-4b L3 smoke）。
+fn run_completed_turn_replay(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let id = js(v, "id", "acp/replay-completed-turn")
+  let messages = json.array_items(json.object_get(input, "messages"))
+  let ups = acp.replay(SID, main.acp_history_from_messages(messages))
+  let want = strings(json.array_items(json.object_get(expect, "variants")))
+  let call_up = update_obj(ups, 1)
+    let done_up = update_obj(ups, 2)
+  let end_up = update_obj(ups, 4)
+  let end_meta = json.object_get(end_up, "_meta")
+  let end_ok = json.is_bool(json.object_get(end_meta, "success")) &&
+    json.bool_value(json.object_get(end_meta, "success"))
+  let f1 = harness.expect_list_str(lab(id, "completed WAL replay order"), variants(ups), want)
+  let f2 = e_str(id, "tool call id", js(call_up, "toolCallId", ""), js(expect, "tool_call_id", ""))
+  let f3 = e_str(id, "tool call title", js(call_up, "title", ""), js(expect, "tool_call_title", ""))
+  let f4 = e_bool(id, "raw input args",
+    str.index_of(json.write(call_up), js(expect, "raw_input_contains", "")) >= 0, true)
+  let f5 = e_str(id, "tool update status", js(done_up, "status", ""),
+    js(expect, "tool_call_status", ""))
+  let f6 = e_bool(id, "turn end success", end_ok, jb(expect, "turn_end_success", false))
+  f1 + f2 + f3 + f4 + f5 + f6
+}
+
+// D24：终态 stopReason 受限全集。每条 case 断言完整 update 序列，因此漏发或多发
+// 合成 _turn_end 都会红；接受时再核对 W3-4a 的 _turn_end 形状（success/error）。
+fn run_stop_reason_set(path) {
+  let v = harness.load_vector(path)
+  let id = js(v, "id", "acp/replay-stop-reason-set")
+  list.foldl(fn(fails, case) {
+    let cid = js(case, "id", "")
+    let messages = json.array_items(json.object_get(case, "messages"))
+    let ups = acp.replay(SID, main.acp_history_from_messages(messages))
+    let kinds = variants(ups)
+    let want = strings(json.array_items(json.object_get(case, "expect_variants")))
+    let f1 = harness.expect_list_str(lab(cid, "replay variants"), kinds, want)
+    let ends = list.length(list.filter(fn(k) { k == "_turn_end" }, kinds))
+    let f2 = e_int(id, str.concat(cid, " _turn_end count"), ends,
+      if jb(case, "turn_end", false) { 1 } else { 0 })
+    let f3 = if ends == 0 { 0 } else {
+      let end_up = update_obj(ups, list.length(kinds) - 2)
+      let end_meta = json.object_get(end_up, "_meta")
+      e_bool(id, str.concat(cid, " _turn_end success"),
+        json.is_bool(json.object_get(end_meta, "success")) &&
+          json.bool_value(json.object_get(end_meta, "success")), true) +
+        e_str(id, str.concat(cid, " _turn_end error"), js(end_meta, "error", ""), "")
+    }
+    fails + f1 + f2 + f3
+  }, 0, json.array_items(json.object_get(v, "cases")))
+}
+
+fn fake_deps() {
+  agent_types.Deps(
+    fn(_req, _target) { 0 }, fn(_a, _b, _c) { 0 }, fn(_a, _b) { nil },
+    fn(_a, _b) { nil }, fn(_a) { 0 }, fn(_a) { 0 }, fn(_a) { 0 },
+    fn() { "ts" }, fn() { "id" },
+    config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),
+        "system", nil, tools.ExecCtx("", 0, 0, nil, nil, "",
+      tools.Fs(fn(_) { nil }, fn(_, _) { 0 }, fn(_) { 0 }), nil,
+      tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
+        ctx_types.BudgetCfg(0, 0, 0, 0, 0, 0, 0, 0), fn(_a) { 0 }, fn() { 0 }, fn() { true },
+    fn(_a, _b) { 0 }, nil,
+    fn() { agent_types.RuntimeIdentity("", "", "", "") }, fn() { "" })
+}
+
+fn fake_cfg() {
+  config.Config(
+    config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),
+    "low", config.Compactor(0, 0, 0, 0, "", 0, false),
+    config.Concurrency(5, 60), config.ToolOutput(1000),
+    config.Log("", ""), [
+      config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),
+      config.Model("m2", "p2", "url2", "api", 200, 20, false, nil, "")
+    ], nil, config.Role("", "", "", dict.str_new(), nil, nil, ""), "", "", nil)
+}
+
+fn run_model_switch() {
+  let id = "acp/model-switch"
+  let before = fake_deps()
+  let after = deps.with_model(before, config.Model("m2", "p2", "url2", "api", 200, 20, false, nil, ""))
+  let f1 = e_str(id, "old model", match deps.model_of(before) { config.Model(m, _, _, _, _, _, _, _, _) -> m }, "m1")
+  let f2 = e_str(id, "new model", match deps.model_of(after) { config.Model(m, _, _, _, _, _, _, _, _) -> m }, "m2")
+  let cfg = fake_cfg()
+  let resolved = main.acp_model_from_value(cfg, "p2/m2")
+  let f3 = e_bool(id, "resolve qualified", option.is_some(resolved), true)
+  let f4 = e_bool(id, "reject unknown", option.is_none(main.acp_model_from_value(cfg, "nope/m3")), true)
+  let f5 = match resolved {
+    option.Some(m) -> e_str(id, "resolved provider", match m {
+      config.Model(_, p, _, _, _, _, _, _, _) -> p
+    }, "p2")
+    option.None -> e_str(id, "resolved provider", "none", "p2")
+  }
+  f1 + f2 + f3 + f4 + f5
+}
+
+// ---------- ctl/serve-model：--model 纯解析（R7.15） ----------
+
+fn vm_from_json(obj) {
+  config.Model(
+    js_str(obj, "id"), js_str(obj, "provider"), js_str(obj, "baseUrl"),
+    js_str(obj, "api"), ji(obj, "contextWindow", 0), ji(obj, "maxTokens", 0),
+    jb(obj, "reasoning", false), nil, vm_name(obj))
+}
+
+fn vm_name(obj) {
+  let n = js_str(obj, "name")
+  if n == "" { js_str(obj, "id") } else { n }
+}
+
+fn js_str(obj, key) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn ji(obj, key, d) {
+  let v = json.object_get(obj, key)
+  if json.is_int(v) { json.int_value(v) } else { d }
+}
+
+fn jb(obj, key, d) {
+  let v = json.object_get(obj, key)
+  if json.is_bool(v) { json.bool_value(v) } else { d }
+}
+
+fn run_serve_model_vector() {
+  let path = "tests/vectors/ctl/serve-model.json"
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let id = js_str(v, "id")
+    let models = list.map(vm_from_json, json.array_items(json.object_get(input, "models")))
+  let cfg = config.Config(
+    list.nth(models, 0), "low", config.Compactor(0, 0, 0, 0, "", 0, false),
+    config.Concurrency(5, 60), config.ToolOutput(1000), config.Log("", ""),
+    models, nil, config.Role("", "", "", dict.str_new(), nil, nil, ""), "", "", nil)
+  // 解析成功：返回 config 首选仍是默认，但 --model 命中 models 列表中的目标
+  let ok = main.resolve_model_value(cfg, js_str(input, "resolve"))
+  let f1 = match ok {
+    result.Ok(m) -> e_str(id, "resolved id", match m {
+      config.Model(mid, _, _, _, _, _, _, _, _) -> mid
+    }, js_str(expect, "resolved_id")) +
+      e_str(id, "resolved provider", match m {
+        config.Model(_, p, _, _, _, _, _, _, _) -> p
+      }, js_str(expect, "resolved_provider"))
+    result.Err(e) -> e_str(id, "resolved id", e, js_str(expect, "resolved_id"))
+  }
+  let f2 = match main.resolve_model_value(cfg, js_str(input, "unknown")) {
+    result.Ok(_) -> e_str(id, "unknown error", "ok", js_str(expect, "unknown_error"))
+    result.Err(e) -> e_str(id, "unknown error", e, js_str(expect, "unknown_error"))
+  }
+  let f3 = match main.resolve_model_value(cfg, js_str(input, "empty")) {
+    result.Ok(_) -> e_str(id, "empty error", "ok", js_str(expect, "empty_error"))
+    result.Err(e) -> e_str(id, "empty error", e, js_str(expect, "empty_error"))
+  }
+  f1 + f2 + f3
+}
+
+// P1-2：假 wrapper 模拟 serve --model 已应用后的活跃 deps；acp_runtime 必须取它。
+fn fake_model_wrapper(adeps) {
+  receive {
+    deps.SetAgentModel(model, _) -> fake_model_wrapper(deps.with_model(adeps, model))
+    deps.AgentDepsAsk(reply) -> {
+      let _ = send(reply, adeps)
+      fake_model_wrapper(adeps)
+    }
+  }
+}
+
+fn run_serve_model_l1(path) {
+  let v = harness.load_vector(path)
+  let id = js_str(v, "id")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let ff = fake_agent.new(input)
+  let adeps = fake_agent.deps(ff, input)
+  let wrapper = spawn(fn { fake_model_wrapper(adeps) })
+  // 只有 agent / cfg 参与这条装配链；其它字段用 nil 占位，避免真实 IO。
+  let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", adeps, fake_cfg(),
+    nil, "", nil, nil)
+  let applied = main.apply_model_flag(rd, js_str(input, "model_flag"))
+  let f1 = match applied {
+    result.Ok(code) -> e_int(id, "apply exit", code, ji(expect, "apply_exit", -1))
+    result.Err(msg) -> e_str(id, "apply error", msg, "")
+  }
+  let rt = main.acp_runtime(rd, self())
+  let start_turn = match rt {
+    acp_server.Runtime(_, _, _, _, _, _, st, _, _, _, _, _) -> st
+  }
+  let _ = start_turn(SID, "hello", fake_agent.sink(ff))
+  let ready = fake_agent.wait_events(ff, 2, 3000)
+  let requests = fake_agent.llm_requests(ff)
+  let want_model = js_str(expect, "request_body_model")
+  let f2 = e_int(id, "LLM request count", list.length(requests), ji(expect, "llm_requests", 0))
+  let f3 = e_bool(id, "turn 收敛", ready, true)
+  let f4 = if list.length(requests) == 0 {
+    e_str(id, "request body model", "no request", want_model)
+  } else {
+    let body = providers.encode_request("api", list.nth(requests, 0))
+    e_str(id, "request body model", js_str(jparse(body), "model"), want_model)
+  }
+  f1 + f2 + f3 + f4
+}
+
+pub fn run() {
+  run_replay_adapter() + run_dangling() + check_runtime_state_skip() +
+  check_store_metadata_kind_skip() + check_injected_runtime_skip() +
+  run_completed_turn_replay("tests/vectors/acp/replay-completed-turn.json") +
+    run_stop_reason_set("tests/vectors/acp/replay-stop-reason-set.json") +
+    run_model_switch() + run_serve_model_vector() +
+    run_serve_model_l1("tests/vectors/ctl/serve-model-l1-propagation.json")
+}
+
+
+pub fn main() {
+  let failures = run()
+  if failures == 0 {
+    print("acp replay: PASS")
+  } else {
+        print(str.concat("acp replay: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("acp replay", failures)
+  }
+}

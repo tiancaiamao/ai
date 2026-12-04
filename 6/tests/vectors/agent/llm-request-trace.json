@@ -1,0 +1,72 @@
+{
+ "id": "agent/llm-request-trace",
+ "module": "agent",
+ "source": "用户 R3 硬要求（system prompt 逐字可证、/skill:<name> 技能全文进上下文）；原版 llm_request_json 观测契约：instant + category=llm（pkg/traceevent/client.go:157-163，W11-3a B1/R8.13）；phase 大写 I（R8.14）；W11-3b：TextDelta→text_delta（C/llm，补 delta 字段）、tool.exec→tool_execution（X/tool，dur_ms→duration_ms），新增事件镜像（turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end，I/event）与诊断事件（tool_call_invalid_args/tool_call_unresolved/llm_response_json）；见 tests/ORIGIN.md W11-3b",
+ "normalize": [
+  "drop:ts",
+  "sort:fields"
+ ],
+ "input": {
+  "prompt": {
+   "sessionId": "s-trace",
+   "text": "R3PROBE_SKILL_CONTENT_LOADED reply now",
+   "role": "user",
+   "maxTurns": 0,
+   "source": "user"
+  },
+  "system": "R3 SYSTEM PROBE",
+  "now": "2026-11-21T00:00:00Z",
+  "known_tools": [],
+  "tools": [],
+  "llm_script": [
+   [
+    "start",
+    "text_delta:ok",
+    "done:1:1"
+   ]
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "trace_events": [
+   "turn|B|id-1||",
+   "turn_start|I|id-1||",
+   "llm_request_json|I|id-1|id-1|",
+   "text_delta|C|id-1|id-1|chars=2",
+   "turn_end|I|id-1||",
+   "turn|E|id-1||"
+  ],
+  "trace_event_shapes": [
+   "turn|B|event",
+   "turn_start|I|event",
+   "llm_call|B|llm",
+   "llm_request_json|I|llm",
+   "llm_prefix_cache_check|I|llm",
+   "text_delta|C|llm",
+   "llm_call|E|llm",
+   "turn_end|I|event",
+   "turn|E|event"
+  ],
+  "llm_requests": [
+   [
+    "system|R3 SYSTEM PROBE||",
+    "user|R3PROBE_SKILL_CONTENT_LOADED reply now||"
+   ]
+  ],
+  "trace_request_contains": [
+   "R3 SYSTEM PROBE",
+   "R3PROBE_SKILL_CONTENT_LOADED"
+  ],
+  "turn_end_reasons": [
+   "done"
+  ],
+  "text_delta_fields": [
+   "text_delta|C|{\"chars\":2,\"delta\":\"ok\"}"
+  ]
+ }
+}

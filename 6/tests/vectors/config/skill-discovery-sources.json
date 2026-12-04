@@ -1,0 +1,41 @@
+{
+  "id": "config/skill-discovery-sources",
+  "module": "config",
+  "source": "原项目 pkg/skill/loader.go:94-110（user→project→SkillPaths；legacy .ai/skills 警告）；用户 R4 验收 3",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "env": {
+      "HOME": "/home/ai6",
+      "AI_CWD": "/work",
+      "AI_SKILL_PATHS": "/extra/skills",
+      "AI_LEGACY_SKILLS": "1"
+    },
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+      "/home/ai6/.ai/skills/user-one/SKILL.md": "---\nname: user-one\ndescription: Desc user-one\n---\nbody\n",
+      "/work/.agents/skills/project-one/SKILL.md": "---\nname: project-one\ndescription: Desc project-one\n---\nbody\n",
+      "/work/.ai/skills/legacy-one/SKILL.md": "---\nname: legacy-one\ndescription: Desc legacy-one\n---\nbody\n",
+      "/extra/skills/explicit-one/SKILL.md": "---\nname: explicit-one\ndescription: Desc explicit-one\n---\nbody\n"
+    }
+  },
+  "expect": {
+    "skills.count": 3,
+    "skills.names": [
+      "user-one",
+      "project-one",
+      "explicit-one"
+    ],
+    "skills.paths": [
+      "/home/ai6/.ai/skills/user-one/SKILL.md",
+      "/work/.agents/skills/project-one/SKILL.md",
+      "/extra/skills/explicit-one/SKILL.md"
+    ],
+    "warnings": [
+      "WARN legacy project skills directory .ai/skills is no longer loaded; move skills to .agents/skills"
+    ]
+  }
+}

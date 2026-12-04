@@ -1,0 +1,313 @@
+// tests/fake_session.ta — session owner actor 的注入式假 FS。
+// 所有路径访问经 actor.Fs 的函数字段；recorder 记录 op:path，测试可确定性断言
+// 「旧目录零访问」「写入路径全在新根目录」。不碰真实磁盘、不读时钟。
+
+import "ai6:modules/session/actor" as actor
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/str" as str
+
+type FsReadMsg { FsReadMsg(path : String, reply : Pid) }
+type FsRangeMsg {
+  FsRangeMsg(path : String, offset : Int, length : Int, reply : Pid)
+}
+type FsSizeMsg { FsSizeMsg(path : String, reply : Pid) }
+type FetchBytesMsg { FetchBytesMsg(reply : Pid) }
+type FetchRangeLengthsMsg { FetchRangeLengthsMsg(reply : Pid) }
+
+type FsWriteMsg { FsWriteMsg(path : String, content : String, reply : Pid) }
+type FsWriteSyncMsg { FsWriteSyncMsg(path : String, content : String, reply : Pid) }
+type FsAppendMsg { FsAppendMsg(path : String, content : String, reply : Pid) }
+type FsLockMsg { FsLockMsg(path : String, reply : Pid) }
+type FsUnlockMsg { FsUnlockMsg(fd : Int, reply : Pid) }
+type FsMkdirMsg { FsMkdirMsg(path : String, reply : Pid) }
+type FsListDirMsg { FsListDirMsg(path : String, reply : Pid) }
+type FetchFsCalls { FetchFsCalls(reply : Pid) }
+type FetchFsContent { FetchFsContent(path : String, reply : Pid) }
+type FetchFsIOMsg { FetchFsIOMsg(reply : Pid) }
+type FsTextReply { FsTextReply(text : String) }
+type FsCallsReply { FsCallsReply(calls : List(String)) }
+type FsNamesReply { FsNamesReply(names : List(String)) }
+type FsIntReply { FsIntReply(code : Int) }
+type FsIntListReply { FsIntListReply(values : List(Int)) }
+type FsIOReply { FsIOReply(values : List(Int)) }
+
+pub type FakeFs {
+  FakeFs(fs : actor.Fs, recorder : Pid)
+}
+
+fn record(calls, op, path) {
+  list.append(calls, cons(str.concat(op, str.concat(":", path)), nil))
+}
+
+fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
+  fsyncs, locked_path) {
+  match recv() {
+    FsReadMsg(path, reply) -> {
+      let text = option.unwrap_or(nil, dict.get(files, path))
+      let _ = send(reply, FsTextReply(text))
+      let got = if null?(text) { 0 } else { str.length(text) }
+      fs_recorder(files, record(calls, "read", path), failing, range_bytes + got, range_lengths,
+        write_bytes, fsyncs, locked_path)
+    }
+    FsRangeMsg(path, offset, length, reply) -> {
+      let text = option.unwrap_or(nil, dict.get(files, path))
+      let window = if null?(text) {
+        nil
+      } else if offset < 0 || offset > str.length(text) || length < 0 {
+        nil
+      } else {
+        let remain = str.length(text) - offset
+        str.substr(text, offset, if length < remain { length } else { remain })
+      }
+      let _ = send(reply, FsTextReply(window))
+      let got = if null?(window) { 0 } else { str.length(window) }
+      fs_recorder(files, record(calls, "range", path), failing, range_bytes + got,
+        list.append(range_lengths, cons(length, nil)), write_bytes, fsyncs, locked_path)
+    }
+    FsSizeMsg(path, reply) -> {
+      let text = option.unwrap_or(nil, dict.get(files, path))
+      let _ = send(reply, FsIntReply(if null?(text) { -1 } else { str.length(text) }))
+      fs_recorder(files, record(calls, "size", path), failing, range_bytes, range_lengths,
+        write_bytes, fsyncs, locked_path)
+    }
+
+        FsWriteMsg(path, content, reply) -> {
+      let fail = list.member(path, failing)
+      let _ = send(reply, FsIntReply(if fail { -1 } else { 0 }))
+      let stored = if fail { files } else { dict.insert(files, path, content) }
+      let next_failing = if fail {
+        list.filter(fn(p) { p != path }, failing)
+      } else { failing }
+      fs_recorder(stored, record(calls, "write", path), next_failing, range_bytes, range_lengths,
+        write_bytes, fsyncs, locked_path)
+    }
+    FsWriteSyncMsg(path, content, reply) -> {
+      let fail = list.member(path, failing)
+      let _ = send(reply, FsIntReply(if fail { -1 } else { 0 }))
+      let stored = if fail { files } else { dict.insert(files, path, content) }
+      let next_failing = if fail {
+        list.filter(fn(p) { p != path }, failing)
+      } else { failing }
+      fs_recorder(stored, record(calls, "write", path), next_failing, range_bytes, range_lengths,
+        write_bytes + str.length(content), fsyncs + 1, locked_path)
+    }
+    FsAppendMsg(path, content, reply) -> {
+      let fail = list.member(path, failing)
+      let old = option.unwrap_or("", dict.get(files, path))
+      let _ = send(reply, FsIntReply(if fail { -1 } else { 0 }))
+            let stored = if fail { files } else { dict.insert(files, path, str.concat(old, content)) }
+      let next_failing = if fail {
+        list.filter(fn(p) { p != path }, failing)
+      } else { failing }
+      fs_recorder(stored, record(calls, "append", path), next_failing, range_bytes, range_lengths,
+        write_bytes + str.length(content), fsyncs + 1, locked_path)
+    }
+    FsLockMsg(path, reply) -> {
+      let busy = locked_path != ""
+
+      let _ = send(reply, FsIntReply(if busy { -1 } else { 1 }))
+      let next_locked = if busy { locked_path } else { path }
+      fs_recorder(files, record(calls, if busy { "lock-fail" } else { "lock" }, path),
+        failing, range_bytes, range_lengths, write_bytes, fsyncs, next_locked)
+    }
+    FsUnlockMsg(_, reply) -> {
+      let _ = send(reply, FsIntReply(0))
+      let path = locked_path
+      fs_recorder(files, record(calls, "unlock", path), failing, range_bytes, range_lengths,
+                write_bytes, fsyncs, "")
+
+    }
+        FsMkdirMsg(path, reply) -> {
+      // 与真实 file.mkdir_p 一致：1 成功、0 失败（旧 fake 固定 0 掩盖了调用的判断错误）。
+      let fail = list.member(path, failing)
+      let _ = send(reply, FsIntReply(if fail { 0 } else { 1 }))
+      let next_failing = if fail {
+        list.filter(fn(p) { p != path }, failing)
+      } else { failing }
+      fs_recorder(files, record(calls, "mkdir", path), next_failing, range_bytes, range_lengths,
+        write_bytes, fsyncs, locked_path)
+    }
+    FsListDirMsg(dir, reply) -> {
+      let names = list.foldl(fn(acc, p) {
+        if path.dirname(p) == dir {
+          list.append(acc, cons(path.basename(p), nil))
+        } else { acc }
+      }, nil, dict.keys(files))
+      let _ = send(reply, FsNamesReply(names))
+      fs_recorder(files, record(calls, "list", dir), failing, range_bytes, range_lengths,
+        write_bytes, fsyncs, locked_path)
+    }
+    FetchFsCalls(reply) -> {
+      let _ = send(reply, FsCallsReply(calls))
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+    }
+    FetchFsContent(path, reply) -> {
+      let _ = send(reply, FsTextReply(option.unwrap_or(nil, dict.get(files, path))))
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+    }
+    FetchBytesMsg(reply) -> {
+      let _ = send(reply, FsIntReply(range_bytes))
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+    }
+    FetchRangeLengthsMsg(reply) -> {
+      let _ = send(reply, FsIntListReply(range_lengths))
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+    }
+    FetchFsIOMsg(reply) -> {
+      let _ = send(reply, FsIOReply([range_bytes, write_bytes, fsyncs]))
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+    }
+
+  }
+}
+
+
+// files: path -> text 的预置文件树；failing: 一次性写失败的路径列表。
+pub fn new_fs(files, failing) {
+  spawn_fs(files, failing, "")
+}
+
+// A5：预置 `.lock` 被其他写者占住的假 FS，用于断言锁冲突返回明确错误。
+pub fn new_fs_locked(files, failing, locked) {
+  spawn_fs(files, failing, locked)
+}
+
+fn spawn_fs(files, failing, locked) {
+  let pid = spawn(fn { fs_recorder(files, nil, failing, 0, nil, 0, 0, locked) })
+  fs_from_pid(pid)
+}
+
+fn fs_from_pid(pid) {
+  let reader = fn(path) {
+
+    let _ = send(pid, FsReadMsg(path, self()))
+    receive {
+      FsTextReply(text) -> text
+    }
+  }
+  let range_reader = fn(path, offset, length) {
+    let _ = send(pid, FsRangeMsg(path, offset, length, self()))
+    receive {
+      FsTextReply(text) -> text
+    }
+  }
+  let sizer = fn(path) {
+    let _ = send(pid, FsSizeMsg(path, self()))
+    receive {
+      FsIntReply(n) -> n
+    }
+  }
+  let writer = fn(path, content) {
+    let _ = send(pid, FsWriteMsg(path, content, self()))
+    receive {
+      FsIntReply(code) -> code
+    }
+  }
+  let write_synced = fn(path, content) {
+    let _ = send(pid, FsWriteSyncMsg(path, content, self()))
+    receive {
+      FsIntReply(code) -> code
+    }
+  }
+  let appender = fn(path, content) {
+    let _ = send(pid, FsAppendMsg(path, content, self()))
+    receive {
+      FsIntReply(code) -> code
+    }
+  }
+  let locker = fn(path) {
+    let _ = send(pid, FsLockMsg(path, self()))
+    receive {
+      FsIntReply(fd) -> fd
+    }
+  }
+  let unlocker = fn(fd) {
+    let _ = send(pid, FsUnlockMsg(fd, self()))
+    receive {
+      FsIntReply(code) -> code
+    }
+  }
+  let mkdir_p = fn(path) {
+    let _ = send(pid, FsMkdirMsg(path, self()))
+    receive {
+      FsIntReply(code) -> code
+    }
+  }
+  let lister = fn(path) {
+    let _ = send(pid, FsListDirMsg(path, self()))
+    receive {
+      FsNamesReply(names) -> names
+    }
+  }
+  FakeFs(actor.Fs(reader, writer, mkdir_p, range_reader, sizer,
+    write_synced, appender, locker, unlocker, lister), pid)
+}
+
+
+pub fn fs(ff) {
+  match ff {
+    FakeFs(f, _) -> f
+  }
+}
+
+pub fn fs_calls(ff) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchFsCalls(self()))
+      match recv() {
+        FsCallsReply(calls) -> calls
+      }
+    }
+  }
+}
+
+pub fn fs_content(ff, path) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchFsContent(path, self()))
+      match recv() {
+        FsTextReply(text) -> text
+      }
+    }
+  }
+}
+
+// 加载路径实际读取的字节数（read + read_range 合计），用于 lazy 判据。
+pub fn fs_bytes(ff) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchBytesMsg(self()))
+      match recv() {
+        FsIntReply(n) -> n
+      }
+    }
+  }
+}
+
+// 写入记账：[全文/窗口读取字节, 写入字节, fsync 次数]，用于断言 append 路径不读旧内容。
+pub fn fs_io(ff) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchFsIOMsg(self()))
+      match recv() {
+        FsIOReply(values) -> values
+      }
+    }
+  }
+}
+
+// read_range 每次请求的长度序列（含 header 预读），用于断言 256KB→512KB→1MB 翻倍。
+
+pub fn fs_range_lengths(ff) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchRangeLengthsMsg(self()))
+      match recv() {
+        FsIntListReply(values) -> values
+      }
+    }
+  }
+}

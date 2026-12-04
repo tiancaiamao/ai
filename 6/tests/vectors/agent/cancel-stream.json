@@ -1,0 +1,25 @@
+{
+  "id": "agent/cancel-stream",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/agent.go:488-491（Abort 取消当前 ctx）与 /Users/genius/project/ai/pkg/agent/agent.go:377-391（ctx 取消后停止 stream tail）；规格推导 docs/modules/06-agent.md §3 不变量、§5 R6.9、§7、docs/design.md §5 P0 Feature 4(5)",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-cancel-stream", "text": "stream one", "role": "user", "maxTurns": 0, "source": "user"},
+    "now": "2026-11-21T00:00:00Z",
+    "llm_script": ["start", "text_delta:a", "text_delta:b", "text_delta:c", "gate", "text_delta:late", "done:1:1"],
+    "cancel_after_events": 4,
+    "cancel_twice": true
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "TextDelta", "TextDelta", "TurnEnd(cancelled)"],
+    "event_details": ["TurnStart", "TextDelta:a", "TextDelta:b", "TextDelta:c", "TurnEnd:cancelled"],
+    "wal_messages": ["user"],
+    "wal_details": ["user|stream one||"],
+    "llm_calls": 1,
+    "tool_calls": [],
+    "cancel_records": ["llm"],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": ["cancelled"]
+  }
+}

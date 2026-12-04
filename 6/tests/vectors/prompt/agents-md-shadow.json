@@ -1,0 +1,90 @@
+{
+  "id": "prompt/agents-md-shadow",
+  "module": "prompt",
+  "source": "原源码 /Users/genius/project/ai/pkg/prompt/builder.go:181-220（loadBootstrapFile / BuildInstructionsMessage）与 builder_test.go:241-297；docs/design/role-and-instructions.md:147-162 I11/I12/A1；docs/design/prompt-injection.md:145-164 §5；.pge/w5-decisions.md W5-D11",
+  "normalize": [],
+  "input": {
+    "cwd": "/w5/parent/child/workspace",
+    "long_count": 70000,
+    "contents": {
+      "grandroot": "GRANDROOT MUST NOT BE READ",
+      "parent": "PARENT MUST NOT BE READ",
+      "immediate": "IMMEDIATE PARENT MUST NOT BE READ",
+      "project": "PROJECT LOCAL RULE",
+      "empty": "",
+      "root": "# Root Rules\n\n- keep <literal> & \"quotes\"\n\tindent preserved\n末行无换行"
+    },
+    "cases": [
+      {
+        "name": "parent-only",
+        "files": {
+          "/w5/AGENTS.md": "grandroot",
+          "/w5/parent/AGENTS.md": "parent",
+          "/w5/parent/child/AGENTS.md": "immediate"
+        },
+        "expect": "none",
+        "calls": [
+          "/w5/parent/child/workspace/.ai/AGENTS.md",
+          "/w5/parent/child/workspace/AGENTS.md"
+        ]
+      },
+      {
+        "name": "empty-project-shadows-root",
+        "files": {
+          "/w5/parent/child/workspace/.ai/AGENTS.md": "empty",
+          "/w5/parent/child/workspace/AGENTS.md": "root"
+        },
+        "expect": "empty",
+        "calls": [
+          "/w5/parent/child/workspace/.ai/AGENTS.md"
+        ]
+      },
+      {
+        "name": "root-verbatim",
+        "files": {
+          "/w5/parent/child/workspace/AGENTS.md": "root"
+        },
+        "expect": "block",
+        "expected_block": "<agent:instructions>\n# Root Rules\n\n- keep <literal> & \"quotes\"\n\tindent preserved\n末行无换行\n</agent:instructions>",
+        "calls": [
+          "/w5/parent/child/workspace/.ai/AGENTS.md",
+          "/w5/parent/child/workspace/AGENTS.md"
+        ]
+      },
+      {
+        "name": "missing",
+        "files": {},
+        "expect": "none",
+        "calls": [
+          "/w5/parent/child/workspace/.ai/AGENTS.md",
+          "/w5/parent/child/workspace/AGENTS.md"
+        ]
+      },
+      {
+        "name": "project-shadows-root",
+        "files": {
+          "/w5/parent/child/workspace/.ai/AGENTS.md": "project",
+          "/w5/parent/child/workspace/AGENTS.md": "root"
+        },
+        "expect": "block",
+        "expected_block": "<agent:instructions>\nPROJECT LOCAL RULE\n</agent:instructions>",
+        "calls": [
+          "/w5/parent/child/workspace/.ai/AGENTS.md"
+        ]
+      },
+      {
+        "name": "long-root-not-truncated",
+        "files": {
+          "/w5/parent/child/workspace/AGENTS.md": "long"
+        },
+        "expect": "long",
+        "expect_length": 70043,
+        "calls": [
+          "/w5/parent/child/workspace/.ai/AGENTS.md",
+          "/w5/parent/child/workspace/AGENTS.md"
+        ]
+      }
+    ]
+  },
+  "expect": {}
+}

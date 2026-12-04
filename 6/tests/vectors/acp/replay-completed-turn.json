@@ -1,0 +1,47 @@
+{
+  "id": "acp/replay-completed-turn",
+  "module": "acp",
+  "source": "实测 W2-4b L3 smoke：真实 WAL 把 toolCall 放在 assistant.content[{type:toolCall,arguments:{...}}]，ai6 只读 payload.toolCalls 导致 watch 回放无 ToolStart；旧 turn 已结束时 watch --follow 需要 TurnEnd 才能退出 0。原版锚点 /Users/genius/project/ai/pkg/protocol/acp.go:350-443 replayHistory（content 里的 ToolCallContent → tool_call + tool_call_update）；ai6 设计 docs/modules/10-acp.md R10.8/R10.17 与 tests/ORIGIN.md ctl/watch-follow-exit。规格推导：已完成的 WAL turn 在回放末尾补 _turn_end，形状沿用 acp.turn_end_update。",
+  "normalize": [],
+  "input": {
+    "messages": [
+      {
+        "role": "user",
+        "content": [{"type": "text", "text": "请用 read 读取 marker 文件"}]
+      },
+      {
+        "role": "assistant",
+        "stopReason": "tool_calls",
+        "content": [
+          {"type": "toolCall", "id": "call-read", "name": "read", "arguments": {"path": "marker.py"}}
+        ]
+      },
+      {
+        "role": "toolResult",
+        "toolCallId": "call-read",
+        "toolName": "read",
+        "content": [{"type": "text", "text": "# MARKER-BEFORE"}]
+      },
+      {
+        "role": "assistant",
+        "stopReason": "stop",
+        "content": [{"type": "text", "text": "REAL-EDIT-DONE"}]
+      }
+    ]
+  },
+  "expect": {
+    "variants": [
+      "user_message_chunk",
+      "tool_call",
+      "tool_call_update",
+      "agent_message_chunk",
+      "_turn_end",
+      "available_commands_update"
+    ],
+    "tool_call_id": "call-read",
+    "tool_call_title": "read",
+    "tool_call_status": "completed",
+    "raw_input_contains": "marker.py",
+    "turn_end_success": true
+  }
+}

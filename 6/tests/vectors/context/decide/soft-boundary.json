@@ -1,0 +1,27 @@
+{
+  "id": "context/decide/soft-boundary",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:649-715 shouldCompactLLMDecide（>= SoftThreshold 进入间隔判断；currentCount-lastAskCount < interval 时不问）；docs/modules/05-context.md §5 R5.3、§7",
+  "normalize": ["sort:fields"],
+  "input": {
+    "contextWindow": 1000000,
+    "cases": [
+      {"tokens": 80000, "toolCallsSinceCheck": 0},
+      {"tokens": 80000, "toolCallsSinceCheck": 14},
+      {"tokens": 80000, "toolCallsSinceCheck": 15}
+    ]
+  },
+  "expect": {
+    "soft": 80000,
+    "hard": 200000,
+    "tierMedium": 100000,
+    "tierHigh": 120000,
+    "intervalLow": 15,
+    "intervalMedium": 10,
+    "intervalHigh": 7,
+    "keepRecent": 5,
+    "decisions": ["None", "None", "Ask"],
+    "repeat_100_hash_same": true
+  },
+  "comment": "tokens == soft 按 >= 处理；tier 为 low，interval=15。toolCallsSinceCheck 已表示相对上次检查的差值，14 < 15 → None，15 >= 15 → Ask。"
+}

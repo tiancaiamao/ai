@@ -1,0 +1,24 @@
+{
+  "id": "tools/edit/ambiguous",
+  "module": "tools",
+  "source": "原项目 pkg/tools/edit.go:64-95、150-165（oldText 非空、多处精确匹配拒绝并列出行号）；docs/modules/03-tools.md §5、§6 R3.8",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {"/workspace/dup.txt": "alpha\nbeta\nalpha\ngamma\n"},
+    "tool": "edit",
+    "args": {"path": "dup.txt", "oldText": "alpha", "newText": "X"}
+  },
+  "expect": {
+    "ok": false,
+    "output_contains": ["ambiguous", "line 1", "line 3"],
+    "proc_calls": [],
+    "fs_calls": ["read:/workspace/dup.txt"],
+    "files_after": {"/workspace/dup.txt": "alpha\nbeta\nalpha\ngamma\n"}
+  }
+}

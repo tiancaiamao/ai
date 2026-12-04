@@ -1,0 +1,165 @@
+// modules/tools/concurrency.ta — R3.6 并发门：单 owner actor 持有计数与等待队列。
+// 调用方只获得一个 Gate（Pid），通过 Acquire/Release/Tick 消息访问；没有任何
+// 共享可变计数。计时是注入的逻辑 tick（Tick 消息），不读墙钟、不等真实 60s。
+// observer 可为 nil（生产路径）；测试注入记录 actor 观察事件。
+
+import "tinyactor:lib/list" as list
+
+pub type Gate {
+  Gate(owner : Pid)
+}
+
+// GateEvent 是给测试 observer 的可观察事件；reply 用于同步 ack，保证 owner
+// 发出的事件已被记录后才让调用方继续，队列状态可确定性地查询。
+pub type GateEvent {
+  Acquired(reply : Pid)
+  Released(reply : Pid)
+  Queued(reply : Pid)
+  TimedOut(reply : Pid)
+}
+
+// Observe 是通知记录 actor 的消息封装；协议由门的 producer 定义，测试侧只匹配。
+pub type Observe { Observe(event : GateEvent) }
+
+type AcquireMsg { AcquireMsg(reply : Pid) }
+type ReleaseMsg { ReleaseMsg(reply : Pid) }
+type TickMsg { TickMsg() }
+type GrantMsg { GrantMsg() }
+type ReleaseAck { ReleaseAck() }
+type QueueFullMsg { QueueFullMsg() }
+type Waiter { Waiter(pid : Pid, deadline : Int) }
+type Split { Split(live : List(Waiter), expired : List(Waiter)) }
+
+fn waiter_pid(w) {
+  match w {
+    Waiter(pid, _) -> pid
+  }
+}
+
+fn waiter_deadline(w) {
+  match w {
+    Waiter(_, deadline) -> deadline
+  }
+}
+
+fn observe(observer, event) {
+  if null?(observer) {
+    0
+  } else {
+    let _ = send(observer, Observe(event))
+    receive { 'observed -> 0 }
+  }
+}
+
+fn split(now, waiting, live, expired) {
+  if null?(waiting) {
+    Split(live: live, expired: expired)
+  } else {
+    let w = car(waiting)
+    let deadline = waiter_deadline(w)
+    if deadline >= 0 && deadline <= now {
+      split(now, cdr(waiting), live, cons(w, expired))
+    } else {
+      split(now, cdr(waiting), cons(w, live), expired)
+    }
+  }
+}
+
+// expire: 只淘汰排队中的请求；已获得 slot 的工具不在 waiting 里，不受影响。
+fn expire(observer, now, waiting) {
+  match split(now, waiting, nil, nil) {
+    Split(live, expired) -> {
+      list.each(fn(w) {
+        let _ = observe(observer, TimedOut(self()))
+        send(waiter_pid(w), QueueFullMsg())
+      }, expired)
+      live
+    }
+  }
+}
+
+fn owner(limit, queue_timeout, observer, now, active, waiting) {
+  receive {
+    AcquireMsg(reply) -> {
+      if active < limit {
+        let _ = observe(observer, Acquired(self()))
+        let _ = send(reply, GrantMsg())
+        owner(limit, queue_timeout, observer, now, active + 1, waiting)
+      } else {
+        let _ = observe(observer, Queued(self()))
+        // queueTimeout<=0 对齐原版「0 = 无限等待」，deadline 用 -1 表示不过期。
+        let deadline = if queue_timeout <= 0 { -1 } else { now + queue_timeout }
+        owner(limit, queue_timeout, observer, now, active,
+          list.append(waiting, cons(Waiter(reply, deadline), nil)))
+      }
+    }
+    ReleaseMsg(reply) -> {
+      let _ = observe(observer, Released(self()))
+      match waiting {
+        nil -> {
+          let _ = send(reply, ReleaseAck())
+          owner(limit, queue_timeout, observer, now,
+            if active <= 0 { 0 } else { active - 1 }, nil)
+        }
+        cons(w, rest) -> {
+          let _ = observe(observer, Acquired(self()))
+          let _ = send(waiter_pid(w), GrantMsg())
+          let _ = send(reply, ReleaseAck())
+          // 先 -1 再 +1：slot 从释放者移交给队首，计数不变。
+          owner(limit, queue_timeout, observer, now, active, rest)
+        }
+      }
+    }
+    TickMsg() -> {
+      let next = now + 1
+      owner(limit, queue_timeout, observer, next, active,
+        expire(observer, next, waiting))
+    }
+  }
+}
+
+pub fn new(limit, queue_timeout, observer) {
+  let pid = spawn(fn { owner(limit, queue_timeout, observer, 0, 0, nil) })
+  Gate(pid)
+}
+
+// unlimited: 既有工具向量不需要并发观察时用零成本门（不启动 actor）。
+pub fn unlimited() {
+  Gate(nil)
+}
+
+// acquire: 经过单 owner 排队；true=获得 slot，false=排队超时（tool queue full）。
+pub fn acquire(gate) {
+  match gate {
+    Gate(owner_pid) -> {
+      if null?(owner_pid) {
+        true
+      } else {
+        let _ = send(owner_pid, AcquireMsg(self()))
+        receive {
+          GrantMsg() -> true
+          QueueFullMsg() -> false
+        }
+      }
+    }
+  }
+}
+
+pub fn release(gate) {
+  match gate {
+    Gate(owner_pid) -> if null?(owner_pid) { 0 } else {
+      let _ = send(owner_pid, ReleaseMsg(self()))
+      receive { ReleaseAck() -> 0 }
+    }
+  }
+}
+
+// tick: 假时钟推进一个逻辑单位；生产侧由定时器按 queueTimeout 粒度调用。
+pub fn tick(gate) {
+  match gate {
+    Gate(owner_pid) -> if null?(owner_pid) { 0 } else {
+      let _ = send(owner_pid, TickMsg())
+      0
+    }
+  }
+}

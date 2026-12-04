@@ -1,0 +1,126 @@
+{
+  "id": "agent/injection-order",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/docs/skill-progressive-disclosure.md:27,34（system 稳定、per-turn user-role 注入）、/Users/genius/project/ai/docs/adr/004-agents-instruction-loading.md:56-57 BuildInstructionsMessage、/Users/genius/project/ai/pkg/agent/loop.go:214-217 BeforeModel hooks；规格推导 docs/modules/06-agent.md §5 R6.13、§7",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-injection",
+      "text": "run the task",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "stable system prompt",
+    "now": "2026-11-21T00:00:00Z",
+    "injection_wire": "real",
+    "injection_instructions": "AGENTS-RULE",
+    "injection_skills": [
+      "alpha: first",
+      "beta: second"
+    ],
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "file-body"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{}",
+        "done:1:1"
+      ],
+      [
+        "start",
+        "text_delta:final",
+        "done:2:2"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|file-body",
+      "TokenUsage:1|1",
+      "TextDelta:final",
+      "TokenUsage:2|2",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_types": [
+      "msg",
+      "msg",
+      "msg",
+      "msg"
+    ],
+    "wal_details": [
+      "user|run the task||",
+      "assistant|||c1:read:{}",
+      "toolResult|file-body|c1|",
+      "assistant|final||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "user|<agent:skills>\n- alpha: first\n- beta: second\n</agent:skills>\n\n<agent:instructions>\nAGENTS-RULE\n</agent:instructions>||",
+        "user|run the task||"
+      ],
+      [
+        "user|<agent:skills>\n- alpha: first\n- beta: second\n</agent:skills>\n\n<agent:instructions>\nAGENTS-RULE\n</agent:instructions>||",
+        "user|run the task||",
+        "assistant|||c1:read:{}",
+        "toolResult|file-body|c1|"
+      ]
+    ],
+    "system_texts": [
+      "stable system prompt",
+      "stable system prompt"
+    ],
+    "decide_calls": [
+      "0|0",
+      "0|1"
+    ],
+    "decide_cfg": [
+      "soft=80000|hard=200000",
+      "soft=80000|hard=200000"
+    ],
+    "compact_calls": [],
+    "ask_calls": [],
+    "tool_calls": [
+      "read|{}"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "done"
+    ],
+    "cancel_records": []
+  }
+}

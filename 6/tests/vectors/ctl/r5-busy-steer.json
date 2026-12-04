@@ -1,0 +1,75 @@
+{
+  "id": "ctl/r5-busy-steer",
+  "module": "ctl",
+  "source": "R5 原版实测 F-GS11-1 + 原源码 pkg/app/rpc_app.go:350-432 handlePrompt（busy 默认 steer，one-at-a-time 并发守卫），pkg/app/rpc_setup.go:258,264",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5-steer-cli",
+    "config": {
+      "busy-mode": "steer",
+      "steering-mode": "all",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "work"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "steer-one",
+            "streamingBehavior": "steer"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 3,
+          "method": "prompt",
+          "params": {
+            "text": "steer-empty"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 2,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 3,
+        "result": {
+          "queued": true
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|work|user",
+      "prompt|steer-one|steer",
+      "prompt|steer-empty|steer"
+    ],
+    "close_calls": 0
+  }
+}

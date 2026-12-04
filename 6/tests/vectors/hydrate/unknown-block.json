@@ -1,0 +1,44 @@
+{
+  "id": "hydrate/unknown-block",
+  "module": "agent/hydrate",
+  "source": "规格推导：用户任务「未知块不许静默丢弃」+ .pge/state.md Known Issues「A1 Eval 风险 4」；format.ta:247-249 当前静默丢弃；原版 /Users/genius/project/ai/pkg/context/message.go:15-49 仅四种块",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "u1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "before"
+            },
+            {
+              "type": "future",
+              "payload": {
+                "x": 1
+              }
+            },
+            {
+              "type": "text",
+              "text": "after"
+            }
+          ],
+          "timestamp": 1
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signature": "user|beforeafter||||stop=|tool=|err=false/false|kind=message|summary=|unknown=1",
+    "canonicalContentTypes": [
+      "text",
+      "future",
+      "text"
+    ]
+  }
+}

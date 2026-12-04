@@ -1,0 +1,26 @@
+{
+  "id": "deps/show-set-same-source",
+  "module": "deps",
+  "source": "R5 原版实测 /show 13 行 + /Users/genius/project/ai/pkg/app/rpc_settings.go:29-68 BuildSettingsResponse、pkg/app/rpc_format.go:12-46、pkg/app/render.go:469-483 settingsDisplayKeys",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "model": {"id": "hy4-flash-free", "provider": "opencode", "name": "Hy4 flash Free", "contextWindow": 1048576, "maxTokens": 8000},
+    "thinking": "medium",
+    "compactor": {"maxTokens": 8000, "keepRecentTokens": 20000, "reserveTokens": 16384, "autoCompact": true},
+    "sets": [
+      ["thinking-level", "low"],
+      ["busy-mode", "follow-up"],
+      ["auto-compaction", "off"]
+    ]
+  },
+  "expect": {
+    "before": "Display Settings:\n  model: opencode/hy4-flash-free\n  show-thinking: on\n  tools: on\n  prefix: on\n  thinking-level: medium\n  busy-mode: steer\n  auto-compaction: on\n  compaction-context-window: 1048576\n  compaction-reserve-tokens: 16384\n  compaction-token-limit: 1032192 (context-window)\n  compaction-max-tokens: 8000\n  compaction-keep-recent-tokens: 20000",
+    "after": "Display Settings:\n  model: opencode/hy4-flash-free\n  show-thinking: on\n  tools: on\n  prefix: on\n  thinking-level: low\n  busy-mode: follow-up\n  auto-compaction: off\n  compaction-context-window: 1048576\n  compaction-reserve-tokens: 16384\n  compaction-token-limit: 1032192 (context-window)\n  compaction-max-tokens: 8000\n  compaction-keep-recent-tokens: 20000",
+    "invalid": {
+      "steering-mode": "invalid steering mode; valid: all, immediate, one-at-a-time",
+      "follow-up-mode": "invalid follow-up mode; valid: all, immediate, one-at-a-time",
+                  "busy-mode": "usage: /set busy-mode <steer|follow-up|reject>"
+    },
+    "accepted": {"steering-mode": "steering-mode: immediate"}
+  }
+}

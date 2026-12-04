@@ -1,0 +1,13 @@
+{
+  "id": "deps/kill-stderr-redirect",
+  "module": "deps",
+  "source": "实测（orchestrator P2）：stale 清理时 /bin/kill 的 `No such process` 原文泄漏到 CLI stderr。原生 kill 命令的 stderr 必须重定向到 /dev/null。",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "pid": 54737
+  },
+    "expect": {
+    "argv": ["/bin/sh", "-c", "/bin/kill -TERM 54737 2>/dev/null"],
+    "alive_argv": ["/bin/sh", "-c", "/bin/kill -0 54737 2>/dev/null"]
+  }
+}

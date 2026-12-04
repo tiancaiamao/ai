@@ -1,0 +1,811 @@
+// tests/acp_client_test.ta — W2-4 L1：ACP client seam 的路径判定、帧、兼容映射与有界等待。
+//  waits 全部经 harness.wait_*；fake peer / fake deps 不碰真实网络（只有超时向量用真实 UDS）。
+
+import "ai6:modules/acp/client" as acpclient
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/client" as ctlclient
+import "ai6:modules/ctl/send" as ctlsend
+import "ai6:modules/ctl/list" as listctl
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/hub" as hub
+import "ai6:modules/transport/unix" as unix
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+import "tinyactor:lib/timer" as timer
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn dummy_conn() {
+  conn.Conn("fake", fn(_) { 0 }, fn(_) { 0 }, fn() { 0 })
+}
+
+fn route_probe(kind) {
+  fn() {
+    if kind == "ok" { result.Ok(dummy_conn()) } else { result.Err("handshake failed") }
+  }
+}
+
+fn case_route(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  vector_header(v, path)
+  let route_checks = list.foldl(fn(acc, case) {
+    let name = js(case, "name", "")
+    let meta = json.write(json.object_get(case, "meta"))
+    let r = acpclient.route_of(meta, jb(case, "alive", true),
+      jb(case, "sock_exists", false), route_probe(js(case, "probe", "err")))
+    acc + match r {
+      acpclient.Acp(_, sid, sock) ->
+        harness.expect_str(str.concat(name, ": acp route"),
+          str.concat(sock, str.concat("|", sid)),
+          str.concat(js(case, "path", ""), str.concat("|", js(case, "sid", ""))))
+      acpclient.Legacy(addr) ->
+        harness.expect_str(str.concat(name, ": legacy fallback"), addr, js(case, "addr", ""))
+      acpclient.Unusable(msg) ->
+        harness.expect_str(str.concat(name, ": unusable"), msg, js(case, "msg", ""))
+    }
+  }, 0, json.array_items(json.object_get(input, "cases")))
+  let mark_checks = list.foldl(fn(acc, case) {
+    let meta = json.write(json.object_get(case, "meta"))
+    acc + harness.expect_str("ls additive mark",
+      listctl.mark_of(meta, jb(case, "has_status", false)), js(case, "want", ""))
+  }, 0, json.array_items(json.object_get(input, "ls_marks")))
+  route_checks + mark_checks
+}
+
+fn case_frames(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let id = ji(input, "request_id", 0)
+  let sid = js(input, "session_id", "")
+  let text = js(input, "text", "")
+  let want = fn(key) {
+    str.concat(json.write(json.object_get(expect, key)), "\n")
+  }
+  harness.expect_str("initialize frame", acpclient.initialize_line(id), want("initialize")) +
+  harness.expect_str("session/new frame", acpclient.new_line(id + 1), want("new")) +
+  harness.expect_str("session/load frame", acpclient.load_line(id + 1, sid), want("load")) +
+  harness.expect_str("session/prompt frame", acpclient.prompt_line(id + 2, sid, text), want("prompt")) +
+  harness.expect_str("session/cancel frame", acpclient.cancel_line(sid), want("cancel"))
+}
+
+fn case_compat(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  vector_header(v, path)
+  list.foldl(fn(acc, case) {
+    let name = js(case, "name", "")
+    let line = json.write(json.object_get(case, "update"))
+    let mapped = acpclient.map_update(line, 1, jb(case, "replay", false))
+    let want_lines = list.map(fn(x) { json.write(x) },
+      json.array_items(json.object_get(case, "lines")))
+    acc +
+    harness.expect_list_str(str.concat(name, ": legacy lines"),
+      mapped_lines(mapped), want_lines) +
+    harness.expect_bool(str.concat(name, ": turn_end"),
+      mapped_turn_end(mapped), jb(case, "turn_end", false))
+  }, 0, json.array_items(json.object_get(input, "cases")))
+}
+
+fn mapped_lines(mapped) {
+  match mapped { acpclient.Mapped(lines, _) -> lines }
+}
+
+fn mapped_turn_end(mapped) {
+  match mapped { acpclient.Mapped(_, turn_end) -> turn_end }
+}
+
+fn case_bounded_wait(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let path = str.concat("tests/tmp/acp-client-timeout-",
+    str.concat(str.from_int(time.monotonic_ms()), ".sock"))
+  let _ = file.remove(path)
+  match unix.listen(path, hub.new()) {
+    result.Err(e) -> harness.expect_str("timeout listener", e, "")
+    result.Ok(s) -> {
+      let ms = ji(input, "timeout_ms", 200)
+      let opened = harness.wait_call("acp open bounded", ji(input, "wait_budget_ms", 3000),
+        path, "<open>", result.Err("wait-timeout"), fn() { acpclient.open(path, ms) })
+      let check = harness.failed(opened) + match harness.value(opened) {
+        result.Err(msg) -> harness.expect_bool("timeout error visible",
+          str.index_of(msg, js(expect, "error_contains", "timeout")) >= 0, true)
+        result.Ok(_) -> harness.expect_bool("timeout must not return a conn", false, true)
+      }
+      let _ = unix.close(s)
+      check
+    }
+  }
+}
+
+// ---- fake peer / fake deps：L1 actor 用例的读写接缝 ----
+
+type FakeWrite { FakeWrite(text : String) }
+type FakeRead { FakeRead(target : Pid) }
+type FetchWrites { FetchWrites(reply : Pid) }
+type WritesReply { WritesReply(lines : List(String)) }
+type OutLine { OutLine(line : String) }
+type FetchOut { FetchOut(reply : Pid) }
+type OutReply { OutReply(lines : List(String)) }
+type WriteProbe { WriteProbe(reply : Pid) }
+type WriteProbeReply { WriteProbeReply(n : Int, fail : Bool) }
+
+fn send_lines(target, lines) {
+  list.each(fn(line) { let _ = send(target, conn.Line(line)); 0 }, lines)
+}
+
+fn response_for(line) {
+  match acp.parse_line(line) {
+    acp.Parsed(env) -> {
+      let method = acp.envelope_method(env)
+      let id = acp.envelope_id(env)
+      if method == "initialize" {
+        [acp.frame(acp.result_message(id, acp.initialize_result()))]
+      } else if method == "session/new" {
+        [acp.frame(acp.result_message(id,
+          acp.session_new_result("sid", acp.catalog("", nil))))]
+      } else if method == "session/load" {
+        [acp.frame(acp.update_notification("sid", acp.user_chunk("old prompt"))),
+          acp.frame(acp.update_notification("sid", acp.agent_chunk("old"))),
+          acp.frame(acp.result_message(id, acp.session_load_result(json.JNull)))]
+      } else if method == "session/prompt" {
+        [acp.frame(acp.update_notification("sid", acp.user_chunk("new prompt"))),
+          acp.frame(acp.update_notification("sid", acp.agent_chunk("new"))),
+          acp.frame(acp.update_notification("sid", acp.tool_call("c1", "read", "read", json.JNull))),
+          acp.frame(acp.update_notification("sid",
+            acp.tool_call_update("c1", "read", "completed", "done"))),
+          acp.frame(acp.update_notification("sid", acp.turn_end_update(true, ""))),
+          acp.frame(acp.result_message(id,
+            obj([dict.Entry("stopReason", json.JStr("end_turn"))])))]
+      } else { nil }
+    }
+    _ -> nil
+  }
+}
+
+fn fake_peer(reader, writes, pending) {
+  receive {
+    FakeWrite(text) -> {
+      let next = list.append(writes, cons(text, nil))
+      let frames = response_for(text)
+      match reader {
+        option.Some(t) -> {
+          let _ = send_lines(t, frames)
+          fake_peer(reader, next, nil)
+        }
+        option.None -> fake_peer(reader, next, list.append(pending, frames))
+      }
+    }
+    FakeRead(t) -> {
+      let _ = send_lines(t, pending)
+      fake_peer(option.Some(t), writes, nil)
+    }
+    FetchWrites(reply) -> {
+      let _ = send(reply, WritesReply(writes))
+      fake_peer(reader, writes, pending)
+    }
+  }
+}
+
+// 每次 read 只吐一帧，逼客户端逐帧续读（真实 Conn 的语义）。
+fn stream_peer(reader, queue, writes) {
+  receive {
+    FakeWrite(text) -> {
+      let next_writes = list.append(writes, cons(text, nil))
+      let next_queue = list.append(queue, response_for(text))
+      match reader {
+        option.Some(t) -> match next_queue {
+          nil -> stream_peer(reader, next_queue, next_writes)
+          cons(first, rest) -> {
+            let _ = send(t, conn.Line(first))
+            stream_peer(reader, rest, next_writes)
+          }
+        }
+        option.None -> stream_peer(reader, next_queue, next_writes)
+      }
+    }
+    FakeRead(t) -> match queue {
+      nil -> stream_peer(option.Some(t), queue, writes)
+      cons(first, rest) -> {
+        let _ = send(t, conn.Line(first))
+        stream_peer(option.Some(t), rest, writes)
+      }
+    }
+    FetchWrites(reply) -> {
+      let _ = send(reply, WritesReply(writes))
+      stream_peer(reader, queue, writes)
+    }
+  }
+}
+
+fn peer_conn(peer) {
+
+  conn.Conn("fake", fn(target) { let _ = send(peer, FakeRead(target)); 0 },
+    fn(frame) { let _ = send(peer, FakeWrite(frame)); 0 }, fn() { 0 })
+}
+
+// write_probe: 第 fail_on 次（从 0 计）write_line 返回 -1，其余返回 0。
+fn write_probe(n, fail_on) {
+  receive {
+    WriteProbe(reply) -> {
+      let _ = send(reply, WriteProbeReply(n, n == fail_on))
+      write_probe(n + 1, fail_on)
+    }
+  }
+}
+
+fn counting_conn(counter) {
+  conn.Conn("counting", fn(_) { 0 }, fn(_) {
+    let me = self()
+    let _ = send(counter, WriteProbe(me))
+    receive {
+      WriteProbeReply(n, fail) -> if fail { -1 } else { 0 }
+    }
+  }, fn() { 0 })
+}
+
+fn out_rec(lines) {
+  receive {
+    OutLine(line) -> out_rec(list.append(lines, cons(line, nil)))
+    FetchOut(reply) -> {
+      let _ = send(reply, OutReply(lines))
+      out_rec(lines)
+    }
+  }
+}
+
+fn fetch_writes(peer) {
+  let _ = send(peer, FetchWrites(self()))
+  match recv() { WritesReply(lines) -> lines }
+}
+
+fn fetch_out(rec) {
+  let _ = send(rec, FetchOut(self()))
+  match recv() { OutReply(lines) -> lines }
+}
+
+fn fake_deps(rec) {
+  let fs = ctl.Fs(fn(_) { nil }, fn(_, _) { 0 }, fn(_) { 0 }, fn(_, _) { 0 }, fn(_) { nil })
+  let proc = ctl.Proc(fn(_) { 0 })
+  let output = fn(line) { let _ = send(rec, OutLine(line)); 0 }
+  let arm = fn(ms, pid) { timer.send_after(pid, ms, ctlclient.ClientTick) }
+  // warn 与 stdout 在测试里都落到 out_rec；真实 deps 才会分别走 stderr / stdout。
+  let ops = ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, fn(_) { false },
+    fn(_, _) { true }, fn(_) { 0 }, fn(_) { 0 }, fn(_, _, _) { "" },
+    fn(line) { let _ = send(rec, OutLine(line)); 0 })
+  ctl.CtlDeps("tests/tmp", fs, proc, fn() { "t" }, fn() { 0 }, fn() { "" }, fn(_) { 0 },
+    fn() { "id" }, fn() { 1 }, fn() { 0 }, fn(_) { 0 }, fn(_) { 0 }, fn(_) { 0 }, output,
+    arm, fn(_) { 0 },
+    fn(_, _) { ctl.Socket("fake") }, fn(_, _) { 0 }, fn(_) { 0 }, ops)
+}
+
+fn wait_actor(pid, deadline) {
+  if ctlclient.is_done(pid) { true }
+  else if time.monotonic_ms() >= deadline { false }
+  else {
+    let _ = time.sleep(5)
+    wait_actor(pid, deadline)
+  }
+}
+
+fn wait_send_actor(pid, deadline) {
+  if ctlsend.is_done(pid) { true }
+  else if time.monotonic_ms() >= deadline { false }
+  else {
+    let _ = time.sleep(5)
+    wait_send_actor(pid, deadline)
+  }
+}
+
+
+fn legacy_line(seq, event) {
+  json.write(obj([dict.Entry("method", json.JStr("update")),
+    dict.Entry("params", obj([
+      dict.Entry("event", event),
+      dict.Entry("seq", json.JInt(seq))
+    ]))]))
+}
+
+fn event_obj(kind, fields) {
+  obj(cons(dict.Entry("type", json.JStr(kind)), fields))
+}
+
+// no_ctl_frames: 新 run 活动链的可观察判据——发往 ACP Conn 的帧里不得出现任何 ctl 请求方法。
+// ACP 的 session/prompt 与 session/cancel 是不同方法名，不会被这里误判。
+fn no_ctl_frames(joined) {
+  harness.expect_bool("no ctl subscribe frame", str.index_of(joined, "\"method\":\"subscribe\"") < 0, true) +
+  harness.expect_bool("no ctl prompt frame", str.index_of(joined, "\"method\":\"prompt\"") < 0, true) +
+  harness.expect_bool("no ctl shutdown frame", str.index_of(joined, "\"method\":\"shutdown\"") < 0, true) +
+  harness.expect_bool("no ctl cancel frame", str.index_of(joined, "\"method\":\"cancel\"") < 0, true)
+}
+
+fn case_watch_actor(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+    let out = spawn(fn { out_rec(nil) })
+  let peer = spawn(fn { fake_peer(option.None, nil, nil) })
+  let c = peer_conn(peer)
+  let _ = conn.write_line(c, acpclient.initialize_line(1))
+    let pid = acpclient.watch(c, "sid", true, "2000ms", fake_deps(out), 0)
+  // 另一个 client 发 prompt；watch 应收到同一 session 的实时 session/update。
+  let _ = conn.write_line(c, acpclient.prompt_line(3, "sid", "new prompt"))
+  let done = harness.wait_call("watch actor done", 3000, "pid", "<none>", false,
+    fn() { wait_actor(pid, time.monotonic_ms() + 2000) })
+  let lines = harness.wait_call("watch output", 1000, "out", "<none>", nil,
+    fn() { fetch_out(out) })
+  let writes = harness.wait_call("peer writes", 1000, "peer", "<none>", nil,
+    fn() { fetch_writes(peer) })
+  let want = [legacy_line(1, event_obj("TextDelta", [dict.Entry("text", json.JStr("old"))])),
+    legacy_line(2, event_obj("TurnStart", nil)),
+    legacy_line(3, event_obj("TextDelta", [dict.Entry("text", json.JStr("new"))])),
+    legacy_line(4, event_obj("ToolStart", [dict.Entry("id", json.JStr("c1")),
+      dict.Entry("name", json.JStr("read"))])),
+    legacy_line(5, event_obj("ToolEnd", [dict.Entry("id", json.JStr("c1")),
+      dict.Entry("ok", json.JBool(true)), dict.Entry("output", json.JStr("done"))])),
+    legacy_line(6, event_obj("TurnEnd", [dict.Entry("reason", json.JStr("done"))])),
+    // W3-2：watch 结束在 stderr 输出 __seq 单行（本 fake 中 warn 与 printed 同收集面）。
+    "__seq:6"]
+  let joined = str.join(list.map(fn(x) { x }, harness.value(writes)), "\n")
+  harness.failed(done) + harness.failed(lines) + harness.failed(writes) +
+  harness.expect_bool("watch actor converged", harness.value(done), true) +
+  harness.expect_list_str("ACP updates → legacy event lines", harness.value(lines), want) +
+  harness.expect_bool("initialize frame sent", str.index_of(joined, "\"method\":\"initialize\"") >= 0, true) +
+    harness.expect_bool("session/load frame sent", str.index_of(joined, "\"method\":\"session/load\"") >= 0, true) +
+  no_ctl_frames(joined)
+}
+
+// W3-2：from_seq 起点接续与结束 __seq 终值（语义锚点 watch_model.go:616-653 followWatch）。
+fn last_of(items) {
+  match list.reverse(items) { cons(x, _) -> x; nil -> "" }
+}
+
+fn case_watch_seq(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let from0 = json.int_value(json.object_get(input, "from_seq"))
+  let rows = json.int_value(json.object_get(input, "rows"))
+  let from1 = json.int_value(json.object_get(input, "from_seq_next"))
+  // 第一棒：行内 seq 从 from0+1 起；结束 __seq = from0+rows。
+  let out = spawn(fn { out_rec(nil) })
+  let peer = spawn(fn { fake_peer(option.None, nil, nil) })
+  let c = peer_conn(peer)
+  let _ = conn.write_line(c, acpclient.initialize_line(1))
+  let pid = acpclient.watch(c, "sid", true, "2000ms", fake_deps(out), from0)
+  let _ = conn.write_line(c, acpclient.prompt_line(3, "sid", "new prompt"))
+  let done = harness.wait_call("watch seq done", 3000, "pid", "<none>", false,
+    fn() { wait_actor(pid, time.monotonic_ms() + 2000) })
+  let lines = harness.wait_call("watch seq output", 1000, "out", "<none>", nil,
+    fn() { fetch_out(out) })
+  let want = [legacy_line(from0 + 1, event_obj("TextDelta", [dict.Entry("text", json.JStr("old"))])),
+    legacy_line(from0 + 2, event_obj("TurnStart", nil)),
+    legacy_line(from0 + 3, event_obj("TextDelta", [dict.Entry("text", json.JStr("new"))])),
+    legacy_line(from0 + 4, event_obj("ToolStart", [dict.Entry("id", json.JStr("c1")),
+      dict.Entry("name", json.JStr("read"))])),
+    legacy_line(from0 + 5, event_obj("ToolEnd", [dict.Entry("id", json.JStr("c1")),
+      dict.Entry("ok", json.JBool(true)), dict.Entry("output", json.JStr("done"))])),
+    legacy_line(from0 + 6, event_obj("TurnEnd", [dict.Entry("reason", json.JStr("done"))])),
+    str.concat("__seq:", str.from_int(from0 + rows))]
+  // 第二棒：接续起点 from1（=上棒终值）→ 终值继续单调递增。
+  let out2 = spawn(fn { out_rec(nil) })
+  let peer2 = spawn(fn { fake_peer(option.None, nil, nil) })
+  let c2 = peer_conn(peer2)
+  let _ = conn.write_line(c2, acpclient.initialize_line(1))
+  let pid2 = acpclient.watch(c2, "sid", true, "2000ms", fake_deps(out2), from1)
+  let _ = conn.write_line(c2, acpclient.prompt_line(3, "sid", "new prompt"))
+  let done2 = harness.wait_call("watch seq2 done", 3000, "pid", "<none>", false,
+    fn() { wait_actor(pid2, time.monotonic_ms() + 2000) })
+  let lines2 = harness.wait_call("watch seq2 output", 1000, "out", "<none>", nil,
+    fn() { fetch_out(out2) })
+  harness.failed(done) + harness.failed(lines) +
+  harness.expect_bool("watch seq converged", harness.value(done), true) +
+  harness.expect_list_str("from_seq 行内 seq 接续 + 结束 __seq", harness.value(lines), want) +
+  harness.failed(done2) + harness.failed(lines2) +
+  harness.expect_str("接续 __seq 单调递增", last_of(harness.value(lines2)),
+    str.concat("__seq:", str.from_int(from1 + rows)))
+}
+
+fn case_cancel_actor(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let peer = spawn(fn { fake_peer(option.None, nil, nil) })
+  let out = spawn(fn { out_rec(nil) })
+  let code = acpclient.cancel(peer_conn(peer), "sid", fake_deps(out))
+  let warns = harness.value(harness.wait_call("cancel no warn", 1000, "out", "<none>",
+    nil, fn() { fetch_out(out) }))
+  let writes = harness.wait_call("cancel writes", 1000, "peer", "<none>", nil,
+    fn() { fetch_writes(peer) })
+  harness.failed(writes) +
+  harness.expect_str("session/cancel notification",
+    str.join(harness.value(writes), ""), acpclient.cancel_line("sid")) +
+  harness.expect_int("cancel write ok", code, 0) +
+      harness.expect_list_str("cancel no stderr warn", warns, []) +
+  no_ctl_frames(str.join(harness.value(writes), "\n"))
+}
+
+fn case_send_actor(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let out = spawn(fn { out_rec(nil) })
+  let peer = spawn(fn { fake_peer(option.None, nil, nil) })
+  let c = peer_conn(peer)
+  let _ = conn.write_line(c, acpclient.initialize_line(1))
+  let pid = acpclient.send_start(c, "sid", "fix it", true, false, "run-1", fake_deps(out))
+  let done = harness.wait_call("send actor done", 3000, "pid", "<none>", false,
+    fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })
+  let lines = harness.wait_call("send output", 1000, "out", "<none>", nil,
+    fn() { fetch_out(out) })
+  let writes = harness.wait_call("send peer writes", 1000, "peer", "<none>", nil,
+    fn() { fetch_writes(peer) })
+  let want = [legacy_line(1, event_obj("TurnStart", nil)),
+    legacy_line(2, event_obj("TextDelta", [dict.Entry("text", json.JStr("new"))])),
+    legacy_line(3, event_obj("ToolStart", [dict.Entry("id", json.JStr("c1")),
+      dict.Entry("name", json.JStr("read"))])),
+    legacy_line(4, event_obj("ToolEnd", [dict.Entry("id", json.JStr("c1")),
+      dict.Entry("ok", json.JBool(true)), dict.Entry("output", json.JStr("done"))])),
+    legacy_line(5, event_obj("TurnEnd", [dict.Entry("reason", json.JStr("done"))]))]
+    let joined = str.join(harness.value(writes), "\n")
+  harness.failed(done) + harness.failed(lines) + harness.failed(writes) +
+  harness.expect_bool("send actor converged", harness.value(done), true) +
+  harness.expect_list_str("send --wait event lines", harness.value(lines), want) +
+  harness.expect_bool("session/new frame sent",
+    str.index_of(joined, "\"method\":\"session/new\"") >= 0, true) +
+  harness.expect_bool("session/prompt frame sent",
+    str.index_of(joined, "\"method\":\"session/prompt\"") >= 0, true) +
+  harness.expect_bool("session/new before prompt",
+    str.index_of(joined, "\"method\":\"session/new\"") <
+      str.index_of(joined, "\"method\":\"session/prompt\""), true) +
+  harness.expect_bool("prompt uses ACP block",
+    str.index_of(joined, "\"prompt\":[{\"text\":\"fix it\",\"type\":\"text\"}]") >= 0, true) +
+  no_ctl_frames(joined)
+}
+
+// result_only_peer：session/prompt 只回 JSON-RPC result，不发任何 session/update。
+// 用来证明 send --wait 不会把 result（含 stopReason）当成完成信号。
+fn result_only_response(line) {
+  match acp.parse_line(line) {
+    acp.Parsed(env) -> {
+      let id = acp.envelope_id(env)
+      let method = acp.envelope_method(env)
+      if method == "initialize" {
+        [acp.frame(acp.result_message(id, acp.initialize_result()))]
+      } else if method == "session/new" {
+        [acp.frame(acp.result_message(id,
+          acp.session_new_result("sid", acp.catalog("", nil))))]
+      } else if method == "session/prompt" {
+        [acp.frame(acp.result_message(id,
+          obj([dict.Entry("stopReason", json.JStr("end_turn"))])))]
+      } else { nil }
+    }
+    _ -> nil
+  }
+}
+
+fn result_only_peer(reader, writes, pending) {
+  receive {
+    FakeWrite(text) -> {
+      let next = list.append(writes, cons(text, nil))
+      let frames = result_only_response(text)
+      match reader {
+        option.Some(t) -> {
+          let _ = send_lines(t, frames)
+          result_only_peer(reader, next, nil)
+        }
+        option.None -> result_only_peer(reader, next, list.append(pending, frames))
+      }
+    }
+    FakeRead(t) -> {
+      let _ = send_lines(t, pending)
+      result_only_peer(option.Some(t), writes, nil)
+    }
+    FetchWrites(reply) -> {
+      let _ = send(reply, WritesReply(writes))
+      result_only_peer(reader, writes, pending)
+    }
+  }
+}
+
+// W3-3 收口：result 先到仍 pending，只有 ACP _turn_end 令 send --wait 收敛。
+fn case_send_wait_turn_end(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let out = spawn(fn { out_rec(nil) })
+  let peer = spawn(fn { result_only_peer(option.None, nil, nil) })
+  let c = peer_conn(peer)
+  let _ = conn.write_line(c, acpclient.initialize_line(1))
+  let pid = acpclient.send_start(c, js(input, "session_id", "sid"),
+    js(input, "text", "fix it"), true, false, js(input, "run_id", "run-1"),
+    fake_deps(out))
+  let writes = harness.wait_call("send wait peer writes", 1000, "peer", "<none>", nil,
+    fn() { fetch_writes(peer) })
+  // result 帧由 fake peer 在 FakeWrite 内同步投递；给 actor 一个调度窗口。
+  let _ = time.sleep(100)
+  let early = ctlsend.is_done(pid)
+  let lines_early = harness.wait_call("send wait early output", 1000, "out", "<none>",
+    nil, fn() { fetch_out(out) })
+  let turn_end = acp.frame(acp.update_notification(js(input, "session_id", "sid"),
+    acp.turn_end_update(true, "")))
+  let _ = send(pid, conn.Line(turn_end))
+  let done = harness.wait_call("send wait done after turn_end", 3000, "pid", "<none>",
+    false, fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })
+  let lines = harness.wait_call("send wait output after turn_end", 1000, "out",
+    "<none>", nil, fn() { fetch_out(out) })
+  let joined = str.join(harness.value(writes), "\n")
+  let forbidden = list.map(fn(x) { json.string_value(x) },
+    json.array_items(json.object_get(expect, "forbidden_ctl_methods")))
+  let want_lines = list.map(fn(x) { json.string_value(x) },
+    json.array_items(json.object_get(expect, "turn_end_output")))
+  let result = ctlsend.result(pid)
+  harness.failed(writes) + harness.failed(done) + harness.failed(lines) +
+  harness.failed(lines_early) +
+  harness.expect_bool("pending after JSON-RPC result", early == false,
+    jb(expect, "pending_after_prompt_result", true)) +
+  harness.expect_bool("done after ACP _turn_end", harness.value(done),
+    jb(expect, "done_after_turn_end", true)) +
+  harness.expect_int("send wait exit code", ctlsend.result_code(result),
+    ji(expect, "exit_code", 0)) +
+  harness.expect_str("send wait reason", ctlsend.result_reason(result),
+    js(expect, "reason", "done")) +
+  harness.expect_list_str("send wait TurnEnd line", harness.value(lines), want_lines) +
+  list.foldl(fn(n, method) {
+    n + harness.expect_bool(str.concat("no ctl frame: ", method),
+      str.index_of(joined, str.concat("\"method\":\"",
+        str.concat(method, "\""))) < 0, true)
+  }, 0, forbidden)
+}
+
+fn case_send_streaming(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let out = spawn(fn { out_rec(nil) })
+  let peer = spawn(fn { stream_peer(option.None, nil, nil) })
+  let c = peer_conn(peer)
+  let _ = conn.write_line(c, acpclient.initialize_line(1))
+  let pid = acpclient.send_start(c, "sid", "fix it", true, false, "run-1", fake_deps(out))
+  let done = harness.wait_call("streaming send actor done", 3000, "pid", "<none>", false,
+    fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })
+  let lines = harness.wait_call("streaming send output", 1000, "out", "<none>", nil,
+    fn() { fetch_out(out) })
+  harness.failed(done) + harness.failed(lines) +
+  harness.expect_bool("streaming send actor converged", harness.value(done), true) +
+  harness.expect_int("streaming send event count", list.length(harness.value(lines)), 5)
+}
+
+fn silent_peer(writes) {
+  receive {
+    SilentWrite(text) -> silent_peer(list.append(writes, cons(text, nil)))
+    SilentRead(_) -> silent_peer(writes)
+    SilentFetch(reply) -> {
+      let _ = send(reply, SilentWrites(writes))
+      silent_peer(writes)
+    }
+  }
+}
+
+fn silent_conn(peer) {
+  conn.Conn("silent", fn(target) { let _ = send(peer, SilentRead(target)); 0 },
+    fn(frame) { let _ = send(peer, SilentWrite(frame)); 0 }, fn() { 0 })
+}
+
+type SilentWrite { SilentWrite(text : String) }
+type SilentRead { SilentRead(target : Pid) }
+type SilentFetch { SilentFetch(reply : Pid) }
+type SilentWrites { SilentWrites(lines : List(String)) }
+
+fn case_send_nonwait_fire_and_forget(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let out = spawn(fn { out_rec(nil) })
+  let peer = spawn(fn { silent_peer(nil) })
+  let pid = acpclient.send_start(silent_conn(peer), "sid", "fix it", false, false,
+    "run-1", fake_deps(out))
+  // fire-and-forget：返回时帧已写出、actor 已 done，不依赖 prompt result。
+  let early = harness.wait_call("nonwait done before ack", 1000, "pid", "<none>",
+    false, fn() { ctlsend.is_done(pid) })
+  let _ = time.sleep(ji(input, "probe_wait_ms", 150))
+  let _ = send(peer, SilentFetch(self()))
+  let frames = receive { SilentWrites(ws) -> ws }
+  let prompt_count = list.foldl(fn(acc, frame) {
+    if str.index_of(frame, "session/prompt") >= 0 { acc + 1 } else { acc }
+  }, 0, frames)
+  let result_line = json.write(json.object_get(input, "result_frame"))
+  let _ = send(pid, conn.Line(result_line))
+  let late = harness.wait_call("nonwait stays done after ack", 1000, "pid", "<none>",
+    false, fn() { ctlsend.is_done(pid) })
+  harness.failed(early) + harness.failed(late) +
+  harness.expect_bool("nonwait returns immediately", harness.value(early),
+    jb(expect, "done_before_ack", true)) +
+  harness.expect_int("nonwait frames written before return", list.length(frames),
+    ji(expect, "frames_before_return", 2)) +
+  harness.expect_int("nonwait prompt frame written before return", prompt_count,
+    ji(expect, "prompt_frames_before_return", 1)) +
+  harness.expect_bool("nonwait never waits for prompt ack", harness.value(late),
+    jb(expect, "done_after_ack", true))
+}
+
+fn case_send_write_failure(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+    list.foldl(fn(acc, case) {
+    if js(case, "kind", "") != "" { acc } else {
+    let name = js(case, "name", "")
+    let wait = jb(case, "wait", false)
+    let fail_on = ji(case, "fail_on", 0)
+    let stage = js(case, "stage", "")
+    let out = spawn(fn { out_rec(nil) })
+    let counter = spawn(fn { write_probe(0, fail_on) })
+    let pid = acpclient.send_start(counting_conn(counter), js(input, "sid", "sid"),
+      js(input, "text", "fix it"), wait, false, js(input, "run_id", "run"),
+      fake_deps(out))
+    let done = harness.wait_call(str.concat(name, " done"), 1000, "pid", "<none>",
+      false, fn() { wait_send_actor(pid, time.monotonic_ms() + 800) })
+    let r = ctlsend.result(pid)
+    let lines = harness.value(harness.wait_call(str.concat(name, " output"), 1000,
+      "out", "<none>", nil, fn() { fetch_out(out) }))
+    let want_error = str.concat(js(expect, "error_prefix", "error sending message: "),
+      str.concat("write ", str.concat(stage, " failed")))
+    let joined = str.join(lines, "|")
+    acc + harness.failed(done) +
+    harness.expect_int(str.concat(name, " exit code"),
+      ctlsend.result_code(r), ji(expect, "exit_code", 1)) +
+    harness.expect_bool(str.concat(name, " done"),
+      ctlsend.result_done(r), true) +
+    harness.expect_str(str.concat(name, " error text"),
+      ctlsend.result_reason(r), want_error) +
+    harness.expect_list_str(str.concat(name, " stdout has no ack"), lines, []) +
+    harness.expect_bool(str.concat(name, " no success ack"),
+      str.index_of(joined, js(expect, "ack", "message sent to run")) < 0, true)
+    }
+  }, 0, json.array_items(json.object_get(input, "cases")))
+}
+
+fn fetch_watch_result(pid) {
+  let _ = send(pid, ctlclient.FetchClient(self()))
+  match recv() { ctlclient.ClientReply(r) -> r }
+}
+
+fn case_watch_write_failure(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  list.foldl(fn(acc, case) {
+    if js(case, "kind", "") != "watch" { acc } else {
+      let name = js(case, "name", "")
+      let stage = js(case, "stage", "")
+      let out = spawn(fn { out_rec(nil) })
+      let counter = spawn(fn { write_probe(0, ji(case, "fail_on", 0)) })
+      let pid = acpclient.watch(counting_conn(counter), js(input, "sid", "sid"),
+        false, "2000ms", fake_deps(out), 0)
+      let done = harness.wait_call(str.concat(name, " done"), 3000, "pid", "<none>",
+        false, fn() { wait_actor(pid, time.monotonic_ms() + 2000) })
+      let r = harness.value(harness.wait_call(str.concat(name, " result"), 1000,
+        "pid", "<none>", nil, fn() { fetch_watch_result(pid) }))
+      let code = match r { ctlclient.WatchResult(c, _) -> c }
+      let lines = harness.value(harness.wait_call(str.concat(name, " output"), 1000,
+        "out", "<none>", nil, fn() { fetch_out(out) }))
+      let want_error = str.concat(js(expect, "error_prefix", "error sending message: "),
+        str.concat("write ", str.concat(stage, " failed")))
+      acc + harness.failed(done) +
+      harness.expect_int(str.concat(name, " exit code"), code,
+        ji(expect, "exit_code", 1)) +
+      // W3-2：write 失败路径也走 watch_finish → warn 尾必有 __seq 行（from_seq=0 无输出行）。
+      harness.expect_list_str(str.concat(name, " warn text"), lines,
+        [want_error, "__seq:0"]) +
+      harness.expect_bool(str.concat(name, " no success ack"),
+        str.index_of(str.join(lines, "|"), js(expect, "ack", "message sent to run")) < 0,
+        true)
+    }
+  }, 0, json.array_items(json.object_get(input, "cases")))
+}
+
+fn case_cancel_write_failure(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  list.foldl(fn(acc, case) {
+    if js(case, "kind", "") != "cancel" { acc } else {
+      let name = js(case, "name", "")
+      let stage = js(case, "stage", "")
+      let out = spawn(fn { out_rec(nil) })
+      let counter = spawn(fn { write_probe(0, ji(case, "fail_on", 0)) })
+      let code = acpclient.cancel(counting_conn(counter), js(input, "sid", "sid"),
+        fake_deps(out))
+      let lines = harness.value(harness.wait_call(str.concat(name, " output"), 1000,
+        "out", "<none>", nil, fn() { fetch_out(out) }))
+      let want_error = str.concat(js(expect, "error_prefix", "error sending message: "),
+        str.concat("write ", str.concat(stage, " failed")))
+      acc + harness.expect_int(str.concat(name, " exit code"), code,
+        ji(expect, "exit_code", 1)) +
+      harness.expect_list_str(str.concat(name, " warn text"), lines, [want_error])
+    }
+  }, 0, json.array_items(json.object_get(input, "cases")))
+}
+
+fn vector_header(v, path) {
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" <- ", path))))
+  print(str.concat("source: ", harness.vector_source(v)))
+}
+
+// P1-1 的 client 侧：失败 reason 必须穿透成 TurnEnd(error: ...)，_error 帧不新增 stdout 行。
+fn case_error_visible(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let sid = js(input, "session_id", "s")
+  let msg = js(input, "error", "")
+  let stack = js(input, "stack", "")
+  let error_frame = json.write(acp.update_notification(sid, acp.error_update(msg, stack)))
+  let end_frame = json.write(acp.update_notification(sid,
+    acp.turn_end_update(false, msg)))
+  let got_error = acpclient.map_update(error_frame, 1, false)
+  let got_end = acpclient.map_update(end_frame, 2, false)
+  let want_error = json.array_items(json.object_get(expect, "error_lines"))
+  let want_end = json.array_items(json.object_get(expect, "turn_end_lines"))
+  harness.expect_list_str("acp/client-error-visible: _error no stdout line",
+    mapped_lines(got_error),
+    list.map(fn(x) { json.write(x) }, want_error)) +
+  harness.expect_list_str("acp/client-error-visible: failed turn end lines",
+    mapped_lines(got_end),
+    list.map(fn(x) { json.write(x) }, want_end)) +
+  harness.expect_bool("acp/client-error-visible: pending cleared",
+    mapped_turn_end(got_end), jb(expect, "turn_end", false))
+}
+
+fn main() {
+  let failures =
+    case_route("tests/vectors/acp/client-route.json") +
+    case_frames("tests/vectors/acp/client-frames.json") +
+    case_compat("tests/vectors/acp/client-compat-map.json") +
+        case_compat("tests/vectors/acp/client-usage-update.json") +
+    case_error_visible("tests/vectors/acp/client-error-visible.json") +
+    case_bounded_wait("tests/vectors/acp/client-bounded-wait.json") +
+    case_watch_actor("tests/vectors/acp/client-frames.json") +
+    case_watch_seq("tests/vectors/acp/watch-seq.json") +
+    case_send_actor("tests/vectors/acp/client-frames.json") +
+    case_send_wait_turn_end("tests/vectors/acp/send-wait-turn-end.json") +
+    case_send_streaming("tests/vectors/acp/client-frames.json") +
+    case_send_nonwait_fire_and_forget("tests/vectors/acp/send-nonwait-fire-and-forget.json") +
+    case_send_write_failure("tests/vectors/acp/send-write-failure.json") +
+    case_watch_write_failure("tests/vectors/acp/send-write-failure.json") +
+    case_cancel_write_failure("tests/vectors/acp/send-write-failure.json") +
+    case_cancel_actor("tests/vectors/acp/client-frames.json")
+    if failures == 0 { print("acp client: PASS (5 vectors + 9 actor cases, fire-and-forget)") }
+  harness.finish("acp client", failures)
+}

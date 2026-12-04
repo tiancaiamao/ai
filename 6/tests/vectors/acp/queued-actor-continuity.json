@@ -1,0 +1,24 @@
+{
+  "id": "acp/queued-actor-continuity",
+  "module": "acp",
+  "source": "用户验收场景 + 规格推导：.pge/tasks/task-W4-4-switch.md AC1「同 sid 连续 3 次 prompt（其中一次走排队路径）→ 三次 actor_pid 全同、第三次 body 含第一次 user 与 assistant、三次各一个 TurnEnd」；.pge/w4-decisions.md D5/D7",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "sessionId": "sid-w44-queued-3b91",
+    "system": "sys-w44-queued",
+    "prompts": ["W44-QUEUED-FIRST-3b91", "W44-QUEUED-SECOND-3b91", "W44-QUEUED-THIRD-3b91"],
+    "llm_script": [
+      ["text_delta:W44-QUEUED-FIRST-REPLY", "done:11:1"],
+      ["text_delta:W44-QUEUED-SECOND-REPLY", "done:22:1"],
+      ["text_delta:W44-QUEUED-THIRD-REPLY", "done:33:1"]
+    ]
+  },
+  "expect": {
+    "llm_requests": 3,
+    "turn_ends": 3,
+    "pid_count": 1,
+    "third_body_has_first_user": true,
+    "third_body_has_first_assistant": true,
+    "wire_has_actor_pid": false
+  }
+}

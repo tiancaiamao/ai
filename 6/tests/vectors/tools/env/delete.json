@@ -1,0 +1,20 @@
+{
+  "id": "tools/env/delete",
+  "module": "tools",
+  "source": "契约 O7 + §4.5（docs/design/env-and-slash.md）：unset K 连启动继承的同名变量也隐藏（不可见，不是回退继承值），agent 进程环境不变；注入机制为 W7-D2 命令前缀（unset NAME; 由 /bin/sh 执行）；原版锚点 pkg/tools/envinject.go:36-43、:74-95",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "printf %s \"${HOME-missing}\""},
+    "proc": {"code": 0, "stdout": "missing", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": [],
+      "env": {"unset": ["HOME"]}}
+  },
+  "expect": {
+    "ok": true,
+    "output": "missing",
+    "proc_calls": [["/bin/sh", "-c", "unset HOME; printf %s \"${HOME-missing}\""]],
+    "proc_env_set": [],
+    "proc_env_unset": ["HOME"]
+  }
+}

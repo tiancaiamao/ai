@@ -1,0 +1,77 @@
+// modules/agent/types.ta — agent 单 turn 核心的公开 ADT（P4-T1a/b/c/d）。
+
+// 只描述边界，不实现行为；副作用全部通过 Deps 的函数字段注入。
+// 注意：Deps 比 docs §3 多 toolNames/system/model/execCtx/budget/ctx_tokens/
+// ctx_compact_ctx/ctx_ask/events_mirror/toolSpecs 十个字段，见 tests/ORIGIN.md。
+
+import "ai6:modules/config" as config
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/context/types" as context
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/tools/types" as tools
+
+
+
+pub type Prompt {
+  Prompt(sessionId : String, text : String, role : String,
+    maxTurns : Int, source : String)
+}
+
+pub type TurnEvent {
+  TurnStart
+  TurnEnd(reason : String)
+  TextDelta(s : String)
+  ThinkingDelta(s : String)
+  ToolStart(id : String, name : String)
+  ToolEnd(id : String, ok : Bool, output : String)
+  TokenUsage(input : Int, output : Int)
+  ContextUsage(used : Int, size : Int)
+  CompactionAsk
+  CompactionStart
+  CompactionEnd(summary : String)
+  Error(msg : String, stack : String)
+}
+
+// sink 只接收这一层包装：agent 不假设 sink 的其他消息协议。
+pub type TurnEventValue { TurnEventValue(event : TurnEvent) }
+
+// 控制消息：外层 actor 独占 cancel 标志与 prompt 队列（docs §3/§4）。
+pub type CancelSignal { CancelSignal }
+pub type AgentCommand {
+  CancelAgent
+  EnqueueAgent(prompt : Prompt)
+  SteerAgent(prompt : Prompt)
+      // W4-2：旁路水合入口。只由空闲外层 actor 消费；不改既有消息形状。
+  HydrateAgent(messages : List(llm.Message), seq : Int)
+      // W4-5：完整 Hydrated 入口；forced=true，覆盖旧水合（重复 session/load 语义）。
+  HydrateFullAgent(hydrated : List(hydrate.Hydrated), seq : Int)
+      // W4-4：shutdown / EOF 时收口常驻 actor，清掉 inner stream/tool 后退出。
+  StopAgent
+    // W4-3：取或建 actor 的复用探测。reply 收到 TimedPromptAccepted(token, ok)；
+  // token 由 probe actor 自带，旧 PromptAccepted 等异型消息必须判为拒绝。
+  TryPromptAgent(prompt : Prompt, reply : Pid, token : String)
+}
+
+
+pub type LoopResult {
+  LoopResult(reason : String, finalMessage : llm.Message,
+    truncated : Bool, compacted : Bool, seq : Int,
+    messages : List(llm.Message))
+}
+
+
+pub type RuntimeIdentity {
+  RuntimeIdentity(run_id : String, role : String, current_workdir : String,
+    startup_path : String)
+}
+
+// 函数字段不标类型（TA 对标注函数字段有 typechecker 限制，沿用 tools.Fs 风格）。
+pub type Deps {
+    Deps(llm_stream, tool_execute, ctx_build, ctx_compact, ctx_decide,
+    wal_append, trace_emit, now, new_id,
+    model : config.Model, system : String, toolNames : List(String),
+    execCtx : tools.ExecCtx, budget : context.BudgetCfg,
+        ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
+    toolSpecs : List(llm.ToolSpec),
+        runtime_identity, runtime_state_lookup)
+}

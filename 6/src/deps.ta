@@ -1,0 +1,3587 @@
+// src/deps.ta — P5-T2a：CLI/组装层的真实 deps 工厂。
+// 所有文件/进程/网络/时钟副作用集中在 adapters；modules/* 继续只经注入函数使用它们。
+
+import "tinyactor:lib/file" as file
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/agent/loop" as agent_loop
+import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/auth" as auth
+import "ai6:modules/common" as common
+import "ai6:modules/config" as config
+import "ai6:modules/context/budget" as budget
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/context/idle" as idle
+import "ai6:modules/context/messages" as ctx_messages
+import "ai6:modules/context/types" as ctx_types
+import "ai6:modules/ctl/client" as ctl_client
+import "ai6:modules/ctl/events" as ctl_events
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/server" as ctl_server
+import "ai6:modules/ctl/serve" as ctl_serve
+import "ai6:modules/ctl/types" as ctl
+
+import "ai6:modules/commands" as commands
+import "ai6:modules/llm/client" as llm_client
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/prompt" as prompt
+import "ai6:modules/session/actor" as session_actor
+import "ai6:modules/session/catalog" as session_catalog
+import "ai6:modules/session/format" as session_format
+
+
+import "ai6:modules/tools/concurrency" as concurrency
+import "ai6:modules/tools/env" as env_lib
+import "ai6:modules/tools/exec" as tools_exec
+import "ai6:modules/tools/registry" as tools_registry
+import "ai6:modules/tools/types" as tools
+import "ai6:modules/tools/skill_stats" as skill_stats
+import "ai6:modules/trace/actor" as trace_actor
+import "ai6:modules/trace/config" as trace_config
+import "ai6:modules/trace/types" as trace_types
+import "ai6:src/acp_io" as acp_io
+import "ai6:src/transport" as transport
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/fs" as fs_lib
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/path" as path
+
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/strconv" as strconv
+import "tinyactor:lib/tcp" as tcp
+import "tinyactor:lib/tls" as tls
+import "tinyactor:lib/time" as time
+import "tinyactor:lib/timer" as timer
+
+// 对外句柄：ctl deps + agent/server 句柄 + 停止信号 + transport（供 CLI 清理连接）。
+pub type RealDeps {
+  RealDeps(ctl : ctl.CtlDeps, transport : transport.Transport, agent : Pid,
+  server : Pid, stop : Pid, home : String, adeps : agent_types.Deps,
+  cfg : config.Config, sid_box : Pid, run_id : String, cmd : commands.Deps,
+  store : session_actor.Store)
+}
+
+pub fn deps_of(rd) {
+  match rd { RealDeps(d, _, _, _, _, _, _, _, _, _, _, _) -> d }
+}
+pub fn transport_of(rd) {
+  match rd { RealDeps(_, t, _, _, _, _, _, _, _, _, _, _) -> t }
+}
+
+// llm socket 适配器：scheme 选择 TLS/明文；读写都经 LLMDeps 注入，
+// client 模块与 agent loop 均不直接触碰 tcp/tls。
+// read 带 chunk deadline（R2.11）：ms > 0 → read_timeout，
+// Err(ConnErr('timeout)) 映射为 Err("timeout")；ms == 0 → 无 deadline 读。
+// 语义 payload 的字符串字段读取（agent → session 入口用）。
+fn semantic_str(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+// W5-11b：kind-aware 历史视图，只读 session store 里持久化的 runtimeState 文本。
+fn runtime_state_lookup(store) {
+  let texts = list.map(fn(payload) {
+    let kind = semantic_str(json.object_get(payload, "metadata"), "kind", "")
+    if kind != "runtimeState" { "" } else {
+      list.foldl(fn(acc, block) {
+        let text = semantic_str(block, "text", "")
+        if str.length(text) > 0 { text } else { acc }
+      }, "", json.array_items(json.object_get(payload, "content")))
+    }
+  }, session_actor.visible_messages(store))
+
+  list.foldl(fn(found, text) {
+    if str.length(text) > 0 { text } else { found }
+  }, "", texts)
+}
+
+// session 时钟来源：原版 pkg/session/entries.go:80 的 header/entry timestamp
+// 用 time.RFC3339Nano；timestampToMillis 只按该格式解析，失败会回退 now。
+// 只在注入层格式化；trace 仍用 epoch-ms（ORIGIN:467 已登记的偏离），agent 不做转换。
+fn stamp_pad2(n) {
+  str.pad_start(str.from_int(n), 2, 48)
+}
+
+pub fn session_timestamp_from_ms(ms) {
+  let sec = ms / 1000
+  let millis = ms - sec * 1000
+  let days = sec / 86400
+  let sod = sec - days * 86400
+  // Howard Hinnant 的 civil_from_days，1970-01-01 起算，全部为正整数除法。
+  let z = days + 719468
+  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = mp + if mp < 10 { 3 } else { -9 }
+  let year = y + if m <= 2 { 1 } else { 0 }
+  let ymd = str.concat(str.concat(str.pad_start(str.from_int(year), 4, 48), "-"),
+    str.concat(stamp_pad2(m), str.concat("-", stamp_pad2(d))))
+  let hms = str.concat(str.concat(stamp_pad2(sod / 3600), ":"),
+    str.concat(stamp_pad2(sod / 60 % 60), str.concat(":", stamp_pad2(sod % 60))))
+  let frac = str.pad_start(str.from_int(millis), 3, 48)
+  str.concat(str.concat(str.concat(ymd, "T"), hms),
+    str.concat(".", str.concat(frac, str.concat("000000", "Z"))))
+}
+
+pub fn session_now() {
+  session_timestamp_from_ms(time.now_ms())
+}
+
+// agent 语义 payload 里的 timestamp 是 epoch-ms 字符串；格式化仍只在注入层做。
+pub fn session_stamp(ms_text) {
+  session_timestamp_from_ms(str.to_int(ms_text))
+}
+
+fn llm_connect(scheme, host, port, timeout_ms) {
+  let ms = if timeout_ms > 0 { timeout_ms } else { 3000 }
+  if scheme == "https" {
+    match tls.connect(host, port, ms) {
+      result.Ok(c) -> result.Ok(llm.Secure(c))
+      result.Err(_) -> result.Err("tls connect failed")
+    }
+  } else {
+    match tcp.connect(host, port, ms) {
+      result.Ok(c) -> result.Ok(llm.Plain(c))
+      result.Err(_) -> result.Err("tcp connect failed")
+    }
+  }
+}
+
+
+fn llm_read(sock, n, ms) {
+  match sock {
+    llm.Plain(c) ->
+      if ms > 0 {
+        match tcp.read_timeout(c, n, ms) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("socket read failed")
+        }
+      } else {
+        match tcp.read(c, n) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(_) -> result.Err("socket read failed")
+        }
+      }
+    llm.Secure(c) ->
+      if ms > 0 {
+        match tls.read_timeout(c, n, ms) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("socket read failed")
+        }
+      } else {
+        match tls.read(c, n) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(_) -> result.Err("socket read failed")
+        }
+      }
+  }
+}
+
+fn llm_write(sock, text, timeout_ms) {
+  match sock {
+    llm.Plain(c) ->
+      if timeout_ms > 0 {
+        match tcp.write_timeout(c, text, timeout_ms) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("socket write failed")
+        }
+      } else {
+        match tcp.write(c, text) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(_) -> result.Err("socket write failed")
+        }
+      }
+    llm.Secure(c) ->
+      if timeout_ms > 0 {
+        match tls.write_timeout(c, text, timeout_ms) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("socket write failed")
+        }
+      } else {
+        match tls.write(c, text) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(_) -> result.Err("socket write failed")
+        }
+      }
+  }
+}
+
+
+fn llm_close(sock) {
+  match sock {
+    llm.Plain(c) -> match tcp.close(c) { _ -> 0 }
+    llm.Secure(c) -> match tls.close(c) { _ -> 0 }
+  }
+}
+pub fn agent_of(rd) {
+  match rd { RealDeps(_, _, a, _, _, _, _, _, _, _, _, _) -> a }
+}
+pub fn home_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, h, _, _, _, _, _, _) -> h }
+}
+// ACP 复用同一份真实装配：agent deps 用于 run_turn，cfg 用于 catalog。
+pub fn agent_deps_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, d, _, _, _, _, _) -> d }
+}
+// wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP depref 初始值必须用它。
+pub fn agent_deps_current(rd) {
+  match rd {
+    RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> {
+      let _ = send(agent, AgentDepsAsk(self()))
+      match recv() { d -> d }
+    }
+  }
+}
+// serve 的 trace/registry run id；非 serve 装配为空字符串。
+pub fn run_id_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, _, _, rid, _, _) -> rid }
+}
+
+pub fn command_deps_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> cd }
+}
+// W4-5：session/load 水合数据源；与 commands.Read 共享同一个 session actor。
+pub fn session_store_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, _, store) -> store }
+}
+// ACP set_config_option 切模型时同步斜杠命令侧的活动模型（与 wrapper 同一 Model）。
+pub fn command_set_model(rd, model) {
+  match command_deps_of(rd) {
+    commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _, _,
+      _, _, _, _, _, _, _, _, _)) -> match model {
+      config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
+    }
+  }
+}
+// ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
+pub fn model_of(adeps) {
+  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _) -> m }
+}
+pub fn with_model(adeps, model) {
+  match adeps {
+    agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
+      wal_append, trace_emit, now, new_id, _, system, tool_names, exec_ctx,
+      budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
+      tool_specs, runtime_identity, runtime_state_lookup) ->
+      agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
+        wal_append, trace_emit, now, new_id, model, system, tool_names, exec_ctx,
+        budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
+        tool_specs, runtime_identity, runtime_state_lookup)
+  }
+}
+// W6-F3a：deps 派生字段的只读观察面；生产装配与测试共用同一口径。
+type DepsParts {
+  DepsParts(llmStream, toolExecute, ctxBuild, ctxCompact, ctxDecide,
+    walAppend, traceEmit, now, newId, model : config.Model, system : String,
+    toolNames : List(String), execCtx : tools.ExecCtx, budgetCfg : ctx_types.BudgetCfg,
+    ctxTokens, ctxCompactCtx, ctxAsk, eventsMirror,
+    toolSpecs : List(llm.ToolSpec), runtimeIdentity, runtimeStateLookup)
+}
+
+fn deps_parts(d) {
+  match d {
+    agent_types.Deps(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u) ->
+      DepsParts(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
+  }
+}
+
+pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _) -> m } }
+pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _) -> s } }
+pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _) -> b } }
+pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _) -> c } }
+pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _) -> t } }
+pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _) -> a } }
+pub fn deps_ctx_compact(d) { match deps_parts(d) { DepsParts(_, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
+pub fn deps_ctx_decide(d) { match deps_parts(d) { DepsParts(_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
+pub fn deps_wal_append(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a } }
+pub fn deps_trace_emit(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, e, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> e } }
+pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, _, _, _, _, _, _, _, _, _, _, _, _, _) -> n } }
+
+// 只更新 wrapper 持有的 agent deps；wrapper 自身处理 model/凭据切换消息。
+
+pub fn set_agent_model(rd, model, warn_sink) {
+  match rd {
+    RealDeps(_, _, agent, _, _, home, _, _, _, _, _, _) -> {
+      let provider = match model {
+        config.Model(_, p, _, _, _, _, _, _, _) -> p
+      }
+      let key = resolve_api_key(home, provider, warn_sink)
+      let _ = send(agent, SetAgentModel(model, key))
+      0
+    }
+  }
+}
+pub fn config_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, c, _, _, _, _) -> c }
+}
+// ACP session/new 必须返回 agent WAL 实际使用的 sessionId。
+// sid_box 与 session actor / commands.Read 共享：session/load 切换它即切换水合数据源。
+pub fn session_id(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> once_get(box) }
+}
+// ACP session/load：把 session actor / sid_box / wrapper 派生字段一起切到目标 sid。
+pub fn set_session_id(rd, sid) {
+  match rd {
+    RealDeps(_, _, agent, _, _, _, _, _, box, _, _, store) -> {
+      let switched = switch_session_id(box, store, sid)
+      let _ = send(agent, AgentSessionSwitch(sid))
+      switched
+    }
+  }
+}
+
+
+// serve 生成 sessionId 后由 CLI 注入 server；所有 prompt 共享该值。
+pub fn set_server_session(rd, session_id) {
+  match rd {
+    RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> {
+      let _ = send(server, ctl_server.ServerSession(session_id))
+      0
+    }
+  }
+}
+fn wait_stop_loop() {
+  receive {
+    'stopped -> 0
+    _ -> wait_stop_loop()
+  }
+}
+
+pub fn wait_stop(rd) {
+  match rd {
+    RealDeps(_, _, _, _, _, _, _, _, _, _, _, _) -> wait_stop_loop()
+  }
+}
+
+// ---------- 文件 / 环境 adapters ----------
+
+fn getenv(name, default) {
+  match os.getenv(name) {
+    option.Some(v) -> v
+    option.None -> default
+  }
+}
+
+fn file_read(path) { file.read(path) }
+fn file_read_range(path, offset, length) {
+  match fs_lib.read_range(path, offset, length) {
+    result.Ok(text) -> text
+    result.Err(_) -> nil
+  }
+}
+fn file_size(path) {
+  match fs_lib.stat(path) {
+    result.Ok(st) -> fs_lib.stat_size(st)
+    result.Err(_) -> -1
+  }
+}
+
+fn file_write(path, content) {
+  // file.write 成功返回 1；Fs 契约要求 0 成功，否则 session actor 视为写失败。
+  let code = file.write(path, content)
+  if code == 1 { 0 } else { -1 }
+}
+fn file_write_sync(path, content) {
+  match fs_lib.write_sync(path, content) {
+    result.Ok(_) -> 0
+    result.Err(_) -> -1
+  }
+}
+fn file_append(path, content) {
+  match fs_lib.append(path, content) {
+    result.Ok(_) -> 0
+    result.Err(_) -> -1
+  }
+}
+fn file_lock(path) {
+  match fs_lib.lock(path) {
+    result.Ok(fd) -> fd
+    result.Err(_) -> -1
+  }
+}
+fn file_unlock(fd) {
+  match fs_lib.unlock(fd) {
+    result.Ok(_) -> 0
+    result.Err(_) -> -1
+  }
+}
+fn file_mkdir(path) { fs_lib.mkdir_p(path) }
+fn file_rename(old, new) {
+  match fs_lib.rename(old, new) {
+    result.Ok(_) -> 0
+    result.Err(_) -> -1
+  }
+}
+fn file_list_dir(path) {
+  match fs_lib.list_dir(path) {
+    result.Ok(names) -> names
+    result.Err(_) -> nil
+  }
+}
+
+// G8.2：列表快照只读 meta.json 与 WAL header 窗口；复用 session Fs seam。
+fn session_catalog_fs() {
+  session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,
+    file_write_sync, file_append, file_lock, file_unlock, file_list_dir)
+}
+
+// H3：run.json 的 session 刷新；非 serve run（无 run_id）不写。
+pub fn refresh_run_session(home, run_id, sid) {
+  if str.length(run_id) == 0 {
+    0
+  } else {
+    ctl_serve.record_session_fs(
+      ctl.Fs(file_read, file_write, file_mkdir, file_rename, file_list_dir),
+      home, run_id, sid)
+  }
+}
+
+// 诊断一律写 fd 2；fd 1 只留给 ACP 协议帧 / CLI 结果输出。
+fn warn(text) { acp_io.log(text) }
+
+// G1.12：旧 base 只提示不迁移。list_dir 返回 nil 表示目录不存在（或不可列），
+// 两种情况都保持静默；不读文件内容、不搬、不删。
+pub fn legacy_base_hint_with(home, list_dir) {
+  let legacy = path.join(home, ".ai6")
+  let sessions = path.join(legacy, "sessions")
+  let entries = list_dir(sessions)
+  if null?(entries) { "" } else {
+    str.concat("ai6: legacy base ", str.concat(legacy, str.concat(" not migrated; data under ",
+      str.concat(sessions, str.concat(" was not read or changed; copy it manually into ",
+        str.concat(path.join(path.join(home, ".ai"), "sessions"), " if needed"))))))
+  }
+}
+
+pub fn legacy_base_hint(home) { legacy_base_hint_with(home, file_list_dir) }
+
+fn read_into(files, p) {
+  match file.read(p) {
+    nil -> files
+    text -> dict.insert(files, p, text)
+  }
+}
+
+fn dir_entries(root) {
+  match fs_lib.list_dir(root) {
+    result.Err(_) -> nil
+    result.Ok(names) -> names
+  }
+}
+
+fn is_dir(path) {
+  match fs_lib.list_dir(path) {
+    result.Err(_) -> false
+    result.Ok(_) -> true
+  }
+}
+
+fn visible_entry(name) {
+  str.length(name) > 0 && str.char_at(name, 0) != 46 && name != "node_modules"
+}
+
+fn stat_key(st) {
+  str.concat(str.from_int(list.nth(st, 0)),
+    str.concat(":", str.from_int(list.nth(st, 1))))
+}
+
+// TinyActor 没有 readlink；用 stat(s,mtime)+正文前缀近似 EvalSymlinks 身份。
+fn skill_identity(p, st) {
+  let raw = file.read(p)
+  let len = if null?(raw) { 0 } else { str.length(raw) }
+  let prefix = if null?(raw) { "" } else {
+    str.substr(raw, 0, if len > 128 { 128 } else { len })
+  }
+  str.concat(stat_key(st), str.concat(":", prefix))
+}
+
+// 递归收集候选技能文件；跟随目录 symlink，隐藏/node_modules 跳过。
+// stat 只有 (size,mtime)，同规格目录会撞 key；环检测改用「路径 + stat」，并用深度上限兜底。
+fn walk_skill_paths(depth, seen, dir, include_root_files) {
+  if depth > 32 {
+    nil
+  } else {
+    match fs_lib.stat(dir) {
+      result.Err(_) -> nil
+      result.Ok(st) -> {
+        let key = str.concat("dir:", str.concat(dir, str.concat(":", stat_key(st))))
+        if list.member(key, seen) {
+          nil
+        } else {
+          let names = list.filter(visible_entry, dir_entries(dir))
+          let here = list.filter(fn(n) {
+            (include_root_files && common.ends_with(n, ".md")) || n == "SKILL.md"
+          }, names)
+          let here_paths = list.map(fn(n) { path.join(dir, n) }, here)
+          let child_paths = list.flat_map(fn(n) {
+            let child = path.join(dir, n)
+            if is_dir(child) {
+              walk_skill_paths(depth + 1, cons(key, seen), child, false)
+            } else {
+              nil
+            }
+          }, names)
+          list.concat([here_paths, child_paths])
+        }
+      }
+    }
+  }
+}
+
+fn explicit_skill_paths(raw, cwd) {
+  let one = fn(s) {
+    let t = str.trim(s)
+    if str.length(t) == 0 { "" } else if common.starts_with(t, "/") { t } else { path.join(cwd, t) }
+  }
+  list.reverse(list.filter(fn(p) { str.length(p) > 0 },
+    list.map(one, str.split(raw, ":"))))
+}
+
+fn explicit_candidates(raw, cwd) {
+  list.flat_map(fn(p) {
+    if is_dir(p) {
+      walk_skill_paths(0, nil, p, true)
+        } else if common.ends_with(p, ".md") && null?(file.read(p)) == false {
+      [p]
+    } else {
+      nil
+    }
+  }, explicit_skill_paths(raw, cwd))
+}
+
+fn all_skill_candidates(home, cwd, skill_paths) {
+  let user_root = path.join(path.join(home, ".ai"), "skills")
+  let project_root = path.join(path.join(cwd, ".agents"), "skills")
+  list.concat([walk_skill_paths(0, nil, user_root, true),
+    walk_skill_paths(0, nil, project_root, true),
+    explicit_candidates(skill_paths, cwd)])
+}
+
+// 同一 stat+正文身份的后续路径映射到首条路径；config 据此静默跳过 symlink 重复。
+fn skill_alias_env(candidates) {
+  let pairs = list.foldl(fn(d, p) {
+    match fs_lib.stat(p) {
+      result.Err(_) -> d
+      result.Ok(st) -> {
+        let key = str.concat("@", skill_identity(p, st))
+        match dict.get(d, key) {
+          option.Some(first) -> dict.insert(d, str.concat("alias:", p), first)
+          option.None -> dict.insert(d, key, p)
+        }
+      }
+    }
+  }, dict.str_new(), candidates)
+  let aliases = list.filter(fn(e) { common.starts_with(dict.entry_key(e), "alias:") },
+    dict.to_list(pairs))
+  str.join(list.map(fn(e) {
+    str.concat(str.substr(dict.entry_key(e), 6, str.length(dict.entry_key(e)) - 6),
+      str.concat("=", dict.entry_val(e)))
+  }, aliases), ":")
+}
+
+
+fn load_subdir_files(root) {
+  list.foldl(read_into, dict.str_new(),
+  list.map(fn(n) { path.join(root, n) }, dir_entries(root)))
+}
+
+fn config_files(home, override, role, candidates) {
+  let ai_dir = path.join(home, ".ai")
+  let config_path = if str.length(override) > 0 { override } else { path.join(ai_dir, "config.json") }
+  let base = read_into(dict.str_new(), config_path)
+  let with_models = read_into(base, path.join(ai_dir, "models.json"))
+  let with_skills = list.foldl(read_into, with_models, candidates)
+  if str.length(role) == 0 { with_skills } else {
+    let role_dir = path.join(path.join(ai_dir, "roles"), role)
+    list.foldl(read_into, with_skills,
+    list.map(fn(n) { path.join(role_dir, n) }, dir_entries(role_dir)))
+  }
+}
+
+fn env_files(home, override, role, cwd, skill_paths, candidates) {
+  let legacy = if is_dir(path.join(path.join(cwd, ".ai"), "skills")) { "1" } else { "" }
+  dict.str_from_list([
+  dict.Entry("HOME", home),
+  dict.Entry("AI_CONFIG_PATH", override),
+  dict.Entry("AI_ROLE", role),
+  dict.Entry("AI_CWD", cwd),
+  dict.Entry("AI_SKILL_PATHS", skill_paths),
+  dict.Entry("AI_SKILL_ALIASES", skill_alias_env(candidates)),
+  dict.Entry("AI_LEGACY_SKILLS", legacy)
+  ])
+}
+
+// API key 的 env / auth.json 读取集中在 deps（CLI 侧），auth 模块只做纯解析。
+fn key_env(home, provider) {
+  let pvar = auth.env_var(provider)
+  dict.str_from_list([
+    dict.Entry("HOME", home),
+  dict.Entry("AI6_NOW_MS", str.from_int(time.now_ms())),
+  dict.Entry("AI_API_KEY_SOURCE", getenv("AI_API_KEY_SOURCE", "")),
+  dict.Entry(pvar, getenv(pvar, "")),
+  dict.Entry("AI_API_KEY", getenv("AI_API_KEY", ""))
+  ])
+}
+
+fn auth_files(home) {
+  read_into(dict.str_new(), path.join(path.join(home, ".ai"), "auth.json"))
+}
+
+// ACP 模型切换时 llm_stream 从 holder 读当前 provider 的 key。
+type ApiKeyGet { ApiKeyGet(reply : Pid) }
+type ApiKeySet { ApiKeySet(value : String) }
+pub type SetAgentModel { SetAgentModel(model : config.Model, key : String) }
+
+fn api_key_loop(key) {
+  receive {
+    ApiKeyGet(reply) -> {
+      let _ = send(reply, key)
+      api_key_loop(key)
+    }
+    ApiKeySet(value) -> api_key_loop(value)
+  }
+}
+
+pub fn api_key_holder_new(key) { spawn(fn { api_key_loop(key) }) }
+
+
+fn api_key_get(holder) {
+  let _ = send(holder, ApiKeyGet(self()))
+  match recv() { key -> key }
+}
+
+fn api_key_set(holder, key) {
+  let _ = send(holder, ApiKeySet(key))
+  0
+}
+
+fn resolve_api_key(home, provider, warn_sink) {
+  match auth.resolve(key_env(home, provider), auth_files(home), provider) {
+    result.Ok(key) -> key
+    result.Err(msg) -> {
+      warn_sink(str.concat("WARN ", msg))
+      ""
+    }
+  }
+}
+
+// ---------- 进程 adapters ----------
+
+fn read_all(fd, acc) {
+  match net.read(fd, 4096) {
+    'eof -> acc
+    -1 -> acc
+    nil -> {
+      let _ = time.sleep(2)
+      read_all(fd, acc)
+    }
+    chunk -> read_all(fd, str.concat(acc, chunk))
+  }
+}
+
+fn raw_run(argv, stdin) {
+  match argv {
+    nil -> ctl.ProcOutcome(-1, "", "empty command", false)
+    cons(cmd, args) -> match process.run(cmd, args) {
+      result.Err(msg) -> ctl.ProcOutcome(-1, "", msg, false)
+      result.Ok(p) -> {
+        let _ = if str.length(stdin) > 0 {
+          net.write(process.stdin_w(p), stdin)
+        } else { 0 }
+        let _ = process.close_stdin(p)
+        let out = read_all(process.stdout_r(p), "")
+        let code = process.wait(p)
+        let _ = process.close(p)
+        ctl.ProcOutcome(code, out, "", false)
+      }
+    }
+  }
+}
+
+fn read_all_deadline(fd, acc, deadline) {
+  if time.monotonic_ms() >= deadline {
+    result.Err(acc)
+  } else {
+    match net.read_timeout(fd, 4096, deadline - time.monotonic_ms()) {
+      'eof -> result.Ok(acc)
+      -1 -> result.Ok(acc)
+            // nil 表示非阻塞读暂无数据（EAGAIN），不是 EOF；短暂等待后继续检查 deadline。
+      nil -> {
+        let _ = time.sleep(5)
+        read_all_deadline(fd, acc, deadline)
+      }
+      'timeout -> result.Err(acc)
+      chunk -> read_all_deadline(fd, str.concat(acc, chunk), deadline)
+    }
+  }
+}
+
+// tool 路径的超时执行：timeoutSec <= 0 不限时，与 ctl 路径共用 raw_run；
+// 到点后按进程组 SIGKILL（pid 即 pgid，见 tinyactor lib/process），
+// 直接子进程与后代一起退出，读端不再是管道挂死点。
+fn raw_run_timed(argv, stdin, timeout_sec) {
+  if timeout_sec <= 0 {
+    raw_run(argv, stdin)
+  } else {
+    match argv {
+      nil -> ctl.ProcOutcome(-1, "", "empty command", false)
+      cons(cmd, args) -> match process.run(cmd, args) {
+        result.Err(msg) -> ctl.ProcOutcome(-1, "", msg, false)
+        result.Ok(p) -> {
+          let _ = if str.length(stdin) > 0 {
+            net.write(process.stdin_w(p), stdin)
+          } else { 0 }
+          let _ = process.close_stdin(p)
+          let deadline = time.monotonic_ms() + timeout_sec * 1000
+          match read_all_deadline(process.stdout_r(p), "", deadline) {
+            result.Ok(out) -> {
+              let code = process.wait(p)
+              let _ = process.close(p)
+              ctl.ProcOutcome(code, out, "", false)
+            }
+            result.Err(partial) -> {
+              let _ = process.kill_tree(p, 9)
+              let code = process.wait(p)
+              let _ = process.close(p)
+              ctl.ProcOutcome(code, partial, "timeout", true)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// D20：run.json 的 pid_start_time 取自 `ps -o lstart= -p <pid>`；
+// 解析失败返回 0，调用方据此不把 PID 当作存活（对齐原版 meta.go:207-220）。
+fn int_or_zero(text) {
+  match strconv.str_to_int(text, 10) {
+    result.Ok(v) -> v
+    result.Err(_) -> 0
+  }
+}
+
+fn non_empty_fields(parts) {
+  match parts {
+    nil -> nil
+    cons(head, rest) -> if str.length(head) == 0 { non_empty_fields(rest) }
+      else { cons(head, non_empty_fields(rest)) }
+  }
+}
+
+fn month_number(name) {
+  match name {
+    "Jan" -> 1
+    "Feb" -> 2
+    "Mar" -> 3
+    "Apr" -> 4
+    "May" -> 5
+    "Jun" -> 6
+    "Jul" -> 7
+    "Aug" -> 8
+    "Sep" -> 9
+    "Oct" -> 10
+    "Nov" -> 11
+    "Dec" -> 12
+    _ -> 0
+  }
+}
+
+// Howard Hinnant days_from_civil：把公历年月日转成 epoch 天数。
+fn days_from_civil(year, month, day) {
+  let shifted_year = year - if month <= 2 { 1 } else { 0 }
+  let era = (if shifted_year >= 0 { shifted_year } else { shifted_year - 399 }) / 400
+  let year_of_era = shifted_year - era * 400
+  let shifted_month = month + if month > 2 { -3 } else { 9 }
+  let day_of_year = (153 * shifted_month + 2) / 5 + day - 1
+  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+  era * 146097 + day_of_era - 719468
+}
+
+fn ps_line_epoch(line) {
+  let fields = non_empty_fields(str.split(str.trim(line), " "))
+  if list.length(fields) != 5 { 0 } else {
+    let month = month_number(list.nth(fields, 1))
+    let clock = non_empty_fields(str.split(list.nth(fields, 3), ":"))
+    if month == 0 || list.length(clock) != 3 { 0 } else {
+      let year = int_or_zero(list.nth(fields, 4))
+      let day = int_or_zero(list.nth(fields, 2))
+      let hour = int_or_zero(list.nth(clock, 0))
+      let minute = int_or_zero(list.nth(clock, 1))
+      let second = int_or_zero(list.nth(clock, 2))
+      days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+    }
+  }
+}
+
+fn ctl_pid_start_time(pid) {
+    // 与 Go 原版 getProcessStartTimePS 一致：强制 C locale，避免中文本地化输出
+  // （如「一 11/30 ...」）让日期解析失败并退化成 pid_start_time=0。
+  let argv = cons("/usr/bin/env", cons("LC_TIME=C", cons("ps", cons("-o", cons("lstart=",
+    cons("-p", cons(str.from_int(pid), nil)))))))
+  match raw_run(argv, "") {
+    ctl.ProcOutcome(code, stdout, _, _) ->
+      if code != 0 { 0 } else { ps_line_epoch(stdout) }
+  }
+}
+
+fn ctl_proc_run(call) {
+  match call {
+    ctl.ProcCall(argv, stdin, _, _) -> raw_run(argv, stdin)
+  }
+}
+
+pub fn tool_proc_run(call) {
+  match call {
+    // env 前缀已在 argv 里（exec.ta 构造命令时拼接，W7-D2）；
+    // ProcCall.env 是给假 Proc / 观察方看的 child 视图快照，raw_run 不再消费。
+    tools.ProcCall(argv, stdin, _, timeout_sec, _) ->
+      match raw_run_timed(argv, stdin, timeout_sec) {
+        ctl.ProcOutcome(code, out, err, timed_out) ->
+        tools.ProcOutcome(code, out, err, timed_out)
+      }
+  }
+}
+
+
+fn build_probe_argv(pid, signal) {
+  let cmd = str.concat("/bin/kill ", str.concat(signal,
+    str.concat(" ", str.concat(str.from_int(pid), " 2>/dev/null"))))
+  cons("/bin/sh", cons("-c", cons(cmd, nil)))
+}
+
+// 探活与 TERM 都经 /bin/sh 重定向 stderr：stale run 的 -0 探测不再泄漏内核报错。
+pub fn alive_argv(pid) { build_probe_argv(pid, "-0") }
+
+fn alive(pid) {
+  if pid <= 0 { false } else {
+    match raw_run(alive_argv(pid), "") {
+      ctl.ProcOutcome(code, _, _, _) -> code == 0
+    }
+  }
+}
+
+fn wait_exit_loop(pid, left) {
+  // 返回值表示超时后是否仍存活：kill 用它决定要不要进下一层。
+  if left <= 0 { alive(pid) } else if alive(pid) {
+    let _ = time.sleep(50)
+    wait_exit_loop(pid, left - 50)
+  } else { false }
+}
+
+fn current_pid() {
+  let argv = cons("/bin/sh", cons("-c", cons("printf %s $PPID", nil)))
+  match raw_run(argv, "") {
+    ctl.ProcOutcome(_, out, _, _) -> str.to_int(str.trim(out))
+  }
+}
+
+fn kill_flag(signal) {
+  if str.index_of(signal, "-") == 0 { signal } else { str.concat("-", signal) }
+}
+
+fn build_kill_argv(pid, signal) {
+  let cmd = str.concat("/bin/kill ", str.concat(kill_flag(signal),
+    str.concat(" ", str.concat(str.from_int(pid), " 2>/dev/null"))))
+  cons("/bin/sh", cons("-c", cons(cmd, nil)))
+}
+
+pub fn kill_argv(pid, signal) { build_kill_argv(pid, signal) }
+
+// D23：pgid 探测用 C locale，与 pid_start_time 的 ps 方式一致。
+pub fn pgid_argv(pid) {
+  cons("/usr/bin/env", cons("LC_TIME=C", cons("ps", cons("-o", cons("pgid=",
+    cons("-p", cons(str.from_int(pid), nil)))))))
+}
+
+fn pgid_of(pid) {
+  match raw_run(pgid_argv(pid), "") {
+    ctl.ProcOutcome(code, stdout, _, _) ->
+      if code != 0 { 0 } else { int_or_zero(str.trim(stdout)) }
+  }
+}
+
+// 组杀只取负 pid，且调用方只在 pgid == pid 时使用。
+pub fn group_kill_argv(pid, signal) {
+  let cmd = str.concat("/bin/kill ", str.concat(kill_flag(signal),
+    str.concat(" -", str.concat(str.from_int(pid), " 2>/dev/null"))))
+  cons("/bin/sh", cons("-c", cons(cmd, nil)))
+}
+
+fn kill_pid(pid, signal) {
+  if pid <= 0 { 0 } else {
+    let pgid = pgid_of(pid)
+    let _ = raw_run(kill_argv(pid, signal), "")
+    // 原版 killRun：只有目标进程恰是本组 leader 才补组杀，避免误伤同组其他 run。
+    let _ = if signal == "KILL" && pgid == pid {
+      raw_run(group_kill_argv(pid, signal), "")
+    } else {
+      ctl.ProcOutcome(0, "", "", false)
+    }
+    0
+  }
+}
+
+
+// ---------- id / timer / socket-map actors ----------
+
+// run id 带进程号与序号：并发 serve 同毫秒启动也不会撞车。
+pub fn make_run_id(now_ms, pid, n) {
+  str.concat("a", str.concat(str.from_int(now_ms),
+    str.concat("-", str.concat(str.from_int(pid), str.concat("-", str.from_int(n))))))
+}
+
+type NextId { NextId(reply : Pid) }
+type NextIdReply { NextIdReply(id : String) }
+fn id_loop(pid, n) {
+  receive {
+    NextId(reply) -> {
+      let id = make_run_id(time.now_ms(), pid, n)
+      let _ = send(reply, NextIdReply(id))
+      id_loop(pid, n + 1)
+    }
+  }
+}
+fn new_id(actor) {
+  let _ = send(actor, NextId(self()))
+  receive {
+    NextIdReply(id) -> id
+  }
+}
+
+type GetOnce { GetOnce(reply : Pid) }
+type GetOnceTagged { GetOnceTagged(reply : Pid) }
+type OnceValue { OnceValue(value : String) }
+
+fn once_loop(v) {
+  receive {
+    GetOnce(reply) -> {
+      let _ = send(reply, v)
+      once_loop(v)
+    }
+    GetOnceTagged(reply) -> {
+      let _ = send(reply, OnceValue(v))
+      once_loop(v)
+    }
+    CmdSidSet(next) -> once_loop(next)
+  }
+}
+
+
+fn once_get(actor) {
+  let _ = send(actor, GetOnce(self()))
+  match recv() { v -> v }
+}
+
+// W4-6：统一 session id 切换入口。测试可构造同款 box，断言 box + store 一起切。
+pub fn sid_box_new(initial) { spawn(fn { once_loop(initial) }) }
+pub fn sid_box_get(box) { once_get(box) }
+// W6-F3a：wrapper 在重算期间调用；带标签的 receive 不会吞掉调用方邮箱里
+// 已排队的 AgentDepsAsk / SetAgentModel 等消息。
+pub fn sid_box_get_safe(box) {
+  let _ = send(box, GetOnceTagged(self()))
+  receive { OnceValue(v) -> v }
+}
+
+pub fn switch_session_id(sid_box, store, sid) {
+  let _ = send(sid_box, CmdSidSet(sid))
+  let _ = session_actor.switch_session(store, sid)
+  0
+}
+
+// W6-F3a：只切 sid_box 的测试/装配入口（不触碰 session actor）。
+pub fn sid_box_set(sid_box, sid) {
+  let _ = send(sid_box, CmdSidSet(sid))
+  0
+}
+
+
+// A2：meta.json 的 currentWorkdir 由独立 cell 持有；工具 change_workspace
+// 成功后由注入层更新，session actor 只经 metaCtx 读取。
+type MetaCwdGet { MetaCwdGet(reply : Pid) }
+type MetaCwdSet { MetaCwdSet(path : String) }
+
+fn meta_cwd_loop(path) {
+  receive {
+    MetaCwdGet(reply) -> {
+      let _ = send(reply, path)
+      meta_cwd_loop(path)
+    }
+    MetaCwdSet(next) -> meta_cwd_loop(next)
+  }
+}
+
+fn meta_cwd_get(actor) {
+  let _ = send(actor, MetaCwdGet(self()))
+  match recv() { path -> path }
+}
+
+fn meta_cwd_set(actor, path) {
+  let _ = send(actor, MetaCwdSet(path))
+  0
+}
+
+// tools/fs.ta 的 change_workspace 成功输出形如
+// "Workspace changed to: <path>\nAll subsequent file operations..."。
+pub fn workspace_from_output(output) {
+  let prefix = "Workspace changed to: "
+  if common.starts_with(output, prefix) {
+    let first = car(str.split(output, "\n"))
+    str.trim(str.substr(first, str.length(prefix),
+      str.length(first) - str.length(prefix)))
+  } else { "" }
+}
+
+type TimerAdd { TimerAdd(ms : Int, pid : Pid) }
+type TimerCancel { TimerCancel(pid : Pid) }
+// W6-F3b：idle 的 epoch 写在 timer 消息里，旧 epoch 即使迟到也被 idle.fire 判 stale。
+pub type IdleTimerAdd { IdleTimerAdd(ms : Int, pid : Pid, epoch : Int) }
+pub type IdleTimerCancel { IdleTimerCancel(pid : Pid) }
+pub type IdleTimerFire { IdleTimerFire(epoch : Int) }
+type TimerRec { CtlTimer(pid : Pid, id : Int) IdleTimer(pid : Pid, id : Int, epoch : Int) }
+
+fn drop_timer(records, pid) {
+  match records {
+    nil -> nil
+    cons(CtlTimer(p, id), rest) -> if p == pid {
+      let _ = timer.cancel(id)
+      rest
+    } else {
+      cons(CtlTimer(p, id), drop_timer(rest, pid))
+    }
+    cons(IdleTimer(p, id, epoch), rest) -> cons(IdleTimer(p, id, epoch), drop_timer(rest, pid))
+  }
+}
+
+fn drop_idle_timer(records, pid) {
+  match records {
+    nil -> nil
+    cons(CtlTimer(p, id), rest) -> cons(CtlTimer(p, id), drop_idle_timer(rest, pid))
+    cons(IdleTimer(p, id, epoch), rest) -> if p == pid {
+      let _ = timer.cancel(id)
+      drop_idle_timer(rest, pid)
+    } else {
+      cons(IdleTimer(p, id, epoch), drop_idle_timer(rest, pid))
+    }
+  }
+}
+
+fn timer_loop(records) {
+  receive {
+    TimerAdd(ms, pid) -> {
+      let id = timer.send_after(pid, ms, ctl_client.ClientTick)
+      timer_loop(cons(CtlTimer(pid, id), records))
+    }
+    TimerCancel(pid) -> timer_loop(drop_timer(records, pid))
+    IdleTimerAdd(ms, pid, epoch) -> {
+      let id = timer.send_after(pid, ms, IdleTimerFire(epoch))
+      timer_loop(cons(IdleTimer(pid, id, epoch), records))
+    }
+    IdleTimerCancel(pid) -> timer_loop(drop_idle_timer(records, pid))
+  }
+}
+
+type MapGet { MapGet(key : String, reply : Pid) }
+type MapPut { MapPut(key : String, value : String) }
+fn sockmap_loop(m) {
+  receive {
+    MapGet(key, reply) -> {
+      match dict.get(m, key) {
+        option.Some(v) -> send(reply, v)
+        option.None -> send(reply, "")
+      }
+      sockmap_loop(m)
+    }
+    MapPut(key, value) -> sockmap_loop(dict.insert(m, key, value))
+  }
+}
+fn socket_for(actor, key) {
+  let _ = send(actor, MapGet(key, self()))
+  match recv() { sid -> sid }
+}
+
+type SetServer { SetServer(pid : Pid) }
+type GetServer { GetServer(reply : Pid) }
+type ServerRef { ServerRef(pid : Pid) }
+fn serverref_loop(cur) {
+  receive {
+    SetServer(pid) -> serverref_loop(pid)
+    GetServer(reply) -> {
+      let _ = send(reply, ServerRef(cur))
+      serverref_loop(cur)
+    }
+  }
+}
+fn current_server(actor) {
+  let _ = send(actor, GetServer(self()))
+  receive { ServerRef(pid) -> pid }
+}
+
+// W8-1：测试/装配入口——构造指向 initial 的 server 引用（生产由 SetServer 装配）。
+pub fn server_ref_new(initial) { spawn(fn { serverref_loop(initial) }) }
+
+// ---------- agent / sink 装配 ----------
+
+fn deliver_event(srv, event) {
+  let _ = send(srv, ctl_server.ServerEvent(event, self()))
+  0
+}
+
+fn holder_loop(sref, pending) {
+  receive {
+    agent_types.TurnEventValue(event) -> {
+      let srv = current_server(sref)
+
+      if null?(srv) {
+        holder_loop(sref, list.append(pending, cons(event, nil)))
+      } else {
+        let _ = deliver_event(srv, event)
+        holder_loop(sref, pending)
+      }
+    }
+    ctl_server.ServerAck(_) -> holder_loop(sref, pending)
+    SetServer(_) -> {
+      let srv = current_server(sref)
+      if null?(srv) { holder_loop(sref, pending) } else {
+        list.each(fn(e) { deliver_event(srv, e); 0 }, pending)
+        holder_loop(sref, nil)
+      }
+    }
+  }
+}
+
+type AgentBusyAsk { AgentBusyAsk(reply : Pid) }
+type AgentFollowAsk { AgentFollowAsk(reply : Pid) }
+// W3-1b：--model 只发 SetAgentModel 给 wrapper；ACP start_turn 必须取 wrapper
+// 当前 deps（含已应用的模型），否则 ACP 路径永远用 build 时的 config 默认模型。
+pub type AgentDepsAsk { AgentDepsAsk(reply : Pid) }
+type AgentFollowMark { AgentFollowMark }
+
+pub type AgentSessionSwitch { AgentSessionSwitch(sid : String) }
+
+// W8-1 G8.1：/resume 水合完成消息——wrapper 收到后 recompute + spawn_idle +
+// hydrate_full 换装（与 HydrateFullAgent 同构，但 wrapper 层负责重建 deps）。
+pub type AgentResumeHydrated {
+  AgentResumeHydrated(hydrated : List(hydrate.Hydrated), seq : Int)
+}
+
+// W6-F3b：IdleDeps 的五个窄回调由装配层提供；note 走日志，run 走真压缩。
+// arm/cancel 由生产装配接到 timers actor，tokens/run 从当前 deps 取；
+// release 把排队的 prompt 交回 wrapper（生产发 IdlePromptRelease，测试直接记录）。
+pub type IdleConfig { IdleConfig(arm, cancel, note, tokens, run, release) }
+// W8-1：pub 供测试注入生产同形的 release 回调（build_common 走同一消息）。
+pub type IdlePromptRelease { IdlePromptRelease(text : String) }
+// W8-1：pub 供装配层/测试给 wrapper 注入事件 sink（生产 build_common 已发送）。
+pub type SetEventHolder { SetEventHolder(pid : Pid) }
+
+
+type IdleAgentPidSet { IdleAgentPidSet(pid : Pid) }
+type IdleAgentPidGet { IdleAgentPidGet(reply : Pid) }
+type IdleAgentPidReply { IdleAgentPidReply(pid : Pid) }
+fn idle_agent_box_loop(pid) {
+  receive {
+    IdleAgentPidSet(next) -> idle_agent_box_loop(next)
+    IdleAgentPidGet(reply) -> {
+      // 选择性回复：wrapper 邮箱里可能已有 prompt，不能用裸 recv 抢走它。
+      let _ = send(reply, IdleAgentPidReply(pid))
+      idle_agent_box_loop(pid)
+    }
+  }
+}
+pub fn idle_agent_box_new() { spawn(fn { idle_agent_box_loop(nil) }) }
+pub fn idle_agent_box_get(box) {
+  let _ = send(box, IdleAgentPidGet(self()))
+  receive { IdleAgentPidReply(pid) -> pid }
+}
+pub fn idle_agent_box_set(box, pid) {
+  let _ = send(box, IdleAgentPidSet(pid))
+  0
+}
+
+// W6-F3c：手工 compact 的 queued 置位。取位即消费，下一次 ctx_decide（工具步/turn
+// 边界）看到 Force，由 agent 内层 compact_history 完成真压缩与上下文替换。
+type ManualCompactFlagGet { ManualCompactFlagGet(reply : Pid) }
+type ManualCompactFlagReply { ManualCompactFlagReply(queued : Bool) }
+type ManualCompactFlagSet { ManualCompactFlagSet }
+fn compact_flag_loop(queued) {
+  receive {
+    ManualCompactFlagSet -> compact_flag_loop(true)
+    ManualCompactFlagGet(reply) -> {
+      let _ = send(reply, ManualCompactFlagReply(queued))
+      compact_flag_loop(false)
+    }
+  }
+}
+pub fn compact_flag_new() { spawn(fn { compact_flag_loop(false) }) }
+pub fn compact_flag_set(flag) {
+  let _ = send(flag, ManualCompactFlagSet)
+  0
+}
+fn compact_flag_take(flag) {
+  let _ = send(flag, ManualCompactFlagGet(self()))
+  receive { ManualCompactFlagReply(queued) -> queued }
+}
+
+pub fn with_manual_compact_flag(d, flag) {
+  match deps_parts(d) {
+    DepsParts(stream, toolExec, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
+      now, newId, model, system, toolNames, execCtx, budgetCfg, ctxTokens,
+      ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs, runtimeIdentity, runtimeLookup) -> {
+      let decide = fn(tokens, since, cfg) {
+        if compact_flag_take(flag) { ctx_types.Force } else {
+          ctxDecide(tokens, since, cfg)
+        }
+      }
+      agent_types.Deps(stream, toolExec, ctxBuild, ctxCompact, decide, walAppend,
+        traceEmit, now, newId, model, system, toolNames, execCtx, budgetCfg,
+        ctxTokens, ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs,
+        runtimeIdentity, runtimeLookup)
+    }
+  }
+}
+
+// idle.ta 只处理 String prompt；这里把完整 Prompt 编解码为 opaque 字符串，
+// 让排队中的 prompt 在 compaction finish 后仍能按原 sid/source/maxTurns 入队。
+fn idle_prompt_encode(p, mode) {
+  match p {
+    agent_types.Prompt(sid, text, role, maxTurns, source) ->
+      json.write(json.JArr(cons(json.JStr(mode), cons(json.JStr(sid),
+        cons(json.JStr(text), cons(json.JStr(role),
+          cons(json.JInt(maxTurns), cons(json.JStr(source), nil))))))))
+  }
+}
+
+fn idle_prompt_decode(text) {
+  match json.array_items(json.parse(text)) {
+    [mode, sid, prompt, role, maxTurns, source] ->
+      IdlePrompt(json.string_value(mode), agent_types.Prompt(json.string_value(sid), json.string_value(prompt),
+        json.string_value(role), json.int_value(maxTurns), json.string_value(source)))
+    _ -> IdlePrompt("enqueue", agent_types.Prompt("", text, "user", 0, "user"))
+  }
+}
+
+type IdlePrompt { IdlePrompt(mode : String, prompt : agent_types.Prompt) }
+
+// W6-FINAL/F5：idle/manual 与 agent loop 共用 shard_archived，归档数组不再绕过
+// 128 条 / 256KiB 上限；truncated 时把同一份 archivedShard 元数据写进 WAL。
+fn idle_wal_semantic(entry, shard) {
+  match entry {
+    compact.CompactEntry(summary, _, before, _) -> {
+      let base = dict.str_from_list([
+        dict.Entry("op", json.JStr("compaction")),
+        dict.Entry("summary", json.JStr(summary)),
+        dict.Entry("archived", json.JArr(agent_loop.shard_entries(shard))),
+        dict.Entry("tokensBefore", json.JInt(before))
+      ])
+      if json.bool_value(json.object_get(agent_loop.shard_meta(shard), "truncated")) {
+        dict.insert(base, "archivedShard", agent_loop.shard_meta(shard))
+      } else { base }
+    }
+  }
+}
+
+// W6-GATEFIX/P2：idle/manual 的 sessionAppend 只收到 CompactEntry，拿不到被切掉的
+// 旧消息；用同一 split_plan 先算出 old，再编码成归档页条目注入 WAL。
+fn compact_archived_shard(d, messages) {
+  let ctxMsgs = list.map(llm_message_to_ctx, messages)
+  let ctx = deps_compact_ctx(d)
+  let plan = compact.split_plan(ctxMsgs,
+    budget.keep_recent_budget(compact.shape_limit(compact.deps_shape(ctx))))
+  let old = compact.split_old_messages(plan)
+  agent_loop.shard_archived(agent_loop.archived_json_all(
+    list.map(agent_loop.to_llm_message, old), 0, deps_now_fn(d)()))
+}
+
+
+// idle 的 compact 事件映射成 trace span：source=idle 与 error 都进 fields。
+fn idle_trace_fields(source, error, before, after) {
+  dict.insert(dict.insert(dict.insert(dict.insert(dict.str_from_list([
+    dict.Entry("source", json.JStr(source)),
+    dict.Entry("error", json.JStr(error))
+  ]), "tokensBefore", json.JInt(before)), "tokensAfter", json.JInt(after)),
+    "trigger", json.JStr("idle")), "auto", json.JBool(true))
+}
+
+fn idle_trace_event(d, event) {
+  let nowFn = deps_now_fn(d)
+  let sid = compact.shape_session_id(compact.deps_shape(deps_compact_ctx(d)))
+  let span = str.concat("idle-compaction-", sid)
+  match event {
+    compact.CompactionStartSource(source) ->
+      trace_types.event(nowFn(), "compaction", "B", sid, span, "", "event",
+        idle_trace_fields(source, "", 0, 0))
+    compact.CompactionEndSource(_, before, after, source, error) ->
+      trace_types.event(nowFn(), "compaction", "E", sid, span, "", "event",
+        idle_trace_fields(source, error, before, after))
+    _ ->
+      // 保持类型穷尽；idle 路径只会收到上面两个 Source 变体。
+      trace_types.event(nowFn(), "compaction", "I", sid, span, "", "event",
+        idle_trace_fields("idle", "", 0, 0))
+  }
+}
+
+// 真压缩复用 recompute_deps 已经装配好的 ask/summary/shape，只把 emit/sessionAppend
+// 从 F3a 的 no-op 换成 trace 与 WAL；不新造第二套压缩算法。
+fn idle_with_sinks(ctx, d, emit, append, archived) {
+  match ctx {
+    compact.ContextDepsWithShape(system, tools, cfg, ask, summary, _, _, chars, shape) ->
+      compact.ContextDepsWithShape(system, tools, cfg, ask, summary,
+        fn(event) { let _ = emit(idle_trace_event(d, event)); 0 },
+        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars, shape)
+    compact.ContextDeps(system, tools, cfg, ask, summary, _, _, chars) ->
+      compact.ContextDeps(system, tools, cfg, ask, summary,
+        fn(event) { let _ = emit(idle_trace_event(d, event)); 0 },
+        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars)
+  }
+}
+
+pub fn idle_compact_with(d, messages, emit, append) {
+  let ctxMsgs = list.map(llm_message_to_ctx, messages)
+  compact.idle_compact(ctxMsgs,
+    idle_with_sinks(deps_compact_ctx(d), d, emit, append,
+      compact_archived_shard(d, messages)))
+}
+
+// W6-GATEFIX/P2：自动压缩路径的 ContextDeps emit 之前被 fn(_){0} 吞掉，
+// 失败 Error 事件（compact-llm-failed / summary-retry:*）在生产不可见。
+// W6-FINAL/F6：span B/E 由 agent loop 独占（trace_labels 断言其嵌套于 turn span），
+// 这里不再发第二组 B/E；只把 outcome/error 作为同一次压缩的即时事件透出。
+fn production_trace_fields(error, before, after) {
+  dict.insert(dict.insert(dict.insert(dict.str_from_list([
+    dict.Entry("source", json.JStr("auto")),
+    dict.Entry("error", json.JStr(error))
+  ]), "tokensBefore", json.JInt(before)), "tokensAfter", json.JInt(after)),
+    "trigger", json.JStr("auto"))
+}
+
+fn production_trace_event(now, shape, event) {
+  let sid = compact.shape_session_id(shape)
+  let span = str.concat("auto-compaction-", sid)
+  let instant = fn(fields) {
+    option.Some(trace_types.event(now(), "compaction", "I", sid, span, "", "event", fields))
+  }
+  match event {
+    // span B/E 由 agent loop 独占，这里只保留非结构性观察。
+    compact.CompactionStart -> option.None
+    compact.CompactionEnd(_, _, _) -> option.None
+    compact.Error(kind) -> instant(production_trace_fields(kind, 0, 0))
+    compact.CompactionAsk(_) -> instant(production_trace_fields("", 0, 0))
+    compact.CompactionStartSource(_) -> option.None
+    compact.CompactionEndSource(_, _, _, _, _) -> option.None
+  }
+}
+
+
+// W6-F3c：手工 /compact 复用 F1 的 compact.compact（不是 idle_compact），只替换 trace/WAL
+// sink，使 source=manual_command、auto=false；摘要、切分、快照 entry 全部同源。
+fn manual_trace_fields(error, before, after) {
+  dict.insert(dict.insert(dict.insert(dict.insert(dict.str_from_list([
+    dict.Entry("source", json.JStr("manual_command")),
+    dict.Entry("error", json.JStr(error))
+  ]), "tokensBefore", json.JInt(before)), "tokensAfter", json.JInt(after)),
+    "trigger", json.JStr("manual")), "auto", json.JBool(false))
+}
+
+fn manual_trace_event(d, event) {
+  let nowFn = deps_now_fn(d)
+  let sid = compact.shape_session_id(compact.deps_shape(deps_compact_ctx(d)))
+  let span = str.concat("manual-compaction-", sid)
+  match event {
+    compact.CompactionStart ->
+      trace_types.event(nowFn(), "compaction", "B", sid, span, "", "event",
+        manual_trace_fields("", 0, 0))
+    compact.CompactionEnd(_, before, after) ->
+      trace_types.event(nowFn(), "compaction", "E", sid, span, "", "event",
+        manual_trace_fields("", before, after))
+    compact.Error(kind) ->
+      trace_types.event(nowFn(), "compaction", "E", sid, span, "", "event",
+        manual_trace_fields(kind, 0, 0))
+    _ ->
+      trace_types.event(nowFn(), "compaction", "I", sid, span, "", "event",
+        manual_trace_fields("", 0, 0))
+  }
+}
+
+fn manual_with_sinks(ctx, d, emit, append, archived) {
+  match ctx {
+    compact.ContextDepsWithShape(system, tools, cfg, ask, summary, _, _, chars, shape) ->
+      compact.ContextDepsWithShape(system, tools, cfg, ask, summary,
+        fn(event) { let _ = emit(manual_trace_event(d, event)); 0 },
+        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars, shape)
+    compact.ContextDeps(system, tools, cfg, ask, summary, _, _, chars) ->
+      compact.ContextDeps(system, tools, cfg, ask, summary,
+        fn(event) { let _ = emit(manual_trace_event(d, event)); 0 },
+        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars)
+  }
+}
+
+pub fn manual_compact_with(d, messages, emit, append) {
+  let ctxMsgs = list.map(llm_message_to_ctx, messages)
+  compact.compact(ctxMsgs,
+    manual_with_sinks(deps_compact_ctx(d), d, emit, append,
+      compact_archived_shard(d, messages)))
+}
+
+pub fn manual_compact_reply(res) {
+  match res {
+    compact.CompactResult(_, before, after, _, _, kind, _) ->
+      if kind == "success" {
+        result.Ok(str.concat("{\n  \"tokensBefore\": ",
+          str.concat(str.from_int(before), str.concat(",\n  \"tokensAfter\": ",
+            str.concat(str.from_int(after), "\n}")))))
+      } else { result.Err(str.concat("compact failed: ", kind)) }
+  }
+}
+
+// 手工命令执行体：只在 idle 调用；成功才 hydrate 新上下文，失败保持旧上下文且无 WAL。
+pub fn manual_compact_run(d, askCtx, emit, append, hydrate) {
+  match ask_ctx_get(askCtx) {
+    AskCtxSnapshot(messages, _) -> {
+      let res = manual_compact_with(d, messages, emit, append)
+      let reply = manual_compact_reply(res)
+      match res {
+        compact.CompactResult(_, _, _, _, _, kind, output) ->
+          if kind == "success" && match reply { result.Ok(_) -> true; _ -> false } {
+            let _ = hydrate(output)
+            0
+          } else { 0 }
+      }
+      reply
+    }
+  }
+}
+
+// busy 时只置位 queued；ctx_decide 在下一工具步边界消费 flag 并触发真压缩。
+pub fn cmd_compact_manual(d, askCtx, busy, flag, hydrate) {
+  if busy() {
+    let _ = compact_flag_set(flag)
+    result.Ok(status_json("queued"))
+  } else {
+    manual_compact_run(d, askCtx, deps_trace_emit(d), deps_wal_append(d), hydrate)
+  }
+}
+
+fn idle_model_json(m) {
+  match m {
+    config.Model(id, provider, _, _, _, _, _, _, name) ->
+      json.JObj(dict.str_from_list([
+        dict.Entry("id", json.JStr(id)),
+        dict.Entry("name", json.JStr(name)),
+        dict.Entry("provider", json.JStr(provider))
+      ]))
+  }
+}
+
+fn idle_deps_of(d, cfg) {
+  match cfg {
+    IdleConfig(arm, cancel, note, _, run, release) ->
+      idle.IdleDeps(arm, cancel, note,
+        fn(text) { let _ = release(text); 0 },
+        fn() { run(d) })
+  }
+}
+
+fn wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
+  recompute, idleState, cfg, agentBox) {
+  match idle_prompt_decode(text) {
+    IdlePrompt(mode, p) -> if mode == "steer" {
+      if null?(active) {
+        let pid = agent_loop.run_turn(p, deps, holder)
+        let _ = idle_agent_box_set(agentBox, pid)
+        wrapper_loop(deps, holder, pid, key_holder, true, false, recompute,
+          idleState, cfg, agentBox)
+      } else {
+        let _ = agent_loop.steer(active, p)
+        wrapper_loop(deps, holder, active, key_holder, true, false, recompute,
+          idleState, cfg, agentBox)
+      }
+    } else {
+      if null?(active) {
+        let pid = agent_loop.run_turn(p, deps, holder)
+        let _ = idle_agent_box_set(agentBox, pid)
+        wrapper_loop(deps, holder, pid, key_holder, true, false, recompute,
+          idleState, cfg, agentBox)
+      } else {
+        let _ = agent_loop.enqueue(active, p)
+        wrapper_loop(deps, holder, active, key_holder, true, pendingFollow, recompute,
+          idleState, cfg, agentBox)
+      }
+    }
+  }
+}
+
+// recompute(deps, model) 由装配层注入：把 model/session 派生字段同步到 wrapper。
+// W6-F3b：idle 状态独占在 wrapper actor，与 agent 的 messages/queue 同一 actor 域。
+fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+  idleState, cfg, agentBox) {
+  let idleDeps = idle_deps_of(deps, cfg)
+  receive {
+    SetAgentModel(model, key) -> {
+      let _ = api_key_set(key_holder, key)
+      wrapper_loop(recompute(deps, model), holder, active, key_holder, busy, pendingFollow,
+        recompute, idleState, cfg, agentBox)
+    }
+    AgentSessionSwitch(_sid) ->
+      wrapper_loop(recompute(deps, model_of(deps)), holder, active, key_holder,
+        busy, pendingFollow, recompute, idleState, cfg, agentBox)
+    // W8-1 G8.1：/resume 的 idle 换装尾段。busy 守卫在 cmd_resume（W8-D3），到此处
+    // 一定空闲：recompute 按「新 sid + 恢复后 cwd」重建 prefix/compactor（S5 ③④），
+    // spawn_idle + hydrate_full 灌入历史；旧 actor 若在则停掉，agentBox 同步指向
+    // 水合 actor，后续 prompt 落在它上面，首请求即含旧历史（O5）。
+    AgentResumeHydrated(hydrated, seq) -> {
+      let next_deps = recompute(deps, model_of(deps))
+      let pid = agent_loop.spawn_idle(next_deps, holder)
+      let _ = agent_loop.hydrate_full(pid, hydrated, seq)
+      if null?(active) { 0 } else { let _ = agent_loop.stop(active) }
+      let _ = idle_agent_box_set(agentBox, pid)
+      wrapper_loop(next_deps, holder, pid, key_holder, false, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
+    agent_types.EnqueueAgent(p) -> {
+      let next = idle.prompt(idleState, idle_prompt_encode(p, "enqueue"), idleDeps)
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        next, cfg, agentBox)
+    }
+    agent_types.CancelAgent -> {
+      if null?(active) { 0 } else { agent_loop.cancel(active) }
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
+    agent_types.SteerAgent(p) -> {
+      let next = idle.prompt(idleState, idle_prompt_encode(p, "steer"), idleDeps)
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        next, cfg, agentBox)
+    }
+    // prompt 在压缩进行中由 idle.ta 排队，finish 后才回到这里真正入队。
+    SetEventHolder(pid) -> wrapper_loop(deps, pid, active, key_holder, busy, pendingFollow,
+      recompute, idleState, cfg, agentBox)
+    IdlePromptRelease(text) ->
+      wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
+        recompute, idleState, cfg, agentBox)
+    ctl.AgentConfigMsg(key, value) -> {
+      let next = if key == "auto_compaction" {
+        idle.set_config(idleState, value, idleDeps)
+      } else { idleState }
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        next, cfg, agentBox)
+    }
+    ctl.AgentTurnMsg(_) -> {
+      let delay = idle.idle_delay_ms(idle.provider_of(idle_model_json(model_of(deps))))
+      let next = idle.turn_end(idleState, delay, idleDeps)
+      wrapper_loop(deps, holder, active, key_holder, false, false, recompute,
+        next, cfg, agentBox)
+    }
+    IdleTimerFire(epoch) -> {
+      let tokens = match cfg { IdleConfig(_, _, _, tokenFn, _, _) -> tokenFn(deps) }
+      let next = idle.fire(idleState, epoch, tokens, busy, deps_compact_ctx(deps), idleDeps)
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        next, cfg, agentBox)
+    }
+    AgentBusyAsk(reply) -> {
+      let _ = send(reply, busy)
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
+    AgentDepsAsk(reply) -> {
+      let _ = send(reply, deps)
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
+    AgentFollowAsk(reply) -> {
+      let _ = send(reply, pendingFollow)
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
+    AgentFollowMark -> wrapper_loop(deps, holder, active, key_holder, busy, true, recompute,
+      idleState, cfg, agentBox)
+  }
+}
+
+fn no_idle_config() {
+  IdleConfig(fn(_, _) { 0 }, fn() { 0 }, fn(_) { 0 }, fn(_) { 0 },
+    fn(_) { compact.CompactResult("", 0, 0, 0, 0, "noop", nil) }, fn(_) { 0 })
+}
+
+pub fn wrapper_start_idle_with_box(deps, key_holder, recompute, cfg, agentBox) {
+  spawn(fn {
+    wrapper_loop(deps, nil, nil, key_holder, false, false, recompute,
+      idle.new_state(true), cfg, agentBox)
+  })
+}
+
+pub fn wrapper_start_idle(deps, key_holder, recompute, cfg) {
+  wrapper_start_idle_with_box(deps, key_holder, recompute, cfg, idle_agent_box_new())
+}
+
+pub fn wrapper_start(deps, key_holder, recompute) {
+  wrapper_start_idle(deps, key_holder, recompute, no_idle_config())
+}
+
+// ---------- 工厂 ----------
+
+// G5.12：显式 role 必须来自 ~/.ai/roles/<name>/；list_dir 跟随符号链接，
+// 缺目录在装配期硬错，早于任何 run 目录创建。
+fn role_dir_present(home, role) {
+  if str.length(role) == 0 {
+    true
+  } else {
+    is_dir(path.join(path.join(path.join(home, ".ai"), "roles"), role))
+  }
+}
+
+fn build_config(home, override, role, cwd, skill_paths) {
+  let candidates = all_skill_candidates(home, cwd, skill_paths)
+  let env = env_files(home, override, role, cwd, skill_paths, candidates)
+  let files = config_files(home, override, role, candidates)
+  if role_dir_present(home, role) {
+    match config.load(env, files) {
+      result.Err(msg) -> result.Err(msg)
+      result.Ok(cfg) -> result.Ok(cfg)
+    }
+  } else {
+    result.Err(str.concat("role not found: ", role))
+  }
+}
+
+// W5-13：skill stats 路径只由最终 role 决定，不 canonicalize 符号链接目录。
+pub fn skill_stats_path(home, role) {
+  if str.length(role) == 0 {
+    path.join(path.join(home, ".ai"), "skill-stats.json")
+  } else {
+    path.join(path.join(path.join(path.join(home, ".ai"), "roles"), role),
+      "skill-stats.json")
+  }
+}
+
+// 缺文件创建用注入 IO，测试可在假 home 上逐调用断言；warn_sink 仍是装配期的告警出口。
+pub type SkillStatsSetupIo { SkillStatsSetupIo(exists, write) }
+
+pub fn ensure_skill_stats_file(stats_path, role, io, warn) {
+  match io {
+    SkillStatsSetupIo(exists, write) -> {
+      let needed = str.length(role) > 0 && exists(stats_path) == false
+      let _ = if needed {
+        let text = skill_stats.encode(skill_stats.empty())
+        let _ = if write(stats_path, text) {
+          0
+        } else {
+          warn(str.concat("[SkillStats] failed to create stats file for role: role=",
+            str.concat(role, str.concat(" path=", stats_path))))
+        }
+      } else { 0 }
+      stats_path
+    }
+  }
+}
+
+// W5-7：真实 ctx_build 的内容源与 IO 都留在装配层；agent 侧只拿构造好的消息。
+// skill_stats 的 StatsIo 契约与 tests/tools_test.ta 的注入式 fake 相同。
+fn stats_read(path) {
+  match file.read(path) {
+    nil -> option.None
+    text -> option.Some(text)
+  }
+}
+
+fn stats_write(path, text) {
+  let _ = file_write(path, text)
+  true
+}
+
+fn stats_rename(from, to) {
+  let _ = file_rename(from, to)
+  true
+}
+
+// 只取 skill 加载告警，沿用 config.load 的原文案，不新造告警。
+fn skill_warning(w) {
+  if str.index_of(w, "WARN skill ") == 0 ||
+    str.index_of(w, "WARN legacy project skills") == 0 { w } else { "" }
+}
+
+fn skill_line(name, skills) {
+  match skills {
+    nil -> str.concat("- ", name)
+    cons(s, rest) -> match s {
+      config.Skill(n, desc, _, _, _, _, _, _, _, _) -> if n == name {
+        if str.length(desc) == 0 { str.concat("- ", n) } else {
+          str.concat("- ", str.concat(n, str.concat(": ", desc)))
+        }
+      } else { skill_line(name, rest) }
+    }
+  }
+}
+
+// W5-2 的候选集（topN / 衰减 / 探索位）提供 skills 内容；W5-13 再做 per-role stats 路径。
+fn skill_names(skills, stats) {
+  match skill_stats.select(skills, stats) {
+    skill_stats.Selection(names, _) -> names
+  }
+}
+
+// W5-D16：冻结 key 变化时，展示记账必须 save（原版 formatter 的 RecordShown + Save）。
+// 只在 build_prefix 的 miss 分支调用，命中同 key 不读也不写 stats。
+pub fn skill_stats_prefix(skills, warnings, stats_path, stats_io, step) {
+  let stats = skill_stats.load(stats_path, stats_io)
+  let names = skill_names(skills, stats)
+  let shown = skill_stats.record_shown(stats, names, step)
+  let _ = skill_stats.save(shown, stats_io)
+  skills_content(skills, warnings, skill_names(skills, shown))
+}
+
+fn skills_content(skills, warnings, names) {
+  let alerts = list.filter(fn(w) { str.length(w) > 0 },
+    list.map(skill_warning, warnings))
+  let lines = list.map(fn(name) { skill_line(name, skills) }, names)
+  str.join(list.concat([alerts, lines]), "\n")
+}
+
+// W5-1 的两级加载：读文件发生在 deps 边界，agent 源码不碰文件系统。
+fn instructions_content(cwd) {
+  match prompt.load_agents_md(cwd, file_read) {
+    option.None -> ""
+    option.Some(text) -> text
+  }
+}
+
+// 与 tests/fake_agent.ta 共用的消息形状；system 仍是 LLMRequest 的顶层字段。
+pub fn ctx_build_from(skills_content, instructions_content, _system, messages) {
+  prompt.ctx_build(messages, skills_content, instructions_content)
+}
+
+// P5/§2①：非 reasoning 模型把 thinking 指令拼到 system 末尾；reasoning 模型只走 API 参数。
+// 六档文案与归一化逐字取自原版 pkg/prompt/builder.go:265-297。装配期算定一次，
+// session 内 system 字节稳定；prefix 仍由 ctx_build 单独注入。
+fn thinking_instruction(level) {
+  let normalized = str.lower(str.trim(level))
+  if normalized == "off" {
+    "Thinking level is off. Do not emit reasoning/thinking content. Respond directly with concise results and tool calls when needed."
+  } else if normalized == "minimal" {
+    "Thinking level is minimal. Keep reasoning very brief and only include what is strictly necessary."
+  } else if normalized == "low" {
+    "Thinking level is low. Keep reasoning concise and focused."
+  } else if normalized == "medium" {
+    "Thinking level is medium. Use balanced reasoning depth."
+  } else if normalized == "high" {
+    "Thinking level is high. Use thorough reasoning where needed."
+  } else if normalized == "xhigh" {
+    "Thinking level is xhigh. Use very thorough reasoning before final answers and tool calls."
+  } else {
+    // NormalizeThinkingLevel：空串与非法值都回落到 high。
+    "Thinking level is high. Use thorough reasoning where needed."
+  }
+}
+
+pub fn system_with_thinking(model, system, level) {
+  match model {
+    config.Model(_, _, _, _, _, _, reasoning, _, _) -> {
+      if reasoning {
+        system
+      } else {
+        let instruction = thinking_instruction(level)
+        if str.length(str.trim(system)) == 0 {
+          instruction
+        } else {
+          str.concat(system, str.concat("\n\n", instruction))
+        }
+      }
+    }
+  }
+}
+
+// W5-8：冻结状态只放在 deps 装配层的小 actor，agent 侧只拿 ctx_build 闭包。
+// model 显式进入调用面只为回归「换 model 不重建」；不进 key，也不参与 build。
+type PrefixFreezeAsk { PrefixFreezeAsk(sid, cwd, model, build, reply) }
+type PrefixFreezeReply { PrefixFreezeReply(text : String) }
+
+fn prefix_freeze_loop(cached) {
+  receive {
+    PrefixFreezeAsk(sid, cwd, _model, build, reply) -> {
+      let next = prompt.freeze_prefix(cached, sid, cwd, build)
+      let _ = send(reply, PrefixFreezeReply(prompt.frozen_text(next)))
+      prefix_freeze_loop(next)
+    }
+  }
+}
+
+pub fn prefix_cache_new() { spawn(fn { prefix_freeze_loop(option.None) }) }
+
+pub fn frozen_prefix(cache, sid, cwd, model, build) {
+  let _ = send(cache, PrefixFreezeAsk(sid, cwd, model, build, self()))
+  receive {
+    PrefixFreezeReply(text) -> text
+  }
+}
+
+// key 变化时推进 skills 探索 rotation；stats 的落盘在 skill_stats_prefix 内完成。
+type RotationAsk { RotationAsk(reply : Pid) }
+
+fn rotation_loop(step) {
+  receive {
+    RotationAsk(reply) -> {
+      let _ = send(reply, step)
+      rotation_loop(step + 1)
+    }
+  }
+}
+
+fn rotation_next(cell) {
+  let _ = send(cell, RotationAsk(self()))
+  receive { step -> step }
+}
+
+// W5-5：serve 的 --session 在装配期只当会话 ID 用（session 目录按 git 根分桶）。
+// 只扫 argv，不改 flags/CLI 层；watch 的 --session 回放语义不经过本路径。
+pub fn session_id_from_argv(argv) {
+  match argv {
+    nil -> ""
+    cons(a, rest) -> {
+      if a == "--session" {
+        match rest {
+          cons(v, _) -> v
+          nil -> ""
+        }
+      } else {
+        session_id_from_argv(rest)
+      }
+    }
+  }
+}
+
+// meta.json 由 session actor 拥有；这里只在装配边界读它，不碰 WAL。
+fn session_meta_role(home, root, sid, read_file) {
+  if str.length(sid) == 0 {
+    ""
+  } else {
+    match read_file(session_actor.meta_path(home, root, sid)) {
+      text -> if null?(text) {
+        ""
+      } else {
+        match session_format.decode_meta(text) {
+          result.Ok(meta) -> {
+            let found = json.string_value(json.object_get(meta, "role"))
+            if null?(found) { "" } else { found }
+          }
+          result.Err(_) -> ""
+        }
+      }
+    }
+  }
+}
+
+// I6/O9：无显式 role 时按 meta.role 恢复；显式 role 与 meta 不同只告警并继续用显式值。
+pub fn resolve_startup_role(home, root, explicit, sid, read_file, warn) {
+  let meta_role = session_meta_role(home, root, sid, read_file)
+  if str.length(explicit) == 0 {
+    meta_role
+  } else {
+    let _ = if str.length(meta_role) > 0 && meta_role != explicit {
+      warn(str.concat("Role mismatch between session and current --role: session_role=",
+        str.concat(meta_role, str.concat(" current_role=", explicit))))
+    } else { 0 }
+    explicit
+  }
+}
+
+// session actor 的 metaCtx 只消费这个结果；无 role 时写空串（I2），不写 default/coder。
+pub fn session_meta_context(role, cwd, workspace) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("cwd", json.JStr(cwd)),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("workspace", json.JStr(workspace))
+  ]))
+}
+
+// W6-F3a：压缩 ask/summary 走真 LLM。收集器与装配层都不改 modules/*，
+// 请求形状统一由 W6-F1 的 compact.RequestShape 提供。
+const F3A_ASK_CHUNK_MS = 120000
+const F3A_ASK_TOTAL_MS = 600000
+const F3A_SUMMARY_TOTAL_MS = 300000
+const F3A_RESERVE_TOKENS = 16384
+const F3A_MAX_TOKENS = 8000
+
+type AskCtxSnapshot { AskCtxSnapshot(messages : List(llm.Message), tokens : Int) }
+type AskCtxSet { AskCtxSet(messages : List(llm.Message), tokens : Int) }
+type AskCtxAsk { AskCtxAsk(reply : Pid) }
+type AskCtxReply { AskCtxReply(snapshot : AskCtxSnapshot) }
+
+fn ask_ctx_loop(snapshot) {
+  receive {
+    AskCtxSet(messages, tokens) -> ask_ctx_loop(AskCtxSnapshot(messages, tokens))
+    // 带标签回复：不吞调用方邮箱里排队的 AgentDepsAsk 等消息。
+    AskCtxAsk(reply) -> {
+      let _ = send(reply, AskCtxReply(snapshot))
+      ask_ctx_loop(snapshot)
+    }
+  }
+}
+
+pub fn ask_ctx_new() { spawn(fn { ask_ctx_loop(AskCtxSnapshot(nil, 0)) }) }
+
+fn ask_ctx_get(actor) {
+  let _ = send(actor, AskCtxAsk(self()))
+  receive { AskCtxReply(snapshot) -> snapshot }
+}
+
+fn llm_cancel(pid) { let _ = send(pid, llm.Cancel); 0 }
+fn llm_wait(ms) { if ms < 0 { 0 } else { ms } }
+
+type F3aCollectReply { F3aCollectReply(value : result.Result(String, String)) }
+
+// 一次性收集到 Done：Done 缺失一律 error，空文本才回退 thinking；
+// 两档超时在每次收信后按注入时钟重算（ask 10min/2min，summary 5min/2min）。
+// 收集放在独立 actor：LLM 事件只进该 actor 邮箱，不吞调用方排队消息。
+pub fn llm_text_once(stream, req, now, chunk_timeout, total_timeout) {
+  let caller = self()
+  let _ = spawn(fn {
+    let value = llm_collect_stream(stream, req, now, chunk_timeout, total_timeout)
+    let _ = send(caller, F3aCollectReply(value))
+  })
+  receive { F3aCollectReply(value) -> value }
+}
+
+fn llm_collect_stream(stream, req, now, chunk_timeout, total_timeout) {
+  let pid = stream(req, self())
+  let started = now()
+  llm_collect(pid, "", "", now, started, started, chunk_timeout, total_timeout)
+}
+
+fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_timeout) {
+  let current = now()
+  let elapsed = current - started
+  if total_timeout > 0 && elapsed >= total_timeout {
+    let _ = llm_cancel(pid)
+    result.Err("timeout")
+  } else {
+    let since = current - last
+    let chunk_wait = if chunk_timeout > 0 {
+      chunk_timeout - since
+    } else { total_timeout - elapsed }
+    let total_wait = if total_timeout > 0 { total_timeout - elapsed } else { chunk_wait }
+    let wait = if chunk_wait < total_wait { chunk_wait } else { total_wait }
+    match recv_after(llm_wait(wait)) {
+      nil -> {
+        let _ = llm_cancel(pid)
+        result.Err("timeout")
+      }
+      llm.Start -> llm_collect(pid, text, thinking, now, started, now(),
+        chunk_timeout, total_timeout)
+      llm.TextDelta(s) -> llm_collect(pid, str.concat(text, s), thinking, now,
+        started, now(), chunk_timeout, total_timeout)
+      llm.ThinkingDelta(s) -> llm_collect(pid, text, str.concat(thinking, s), now,
+        started, now(), chunk_timeout, total_timeout)
+      llm.ToolCallDelta(_, _, _, _) -> llm_collect(pid, text, thinking, now,
+        started, now(), chunk_timeout, total_timeout)
+      llm.Done(_) -> {
+        let _ = llm_cancel(pid)
+        if str.length(str.trim(text)) > 0 {
+          result.Ok(text)
+        } else if str.length(str.trim(thinking)) > 0 {
+          result.Ok(thinking)
+        } else { result.Err("empty") }
+      }
+      llm.Error(kind, _) -> {
+        let _ = llm_cancel(pid)
+        result.Err(kind)
+      }
+      _ -> {
+        let _ = llm_cancel(pid)
+        result.Err("protocol")
+      }
+    }
+  }
+}
+
+fn ctx_message_to_llm(m) {
+  match m {
+    ctx_messages.LLMMessage(role, content) -> llm.Message(role, content, "", nil, "")
+  }
+}
+
+fn llm_message_to_ctx(m) { agent_loop.llm_to_ctx_message(m) }
+
+fn is_system_message(m) {
+  match m { llm.Message(role, _, _, _, _) -> role == "system" }
+}
+
+fn is_ctx_system_message(m) {
+  match m { ctx_messages.LLMMessage(role, _) -> role == "system" }
+}
+
+// LLMRequest.system 已是同一份冻结 system；F1 渲染首条的 system 消息不再重复进 messages。
+pub fn llm_request_for_ask(shape, model, specs, built, prompt) {
+  llm.LLMRequest(model, compact.shape_system(shape),
+    list.append(list.filter(fn(m) {
+      if is_system_message(m) { false } else { true }
+    }, built),
+      cons(llm.Message("user", prompt, "", nil, ""), nil)),
+    specs, "", compact.shape_session_id(shape))
+}
+
+pub fn llm_request_for_summary(req, shape, model, specs) {
+  match req {
+    compact.SummaryRequest(_prompt, rendered) ->
+      llm.LLMRequest(model, compact.shape_system(shape),
+        list.map(ctx_message_to_llm,
+          list.filter(fn(m) {
+            if is_ctx_system_message(m) { false } else { true }
+          }, rendered)),
+        specs, "", compact.shape_session_id(shape))
+  }
+}
+
+fn ask_expected(msgs) { compact.find_canary(list.map(llm_message_to_ctx, msgs)) }
+
+fn ask_accept(answer, expected) {
+  if str.length(expected) == 0 {
+    let first = str.lower(compact.strip_answer(car(str.split(str.trim(answer), "\n"))))
+    str.index_of(first, "confirm") >= 0
+  } else {
+    match compact.canary_verdict(answer, expected) {
+      compact.CanaryVerdict(kind, _) -> kind == "yes" || kind == "forced"
+    }
+  }
+}
+
+fn ask_answer(spec, shape, model, ctx_build, system, hard_limit) {
+  match spec {
+    RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, ask_ctx, stream, clock) ->
+      match ask_ctx_get(ask_ctx) {
+        AskCtxSnapshot(messages, tokens) -> {
+          let expected = ask_expected(messages)
+          match compact.ask_request_for(shape, tokens, hard_limit, expected) {
+            compact.AskRequest(prompt, _, _) -> {
+                            let req = llm_request_for_ask(shape, model, specs,
+                ctx_build(system, agent_loop.visible_llm_messages(messages)), prompt)
+
+              llm_text_once(stream, req, clock, F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
+            }
+          }
+        }
+      }
+  }
+}
+
+fn summary_answer(spec, shape, model, req) {
+  match spec {
+    RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, _, stream, clock) -> {
+      let llm_req = llm_request_for_summary(req, shape, model, specs)
+      llm_text_once(stream, llm_req, clock, F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
+    }
+  }
+}
+
+// RecomputeSpec 只持有不随 model/session 变化的装配输入；闭包在每次切换时重建派生字段。
+pub type RecomputeSpec {
+  RecomputeSpec(baseSystem : String, thinking : String, toolDefs : List(ctx_types.ToolDef),
+    llmSpecs : List(llm.ToolSpec), toolNames : List(String), sidFn, cwdFn, buildPrefix,
+    prefixCache : Pid, sessionRoot : String, runId : String, seed : String,
+    askCtx : Pid, llmStream, now)
+}
+
+fn model_window(model) {
+  match model {
+    config.Model(_, _, _, _, window, _, _, _, _) -> window
+  }
+}
+
+fn model_token_limit(model) {
+  match model {
+    config.Model(_, _, _, _, window, maxTokens, _, _, _) ->
+      budget.LimitCfg(window, F3A_RESERVE_TOKENS,
+        if maxTokens > 0 { maxTokens } else { F3A_MAX_TOKENS }, 0, 0)
+  }
+}
+
+fn budget_hard_limit(cfg) {
+  match cfg { ctx_types.BudgetCfg(_, hard, _, _, _, _, _, _) -> hard }
+}
+
+// /model 与 session 切换都走这里：system/thinking、budget、compact_ctx、前缀一起重算。
+// 前缀本身沿用 W5 freeze（key=session+cwd，model 不重建内容），只把当刻冻结字节写进新 shape。
+pub fn recompute_deps(d, model, spec) {
+  match spec {
+    RecomputeSpec(baseSystem, thinking, toolDefs, llmSpecs, toolNames, sidFn, cwdFn,
+      buildPrefix, prefixCache, sessionRoot, runId, seed, askCtx, _, _) ->
+      match deps_parts(d) {
+        DepsParts(stream, toolExec, ctxBuild, _, ctxDecide, walAppend, traceEmit,
+          now, newId, _, _, _, execCtx, _, _, _, _, eventsMirror, _, runtimeIdentity,
+          runtimeLookup) -> {
+          let system = system_with_thinking(model, baseSystem, thinking)
+          let window = model_window(model)
+          let budget_cfg = budget.default_budget(window)
+          let hard_limit = budget_hard_limit(budget_cfg)
+          let sid = sidFn()
+          let cwd = cwdFn()
+          let prefix = frozen_prefix(prefixCache, sid, cwd, model, buildPrefix)
+          let canary_seed = if str.length(seed) == 0 {
+            sid
+          } else { str.concat(seed, str.concat(":", sid)) }
+          let session_dir = if str.length(sessionRoot) == 0 {
+            ""
+          } else { path.join(sessionRoot, sid) }
+          let shape = compact.make_shape(system, toolDefs, thinking, prefix, sid,
+            runId, session_dir, canary_seed, model_token_limit(model))
+          let ask_fn = fn(_req) { ask_answer(spec, shape, model, ctxBuild, system, hard_limit) }
+          let summary_fn = fn(req) { summary_answer(spec, shape, model, req) }
+          let compact_ctx = compact.with_shape(
+            compact.ContextDeps(system, toolDefs, budget_cfg, ask_fn, summary_fn,
+              fn(event) {
+                match production_trace_event(now, shape, event) {
+                  option.Some(e) -> let _ = traceEmit(e)
+                  option.None -> 0
+                }
+                0
+              },
+              // 自动路径的成功 WAL 由 agent loop 的 append_compact_wal 写，这里不重复。
+              fn(_) { 0 }, 0), shape)
+          let tokens_fn = fn(messages) {
+            let count = budget.estimate_tokens(system, toolDefs,
+              list.map(llm_message_to_ctx, messages))
+            let _ = send(askCtx, AskCtxSet(messages, count))
+            count
+          }
+
+          let ask_bool = fn() {
+            match ask_ctx_get(askCtx) {
+              AskCtxSnapshot(messages, _) -> {
+                let expected = ask_expected(messages)
+                match ask_answer(spec, shape, model, ctxBuild, system, hard_limit) {
+                  result.Ok(answer) -> ask_accept(answer, expected)
+                  result.Err(_) -> true
+                }
+              }
+            }
+          }
+          let compact_fn = fn(messages, _ctx) { compact.compact(messages, compact_ctx) }
+          // W8-1 O4：原版 resume 通过 ws.SetCWD 改工作目录，后续工具相对路径按它解析；
+          // ai6 的 exec_ctx 是值，故在 recompute（sid/cwd 变更时）同步 cwd 与允许根。
+          // env/FS/skills 等字段原样保留（D8：不碰 env 区）。
+          let nextExecCtx = match execCtx {
+            tools.ExecCtx(_, timeout, maxChars, roles, roots, home, fs, skills, envView, envBase) -> {
+              let roots2 = if list.member(cwd, roots) { roots } else { cons(cwd, roots) }
+              tools.ExecCtx(cwd, timeout, maxChars, roles, roots2, home, fs, skills,
+                envView, envBase)
+            }
+          }
+          agent_types.Deps(stream, toolExec, ctxBuild, compact_fn, ctxDecide, walAppend,
+            traceEmit, now, newId, model, system, toolNames, nextExecCtx, budget_cfg,
+            tokens_fn, compact_ctx, ask_bool, eventsMirror, llmSpecs,
+            runtimeIdentity, runtimeLookup)
+        }
+      }
+  }
+}
+
+
+// ---------- 斜杠命令的读取/展开接缝（ctl 与 ACP 共用） ----------
+// 所有 IO 只发生在这些闭包里；commands 模块本身只做解析/渲染/路由。
+
+fn cmd_js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn cmd_first_line(text) {
+  let cut = str.index_of(text, "\n")
+  if cut < 0 { text } else { str.substr(text, 0, cut) }
+}
+
+fn cmd_preview(payload) {
+  let blocks = json.array_items(json.object_get(payload, "content"))
+  let text = str.join(list.map(fn(b) { cmd_js(b, "text", "") }, blocks), " ")
+  cmd_first_line(str.trim(text))
+}
+
+// /messages 的 index→entryId 解析与历史/统计走同一入口：显式升级为全量加载。
+fn cmd_full_messages(store) {
+  let state = session_actor.ensure_fully_loaded(store)
+  json.array_items(json.object_get(state, "messages"))
+}
+
+// /context 的真实统计：token 估算复用 context/budget，工具调用/结果来自消息，
+// 压缩数来自 session actor 的可见 WAL 计数（A5：不再全文读 messages.jsonl）。
+pub fn command_stats(msgs, compactions, system, tool_defs, window, auto, streaming) {
+  let ctx_msgs = list.map(fn(payload) {
+    let blocks = list.map(fn(block) {
+      let kind = cmd_js(block, "type", "")
+      if kind == "thinking" { ctx_types.Thinking(cmd_js(block, "thinking", ""))
+      } else if kind == "toolCall" || kind == "tool_use" {
+        ctx_types.ToolCall(cmd_js(block, "name", ""), cmd_js(block, "argumentsJson", ""))
+      } else { ctx_types.Text(cmd_js(block, "text", "")) }
+    }, json.array_items(json.object_get(payload, "content")))
+    let calls = list.map(fn(call) {
+      ctx_types.ToolCall(cmd_js(call, "name", ""), cmd_js(call, "argumentsJson", ""))
+    }, json.array_items(json.object_get(payload, "toolCalls")))
+    ctx_types.Message(cmd_js(payload, "role", ""), list.append(blocks, calls), true)
+  }, msgs)
+  let calls = list.foldl(fn(n, payload) {
+    n + list.length(json.array_items(json.object_get(payload, "toolCalls")))
+  }, 0, msgs)
+  let system_tokens = str.length(system) / 4
+  let tools_tokens = budget.estimate_tools_tokens(tool_defs)
+  let used = budget.estimate_tokens(system, tool_defs, ctx_msgs)
+  // 原版 render.go:305-311：messagesTokens 从 active window 派生，负值 clamp 到 0。
+    let message_tokens = if used - system_tokens - tools_tokens > 0 {
+    used - system_tokens - tools_tokens
+  } else { 0 }
+  commands.Stats(used, window, system_tokens, tools_tokens, message_tokens,
+    list.length(msgs), cmd_count(msgs, "user"), cmd_count(msgs, "assistant"),
+    calls, cmd_count(msgs, "tool"), compactions, auto, streaming)
+}
+
+// 原版 /model 列表与整数下标都只看「能解析到 API key」的过滤后模型。
+pub fn command_model_specs(models, current_id, has_key) {
+  let filtered = list.filter(fn(m) {
+    match m { config.Model(_, provider, _, _, _, _, _, _, _) -> has_key(provider) }
+  }, models)
+  let reversed = list.foldl(fn(acc, m) {
+    let index = list.length(acc)
+          cons(commands.ModelInfo(index, cmd_model_ref(m), cmd_model_display(m),
+      cmd_model_id(m) == current_id), acc)
+  }, nil, filtered)
+  list.reverse(reversed)
+}
+
+pub fn command_model_arg(models, has_key, arg) {
+  let t = str.trim(arg)
+  let filtered = list.filter(fn(m) {
+    match m { config.Model(_, provider, _, _, _, _, _, _, _) -> has_key(provider) }
+  }, models)
+  if list.length(filtered) == 0 { result.Err("no models available") } else
+  if str.length(t) == 0 { result.Err("empty model value") } else {
+    let slash = str.index_of(t, "/")
+    if slash >= 0 {
+      let provider = str.substr(t, 0, slash)
+      let id = str.substr(t, slash + 1, str.length(t) - slash - 1)
+      if str.length(provider) == 0 || str.length(id) == 0 {
+        result.Err(str.concat("invalid model selector: ", t))
+      } else {
+        match cmd_find_model(filtered, provider, id) {
+          option.Some(m) -> result.Ok(m)
+          option.None -> result.Err(str.concat("unknown model: ", t))
+        }
+      }
+    } else {
+      match strconv.str_to_int(t, 10) {
+        result.Ok(i) -> if i >= 0 && i < list.length(filtered) {
+          result.Ok(list.nth(filtered, i))
+        } else { result.Err("model index out of range") }
+        result.Err(_) -> match cmd_find_model_id(filtered, t) {
+          option.Some(m) -> result.Ok(m)
+          option.None -> result.Err(str.concat("unknown model: ", t))
+        }
+      }
+    }
+  }
+}
+
+fn cmd_find_model(models, provider, id) {
+  match models {
+    nil -> option.None
+    cons(m, rest) -> match m {
+      config.Model(model_id, model_provider, _, _, _, _, _, _, _) ->
+        if model_id == id && model_provider == provider { option.Some(m)
+        } else { cmd_find_model(rest, provider, id) }
+    }
+  }
+}
+
+fn cmd_find_model_id(models, id) {
+  match models {
+    nil -> option.None
+    cons(m, rest) -> match m {
+      config.Model(model_id, _, _, _, _, _, _, _, _) ->
+        if model_id == id { option.Some(m) } else { cmd_find_model_id(rest, id) }
+    }
+  }
+}
+
+pub fn cmd_model_ref(model) {
+  match model {
+    config.Model(id, provider, _, _, _, _, _, _, _) ->
+      str.concat(provider, str.concat("/", id))
+  }
+}
+
+pub fn cmd_model_info(index, model, current) {
+  commands.ModelInfo(index, cmd_model_ref(model), cmd_model_display(model), current)
+}
+
+fn cmd_models(cfg, current_id, has_key) {
+  match cfg {
+    config.Config(_, _, _, _, _, _, models, _, _, _, _, _) ->
+      command_model_specs(models, current_id, has_key)
+  }
+}
+
+fn cmd_model_id(model) {
+  match model { config.Model(id, _, _, _, _, _, _, _, _) -> id }
+}
+
+fn cmd_model_display(model) {
+  match model {
+    config.Model(id, _, _, _, _, _, _, _, name) ->
+      if str.length(name) > 0 { name } else { id }
+  }
+}
+
+fn cmd_skills(cfg) {
+  match cfg {
+    config.Config(_, _, _, _, _, _, _, skills, _, _, _, _) ->
+      list.map(fn(sk) {
+        match sk { config.Skill(name, description, _, _, _, _, _) ->
+          commands.SkillInfo(name, description) }
+      }, skills)
+  }
+}
+
+fn cmd_count(msgs, role) {
+  list.foldl(fn(acc, msg) {
+    if cmd_js(msg, "role", "") == role { acc + 1 } else { acc }
+  }, 0, msgs)
+}
+
+fn cmd_strip_frontmatter(text) {
+  if str.length(text) < 3 || str.substr(text, 0, 3) != "---" { text } else {
+    let rest = str.substr(text, 3, str.length(text) - 3)
+    let cut = str.index_of(rest, "\n---")
+    if cut < 0 { text } else {
+      str.trim(str.substr(rest, cut + 4, str.length(rest) - cut - 4))
+    }
+  }
+}
+
+fn cmd_skill_expand(cfg, name, args) {
+  match cfg {
+    config.Config(_, _, _, _, _, _, _, skills, _, _, _, _) -> {
+      let found = list.foldl(fn(acc, sk) {
+        match sk {
+          config.Skill(n, _, path, _, _, _, _) ->
+            if acc == "" && n == name { path } else { acc }
+        }
+      }, "", skills)
+      if found == "" {
+        // 原版 ExpandCommand：技能不存在时原样回传，不报错。
+        result.Ok(str.concat("/skill:", str.concat(name,
+          if str.length(args) == 0 { "" } else { str.concat(" ", args) })))
+      } else {
+        let raw = file.read(found)
+        let body = if null?(raw) { "" } else { cmd_strip_frontmatter(raw) }
+                let head = str.concat("<skill name=\"", str.concat(name,
+          str.concat("\" location=\"", str.concat(found, "\">\nReferences are relative to "))))
+        let tail = str.concat(".\n\n", str.concat(body, "\n</skill>"))
+        let block = str.concat(head, str.concat(found, tail))
+        result.Ok(if str.length(args) == 0 { block } else {
+          str.concat(block, str.concat("\n\n", args))
+        })
+      }
+    }
+  }
+}
+
+fn cmd_not_impl(_) { result.Err("command not implemented") }
+
+// 命令状态放在专用 actor 内；commands 模块只拿到窄闭包，不持有可变状态。
+type CmdStateGet { CmdStateGet(reply : Pid) }
+type CmdStateSet { CmdStateSet(key : String, value : String) }
+type CmdStateReplace { CmdStateReplace(d : dict.Dict) }
+type CmdModelGet { CmdModelGet(reply : Pid) }
+type CmdModelSet { CmdModelSet(model : config.Model) }
+type CmdSidSet { CmdSidSet(value : String) }
+
+fn cmd_state_loop(d) {
+  receive {
+    CmdStateGet(reply) -> {
+      let _ = send(reply, d)
+      cmd_state_loop(d)
+    }
+    CmdStateSet(key, value) -> cmd_state_loop(dict.insert(d, key, json.JStr(value)))
+    CmdStateReplace(next) -> cmd_state_loop(next)
+  }
+}
+
+fn cmd_state_get(actor, key, default) {
+  let _ = send(actor, CmdStateGet(self()))
+  match recv() {
+    d -> match dict.get(d, key) {
+      option.Some(v) -> if json.is_string(v) { json.string_value(v) } else { default }
+      option.None -> default
+    }
+  }
+}
+
+fn cmd_state_snapshot(actor) {
+  let _ = send(actor, CmdStateGet(self()))
+  match recv() { d -> d }
+}
+
+fn cmd_state_replace(actor, d) {
+  let _ = send(actor, CmdStateReplace(d))
+  0
+}
+
+fn cmd_state_set(actor, key, value) {
+  let _ = send(actor, CmdStateSet(key, value))
+  0
+}
+
+// W11-3a T1：trace-events 开关状态 box。emit 闭包每条事件先查开关
+// （原版 trace.go:31 每次 Log 前过 IsEventEnabled）；查询用带标签消息，
+// 复用 sid_box_get_safe 的纪律：不吞调用方邮箱里已排队的其他消息。
+type TraceFilterQuery { TraceFilterQuery(name : String, reply : Pid) }
+type TraceFilterAnswer { TraceFilterAnswer(enabled : Bool) }
+type TraceFilterSetMsg { TraceFilterSetMsg(state : dict.Dict) }
+
+fn trace_filter_loop(state) {
+  receive {
+    TraceFilterQuery(name, reply) -> {
+      let _ = send(reply, TraceFilterAnswer(trace_config.is_enabled(state, name)))
+      trace_filter_loop(state)
+    }
+    TraceFilterSetMsg(next) -> trace_filter_loop(next)
+  }
+}
+
+fn trace_filter_enabled(box, name) {
+  let _ = send(box, TraceFilterQuery(name, self()))
+  receive {
+    TraceFilterAnswer(ok) -> ok
+  }
+}
+
+// W11-3b 补充(2)：生产过滤点 L1 可测入口（3a 的生产接口不变）。
+// trace_emit_prod 闭包逐行同源：先按事件名过滤，再 turn E 触发 flush
+// （R8.9/R8.5：被过滤时 turn E 仍 flush）；结论以返回值给出，生产闭包弃用。
+pub type ProdEmitOutcome { ProdEmitOutcome(allowed : Bool, flushed : Bool) }
+
+pub fn trace_filter_box_new() {
+  spawn(fn { trace_filter_loop(trace_config.default_state()) })
+}
+
+pub fn trace_filter_box_set(box, state) {
+  let _ = send(box, TraceFilterSetMsg(state))
+  0
+}
+
+pub fn prod_emit_step(filter, trace, event) {
+  let allowed = trace_filter_enabled(filter, trace_types.name(event))
+  let _ = if allowed { trace_actor.emit(trace, event) } else { 0 }
+  let flushed = trace_types.name(event) == "turn" && trace_types.phase(event) == "E"
+  let _ = if flushed { trace_actor.flush(trace) } else { 0 }
+  ProdEmitOutcome(allowed, flushed)
+}
+
+fn cmd_model_loop(model) {
+  receive {
+    CmdModelGet(reply) -> {
+      let _ = send(reply, model)
+      cmd_model_loop(model)
+    }
+    CmdModelSet(next) -> cmd_model_loop(next)
+  }
+}
+
+fn cmd_model_get(actor) {
+  let _ = send(actor, CmdModelGet(self()))
+  match recv() { m -> m }
+}
+
+fn cmd_model_set(actor, model) {
+  let _ = send(actor, CmdModelSet(model))
+  0
+}
+
+type SettingsApply { SettingsApply(dict.Dict, result.Result(String, String)) }
+
+fn settings_get(d, key, default) {
+  match dict.get(d, key) {
+    option.Some(v) -> if json.is_string(v) { json.string_value(v) } else { default }
+    option.None -> default
+  }
+}
+
+fn settings_seed(model, thinking, compactor) {
+  match model {
+    config.Model(id, provider, _, _, window, _, _, _, _) ->
+      match compactor {
+        config.Compactor(max_tokens, keep, reserve, _, _, _, auto) -> {
+          let d = dict.str_new()
+          let d = dict.insert(d, "model", json.JStr(str.concat(provider, str.concat("/", id))))
+          let d = dict.insert(d, "thinking-level", json.JStr(thinking))
+          let d = dict.insert(d, "busy-mode", json.JStr("steer"))
+          let d = dict.insert(d, "steering-mode", json.JStr("all"))
+          let d = dict.insert(d, "follow-up-mode", json.JStr("all"))
+          let d = dict.insert(d, "thinking-display", json.JStr("true"))
+          let d = dict.insert(d, "tools-display", json.JStr("true"))
+          let d = dict.insert(d, "prefix-display", json.JStr("true"))
+          let d = dict.insert(d, "auto-compaction", json.JStr(if auto { "true" } else { "false" }))
+          let d = dict.insert(d, "compaction-context-window", json.JStr(str.from_int(window)))
+          let d = dict.insert(d, "compaction-reserve-tokens", json.JStr(str.from_int(reserve)))
+          let d = dict.insert(d, "compaction-token-limit", json.JStr(str.concat(
+            str.from_int(window - reserve), " (context-window)")))
+          let d = dict.insert(d, "compaction-max-tokens", json.JStr(str.from_int(max_tokens)))
+          dict.insert(d, "compaction-keep-recent-tokens", json.JStr(str.from_int(keep)))
+        }
+      }
+  }
+}
+
+
+fn settings_show_value(d, key) {
+  let bool_key = key == "show-thinking" || key == "tools" || key == "prefix" ||
+    key == "auto-compaction"
+  let source = if key == "show-thinking" { "thinking-display"
+  } else if key == "tools" { "tools-display"
+  } else if key == "prefix" { "prefix-display" } else { key }
+  let value = settings_get(d, source, "true")
+  if bool_key { if value == "true" { "on" } else { "off" } } else {
+    settings_get(d, key, "unknown")
+  }
+}
+
+fn settings_show(d) {
+  let keys = ["model", "show-thinking", "tools", "prefix", "thinking-level",
+    "busy-mode", "auto-compaction", "compaction-context-window",
+    "compaction-reserve-tokens", "compaction-token-limit", "compaction-max-tokens",
+    "compaction-keep-recent-tokens"]
+  str.concat("Display Settings:\n", str.join(list.map(fn(k) {
+    str.concat("  ", str.concat(k, str.concat(": ", settings_show_value(d, k))))
+  }, keys), "\n"))
+}
+
+fn settings_confirm(key, value) {
+  let bool_key = key == "auto-compaction" || key == "prefix-display" ||
+    key == "thinking-display" || key == "tools-display"
+  let shown = if bool_key && value == "true" { "on"
+  } else if bool_key && value == "false" { "off" } else { value }
+  result.Ok(str.concat(key, str.concat(": ", shown)))
+}
+
+fn settings_apply(d, key, value) {
+  if key == "thinking-level" {
+    let level = str.lower(str.trim(value))
+    if list.member(level, ["off", "minimal", "low", "medium", "high", "xhigh"]) {
+      SettingsApply(dict.insert(d, key, json.JStr(level)), settings_confirm(key, level))
+    } else { SettingsApply(d, result.Err(
+      "invalid thinking level; valid: off, minimal, low, medium, high, xhigh")) }
+  } else if key == "auto-compaction" || key == "prefix-display" ||
+      key == "thinking-display" || key == "tools-display" {
+    match cmd_bool(str.lower(str.trim(value)), settings_get(d, key, "true")) {
+      result.Err(_) -> SettingsApply(d, result.Err(
+        str.concat("usage: /set ", str.concat(key, " <on|off|toggle>"))))
+      result.Ok(v) -> SettingsApply(dict.insert(d, key, json.JStr(v)), settings_confirm(key, v))
+    }
+  } else if key == "trace-events" {
+    // W11-3a T1：selector 语义在 trace_config.apply（原版 rpc_config_handlers.go:304-370）；
+    // settings 里存启用集 CSV，emit 侧由 trace 过滤 box 消费。
+    let v = str.trim(value)
+    if str.length(v) == 0 {
+      SettingsApply(d, result.Ok(str.concat("events: ",
+        trace_config.enabled_csv(trace_config.state_from_csv(
+          settings_get(d, key, trace_config.enabled_csv(trace_config.default_state())))))))
+    } else {
+      match trace_config.apply(
+          trace_config.state_from_csv(settings_get(d, key,
+            trace_config.enabled_csv(trace_config.default_state()))), v) {
+        trace_config.Applied(next, msg) -> SettingsApply(
+          dict.insert(d, key, json.JStr(trace_config.enabled_csv(next))),
+          result.Ok(msg))
+        trace_config.Bad(msg) -> SettingsApply(d, result.Err(msg))
+      }
+    }
+  } else if key == "busy-mode" {
+    let v = str.lower(str.trim(value))
+    if list.member(v, ["steer", "follow-up", "reject"]) {
+      SettingsApply(dict.insert(d, key, json.JStr(v)), settings_confirm(key, v))
+    } else { SettingsApply(d, result.Err("usage: /set busy-mode <steer|follow-up|reject>")) }
+  } else if key == "steering-mode" || key == "follow-up-mode" {
+    let v = str.lower(str.trim(value))
+    if list.member(v, ["all", "immediate", "one-at-a-time"]) {
+      SettingsApply(dict.insert(d, key, json.JStr(v)), settings_confirm(key, v))
+    } else {
+      let name = if key == "steering-mode" { "steering" } else { "follow-up" }
+      SettingsApply(d, result.Err(str.concat("invalid ", str.concat(name,
+        " mode; valid: all, immediate, one-at-a-time"))))
+    }
+  } else if key == "tool-summary-automation" || key == "session-name" ||
+      key == "tool-call-cutoff" {
+    if str.length(str.trim(value)) == 0 {
+      SettingsApply(d, result.Err(str.concat("usage: /set ", str.concat(key, " <value>"))))
+    } else {
+      SettingsApply(dict.insert(d, key, json.JStr(str.trim(value))),
+        settings_confirm(key, str.trim(value)))
+    }
+  } else {
+    SettingsApply(d, result.Err(str.concat("unknown setting: ", str.concat(key,
+      " (use /set help for available settings)"))))
+  }
+}
+
+fn cmd_bool(value, current) {
+  if value == "on" { result.Ok("true")
+  } else if value == "off" { result.Ok("false")
+  } else if value == "toggle" || value == "" {
+    result.Ok(if current == "true" { "false" } else { "true" })
+  } else { result.Err("usage: <on|off|toggle>") }
+}
+
+fn cmd_confirm(key, value) {
+  result.Ok(str.concat(key, str.concat(": ", value)))
+}
+
+fn cmd_set_value(state, cfg, agent, key, value) {
+  let _ = cfg
+  let _ = agent
+  match settings_apply(cmd_state_snapshot(state), key, value) {
+    SettingsApply(next, outcome) -> {
+      match outcome {
+        result.Ok(text) -> {
+          let _ = cmd_state_replace(state, next)
+          result.Ok(text)
+        }
+        result.Err(msg) -> result.Err(msg)
+      }
+    }
+  }
+}
+
+fn cmd_set_usage() {
+  let keys = ["auto-retry <on|off>", "auto-compaction <on|off>",
+    "busy-mode <steer|follow-up|reject>", "follow-up-mode <all|immediate|one-at-a-time>",
+    "prefix-display <on|off|toggle>", "session-name <name>",
+    "steering-mode <all|immediate|one-at-a-time>", "thinking-display <on|off|toggle>",
+    "thinking-level <off|minimal|low|medium|high|xhigh>", "tool-call-cutoff <n>",
+    "tool-summary-automation <off|fallback|always>", "tool-summary-strategy <llm|heuristic|off>",
+    "tools-display <on|off|toggle>",
+    "trace-events [on|off|all|enable <selectors>|disable <selectors>]"]
+  result.Ok(str.concat("usage: /set <key> [value]\nsettings:\n",
+    str.join(list.map(fn(k) { str.concat("  ", k) }, keys), "\n")))
+}
+
+fn cmd_set(state, cfg, agent, args) {
+  let parts = str.split(str.trim(args), " ")
+  if null?(parts) || car(parts) == "help" { cmd_set_usage() } else {
+    let key = car(parts)
+    let value = str.trim(str.substr(args, str.length(key), str.length(args) - str.length(key)))
+    cmd_set_value(state, cfg, agent, key, value)
+  }
+}
+
+fn cmd_show(state) {
+  result.Ok(settings_show(cmd_state_snapshot(state)))
+}
+
+fn settings_obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+// 与运行时 /show、/set 共用 settings_apply / settings_show，避免向量与实现分叉。
+pub fn command_settings_probe(model, thinking, compactor, sets) {
+  let before = settings_show(settings_seed(model, thinking, compactor))
+  let initial = settings_seed(model, thinking, compactor)
+  let pairs = list.foldl(fn(acc, pair) {
+    match pair {
+      dict.Entry(key, value) -> match acc {
+        list.Zip(d, ds) -> match settings_apply(d, key, value) {
+          SettingsApply(next, outcome) -> {
+            let detail = match outcome {
+              result.Ok(text) -> settings_obj([
+                dict.Entry("key", json.JStr(key)),
+                dict.Entry("value", json.JStr(text)),
+                dict.Entry("error", json.JStr(""))])
+              result.Err(msg) -> settings_obj([
+                dict.Entry("key", json.JStr(key)),
+                dict.Entry("value", json.JStr("")),
+                dict.Entry("error", json.JStr(msg))])
+            }
+            list.Zip(next, list.append(ds, cons(detail, nil)))
+          }
+        }
+      }
+    }
+  }, list.Zip(initial, nil), sets)
+  match pairs {
+    list.Zip(final_state, details) -> settings_obj([
+      dict.Entry("before", json.JStr(before)),
+      dict.Entry("after", json.JStr(settings_show(final_state))),
+      dict.Entry("sets", json.JArr(details))
+    ])
+  }
+}
+
+fn cmd_model_by_arg(cfg, home, arg) {
+  match cfg {
+    config.Config(_, _, _, _, _, _, models, _, _, _, _, _) ->
+      command_model_arg(models, fn(provider) {
+        match auth.resolve(key_env(home, provider), auth_files(home), provider) {
+          result.Ok(_) -> true
+          result.Err(_) -> false
+        }
+      }, arg)
+  }
+}
+
+fn cmd_model_switch(home, cfg, model_box, agent, args) {
+  match cmd_model_by_arg(cfg, home, args) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(m) -> {
+      let _ = cmd_model_set(model_box, m)
+      match m {
+        config.Model(id, provider, _, _, _, _, _, _, _) -> {
+          let key = resolve_api_key(home, provider, fn(_) { 0 })
+          let _ = send(agent, SetAgentModel(m, key))
+          result.Ok(str.concat("Model: ", str.concat(provider,
+            str.concat("/", str.concat(id, str.concat(" (", str.concat(id, ")")))))))
+        }
+      }
+    }
+  }
+}
+
+// W4-6 必修 3：暴露给 L1 假 FS 向量验证小消息量 /compact。
+pub fn cmd_compact(store) {
+  let state = session_actor.replay(store)
+  let messages = json.array_items(json.object_get(state, "messages"))
+  let before = list.length(messages)
+  if before == 0 { result.Ok("Compacted: 0 -> 0 messages") } else {
+    let keep = list.reverse(list.take(4, list.reverse(messages)))
+    let archived = list.take(before - list.length(keep), messages)
+    let summary = str.concat("Compacted ", str.concat(str.from_int(before - list.length(keep)),
+      " older messages"))
+    match session_actor.append_compaction(store, summary, json.JArr(keep), json.JArr(archived), 0) {
+      session_actor.Appended(_, _) -> result.Ok(str.concat("Compacted: ",
+        str.concat(str.from_int(before), str.concat(" -> ",
+          str.concat(str.from_int(list.length(keep)), " messages")))))
+      _ -> result.Err("compact failed")
+    }
+  }
+}
+
+fn cmd_toggle(state, args) {
+  let kind = str.trim(args)
+  let key = if kind == "thinking" { "thinking-display"
+  } else if kind == "prefix" { "prefix-display"
+  } else if kind == "tools" { "tools-display"
+  } else { "" }
+  if str.length(key) == 0 {
+    result.Err("usage: /toggle <thinking|prefix|tools>")
+  } else {
+    let current = cmd_state_get(state, key, "true")
+    let next = if current == "true" { "false" } else { "true" }
+    let _ = cmd_state_set(state, key, next)
+    result.Ok(str.concat(kind, str.concat(": ", if next == "true" { "on" } else { "off" })))
+  }
+}
+
+fn status_json(status) {
+  str.concat("{\n  \"status\": \"", str.concat(status, "\"\n}"))
+}
+
+fn follow_pending(agent) {
+  let _ = send(agent, AgentFollowAsk(self()))
+  match recv() { pending -> pending }
+}
+
+fn follow_mark(agent) {
+  let _ = send(agent, AgentFollowMark)
+  0
+}
+
+fn cmd_steer(agent, sid_box, args) {
+  let text = str.trim(args)
+  if str.length(text) == 0 {
+    result.Err("usage: /steer <message>")
+  } else {
+    let prompt = agent_types.Prompt(once_get(sid_box), text, "user", 0, "steer")
+    let _ = agent_loop.steer(agent, prompt)
+    result.Ok(status_json("steered"))
+  }
+}
+
+fn cmd_follow_up(agent, sid_box, settings, args, busy) {
+  let text = str.trim(args)
+  if str.length(text) == 0 {
+    result.Err("usage: /follow-up <message>")
+  } else if busy() == false {
+    result.Err("agent is not busy")
+  } else {
+    let mode = cmd_state_get(settings, "follow-up-mode", "all")
+    if mode != "one-at-a-time" && mode != "queue" {
+      result.Err(str.concat("follow-up mode is '", str.concat(mode, "', not enabled")))
+    } else if mode == "one-at-a-time" && follow_pending(agent) {
+      result.Err("follow-up queue already has a pending message")
+    } else {
+      let _ = follow_mark(agent)
+      let prompt = agent_types.Prompt(once_get(sid_box), text, "user", 0, "follow-up")
+      let _ = agent_loop.enqueue(agent, prompt)
+      result.Ok("")
+    }
+  }
+}
+
+fn cmd_abort(agent, busy) {
+  if busy() == false {
+    result.Err("agent is not streaming")
+  } else {
+    let _ = agent_loop.cancel(agent)
+    result.Ok(status_json("aborting"))
+  }
+}
+
+// A2：会话根按 git 根 sanitize；session 模块只拿字符串，不起子进程。
+// 进程副作用集中在本适配器；不在 git 仓库时回退 cwd（契约 §1 S3）。
+fn cwd_or_empty() {
+  match fs_lib.cwd() {
+    result.Ok(p) -> p
+    result.Err(_) -> ""
+  }
+}
+
+fn git_root(cwd) {
+  let argv = cons("/usr/bin/env", cons("git", cons("-C", cons(cwd,
+    cons("rev-parse", cons("--show-toplevel", nil))))))
+  match raw_run(argv, "") {
+    ctl.ProcOutcome(code, out, _, _) ->
+      if code != 0 { cwd } else {
+        let root = str.trim(out)
+        if str.length(root) == 0 { cwd } else { root }
+      }
+  }
+}
+
+// CLI 侧读 WAL / 列表时用同一解析口径，保证与 actor 写入的目录一致。
+pub fn current_git_root() { git_root(cwd_or_empty()) }
+
+// W8-6-fix P2-2：history --id 按命中 run.json 记录的 cwd 推导 session 根
+//（原版 sessionDirForRun 口径，resolve.go:77-103），不依赖 CLI 调用时的 git root。
+pub fn git_root_of(cwd) { git_root(cwd) }
+
+pub fn session_root(home) {
+  session_actor.sessions_root(home, current_git_root())
+}
+
+fn session_messages_path(home, sid) {
+  session_actor.messages_path(home, current_git_root(), sid)
+}
+
+fn cmd_session_root(home) { session_root(home) }
+
+// S5 ②：恢复 CWD 读 meta.json.currentWorkdir；缺失回退 workspace；都缺则返回空
+// （保持当前 cwd 不变）。偏离：契约第三级回退是 header.cwd，为不违反 S12（resume
+// 常见路径 IO 与文件大小无关）不读 messages.jsonl 首行，登记 tests/ORIGIN.md。
+fn resume_meta_field(meta, key) {
+  let v = json.object_get(meta, key)
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn resume_meta_cwd(home, id) {
+  let text = file.read(session_actor.meta_path(home, current_git_root(), id))
+  if null?(text) { "" } else {
+    match session_format.decode_meta(text) {
+      result.Err(_) -> ""
+      result.Ok(meta) -> {
+        let cwd = resume_meta_field(meta, "currentWorkdir")
+        if str.length(cwd) > 0 { cwd } else { resume_meta_field(meta, "workspace") }
+      }
+    }
+  }
+}
+
+// W8-1：pub 供测试/ACP 面复用同一四步水合入口（S5）。
+pub fn cmd_resume(home, sid_box, store, sref, agent, busy, cwd_set, session_set, args) {
+
+  let id = str.trim(args)
+  let sessions = match fs_lib.list_dir(cmd_session_root(home)) {
+    result.Ok(xs) -> xs
+    result.Err(_) -> nil
+  }
+  if str.length(id) == 0 {
+    // G8.2：无参只列快照，workspace/role/时间来自 meta.json（缺 meta 降级读 header）。
+    result.Ok(session_catalog.format(
+      session_catalog.snapshot(session_catalog_fs(), cmd_session_root(home))))
+
+  } else if busy() {
+    // W8-D3：agent 在途 turn（含 follow-up 队列）时拒绝，不排队不覆盖——
+    // 此时切 sid_box 会立刻改 WAL 写入目标与压缩 shape（原版仅 idle 水合）。
+    result.Err("agent is busy; /resume rejected")
+  } else if list.member(id, sessions) {
+        // S5 ①：切 session（sid_box + store + server 同步；W4-6 唯一切换入口）。
+    let _ = switch_session_id(sid_box, store, id)
+    // H3：只在 sid 校验通过、切换成功后刷新 run.json；busy/未命中分支不写。
+    let _ = session_set(id)
+    // S5 ②：恢复 CWD 到 meta_cwd cell（后续工具 cwd 与 prefix cwd 都读它）。
+    let cwd = resume_meta_cwd(home, id)
+    if str.length(cwd) > 0 { cwd_set(cwd) } else { 0 }
+    // S5 ③④：wrapper 内 recompute（新 sid+cwd）+ ensure_fully_loaded →
+    // decode_history → hydrate_full（复用 W4-5 ACP 链路）。
+    let state = session_actor.ensure_fully_loaded(store)
+    let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
+    let note = match hydrate.decode_history(state) {
+      result.Err(err) -> {
+        // 解码失败不回切：WAL 目标已定；wrapper 走旧消息只重算 deps（新 sid）。
+        let _ = send(agent, AgentSessionSwitch(id))
+        str.concat("; hydrate decode failed: ", hydrate.error_kind(err))
+      }
+      result.Ok(hs) -> {
+        let _ = send(agent, AgentResumeHydrated(hs, seq))
+        ""
+      }
+    }
+    let _ = send(current_server(sref), ctl_server.ServerSession(id))
+    result.Ok(str.concat(str.concat("Resumed session: ", id), note))
+  } else { result.Err(str.concat("session not found: ", id)) }
+}
+
+fn cmd_new_session(home, sid_box, store, sref, agent, ids) {
+
+  let id = new_id(ids)
+  // W4-6：/new 必须与 /resume / ACP session/load 共用唯一切换入口；
+  // 不再另建一个未回接 rd.store 的孤儿 actor，否则后续 prompt 仍写旧 WAL。
+  let _ = switch_session_id(sid_box, store, id)
+  let _ = send(agent, AgentSessionSwitch(id))
+  let _ = send(current_server(sref), ctl_server.ServerSession(id))
+  result.Ok(str.concat("New session: ", id))
+}
+
+fn cmd_export_html(home, sid_box) {
+  let sid = once_get(sid_box)
+  let text = file.read(session_messages_path(home, sid))
+  let html = str.concat("<html><body><pre>", str.concat(if null?(text) { "" } else { text },
+    "</pre></body></html>"))
+  let dir = path.join(path.join(home, ".ai"), "exports")
+  let _ = file_mkdir(dir)
+  let path_out = path.join(dir, str.concat(sid, ".html"))
+  if file.write(path_out, html) == 0 {
+    result.Ok(str.concat("Exported: ", path_out))
+  } else { result.Err("export_html failed") }
+}
+
+// 读取闭包全部在此组装；副作用只在被调用时发生。
+// ---- W7-3：/env 命令面的表操作副作用（契约 env-and-slash.md §4、I7/I9/I13）----
+// 写经 W7-2 box actor（串行化）；日志只记名字不记值（env_log_line）；
+// 读合成有效视图 = base（启动继承）+ overrides − deletions（commands.env_view/lookup）。
+
+fn env_base_line(line) {
+  let i = str.index_of(line, "=")
+  if i <= 0 {
+    commands.EnvPair("", "")
+  } else {
+    commands.EnvPair(str.substr(line, 0, i),
+      str.substr(line, i + 1, str.length(line) - i - 1))
+  }
+}
+
+// 启动时用 /usr/bin/env 子进程抓一次继承环境（子进程继承本进程环境，execv 语义）；
+// 无 '=' 的行与空名行丢弃；失败降级为空底表。机制偏离原版 os.Environ()，
+// 登记 tests/ORIGIN.md。
+// W9-4 可测化（Phase G Review P2-1）：raw_run 抽成 run 参数（同形状闭包
+// fn(argv, stdin) -> ctl.ProcOutcome），tests/env_wiring_test.ta 注入 fake run
+// 覆盖解析与失败降级；本函数行为语义与抽取前完全一致，只是包一层注入点。
+pub fn env_base_pairs_run(run) {
+  match run(cons("/usr/bin/env", nil), "") {
+    ctl.ProcOutcome(0, out, _, _) ->
+      list.filter(fn(p) {
+        match p { commands.EnvPair(n, _) -> str.length(n) > 0 }
+      }, list.map(env_base_line, str.split(out, "\n")))
+    _ -> nil
+  }
+}
+
+fn env_base_pairs() {
+  env_base_pairs_run(raw_run)
+}
+
+fn env_types_pair(p) {
+  match p { tools.EnvPair(n, v) -> commands.EnvPair(n, v) }
+}
+
+fn env_pairs_json(pairs) {
+  json.JArr(list.map(fn(p) {
+    match p {
+      commands.EnvPair(n, v) ->
+        json.JObj(dict.str_from_list([dict.Entry("name", json.JStr(n)),
+          dict.Entry("value", json.JStr(v))]))
+    }
+  }, pairs))
+}
+
+// W9-4 可测化（Phase G Review P2-1）：pub 暴露给 tests/env_wiring_test.ta 直测；
+// 函数体零改动——测试经真 env_lib.box_new + 受控 base 驱动生产同一路径。
+pub fn env_effect(box, base, log, op) {
+  match op {
+    commands.EnvSet(name, value) -> {
+      env_lib.box_set(box, name, value)
+      let _ = log(commands.env_log_line(op))
+      result.Ok(json.JNull)
+    }
+    commands.EnvUnset(name) -> {
+      env_lib.box_unset(box, name)
+      let _ = log(commands.env_log_line(op))
+      result.Ok(json.JNull)
+    }
+    commands.EnvGet(name) ->
+      match env_lib.box_snapshot(box) {
+        tools.EnvTable(overrides, deletions) ->
+          result.Ok(json.JStr(commands.env_lookup(base,
+            list.map(env_types_pair, overrides), deletions, name)))
+      }
+    commands.EnvList ->
+      match env_lib.box_snapshot(box) {
+        tools.EnvTable(overrides, deletions) ->
+          result.Ok(env_pairs_json(commands.env_view(base,
+            list.map(env_types_pair, overrides), deletions)))
+      }
+  }
+}
+
+pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings, ids,
+  system, tool_defs, busy, ask_ctx, manual_flag, manual_hydrate, resume_cwd_set,
+  env_box, env_base, env_log, resume_session_set, trace_filter) {
+  let current_id = cmd_model_id(cmd_model_get(model_box))
+  let models = fn() {
+    cmd_models(cfg, cmd_model_id(cmd_model_get(model_box)), fn(provider) {
+      match auth.resolve(key_env(home, provider), auth_files(home), provider) {
+        result.Ok(_) -> true
+        result.Err(_) -> false
+      }
+    })
+  }
+  let skills = cmd_skills(cfg)
+  let read_messages = fn() { cmd_full_messages(store) }
+    let read_session = fn() {
+    let msgs = read_messages()
+    let sid = once_get(sid_box)
+    match cfg {
+      config.Config(model, thinking, compactor, _, _, _, _, _, role, _, _, _) ->
+        match model {
+          config.Model(_, _, _, _, window, _, _, _, _) ->
+            match compactor {
+              config.Compactor(_, keep, reserve, _, _, _, auto) ->
+                match role {
+                  config.Role(role_name, _, _, _, _, _, _) ->
+                    commands.SessionInfo(sid, "default", role_name,
+                      session_messages_path(home, sid),
+                      str.from_int(current_pid()), "", home,
+                      cmd_model_display(cmd_model_get(model_box)), window,
+                      window - reserve, reserve, keep, thinking, auto,
+                      list.length(msgs), 0, busy(), false)
+                }
+            }
+        }
+    }
+  }
+  let read_stats = fn() {
+    let msgs = read_messages()
+    let window = match cmd_model_get(model_box) {
+      config.Model(_, _, _, _, w, _, _, _, _) -> w
+    }
+    command_stats(msgs, session_actor.compaction_count(store), system, tool_defs, window,
+      cmd_state_get(settings, "auto-compaction", "false") == "true", busy())
+  }
+  commands.Deps(
+    commands.Read(models, fn() { skills }, read_session, read_messages,
+      read_stats, fn() { nil }),
+    commands.Effects(
+      fn(args) { cmd_model_switch(home, cfg, model_box, agent, args) },
+      fn(_args) {
+        // wrapper 持有当前 deps（模型/会话切换后仍最新）；ask_ctx 是最近一次
+        // tokens_fn 写入的消息快照，手工压缩只读它，不另开摘要路径。
+        let _ = send(agent, AgentDepsAsk(self()))
+        let current = match recv() { d -> d }
+        cmd_compact_manual(current, ask_ctx, busy, manual_flag, manual_hydrate)
+      },
+      fn(args) {
+        // W11-3a T1：/set（含 /trace-events 转发）后把 settings 里的启用集 CSV
+        // 同步到过滤 box；其他 key 的 set 同步是幂等的（无 trace-events 键时回默认集）。
+        let r = cmd_set(settings, cfg, agent, args)
+        let _ = send(trace_filter, TraceFilterSetMsg(
+          trace_config.state_from_csv(cmd_state_get(settings, "trace-events",
+            trace_config.enabled_csv(trace_config.default_state())))))
+        r
+      },
+      fn(_args) { cmd_show(settings) },
+      fn(args) { cmd_toggle(settings, args) },
+      fn(args) { cmd_set(settings, cfg, agent, str.concat("thinking-level ", args)) },
+      fn(args) { cmd_set(settings, cfg, agent, str.concat("trace-events ", args)) },
+      fn(_args) { cmd_new_session(home, sid_box, store, sref, agent, ids) },
+      fn(args) { cmd_resume(home, sid_box, store, sref, agent, busy, resume_cwd_set,
+        resume_session_set, args) },
+      fn(_args) { result.Err("rewind is not supported by ai6 session model") },
+      fn(_args) { result.Err("fork is not supported by ai6 session model") },
+      fn(args) { cmd_steer(agent, sid_box, args) },
+      fn(args) { cmd_follow_up(agent, sid_box, settings, args, busy) },
+      fn(_args) { cmd_abort(agent, busy) },
+      fn(_args) {
+        // 导出需要完整历史：先让 session actor 只全扫一次。
+        let _ = session_actor.ensure_fully_loaded(store)
+        cmd_export_html(home, sid_box)
+      },
+      fn(_args) {
+                let _ = send(current_server(sref), ctl_server.ServerShutdown(""))
+        result.Ok("quit")
+      },
+      fn(name, args) { cmd_skill_expand(cfg, name, args) },
+      busy,
+      fn(key, default) { cmd_state_get(settings, key, default) },
+      fn(op) { env_effect(env_box, env_base, env_log, op) }))
+}
+
+pub fn build() {
+  build_with("")
+}
+
+pub fn build_with(role_override) {
+  build_with_sinks(role_override, warn, print)
+}
+
+// warn_sink 改诊断去向，output_sink 只承载 CLI 结果（send/watch/ls NDJSON）。
+// ACP 用 build_with_warn 时两者都走 stderr，因为它的 stdout 只写协议帧。
+pub fn build_with_warn(role_override, warn_sink) {
+  build_common(role_override, warn_sink, warn_sink, 0, "", "")
+}
+
+pub fn build_with_sinks(role_override, warn_sink, output_sink) {
+  build_common(role_override, warn_sink, output_sink, 0, "", "")
+}
+
+// serve 专用：trace 目录按 run id 隔离（F-GS1-13）；id 为空时在此生成并回传。
+pub fn build_serve_with(role_override, requested_id) {
+  build_common(role_override, warn, print, 1, requested_id, "")
+}
+
+// --system-prompt 由 serve 透传；覆盖 role prompt 与内建 prompt。
+pub fn build_serve_with_prompt(role_override, requested_id, prompt_override) {
+  build_common(role_override, warn, print, 1, requested_id, prompt_override)
+}
+
+fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id, prompt_override) {
+    let home = getenv("HOME", "")
+  let legacy_hint = legacy_base_hint(home)
+  let _ = if str.length(legacy_hint) > 0 {
+    warn_sink(legacy_hint)
+  } else { 0 }
+  let override = getenv("AI_CONFIG_PATH", "")
+  let role = if str.length(role_override) > 0 { role_override } else {
+    getenv("AI_ROLE", "")
+  }
+    let cwd = match fs_lib.cwd() {
+    result.Ok(p) -> p
+    result.Err(_) -> ""
+  }
+  // A2：启动时绑定 git 根；同一仓库 worktree 共用历史，非 git cwd 直接回退。
+  let session_repo_root = git_root(cwd)
+  // W5-5：仅 serve 启动路径按 --session 读 meta.role；/resume 不重新加载 role。
+  let startup_sid = if serve_mode == 1 {
+    session_id_from_argv(os.args())
+  } else { "" }
+  let role = resolve_startup_role(home, session_repo_root, role,
+    startup_sid, file.read, warn_sink)
+  let skill_paths = getenv("AI_SKILL_PATHS", "")
+  match build_config(home, override, role, cwd, skill_paths) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(cfg) -> {
+      match flags.resolve_system_prompt(prompt_override, config.role_prompt(cfg),
+        file.read, warn_sink) {
+        result.Err(msg) -> result.Err(msg)
+        result.Ok(system_prompt) -> {
+      list.each(warn_sink, match cfg {
+        config.Config(_, _, _, _, _, _, _, _, _, _, _, warnings) -> warnings
+      })
+      match cfg {
+        config.Config(model, thinking, compactor, conc, output, _, _, skills, _, _, _, warnings) -> {
+          // W5-8：stats / AGENTS.md 只在冻结 key 变化时由 build_prefix 读取；同 key 直接复用字节。
+          // W5-13：stats 路径使用 resolve_startup_role 之后的最终 role。
+          let stats_io = skill_stats.StatsIo(stats_read, stats_write, stats_rename)
+          let stats_path = skill_stats_path(home, role)
+          let setup_io = SkillStatsSetupIo(
+            fn(p) { file.exists(p) == 1 },
+            fn(p, text) { file.write(p, text) == 1 })
+          let _ = ensure_skill_stats_file(stats_path, role, setup_io, warn_sink)
+          let rotation = spawn(fn { rotation_loop(1) })
+          let resolved = match config.find_model(cfg, match model {
+            config.Model(id, _, _, _, _, _, _, _, _) -> id
+          }) {
+            option.Some(m) -> m
+            option.None -> model
+          }
+          let provider = match resolved {
+            config.Model(_, p, _, _, _, _, _, _, _) -> p
+          }
+          let api_key = resolve_api_key(home, provider, warn_sink)
+          let fs = ctl.Fs(file_read, file_write, file_mkdir, file_rename, file_list_dir)
+
+          let runs = paths.runs_root(home)
+          let _ = file_mkdir(runs)
+          let t = transport.new()
+          // shutdown 经 ctl 的 close_line 进 stop actor；必须回传调用方，
+          // 否则 wait_stop 的 recv() 永远等不到消息，只能等 SIGKILL。
+          let stop_owner = self()
+          let stop = spawn(fn { receive { _ -> send(stop_owner, 'stopped) } })
+          let ids = spawn(fn { id_loop(current_pid(), 0) })
+          let acp_sid = new_id(ids)
+                    let sid_box = sid_box_new(acp_sid)
+          let meta_cwd = spawn(fn { meta_cwd_loop(cwd) })
+          let meta_ctx = fn() {
+            session_meta_context(role, meta_cwd_get(meta_cwd), session_repo_root)
+          }
+          // 冻结状态是 deps 自己的 cell；agent 侧只调用 ctx_build，不持有 key/内容源。
+          let prefix_cache = prefix_cache_new()
+          let model_id = match resolved {
+            config.Model(id, _, _, _, _, _, _, _, _) -> id
+          }
+          let build_prefix = fn(_sid, key_cwd) {
+            let skills_prefix = skill_stats_prefix(skills, warnings, stats_path,
+              stats_io, rotation_next(rotation))
+            let instructions_prefix = instructions_content(key_cwd)
+            prompt.prefix_text(skills_prefix, instructions_prefix)
+          }
+
+          let timers = spawn(fn { timer_loop(nil) })
+          let sm = spawn(fn { sockmap_loop(dict.str_new()) })
+          let sref = spawn(fn { serverref_loop(nil) })
+                    // serve 的 trace 落到本 run 目录；非 serve 装配保留全局目录（无 run 上下文）。
+          let run_id = if serve_mode == 1 {
+            if str.length(requested_id) > 0 { requested_id } else { new_id(ids) }
+          } else { "" }
+          let trace_dir = if str.length(run_id) > 0 {
+            paths.run_dir(home, run_id)
+          } else {
+            path.join(path.join(home, ".ai"), "traces")
+          }
+          // W3-2：events.jsonl 镜像落点；非 serve 装配无 run 上下文不落盘（agent 只在 serve 跑）。
+          let events_mirror_path = if str.length(run_id) > 0 {
+            paths.events_path(paths.run_dir(home, run_id))
+          } else { "" }
+          let _ = file_mkdir(trace_dir)
+          let trace_deps = trace_actor.TraceDeps(
+          fn() { str.from_int(time.now_ms()) },
+          fn() { new_id(ids) },
+          trace_actor.Fs(file_write), warn_sink)
+          let trace = trace_actor.start(trace_dir, trace_deps)
+          // W11-3a T1：开关 box 初始为默认启用集；/set 更新后由 command_deps 同步。
+          let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })
+          // 生产 emit 闭包：先按事件名过滤，再落 trace actor；turn E 仍触发 flush
+          // （R8.9/R8.5 的 flush 时机不因事件被过滤而改变）。
+          // W11-3b 补充(2)：主体抽到 pub prod_emit_step，L1 可测；行为不变。
+          let trace_emit_prod = fn(event) {
+            let _ = prod_emit_step(trace_filter, trace, event)
+            0
+          }
+          // W11-3a T2：warn sink 同步镜像 log:warn 进 trace（原版 slog_bridge.go:36-38；
+          // fields level/source/message）。TraceDeps 的 warn 保持原样：trace actor
+          // 内部告警不镜像也不做阻塞查询，避免 actor 内阻塞。
+          let traced_warn = fn(text) {
+            let _ = warn_sink(text)
+            let _ = if trace_filter_enabled(trace_filter, "log:warn") {
+              trace_actor.emit(trace, trace_config.log_event("warn", "warn_sink",
+                text, str.from_int(time.now_ms()), ""))
+            } else { 0 }
+          }
+                    let store = session_actor.new(session_actor.Deps(home, 0,
+          session_now,
+          fn() { once_get(sid_box) }, fn() { new_id(ids) },
+          session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,
+            file_write_sync, file_append, file_lock, file_unlock, file_list_dir),
+          fn() { session_repo_root }, meta_ctx, traced_warn, session_stamp))
+
+          let cwd = match fs_lib.cwd() {
+            result.Err(_) -> home
+            result.Ok(p) -> p
+          }
+          let visible = config.visible_tools(cfg)
+          let proc = tools.Proc(tool_proc_run)
+          // W7-2：env 有效视图状态挂载点。一个进程级 box（actor 串行化，I13；
+          // 进程内存不落盘，I9），写接口是 env_lib.box_set/box_unset（W7-3 的
+          // /env 命令面接入同一张表时复用）；bash 每次经 EnvView 快照
+          // 注入（W7-D2 命令前缀机制）。
+          let env_box = env_lib.box_new()
+          // W7-3：/env list 与 get 的「启动继承」底表。TinyActor 无 environ 枚举
+          // 原语，启动时用 /usr/bin/env 子进程抓一次（子进程继承本进程环境），
+          // 按 NAME=value 逐行解析；失败降级为空底表（机制偏离，tests/ORIGIN.md）。
+          let env_base = env_base_pairs()
+          let exec_ctx = tools.ExecCtx(cwd, 120, match output {
+            config.ToolOutput(max_chars) -> max_chars
+          }, visible, cons(home, cons(cwd, nil)), home,
+                    tools.Fs(file_read, file_write, file_mkdir), skills,
+                              tools.EnvView(fn() { env_lib.box_snapshot(env_box) }),
+          // W7-4：sudo 密码回退读取的继承底表；commands.EnvPair → tools.EnvPair。
+          list.map(fn(p) {
+            match p { commands.EnvPair(n, v) -> tools.EnvPair(n, v) }
+          }, env_base))
+          let registry = tools_registry.new()
+          let tool_specs = tools_registry.specs(registry, exec_ctx)
+          match conc {
+            config.Concurrency(max_tools, queue_timeout) -> {
+              let gate = concurrency.new(max_tools, queue_timeout, nil)
+                            let tool_exec = fn(name, args, ctx) {
+                let called = tools_exec.execute(registry, name, args, ctx, proc, gate)
+                if name == "change_workspace" {
+                  match called {
+                    tools.ToolResult(_, true, output) -> {
+                      let next = workspace_from_output(output)
+                      if str.length(next) > 0 { meta_cwd_set(meta_cwd, next) } else { 0 }
+                    }
+                    _ -> 0
+                  }
+                } else { 0 }
+                called
+              }
+              // P5：system 在装配期按模型 reasoning 能力算定，session 内逐字节稳定。
+              let system = system_with_thinking(resolved, system_prompt, thinking)
+              let tool_names = list.map(fn(s) {
+                match s { tools.ToolSpec(n, _, _) -> n }
+              }, tool_specs)
+              let tool_defs = list.map(fn(s) {
+                match s {
+                  tools.ToolSpec(n, desc, schema) -> ctx_types.ToolDef(n, desc, schema)
+                }
+              }, tool_specs)
+              let budget_cfg = budget.default_budget(match resolved {
+                config.Model(_, _, _, _, window, _, _, _, _) -> window
+              })
+              // LLM 请求携带真实 tool schema（原版 buildTools）；agent 只持有列表。
+              let llm_specs = list.map(fn(s) {
+                match s {
+                  ctx_types.ToolDef(n, d, p) -> llm.ToolSpec(n, d, p)
+                }
+              }, tool_defs)
+              let initial_compact_ctx = compact.ContextDeps(system, tool_defs, budget_cfg,
+                fn(_) { result.Err("deps not assembled") },
+                fn(_) { result.Err("deps not assembled") },
+                fn(_) { 0 }, fn(_) { 0 }, 0)
+
+              let wal_append = fn(semantic) {
+                if semantic_str(semantic, "op", "") == "compaction" {
+                  let _ = session_actor.append_compaction(store,
+                    semantic_str(semantic, "summary", ""), json.JArr(nil),
+                    json.object_get(semantic, "archived"),
+                    json.int_value(json.object_get(semantic, "tokensBefore")))
+                  0
+                } else {
+                  let _ = session_actor.append_message(store,
+                    session_actor.message(semantic))
+                  0
+                }
+              }
+              let key_holder = spawn(fn { api_key_loop(api_key) })
+              let llm_stream = fn(req, target) {
+                llm_client.stream(req, target, llm.LLMDeps(
+                  llm_connect, llm_read, llm_write, llm_close,
+                  fn(ms) { time.sleep(ms) }, fn() { time.now_ms() },
+                  api_key_get(key_holder), 0, 120000, 600000))
+              }
+              let ask_ctx = ask_ctx_new()
+              let ctx_build = fn(_system, messages) {
+                let text = frozen_prefix(prefix_cache, once_get(sid_box),
+                  meta_cwd_get(meta_cwd), model_id, build_prefix)
+                prompt.ctx_build_frozen(messages, text)
+              }
+              let recompute_spec = RecomputeSpec(system_prompt, thinking, tool_defs,
+                llm_specs, tool_names, fn() { sid_box_get_safe(sid_box) },
+                fn() { meta_cwd_get(meta_cwd) }, build_prefix, prefix_cache,
+                session_root(home), run_id, run_id, ask_ctx, llm_stream,
+                fn() { time.now_ms() })
+              // 初始 deps 必须经过 recompute：ask/summary 与 shape 全部在那一刻装配。
+              let initial_deps = agent_types.Deps(llm_stream, tool_exec, ctx_build,
+                fn(messages, _ctx) { messages }, budget.decide, wal_append,
+              trace_emit_prod,
+              fn() { str.from_int(time.now_ms()) },
+              fn() { new_id(ids) }, resolved, system, tool_names, exec_ctx,
+              budget_cfg,
+              fn(messages) { budget.estimate_tokens(system, tool_defs, messages) },
+              initial_compact_ctx,
+              fn() { false },
+
+              // W3-2：events.jsonl 镜像回调（原版 run.go:380-419 mirror 同构：O_APPEND+时间戳）。
+              fn(success, error) {
+                if str.length(events_mirror_path) == 0 { 0 } else {
+                  let line = ctl_events.agent_end_line(success, error,
+                    time.now_ms() / 1000)
+                  match fs_lib.append(events_mirror_path, line) {
+                    result.Err(_) -> 1
+                    result.Ok(_) -> 0
+                  }
+                }
+              }, llm_specs,
+              fn() { agent_types.RuntimeIdentity(run_id, role,
+                meta_cwd_get(meta_cwd), session_repo_root) },
+              fn() { runtime_state_lookup(store) })
+              let agent_deps = recompute_deps(initial_deps, resolved, recompute_spec)
+              // W6-F3c：queued 手工压缩在下一工具步边界由 ctx_decide 消费并触发 Force。
+              let manual_compact_flag = compact_flag_new()
+              let agent_deps_flagged = with_manual_compact_flag(agent_deps, manual_compact_flag)
+
+              // W6-F3b：生产 idle 装配。epoch 由 wrapper 独占；arm/cancel 复用 timer actor；
+              // note 走日志；run 复用 recompute 出的 ask/summary/shape + wal_append + trace。
+              let idle_agent_box = idle_agent_box_new()
+              let idle_wrapper_box = idle_agent_box_new()
+              let idle_cfg = IdleConfig(
+                fn(epoch, ms) {
+                  let _ = send(timers, IdleTimerAdd(ms, self(), epoch))
+                  0
+                },
+                fn() {
+                  let _ = send(timers, IdleTimerCancel(self()))
+                  0
+                },
+                fn(text) {
+                  let _ = traced_warn(str.concat("idle: ", text))
+                  0
+                },
+                fn(d) {
+                  match ask_ctx_get(ask_ctx) {
+                    AskCtxSnapshot(messages, _) -> deps_ctx_tokens(d)(messages)
+                  }
+                },
+                fn(d) {
+                  let result = match ask_ctx_get(ask_ctx) {
+                    AskCtxSnapshot(messages, _) ->
+                      idle_compact_with(d, messages, deps_trace_emit(d), wal_append)
+                  }
+                  match result {
+                    compact.CompactResult(_, _, _, _, _, kind, output) -> {
+                      if kind == "success" {
+                        let pid = idle_agent_box_get(idle_agent_box)
+                        if null?(pid) {
+                          0
+                        } else {
+                          let seq = json.int_value(json.object_get(
+                            session_actor.replay(store), "lastSeq"))
+                          let _ = agent_loop.hydrate(pid,
+                            list.map(agent_loop.to_llm_message,
+                              list.filter(ctx_messages.visible, output)), seq)
+                          0
+                        }
+                      } else { 0 }
+                      result
+                    }
+                  }
+                },
+                fn(text) {
+                  let wrapper = idle_agent_box_get(idle_wrapper_box)
+                  if null?(wrapper) {
+                    0
+                  } else {
+                    let _ = send(wrapper, IdlePromptRelease(text))
+                    0
+                  }
+                })
+
+              let settings = spawn(fn { cmd_state_loop(settings_seed(model, thinking, compactor)) })
+              let model_box = spawn(fn { cmd_model_loop(resolved) })
+              let holder = spawn(fn { holder_loop(sref, nil) })
+              let wrapper = wrapper_start_idle_with_box(agent_deps_flagged, key_holder,
+                fn(current, next) {
+                  with_manual_compact_flag(recompute_deps(current, next, recompute_spec),
+                    manual_compact_flag)
+                },
+                idle_cfg, idle_agent_box)
+              let _ = send(wrapper, SetEventHolder(holder))
+              let _ = idle_agent_box_set(idle_wrapper_box, wrapper)
+
+              let cmd_deps = command_deps(home, cfg, model_box, store, sid_box,
+                wrapper, sref, settings, ids, system, tool_defs, fn() {
+                  let _ = send(wrapper, AgentBusyAsk(self()))
+                  match recv() { state -> state }
+                }, ask_ctx, manual_compact_flag,
+                fn(output) {
+                  let pid = idle_agent_box_get(idle_agent_box)
+                  if null?(pid) {
+                    0
+                  } else {
+                    let seq = json.int_value(json.object_get(
+                      session_actor.replay(store), "lastSeq"))
+                    let _ = agent_loop.hydrate(pid,
+                      list.map(agent_loop.to_llm_message,
+                        list.filter(ctx_messages.visible, output)), seq)
+                    0
+                  }
+                },
+                // W8-1：/resume 恢复 meta.currentWorkdir 的写入缝（S5 ②）；
+                // 与 change_workspace 共用同一 meta_cwd cell。
+                fn(cwd) { meta_cwd_set(meta_cwd, cwd) },
+                            env_box, env_base, traced_warn,
+              fn(sid) { refresh_run_session(home, run_id, sid) }, trace_filter)
+
+              let connect = fn(addr, tag) {
+                let sid = ctl.socket_id(transport.connect(t, addr, tag))
+                let _ = send(sm, MapPut(addr, sid))
+                ctl.Socket(sid)
+              }
+              let send_line = fn(addr, line) {
+                if common.starts_with(addr, "tcp-") {
+                  transport.send_line(t, addr, line)
+                } else {
+                  let sid = socket_for(sm, addr)
+                  if str.length(sid) > 0 {
+                    transport.send_line(t, sid, line)
+                  } else {
+                    transport.send_line(t, addr, line)
+                  }
+                }
+              }
+              let close_line = fn(id) {
+                let _ = transport.close_line(t, id)
+                let _ = send(stop, 'stop)
+                0
+              }
+              let listen = fn(addr) {
+                transport.listen(t, addr, current_server(sref))
+              }
+              let arm_timeout = fn(ms, pid) {
+                let _ = send(timers, TimerAdd(ms, pid))
+                0
+              }
+              let cancel_timeout = fn(pid) {
+                let _ = send(timers, TimerCancel(pid))
+                0
+              }
+              let ctl_deps = ctl.CtlDeps(home, fs, ctl.Proc(ctl_proc_run),
+              fn() { str.from_int(time.now_ms()) },
+              fn() { time.now_ms() / 1000 }, cwd_or_empty, ctl_pid_start_time,
+              fn() { new_id(ids) },
+              fn() { current_pid() },
+
+              fn() { transport.reserve(t) }, listen,
+              fn(agent, p) { agent_loop.enqueue(agent, p); 0 },
+              fn(agent) { agent_loop.cancel(agent); 0 },
+              output_sink, arm_timeout, cancel_timeout, connect, send_line, close_line,
+                            ctl.CtlOps(
+              fn(agent, key, value) {
+                let _ = send(agent, ctl.AgentConfigMsg(key, value))
+                0
+              },
+              fn(agent, reason) {
+                let _ = send(agent, ctl.AgentTurnMsg(reason))
+                0
+              },
+              alive, wait_exit_loop, kill_pid,
+              // 斜杠命令统一走 commands 模块；副作用仅经此窄闭包注入 ctl。
+                                          fn(line) { commands.run(cmd_deps, line) },
+              fn(key) { cmd_state_get(settings, key, "") },
+              fn(text) { warn(str.concat("ctl: ", text)) }))
+              let server = ctl_server.start(wrapper, ctl_deps, nil, "")
+              let _ = send(sref, SetServer(server))
+              let _ = send(holder, SetServer(server))
+              result.Ok(RealDeps(ctl_deps, t, wrapper, server, stop, home,
+              agent_deps, cfg, sid_box, run_id, cmd_deps, store))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+}
+}

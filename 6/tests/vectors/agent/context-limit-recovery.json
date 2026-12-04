@@ -1,0 +1,245 @@
+{
+ "id": "agent/context-limit-recovery",
+ "module": "agent",
+ "source": "原源码 /Users/genius/project/ai/pkg/agent/loop.go:220-228（context_length 恢复：compactionRecoveries < maxCompactionRecoveries 则压缩后 continue）、/Users/genius/project/ai/pkg/agent/loop_state.go:13,22,198（maxCompactionRecoveries=1，状态在 loopState）、/Users/genius/project/ai/pkg/agent/llm_retry.go:16-54（普通 error 不重试）；规格推导 docs/modules/06-agent.md §5 R6.7/R6.14、§7；docs/modules/05-context.md §5 R5.6；W11-3b：TextDelta→text_delta（C/llm，补 delta 字段）、tool.exec→tool_execution（X/tool，dur_ms→duration_ms），新增事件镜像（turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end，I/event）与诊断事件（tool_call_invalid_args/tool_call_unresolved/llm_response_json）；见 tests/ORIGIN.md W11-3b",
+ "normalize": [
+  "drop:ts",
+  "sort:fields"
+ ],
+ "input": {
+  "cases": [
+   {
+    "name": "recover-ok",
+    "prompt": {
+     "sessionId": "s-recover-ok",
+     "text": "question",
+     "role": "user",
+     "maxTurns": 0,
+     "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "compact_summary": "SUMMARY-RECOVERED",
+    "compact_messages": [
+     "SUMMARY-RECOVERED"
+    ],
+    "compact_tokens_before": 90000,
+    "compact_tokens_after": 100,
+    "llm_script": [
+     [
+      "start",
+      "error:context_length|too long"
+     ],
+     [
+      "start",
+      "text_delta:RECOVERED",
+      "done:1:1"
+     ]
+    ]
+   },
+   {
+    "name": "recover-fail",
+    "prompt": {
+     "sessionId": "s-recover-fail",
+     "text": "question",
+     "role": "user",
+     "maxTurns": 0,
+     "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:01Z",
+    "compact_summary": "SUMMARY-ONCE",
+    "compact_messages": [
+     "SUMMARY-ONCE"
+    ],
+    "compact_tokens_before": 90000,
+    "compact_tokens_after": 100,
+    "llm_script": [
+     [
+      "start",
+      "error:context_length|too long"
+     ],
+     [
+      "start",
+      "error:context_length|still too long"
+     ]
+    ]
+   },
+   {
+    "name": "ordinary-error",
+    "prompt": {
+     "sessionId": "s-ordinary-error",
+     "text": "question",
+     "role": "user",
+     "maxTurns": 0,
+     "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:02Z",
+    "llm_script": [
+     [
+      "start",
+      "error:rate_limit|rate limit exceeded"
+     ]
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "cases": [
+   {
+    "name": "recover-ok",
+    "events": [
+     "TurnStart",
+     "CompactionStart",
+     "CompactionEnd",
+     "TextDelta",
+     "TokenUsage",
+     "TurnEnd(done)"
+    ],
+    "event_details": [
+     "TurnStart",
+     "CompactionStart",
+     "CompactionEnd:SUMMARY-RECOVERED",
+     "TextDelta:RECOVERED",
+     "TokenUsage:1|1",
+     "TurnEnd:done"
+    ],
+    "trace_events": [
+     "turn|B|id-1||",
+     "turn_start|I|id-1||",
+     "llm_request_json|I|id-1|id-1|",
+     "llm_response_json|I|id-1|id-1|",
+     "compaction|B|id-2|id-1|",
+     "compaction_start|I|id-1|id-1|",
+     "compaction_end|I|id-1|id-1|",
+     "compaction|E|id-2|id-1|",
+     "llm_request_json|I|id-1|id-1|",
+     "text_delta|C|id-1|id-1|chars=9",
+     "turn_end|I|id-1||",
+     "turn|E|id-1||"
+    ],
+    "wal_messages": [
+     "user",
+     "",
+     "assistant"
+    ],
+    "wal_types": [
+     "msg",
+     "compact",
+     "msg"
+    ],
+    "compact_summaries": [
+     "SUMMARY-RECOVERED"
+    ],
+    "compact_calls": [
+     "1"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+     [
+      "system|sys||",
+      "user|question||"
+     ],
+     [
+      "system|sys||",
+      "user|SUMMARY-RECOVERED||"
+     ]
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+     "done"
+    ]
+   },
+   {
+    "name": "recover-fail",
+    "events": [
+     "TurnStart",
+     "CompactionStart",
+     "CompactionEnd",
+     "Error",
+     "TurnEnd(error)"
+    ],
+    "event_details": [
+     "TurnStart",
+     "CompactionStart",
+     "CompactionEnd:SUMMARY-ONCE",
+     "Error:still too long|context_length",
+     "TurnEnd:error"
+    ],
+    "trace_events": [
+     "turn|B|id-1||",
+     "turn_start|I|id-1||",
+     "llm_request_json|I|id-1|id-1|",
+     "llm_response_json|I|id-1|id-1|",
+     "compaction|B|id-2|id-1|",
+     "compaction_start|I|id-1|id-1|",
+     "compaction_end|I|id-1|id-1|",
+     "compaction|E|id-2|id-1|",
+     "llm_request_json|I|id-1|id-1|",
+     "llm_response_json|I|id-1|id-1|",
+     "error|I|id-1|id-1|",
+     "turn_end|I|id-1||",
+     "turn|E|id-1||"
+    ],
+    "wal_messages": [
+     "user",
+     ""
+    ],
+    "wal_types": [
+     "msg",
+     "compact"
+    ],
+    "compact_summaries": [
+     "SUMMARY-ONCE"
+    ],
+    "compact_calls": [
+     "1"
+    ],
+    "llm_calls": 2,
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+     "error"
+    ]
+   },
+   {
+    "name": "ordinary-error",
+    "events": [
+     "TurnStart",
+     "Error",
+     "TurnEnd(error)"
+    ],
+    "event_details": [
+     "TurnStart",
+     "Error:rate limit exceeded|rate_limit",
+     "TurnEnd:error"
+    ],
+    "trace_events": [
+     "turn|B|id-1||",
+     "turn_start|I|id-1||",
+     "llm_request_json|I|id-1|id-1|",
+     "llm_response_json|I|id-1|id-1|",
+     "error|I|id-1|id-1|",
+     "turn_end|I|id-1||",
+     "turn|E|id-1||"
+    ],
+    "wal_messages": [
+     "user"
+    ],
+    "wal_types": [
+     "msg"
+    ],
+    "compact_summaries": [],
+    "compact_calls": [],
+    "llm_calls": 1,
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+     "error"
+    ]
+   }
+  ]
+ }
+}

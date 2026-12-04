@@ -1,0 +1,14 @@
+{
+  "id": "transport/conn-identity-close",
+  "module": "transport",
+  "source": "规格推导 + 原源码：.pge/tasks/task-W2-1-conn.md 窄 Conn 契约（连接身份/关闭/EOF）；原 modules/acp/server.ta EOF 分支只做 rt_shutdown，W2-1 增加 conn.close 且不改变 wire",
+  "normalize": [],
+  "input": {
+    "conn_ids": ["stdio-close", "socket-close"]
+  },
+  "expect": {
+    "distinct_ids": true,
+    "shutdown_calls": 2,
+    "closed": 2
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "id": "acp/steer-sid-isolation",
+  "module": "acp",
+  "source": "用户验收场景 + 规格推导：.pge/tasks/task-W4-4-switch.md AC1「两个 sid 交替 4 次、pid 各自稳定互不串（含一条 steer 场景）」；.pge/w4-decisions.md D5（禁止跨 sid 复用 actor）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "a": {
+      "sessionId": "sid-w44-steer-a-8e14",
+      "system": "sys-w44-steer-a",
+      "prompts": ["W44-STEER-A-FIRST-8e14", "W44-STEER-A-SECOND-8e14"],
+      "llm_script": [
+        ["start", "text_delta:W44-STEER-A-FIRST-REPLY", "gate", "done:1:1"],
+        ["start", "text_delta:W44-STEER-A-SECOND-REPLY", "done:2:1"]
+      ]
+    },
+    "b": {
+      "sessionId": "sid-w44-steer-b-8e14",
+      "system": "sys-w44-steer-b",
+      "prompts": ["W44-STEER-B-FIRST-8e14", "W44-STEER-B-SECOND-8e14"],
+      "llm_script": [
+        ["text_delta:W44-STEER-B-FIRST-REPLY", "done:11:1"],
+        ["text_delta:W44-STEER-B-SECOND-REPLY", "done:22:1"]
+      ]
+    }
+  },
+  "expect": {
+    "requests_per_sid": 2,
+    "pid_count_per_sid": 1,
+    "pids_different": true,
+    "a_bodies_have_b_sentinel": false,
+    "b_bodies_have_a_sentinel": false,
+    "turn_ends_per_sid": 2
+  }
+}

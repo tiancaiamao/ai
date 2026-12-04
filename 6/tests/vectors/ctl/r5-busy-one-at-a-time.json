@@ -1,0 +1,76 @@
+{
+  "id": "ctl/r5-busy-one-at-a-time",
+  "module": "ctl",
+  "source": "原源码 pkg/app/rpc_app.go:366-372、pkg/agent/agent.go:481-530（steeringMode=one-at-a-time 且 pendingSteer 时拒绝第二个 steer）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5-one-cli",
+    "config": {
+      "busy-mode": "steer",
+      "steering-mode": "one-at-a-time",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "work"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "steer-A",
+            "streamingBehavior": "steer"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 3,
+          "method": "prompt",
+          "params": {
+            "text": "steer-B",
+            "streamingBehavior": "steer"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 2,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 3,
+        "error": {
+          "code": "prompt_failed",
+          "message": "steer already pending"
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|work|user",
+      "prompt|steer-A|steer"
+    ],
+    "close_calls": 0
+  }
+}

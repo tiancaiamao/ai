@@ -1,0 +1,96 @@
+// tests/acp_io_test.ta — L1：ACP stdio adapter 的纯逻辑单测（ACP-3）。
+// 只测行缓冲拆分 / EOF 尾行 / NDJSON 帧去尾换行 / CLI 的 acp 路由；
+// 真实 fd 0/1 由 ACP-4 的 L3 smoke 覆盖。
+
+import "ai6:src/acp_io" as acp_io
+import "ai6:src/main" as cli
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/str" as str
+
+type Record { Record(call : String, reply : Pid) }
+type Calls { Calls(reply : Pid) }
+type CallList { CallList(calls : List(String)) }
+
+fn recorder_loop(calls) {
+  receive {
+    Record(call, reply) -> {
+      let _ = send(reply, 0)
+      recorder_loop(list.append(calls, cons(call, nil)))
+    }
+    Calls(reply) -> {
+      let _ = send(reply, CallList(calls))
+      recorder_loop(calls)
+    }
+  }
+}
+
+fn record(pid, call) {
+  let _ = send(pid, Record(call, self()))
+  recv()
+}
+
+fn calls_of(pid) {
+  let _ = send(pid, Calls(self()))
+  match recv() { CallList(xs) -> xs }
+}
+
+fn handlers(rec) {
+  cli.CliHandlersAcp(
+  fn(args) { record(rec, str.concat("serve|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("watch|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("send|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("kill|", str.join(args, ","))); 0 },
+  fn(args) { record(rec, str.concat("ls|", str.join(args, ","))); 0 },
+    fn(args) { record(rec, str.concat("acp|", str.join(args, ","))); 0 },
+  fn() { record(rec, "history|"); 0 },
+  fn() { record(rec, "help|"); 0 },
+  fn(name) { record(rec, str.concat("unknown|", name)); 2 })
+}
+
+fn lines_of(scanned) {
+  match scanned { acp_io.Scan(lines, _) -> lines }
+}
+
+fn rest_of(scanned) {
+  match scanned { acp_io.Scan(_, rest) -> rest }
+}
+
+fn test_scan() {
+  let one = acp_io.scan("", "{\"id\":1}\n")
+  let split1 = acp_io.scan("", "{\"id\":")
+  let split2 = acp_io.scan(rest_of(split1), "2}\n{\"id\":3}\n")
+  let p = acp_io.scan("", "a\nb")
+  let q = acp_io.scan(rest_of(p), "\nc\n")
+  harness.expect_list_str("scan single line", lines_of(one), ["{\"id\":1}"]) +
+  harness.expect_str("scan single rest", rest_of(one), "") +
+  harness.expect_list_str("scan partial no line", lines_of(split1), []) +
+  harness.expect_list_str("scan split lines", lines_of(split2), ["{\"id\":2}", "{\"id\":3}"]) +
+  harness.expect_str("scan split rest", rest_of(split2), "") +
+  harness.expect_list_str("scan first chunk", lines_of(p), ["a"]) +
+  harness.expect_list_str("scan second chunk", lines_of(q), ["b", "c"]) +
+  harness.expect_list_str("eof tail line", acp_io.flush("partial"), ["partial"]) +
+  harness.expect_list_str("eof no tail", acp_io.flush(""), [])
+}
+
+fn test_frame() {
+  harness.expect_str("frame strips newline", acp_io.frame_text("{\"a\":1}\n"), "{\"a\":1}") +
+  harness.expect_str("frame strips crlf", acp_io.frame_text("{\"a\":1}\r\n"), "{\"a\":1}") +
+  harness.expect_str("frame keeps unframed text", acp_io.frame_text("{\"a\":1}"), "{\"a\":1}") +
+  harness.expect_str("frame keeps inner newline", acp_io.frame_text("{\"a\":\"x\\ny\"}\n"), "{\"a\":\"x\\ny\"}")
+}
+
+fn test_dispatch() {
+  let rec = spawn(fn { recorder_loop(nil) })
+  let h = handlers(rec)
+  let code = cli.dispatch(cons("acp", nil), h)
+  let got = str.join(calls_of(rec), "|")
+  harness.expect_int("acp dispatch exit", code, 0) +
+  harness.expect_str("acp dispatch route", got, "acp|")
+}
+
+fn main() {
+  let failed = test_scan() + test_frame() + test_dispatch()
+  if failed != 0 { harness.finish("acp_io", failed) } else { print("acp_io: PASS") }
+}

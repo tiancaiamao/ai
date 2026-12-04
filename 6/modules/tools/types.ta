@@ -1,0 +1,79 @@
+// modules/tools/types.ta — tools 模块本任务所需的 ADT。
+// 不 import llm/agent/context/session/ctl/trace；所有外部副作用只通过 Proc 注入。
+
+import "ai6:modules/config" as config
+import "tinyactor:lib/json" as json
+
+pub type ToolSpec {
+  ToolSpec(name : String, description : String, schema : json.Json)
+}
+
+// Fs 是文件副作用的唯一入口：read 返回 nil 表示文件缺失（对齐 file.read）。
+// 函数字段不标类型（TA 标注函数字段会触发 typechecker 限制，同 Proc）。
+pub type Fs {
+  Fs(read, write, mkdir_p)
+}
+
+// ExecCtx 在 P2-T4a 四字段上扩展（见 tests/ORIGIN.md）：
+// allowedRoots 表达 R3.3 的允许根目录，homeDir 用于 ~ 展开，
+// fs 注入文件副作用，skills 是 config 提供的 skill 索引；
+// W7-2 增 env：deps 注入的 env 有效视图只读句柄（函数字段，快照 fn() -> EnvTable）。
+// W7-4 增 envBase：启动继承底表（deps 经 /usr/bin/env 抓一次的 NAME=value 对），
+// sudo 的 SUDO_PASSWORD 回退读取需要（原版 envinject.Lookup 的 os.LookupEnv 回退；
+// 与 W7-2 已登记的「有效视图 = 继承环境 + overrides − deletions」一致）。
+pub type ExecCtx {
+  ExecCtx(cwd : String, timeoutSec : Int, maxChars : Int, roleTools : List(String),
+    allowedRoots : List(String), homeDir : String, fs : Fs,
+    skills : List(config.Skill), env : EnvView, envBase : List(EnvPair))
+}
+
+// ---- W7-2：env 注入通道的 ADT（契约 I5/I6/I9、§4.5 有效视图合成表）----
+// 「覆盖表 + 删除表」两表状态：同名两状态不并存（set 清 deletion、unset 清 override）。
+// 表本身不可变：每次 set/unset 产生新表，串行化由 env.ta 的 actor 保证。
+pub type EnvPair {
+  EnvPair(name : String, value : String)
+}
+
+pub type EnvTable {
+  EnvTable(overrides : List(EnvPair), deletions : List(String))
+}
+
+// /env list（W7-3）的托管项视图：只含显式 set/unset 的名字，不含继承环境。
+pub type ManagedEntry {
+  ManagedEntry(name : String, value : String, deleted : Bool)
+}
+
+// EnvView 是「每次 bash 调用取一次快照」的窄接口；函数字段不标类型
+// （TA 标注函数字段会触发 typechecker 限制，同 Fs/Proc），
+// snapshot 约定签名 fn() -> EnvTable，返回当前完整表（旧表或新表，无半更新视图）。
+pub type EnvView {
+  EnvView(snapshot)
+}
+
+
+
+pub type ToolResult {
+  ToolResult(id : String, ok : Bool, output : String)
+}
+
+// ProcCall 比文档多 timeoutSec：R3.1 要求 timeout 值可被假 Proc 观察。
+// W7-2 增 env：本次调用的有效视图快照（注入经命令前缀进 argv，W7-D2；
+// 字段本身是「child 视图」的可观察证据，假 Proc 可断言）。
+pub type ProcCall {
+  ProcCall(argv : List(String), stdin : String, cwd : String, timeoutSec : Int,
+    env : EnvTable)
+}
+
+// ProcOutcome 的 timedOut 是执行层的 kill/timeout 证据（假 Proc 也返回该字段）。
+pub type ProcOutcome {
+  ProcOutcome(code : Int, stdout : String, stderr : String, timedOut : Bool)
+}
+
+// run 是函数字段；此处不标注函数类型（TA 标注函数字段会触发 typechecker 限制）。
+pub type Proc {
+  Proc(run)
+}
+
+pub type ToolEntry {
+  ToolEntry(spec : ToolSpec, run)
+}

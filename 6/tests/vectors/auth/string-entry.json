@@ -1,0 +1,22 @@
+{
+  "id": "auth/string-entry",
+  "module": "auth",
+  "source": "原版 /Users/genius/project/ai/pkg/config/auth.go ResolveAPIKeyWithProxy/resolveAPIKeyFromAuth（auth-first、provider 专属 env、大小写不敏感 provider 键）；P8 AC1；auth.json 纯字符串 entry 默认优先于 provider 专属 env",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "provider": "opencode",
+    "env": {
+      "HOME": "/home/ai6",
+      "OPENCODE_API_KEY": "env-fake-key"
+    },
+    "files": {
+      "/home/ai6/.ai/auth.json": "{\"opencode\": \"auth-string-key\"}"
+    }
+  },
+  "expect": {
+    "key": "auth-string-key"
+  }
+}

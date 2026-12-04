@@ -1,0 +1,61 @@
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// W3-2：events.jsonl 字节旁路与 agent_end 镜像行。
+// 语义锚点：原版 watch_model.go:495-532 machineWatch（stat+seek+ReadString 到 EOF
+// 原样打印、末尾一行 __offset；offset 超 EOF 输出 <offset> 不报错）；
+// run.go:380-419 mirror（agent_end 行四字段 JSON + \n）。
+// read_range(path, offset, length) / size_of(path) 为字节窗口注入 seam（session.Fs
+// 同款先例）；output(text) 语义同 print（text 后接一个换行）。
+
+// agent_end 镜像行（含尾换行）。键序按原版 json.Marshal(map) 的字母序。
+pub fn agent_end_line(success, error, ts) {
+  str.concat("{\"error\":", str.concat(json.write(json.JStr(error)),
+    str.concat(",\"success\":", str.concat(if success { "true" } else { "false" },
+      str.concat(",\"timestamp\":", str.concat(str.from_int(ts),
+        ",\"type\":\"agent_end\"}\n"))))))
+}
+
+fn offset_line(n) { str.concat("__offset:", str.from_int(n)) }
+
+// 按 \n 切分逐行 output（print 补回 \n 保持字面）；返回尾部残段（无换行结尾）。
+fn emit_rows(chunk, output) {
+  let i = str.index_of(chunk, "\n")
+  if i < 0 { chunk } else {
+    let _ = output(str.substr(chunk, 0, i))
+    emit_rows(str.substr(chunk, i + 1, str.length(chunk) - i - 1), output)
+  }
+}
+
+// 从 offset 起把 events.jsonl 打印到 EOF，末尾输出 __offset 行；返回 exit code。
+// 尾部残段与 __offset 拼同一行（原版 fmt.Print(line)+Printf("__offset") 的字面）。
+pub fn machine_read(read_range, size_of, output, warn, path, offset) {
+  match size_of(path) {
+    result.Err(_) -> {
+      let _ = warn(str.concat("error: cannot open events file: ", path))
+      1
+    }
+    result.Ok(size) -> {
+      if offset > size {
+        let _ = output(offset_line(offset))
+        0
+      } else {
+        match read_range(path, offset, size - offset) {
+          result.Err(_) -> {
+            // 原版 ReadString 失败 break 后照常输出 __offset（lastOffset 停在 offset）。
+            let _ = output(offset_line(offset))
+            0
+          }
+          result.Ok(chunk) -> {
+            let tail = emit_rows(chunk, output)
+            let _ = if str.length(tail) > 0 {
+              output(str.concat(tail, offset_line(size)))
+            } else { output(offset_line(size)) }
+            0
+          }
+        }
+      }
+    }
+  }
+}

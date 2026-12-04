@@ -1,0 +1,111 @@
+// src/transport_stdio.ta — W2-1：stdio 连接实现（fd 0 读 / fd 1 写 / fd 2 日志）。
+// 唯一保留 fd 操作的 ACP 适配层；分帧委托 modules/transport/framing，Conn 形状来自 modules/transport/conn。
+// 协议层不 import 本文件；src/acp_io.ta 只是兼容薄适配。
+
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/framing" as framing
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/net" as net
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/str" as str
+
+// ---------- stderr 日志（fd 2，不属于协议流） ----------
+
+fn write_all(fd, text, n) {
+  if n <= 0 { 0 } else {
+    match net.write(fd, text) {
+      // nil = VM 已把当前 actor 挂起等 fd 可写；按 primitive 语义直接重试。
+      nil -> write_all(fd, text, n)
+      -1 -> -1
+      written -> if written <= 0 || written > n { -1 } else {
+        if written == n { 0 } else {
+          write_all(fd, str.substr(text, written, n - written), n - written)
+        }
+      }
+    }
+  }
+}
+
+pub fn log(text) {
+  let line = str.concat(text, "\n")
+  let _ = write_all(2, line, str.length(line))
+  0
+}
+
+// ---------- fd 0 行读取 ----------
+
+type Data { Data(chunk : String) }
+type InputEof { InputEof }
+type ReadError { ReadError }
+type ReadRequest { ReadRequest(target : Pid) }
+
+fn deliver(rest, target, queued, eof) {
+  match target {
+    option.Some(t) -> match queued {
+      cons(line, more) -> {
+        let _ = send(t, conn.Line(line))
+        reader_loop(rest, option.None, more, eof)
+      }
+      nil -> if eof {
+        let _ = send(t, 'eof)
+        reader_loop(rest, option.None, nil, eof)
+      } else {
+        reader_loop(rest, target, queued, eof)
+      }
+    }
+    option.None -> reader_loop(rest, target, queued, eof)
+  }
+}
+
+fn reader_loop(rest, target, queued, eof) {
+  receive {
+    ReadRequest(t) -> deliver(rest, option.Some(t), queued, eof)
+    Data(chunk) -> match framing.scan(rest, chunk) {
+      framing.Scan(lines, next) -> deliver(next, target, list.append(queued, lines), eof)
+    }
+    InputEof -> deliver("", target, list.append(queued, framing.flush(rest)), true)
+    ReadError -> {
+      log("acp: stdin read error, closing")
+      deliver("", target, list.append(queued, framing.flush(rest)), true)
+    }
+    _ -> reader_loop(rest, target, queued, eof)
+  }
+}
+
+// nil 表示 actor 已被 VM 挂起等 fd 0 可读，重试不会忙等；硬错误转 EOF 让 server 优雅退出。
+fn pump(reader) {
+  match os.stdin_read(4096) {
+    nil -> pump(reader)
+    'eof -> {
+      let _ = send(reader, InputEof)
+      0
+    }
+    -1 -> {
+      let _ = send(reader, ReadError)
+      0
+    }
+    chunk -> {
+      if str.length(chunk) > 0 { let _ = send(reader, Data(chunk)) } else { 0 }
+      pump(reader)
+    }
+  }
+}
+
+// 写侧：一次一条完整 JSON 行；framing 负责帧尾字节，失败返回 -1（不静默成功）。
+fn write_stdout(text) {
+  write_all(1, text, str.length(text))
+}
+
+pub fn start_conn() {
+  let reader = spawn(fn { reader_loop("", option.None, nil, false) })
+  let _ = spawn(fn { pump(reader) })
+  let read = fn(target) {
+    let _ = send(reader, ReadRequest(target))
+    0
+  }
+  let write = fn(frame) { framing.write_line(write_stdout, frame) }
+  // stdio 生命周期等于进程生命周期；EOF 由 server 收尾，不在这里关 fd 1。
+  let close = fn() { 0 }
+  conn.Conn("stdio", read, write, close)
+}

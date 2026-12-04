@@ -1,0 +1,28 @@
+{
+  "id": "tools/write-then-read",
+  "module": "tools",
+  "source": "原项目 pkg/tools/write.go:50-96（写文件 + MkdirAll + 成功文本）、read.go:157-195（读回）；docs/modules/03-tools.md §5、§6 R3.3",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {},
+    "steps": [
+      {"tool": "write", "args": {"path": "sub/a.txt", "content": "hello\nworld"}},
+      {"tool": "read", "args": {"path": "sub/a.txt"}}
+    ]
+  },
+  "expect": {
+    "results": [
+      {"ok": true, "output_contains": ["Successfully wrote", "sub/a.txt"]},
+      {"ok": true, "output": "hello\nworld"}
+    ],
+    "proc_calls": [],
+    "fs_calls": ["mkdir:/workspace/sub", "write:/workspace/sub/a.txt", "read:/workspace/sub/a.txt"],
+    "files_after": {"/workspace/sub/a.txt": "hello\nworld"}
+  }
+}

@@ -1,0 +1,186 @@
+// modules/ctl/client.ta — watch 的客户端 actor（R7.7/R7.8）。
+// 只经注入 Socket / timer / output 观察服务器与用户；不读文件、不起进程、不真实 sleep。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/types" as ctl
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type ClientLine { ClientLine(line : String) }
+
+pub type ClientTick { ClientTick }
+
+pub type FetchClient { FetchClient(reply : Pid) }
+
+pub type WatchResult {
+  WatchResult(code : Int, printed : List(String))
+}
+
+pub type ClientReply { ClientReply(result : WatchResult) }
+
+pub type ClientDisconnect { ClientDisconnect }
+
+// 断线重连上下文：follow 只允许一次重订阅，且必须从 lastSeq+1 续传（F-GS1-4）。
+type Reconnect { Reconnect(addr : String, from_seq : Int, last_seq : Int, retried : Bool) }
+
+pub type ClientDoneProbe { ClientDoneProbe(reply : Pid) }
+pub type ClientDoneReply { ClientDoneReply(done : Bool) }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+pub fn timeout_ms(text) { flags.duration_ms(text, 0) }
+
+fn subscribe(deps, addr, from_seq, request_id) {
+  let socket = ctl.deps_connect(deps)(addr, addr)
+  let params = obj([dict.Entry("fromSeq", json.JInt(from_seq))])
+  let _ = ctl.deps_send_line(deps)(ctl.socket_id(socket),
+    protocol.request_line(request_id, "subscribe", params))
+  0
+}
+
+fn bump_seq(rc, line) {
+  match rc {
+    Reconnect(addr, from, last, retried) -> {
+      match protocol.decode_update(line) {
+        result.Ok(entry) -> {
+          let seq = protocol.entry_seq(entry)
+          if seq > last { Reconnect(addr, from, seq, retried) } else { rc }
+        }
+        result.Err(_) -> rc
+      }
+    }
+  }
+}
+
+fn is_update(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> false
+    result.Ok(v) -> js(v, "method", "") == "update"
+  }
+}
+
+fn is_error(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> false
+    result.Ok(v) -> null?(json.object_get(v, "error")) == false
+  }
+}
+
+fn is_turn_end(line) {
+  match protocol.decode_update(line) {
+    result.Ok(entry) -> {
+      match protocol.entry_event(entry) {
+        types.TurnEnd(_) -> true
+        _ -> false
+      }
+    }
+    result.Err(_) -> false
+  }
+}
+
+fn emit(deps, line) {
+  let output = ctl.deps_output(deps)
+  let _ = output(line)
+  0
+}
+
+fn stop_timer(deps, timer_ms) {
+  if timer_ms > 0 {
+    let cancel = ctl.deps_cancel_timeout(deps)
+    let _ = cancel(self())
+    0
+  } else { 0 }
+}
+
+fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc) {
+  receive {
+    ClientLine(line) -> {
+      if done {
+        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+      } else if is_update(line) {
+        emit(deps, line)
+        let next = cons(line, printed)
+        let next_rc = bump_seq(rc, line)
+        if follow && is_turn_end(line) {
+          stop_timer(deps, timer_ms)
+          loop(deps, timer_ms, follow, next, 0, true, replay_done, next_rc)
+        } else {
+          loop(deps, timer_ms, follow, next, code, false, replay_done, next_rc)
+        }
+      } else if is_error(line) {
+        emit(deps, line)
+        stop_timer(deps, timer_ms)
+        loop(deps, timer_ms, follow, cons(line, printed), 2, true, replay_done, rc)
+      } else {
+        // 回放完成后 server 才回 subscribe result：非 follow 到此即可退出。
+        if replay_done == false {
+          stop_timer(deps, timer_ms)
+          loop(deps, timer_ms, follow, printed, 0, follow == false, true, rc)
+        } else {
+          loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+        }
+      }
+    }
+    ClientDisconnect -> {
+      match rc {
+        Reconnect(addr, from, last, retried) -> {
+          if follow && last > 0 && retried == false {
+            // 只重连一次；fromSeq 取最后一条 update 的 seq+1，避免全量重放。
+            let _ = subscribe(deps, addr, last + 1, 2)
+            loop(deps, timer_ms, follow, printed, code, done, false,
+              Reconnect(addr, from, last, true))
+          } else {
+            stop_timer(deps, timer_ms)
+            loop(deps, timer_ms, follow, printed, 1, true, replay_done, rc)
+          }
+        }
+      }
+    }
+    ClientTick -> {
+      if done {
+        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+      } else {
+        // 原版 timedOut → 退出码 2；已打印事件保留，不清空。
+        stop_timer(deps, timer_ms)
+        loop(deps, timer_ms, follow, printed, 2, true, replay_done, rc)
+      }
+    }
+    FetchClient(reply) -> {
+      let _ = send(reply, ClientReply(WatchResult(code, list.reverse(printed))))
+      loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+    }
+    ClientDoneProbe(reply) -> {
+      let _ = send(reply, ClientDoneReply(done))
+      loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+    }
+  }
+}
+
+pub fn watch(addr, from_seq, follow, timeout, deps) {
+  let _ = subscribe(deps, addr, from_seq, 1)
+  let timer_ms = timeout_ms(timeout)
+  let rc = Reconnect(addr, from_seq, from_seq - 1, false)
+  let observer = spawn(fn { loop(deps, timer_ms, follow, nil, 0, false, false, rc) })
+  if timer_ms > 0 {
+    let arm = ctl.deps_arm_timeout(deps)
+    let _ = arm(timer_ms, observer)
+    0
+  } else { 0 }
+  observer
+}
+
+// CLI 装配入口：只读取 loop 已有的 done 标志，不改变 watch 协议语义。
+pub fn is_done(pid) {
+  let _ = send(pid, ClientDoneProbe(self()))
+  match recv() { ClientDoneReply(done) -> done }
+}

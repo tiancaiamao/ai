@@ -1,0 +1,130 @@
+{
+  "id": "context/idle/opt-out",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/app/rpc_config_handlers.go:169-175（set auto_compaction）、pkg/app/idle_compact.go:110-115（auto=false 跳过）、pkg/app/idle_compact_test.go:135-151；docs/modules/05-context.md §5 R5.14、§7",
+  "normalize": [
+    "sort:fields",
+    "script:llm=no-network",
+    "render:llm-message=role|text",
+    "fake-clock=timer+epoch injected"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 100,
+      "tierMedium": 50,
+      "tierHigh": 80,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "currentModel": {
+      "provider": "anthropic",
+      "api": "deepseek"
+    },
+    "messages": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "summary": [
+      "SUMMARY-WARM"
+    ],
+    "stages": [
+      {
+        "name": "opt-out-then-next-turn",
+        "tokens": 95,
+        "auto": true,
+        "busy": false,
+        "actions": [
+          "turn_end",
+          "set_auto:false",
+          "advance:295000",
+          "fire_due",
+          "set_auto:true",
+          "advance:295000",
+          "fire_due",
+          "turn_end",
+          "advance:295000",
+          "fire_due",
+          "next_request"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "delays": [
+      295000
+    ],
+    "stages": [
+      {
+        "name": "opt-out-then-next-turn",
+        "trace": [
+          "timer.arm:295000|1",
+          "timer.cancel",
+          "clock:+295000",
+          "timer.none",
+          "clock:+295000",
+          "timer.none",
+          "timer.arm:295000|3",
+          "clock:+295000",
+          "timer.fire@3"
+        ],
+        "events": [
+          "CompactionStart|idle",
+          "CompactionEnd|idle|ok|SUMMARY-WARM"
+        ],
+        "entries": [
+          "Compact|SUMMARY-WARM|snapshot-34.json|34|41"
+        ],
+        "prompts": [],
+        "summaryCallCount": 1,
+        "finalIncludes": [
+          "SUMMARY-WARM",
+          "RECENT-01",
+          "RECENT-02",
+          "RECENT-03",
+          "RECENT-04",
+          "RECENT-05"
+        ],
+        "finalExcludes": [
+          "OLD-01",
+          "OLD-02",
+          "OLD-03",
+          "OLD-04",
+          "OLD-05",
+          "OLD-06",
+          "OLD-07",
+          "OLD-08",
+          "OLD-09",
+          "OLD-10",
+          "OLD-11",
+          "OLD-12",
+          "OLD-13",
+          "OLD-14",
+          "OLD-15"
+        ]
+      }
+    ]
+  },
+  "comment": "auto=false 取消并跳过；重新 true 无 arm，只有下一次 TurnEnd 才安排（epoch 1→2→3）。"
+}

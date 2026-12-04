@@ -1,0 +1,91 @@
+{
+  "id": "config/role-symlink",
+  "module": "config",
+  "source": "docs/design/role-and-instructions.md §2.1/§2.2/§3.3 I1（显式 role 唯一来源 ~/.ai/roles/<name>，符号链接透明，缺目录/非法配置硬错误）；原项目 subcommand/run/run.go:245-250、pkg/agentconfig/config.go:63-78；/tmp/w5-audit.md §1.4/§2 G5.12",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "cases": [
+      {
+        "name": "symlink-dir-loads",
+        "link": "/home/ai6/.ai/roles/via-link -> /home/ai6/project/roles/example",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "via-link"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{}",
+          "/home/ai6/.ai/roles/via-link/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\ntools:\n  - name: read\n    enabled: true\n",
+          "/home/ai6/.ai/roles/via-link/system_prompt.md": "You are linked.\n"
+        },
+        "expect": {
+          "role.name": "via-link",
+          "role.prompt": "You are linked.\n",
+          "role.visible_tools": ["read"]
+        }
+      },
+      {
+        "name": "missing-role-does-not-fall-back",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "gone"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{}",
+          "/home/ai6/.ai/roles/coder/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/coder/system_prompt.md": "You are coder.\n"
+        },
+        "expect": {
+          "error": "role not found: gone"
+        }
+      },
+      {
+        "name": "version-two-hard-error",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "via-link"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{}",
+          "/home/ai6/.ai/roles/via-link/agent.yaml": "version: 2\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/via-link/system_prompt.md": "You are linked.\n"
+        },
+        "expect": {
+          "error": "unsupported agent config version: 2"
+        }
+      },
+      {
+        "name": "missing-version-hard-error",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "via-link"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{}",
+          "/home/ai6/.ai/roles/via-link/agent.yaml": "system_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/via-link/system_prompt.md": "You are linked.\n"
+        },
+        "expect": {
+          "error": "unsupported agent config version: 0"
+        }
+      },
+      {
+        "name": "invalid-yaml-hard-error",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "broken"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{}",
+          "/home/ai6/.ai/roles/broken/agent.yaml": "version: 1\nsystem_prompt\n",
+          "/home/ai6/.ai/roles/broken/system_prompt.md": "You are broken.\n"
+        },
+        "expect": {
+          "error": "failed to load role config: broken"
+        }
+      }
+    ]
+  }
+}

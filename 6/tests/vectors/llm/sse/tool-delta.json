@@ -1,0 +1,14 @@
+{
+  "id": "llm/sse/tool-delta",
+  "module": "llm",
+  "source": "原项目 pkg/llm/client_test.go:348-361（id/name 首帧 + arguments 多帧 + [DONE]）；pkg/llm/client.go:374-399（tool_calls delta 映射）；docs/modules/02-llm.md §5 R2.6、§7",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "sse": "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "events": ["start", "tool_call_delta:call_1|read_file|", "tool_call_delta:||{\"path\":", "tool_call_delta:||\"a.txt\"}", "done"],
+    "args_json": "{\"path\":\"a.txt\"}"
+  }
+}

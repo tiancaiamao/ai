@@ -1,0 +1,67 @@
+{
+  "id": "ctl/r5b-busy-source",
+  "module": "ctl",
+  "source": "R5b 缺陷 F-R5-1：原版 busy 来自 App isStreaming（/Users/genius/project/ai/pkg/app/rpc_app.go:350-432），与 prompt 入口无关；ai6 由 agent 的 TurnStart/TurnEnd 事件驱动 server busy，外部入口（serve --input-file）置忙后 send 走 steer，turn 结束转闲后 send 走新 turn",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5b-busy-source-cli",
+    "config": {
+      "busy-mode": "steer",
+      "steering-mode": "all",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "event": "TurnStart"
+      },
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "steer-mark",
+            "streamingBehavior": "steer"
+          }
+        }
+      },
+      {
+        "event": "TurnEnd",
+        "reason": "done"
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "idle-new-turn"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 2,
+        "result": {
+          "queued": true
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|steer-mark|steer",
+      "turn",
+      "prompt|idle-new-turn|user"
+    ],
+    "close_calls": 0
+  }
+}

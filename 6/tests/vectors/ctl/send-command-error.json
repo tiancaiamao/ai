@@ -1,0 +1,20 @@
+{
+  "id": "ctl/send-command-error",
+  "module": "ctl",
+  "source": "原版 pkg/protocol/acp.go:552-566（命令失败 chunk + JSON-RPC error，send 以 exit 1 结束）；ai6 ctl/server.ta 的 command_failed 错误帧",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "cmd-error-cli",
+    "send_text": "/model 99",
+    "request_id": 1,
+    "from_seq": 1,
+    "delta": "/model failed: model index out of range"
+  },
+  "expect": {
+    "print_count": 1,
+    "exit_code": 1,
+    "done": true
+  }
+}

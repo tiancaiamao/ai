@@ -1,0 +1,25 @@
+{
+  "id": "session/wal/partial-line",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §3/§5/§7；docs/design.md §4 D5、§5 P0 Feature 6、§6 边界条件；新格式不兼容旧 session R4.2；最后一行只写一半时忽略该行，前两行照常 apply",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/home/ai6-append\",\"id\":\"s-partial\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"m1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"m2\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"type\":\"message\",\"id\":\"e3\",\"parentId\":\"e2\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"seq\":3,\"message\":{\"role\":\"user\""
+    ]
+  },
+  "expect": {
+    "error_kind": "",
+    "lastSeq": 2,
+    "messages": [
+      "m1",
+      "m2"
+    ],
+    "next_seq": 3
+  }
+}

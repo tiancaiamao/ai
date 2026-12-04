@@ -1,0 +1,32 @@
+{
+  "id": "ctl/socket-long-path",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.12（超长 id 用短 hash 目录 + id-file 保留原 id）+ docs/design.md §3/§4；TinyActor 无 Unix domain socket，采用 TCP loopback",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/home/ai6-long",
+    "id": "run-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "pid": 8100,
+    "port": 25001,
+    "now": "2026-11-22T01:14:00Z",
+    "id_file": "/tmp/ai6-long.id",
+    "argv": [
+      "serve",
+      "--id-file",
+      "/tmp/ai6-long.id",
+      "--id",
+      "run-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  "expect": {
+    "short_dir": "h-fe1bce1cd8f1c383",
+    "socket": "127.0.0.1:25001",
+    "max_socket_addr_len": 32,
+    "max_run_dir_len": 120,
+    "id_preserved": true,
+    "stable": true
+  }
+}

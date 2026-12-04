@@ -1,0 +1,47 @@
+{
+  "id": "hydrate/top-level-toolcalls",
+  "module": "agent/hydrate",
+  "source": "审计 .pge/w4-audit.md:260-261,312（压缩路径不处理 WAL JSON 的 toolCalls）；ai6 写侧 modules/agent/loop.ta:776-786,801-829（argumentsJson）；原版 /Users/genius/project/ai/pkg/llm/types.go ToolCall",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "t1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "picking"
+            }
+          ],
+          "timestamp": 1,
+          "stopReason": "tool_calls",
+          "toolCalls": [
+            {
+              "id": "tc1",
+              "name": "bash",
+              "argumentsJson": "{\"command\":\"ls\"}"
+            },
+            {
+              "id": "tc2",
+              "name": "read",
+              "argumentsJson": "{\"path\":\"a.txt\"}"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signature": "assistant|picking||tc1:bash:{\"command\":\"ls\"},tc2:read:{\"path\":\"a.txt\"}||stop=tool_calls|tool=|err=false/false|kind=message|summary=|unknown=0",
+    "canonicalContentTypes": [
+      "text",
+      "toolCall",
+      "toolCall"
+    ]
+  }
+}

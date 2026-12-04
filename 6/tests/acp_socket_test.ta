@@ -1,0 +1,228 @@
+// tests/acp_socket_test.ta — W2-3：run 目录 Unix socket L1 向量入口。
+// 真实临时 socket（/tmp 唯一目录）驱动，不落工作树；FAIL 由 harness.finish 强制非零退出。
+// gate-integrity 自动枚举本文件，判定逻辑未改。
+
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/hub" as hub
+import "ai6:modules/transport/unix" as unix
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/net" as net
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn jstr(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn rand_path(tag) {
+  str.join(["/tmp/ai6-w23-", tag, "-", str.from_int(time.now_ms())], "")
+}
+
+// file.stat 不带 mode 位；沿用 T-UDS 的 stat(1) 探测，macOS/Linux 都覆盖。
+fn stat_mode(path) {
+  match process.run("/bin/sh", ["-c",
+    "stat -f %Lp \"$1\" 2>/dev/null || stat -c %a \"$1\"", "sh", path]) {
+    result.Err(_) -> ""
+    result.Ok(p) -> {
+      process.close_stdin(p)
+      let out = str.trim(drain(process.stdout_r(p), ""))
+      let _ = process.wait(p)
+      out
+    }
+  }
+}
+
+fn drain(fd, acc) {
+  match net.read(fd, 4096) {
+    chunk -> if string?(chunk) {
+      drain(fd, str.concat(acc, chunk))
+    } else if str.length(acc) > 0 { acc } else { "" }
+  }
+}
+
+fn retry_connect(path, n) {
+  if n <= 0 { -1 } else {
+    let fd = net.connect_unix(path)
+    if int?(fd) && fd >= 0 {
+      fd
+    } else {
+      let _ = time.sleep(10)
+      retry_connect(path, n - 1)
+    }
+  }
+}
+
+fn write_line(fd, text) {
+  match net.write(fd, text) {
+    n -> if int?(n) { n } else { -1 }
+  }
+}
+
+fn hub_line(h) {
+  let read = conn.read_line(hub.conn_of(h))
+  let _ = read(self())
+  match recv() {
+    conn.Line(text) -> text
+    _ -> "UNEXPECTED"
+  }
+}
+
+fn cleanup(path) {
+  let _ = file.remove(path)
+  0
+}
+
+fn case_path() {
+  let v = harness.load_vector("tests/vectors/unix/control-path.json")
+  let expect = json.object_get(v, "expect")
+  harness.check("path: vector id",
+    harness.vector_id(v) == "transport/unix-control-path") +
+  harness.expect_str("path: control.sock under run dir",
+    paths.control_socket(jstr(expect, "run_dir", "")), jstr(expect, "socket", ""))
+}
+
+fn case_mode() {
+  let v = harness.load_vector("tests/vectors/unix/mode-0600.json")
+  let expect = json.object_get(v, "expect")
+  let path = rand_path("mode")
+  let h = hub.new()
+  match unix.listen(path, h) {
+    result.Err(e) -> {
+      let _ = cleanup(path)
+      harness.expect_str("mode: listen", e, "")
+    }
+    result.Ok(s) -> {
+      let mode = stat_mode(path)
+      let failed = harness.check("mode: vector id",
+        harness.vector_id(v) == "transport/unix-mode-0600") +
+        harness.expect_str("mode: socket is 0600", mode, jstr(expect, "mode", "600"))
+      let _ = unix.close(s)
+      let _ = cleanup(path)
+      failed
+    }
+  }
+}
+
+fn case_stale() {
+  let v = harness.load_vector("tests/vectors/unix/stale-rebind.json")
+  let path = rand_path("stale")
+  let h = hub.new()
+  let raw = net.listen_unix(path)
+  if int?(raw) && raw >= 0 {
+    // 异常退出：fd 关了但 socket 文件残留。
+    let _ = net.close(raw)
+    match unix.listen(path, h) {
+      result.Err(e) -> {
+        let _ = cleanup(path)
+        harness.expect_str("stale: rebind", e, "")
+      }
+      result.Ok(s) -> {
+        let failed = harness.check("stale: vector id",
+          harness.vector_id(v) == "transport/unix-stale-rebind") +
+          harness.expect_str("stale: rebound", "ok", jstr(json.object_get(v, "expect"),
+            "rebound", "ok"))
+        let _ = unix.close(s)
+        let _ = cleanup(path)
+        failed
+      }
+    }
+  } else {
+    let _ = cleanup(path)
+    harness.check("stale: raw listen", false)
+  }
+}
+
+fn case_live() {
+  let v = harness.load_vector("tests/vectors/unix/live-in-use.json")
+  let path = rand_path("live")
+  let h = hub.new()
+  match unix.listen(path, h) {
+    result.Err(e) -> {
+      let _ = cleanup(path)
+      harness.expect_str("live: first listen", e, "")
+    }
+    result.Ok(s) -> {
+      let second = unix.listen(path, h)
+      let failed = harness.check("live: vector id",
+        harness.vector_id(v) == "transport/unix-live-in-use")
+      let failed2 = match second {
+        result.Err(e) -> failed + harness.expect_str("live: second listen is in_use", e,
+          jstr(json.object_get(v, "expect"), "error", "in_use"))
+        result.Ok(other) -> {
+          let _ = unix.close(other)
+          failed + harness.expect_str("live: second listen is in_use", "ok", "in_use")
+        }
+      }
+      let _ = unix.close(s)
+      let _ = cleanup(path)
+      failed2
+    }
+  }
+}
+
+fn case_accept_eof() {
+  let v = harness.load_vector("tests/vectors/unix/accept-eof-harmless.json")
+  let expect = json.object_get(v, "expect")
+  let path = rand_path("eof")
+  let h = hub.new()
+  match unix.listen(path, h) {
+    result.Err(e) -> {
+      let _ = cleanup(path)
+      harness.expect_str("accept-eof: listen", e, "")
+    }
+    result.Ok(s) -> {
+      // stale 探测留下的立即 EOF 连接：accept 循环必须无害关闭并继续服务。
+      let probe = retry_connect(path, 20)
+      let _ = net.close(probe)
+      let cli = retry_connect(path, 20)
+      let _ = write_line(cli, str.concat(jstr(expect, "line", "hello"), "\n"))
+      let got = hub_line(h)
+      let failed = harness.check("accept-eof: vector id",
+        harness.vector_id(v) == "transport/unix-accept-eof-harmless") +
+        harness.expect_str("accept-eof: later client still delivered", got,
+          jstr(expect, "line", "hello"))
+      let _ = net.close(cli)
+      let _ = unix.close(s)
+      let _ = cleanup(path)
+      failed
+    }
+  }
+}
+
+fn case_close_removes() {
+  let v = harness.load_vector("tests/vectors/unix/close-removes-socket.json")
+  let path = rand_path("close")
+  let h = hub.new()
+  match unix.listen(path, h) {
+    result.Err(e) -> {
+      let _ = cleanup(path)
+      harness.expect_str("close: listen", e, "")
+    }
+    result.Ok(s) -> {
+      let _ = unix.close(s)
+      let gone = match fs.stat(path) {
+        result.Err(_) -> true
+        result.Ok(_) -> false
+      }
+      let failed = harness.check("close: vector id",
+        harness.vector_id(v) == "transport/unix-close-removes-socket") +
+        harness.expect_bool("close: socket file removed", gone, true)
+      let _ = cleanup(path)
+      failed
+    }
+  }
+}
+
+fn main() {
+  let failed = case_path() + case_mode() + case_stale() + case_live() +
+    case_accept_eof() + case_close_removes()
+
+  if failed != 0 { harness.finish("acp_socket", failed) } else { print("acp_socket: PASS") }
+}

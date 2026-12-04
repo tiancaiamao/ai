@@ -1,0 +1,57 @@
+{
+  "id": "history/recovery-snapshots",
+  "module": "history",
+  "source": "原源码 + 设计契约：原版 pkg/session/history.go:354-370（searchItemsLocked：当前分支消息 + 每个 compaction 快照）、entries.go:264-282（loadSnapshotMessages 一行坏即整份 err）、history.go:191-194（prepareHistory → EnsureFullyLoaded 先于查询）、pkg/compact/compact.go:592-635（archived_%05d.jsonl 分页写入序）；契约 docs/design/history-cli.md H7/§3、docs/design/session-and-resume.md §6/S7、.pge/w8-decisions.md D6 附；归档页进检索范围是 ai6 契约扩展（原版 search 不读归档页），ORIGIN 登记非等价",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-history",
+    "gitRoot": "/repo",
+    "sessionId": "sess-r",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"sess-r\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+      "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":\"sess-r\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"first compact\",\"tokensBefore\":1000}\n",
+      "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":3,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-2\",\"parentId\":\"e-2\",\"timestamp\":\"2026-12-01T00:00:04Z\",\"seq\":4,\"snapshotRef\":\"compactions/compaction_c-2.jsonl\",\"summary\":\"second compact\",\"tokensBefore\":2000}\n",
+      "{\"type\":\"message\",\"id\":\"e-3\",\"parentId\":\"c-2\",\"timestamp\":\"2026-12-01T00:00:05Z\",\"seq\":5,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"after-2\"}],\"timestamp\":0}}\n"
+    ],
+    "compactions": [
+      {
+        "name": "compaction_c-1.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"snap-1a\"}],\"timestamp\":0}\n",
+          "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"snap-1b\"}],\"timestamp\":0}\n"
+        ]
+      },
+      {
+        "name": "compaction_c-2.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"snap-2\"}],\"timestamp\":0}\n"
+        ]
+      },
+      {
+        "name": "archived_00001.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"archived-1\"}],\"timestamp\":0}\n"
+        ]
+      },
+      {
+        "name": "archived_00002.jsonl",
+        "lines": [
+          "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"archived-2\"}],\"timestamp\":0}\n"
+        ]
+      },
+      {
+        "name": "notes.txt",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"should-not-appear\"}],\"timestamp\":0}\n"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "items": ["user|snap-1a", "assistant|snap-1b", "user|snap-2", "user|archived-1", "assistant|archived-2"],
+    "warns": [],
+    "wal_missing_kind": "wal-missing"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "id": "tools/bash/ok",
+  "module": "tools",
+  "source": "原项目 pkg/tools/bash.go:254（/bin/sh -c 执行）；docs/modules/03-tools.md §7 首个向量",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "printf hello"},
+    "shell": ["/bin/sh", "-c", "printf hello"],
+    "proc": {"code": 0, "stdout": "hello", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": []}
+  },
+  "expect": {
+    "ok": true,
+    "output": "hello",
+    "proc_calls": [["/bin/sh", "-c", "printf hello"]],
+    "call_timeout_sec": 120
+  }
+}

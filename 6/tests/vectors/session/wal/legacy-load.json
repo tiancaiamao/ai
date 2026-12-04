@@ -1,0 +1,30 @@
+{
+  "id": "session/wal/legacy-load",
+  "module": "session",
+  "source": "实测 docs/upstream/top/session-format.md §历史语料；评测反馈 .pge/eval-A1.md 风险 3/4；规格推导 docs/design/session-and-resume.md §3.3、§9 A2/A3",
+  "normalize": [],
+  "input": {
+    "home": "/home/u",
+    "gitRoot": "/repo/main",
+    "sessionId": "s-legacy",
+    "now": "2026-11-21T00:00:00Z",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"old\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"cwd\":\"/repo/main\"}",
+      "{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-11-21T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep\"}]}}",
+      "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"legacy-no-id\"}]}}",
+      "{\"type\":\"compaction\",\"id\":\"c1\",\"parentId\":\"m1\",\"timestamp\":\"2026-11-21T00:00:02Z\",\"snapshotRef\":\"compactions/compaction_00001.jsonl\",\"summary\":\"S\"}",
+      "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"c1\",\"timestamp\":\"2026-11-21T00:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after\"}]}}"
+    ],
+    "snapshotRef": "compactions/compaction_00001.jsonl",
+    "snapshot": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"snapshot\"}]}\n"
+  },
+  "expect": {
+    "messages": [
+      "snapshot",
+      "after"
+    ],
+    "warnings": 1,
+    "snapshot_path": "/home/u/.ai/sessions/--repo-main--/s-legacy/compactions/compaction_00001.jsonl",
+    "lastSeq": 3
+  }
+}

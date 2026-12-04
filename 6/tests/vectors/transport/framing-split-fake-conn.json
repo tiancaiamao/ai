@@ -1,0 +1,15 @@
+{
+  "id": "transport/framing-split-fake-conn",
+  "module": "transport",
+  "source": "规格推导 + 实测：.pge/tasks/task-W2-1-conn.md 行为 1/2/4(a)；原 src/acp_io.ta:18-35 scan/flush；/tmp/W2-1-baseline-bytes.txt 真 stdio initialize 原始字节",
+  "normalize": [],
+  "input": {
+    "conn_ids": ["fake-stdio-a", "fake-socket-b"],
+    "chunks": ["{\"jsonrpc\":\"2.0\",\"id\":1,", "\"method\":\"initialize\",\"params\":{}}\n"]
+  },
+  "expect": {
+        "writes": 1,
+    "frame": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}},\"protocolVersion\":1}}\n",
+    "bytes_equal": true
+  }
+}

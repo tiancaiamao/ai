@@ -1,0 +1,207 @@
+package run
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	tui "github.com/tiancaiamao/ai/subcommand/run/tui"
+)
+
+// defaultRun6Backend 是 `ai run6` 的默认 agent 后端：同仓库 6/ 下的 TinyActor
+// 重写版。可用 --backend 覆盖，便于测试或将来替换实现。
+const defaultRun6Backend = "/Users/genius/project/ai/6/bin/ai"
+
+func run6Usage() string {
+	return `ai run6 - interactive TUI frontend for the ai6 backend
+
+Usage:
+  ai run6 [flags]
+
+Flags:
+  --backend <path>         ai6 backend binary (default: /Users/genius/project/ai/6/bin/ai)
+  --id <run-id>            Force the ai6 run id (otherwise ai6 generates one)
+  --session <path>         Session file path (forwarded to ai6 serve)
+  --system-prompt <text>   Custom system prompt (forwarded to ai6 serve)
+  --timeout <duration>     Total execution timeout (0 = unlimited)
+  --http <addr>            HTTP debug server address (forwarded to ai6 serve)
+  --input <text>           Initial prompt to send after startup
+  --input-file <path>      Read initial prompt from file (avoids ARG_MAX limits)
+  --name <text>            Human-readable name for the run
+  --role <role>            Agent role name: loads ~/.ai/roles/<role>/agent.yaml
+  --model <id>             Override LLM model ID (use "provider/id" for exact match)
+  -h, --help               Print this help
+
+The frontend is the original Go bubbletea TUI; only the served agent is ai6.
+`
+}
+
+// Run6Subcommand starts `ai6 serve` as a detached subprocess and attaches the
+// original Go TUI to it over ACP. It does not start the Go agent: all prompts
+// go through the ai6 backend's control socket and session id.
+func Run6Subcommand(_ string) {
+	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprint(os.Stderr, run6Usage())
+		return
+	}
+
+	fs := flag.NewFlagSet("run6", flag.ExitOnError)
+	backendFlag := fs.String("backend", defaultRun6Backend, "ai6 backend binary")
+	idFlag := fs.String("id", "", "ai6 run id")
+	sessionFlag := fs.String("session", "", "Session file path")
+	systemPromptFlag := fs.String("system-prompt", "", "Custom system prompt")
+	timeoutFlag := fs.Duration("timeout", 0, "Total execution timeout")
+	httpFlag := fs.String("http", "", "HTTP debug server address")
+	inputFlag := fs.String("input", "", "Initial prompt")
+	inputFileFlag := fs.String("input-file", "", "Read initial prompt from file")
+	nameFlag := fs.String("name", "", "Human-readable name")
+	roleFlag := fs.String("role", "", "Agent role name")
+	modelFlag := fs.String("model", "", "Override LLM model ID")
+	_ = fs.Parse(args)
+
+	inputText := *inputFlag
+	if *inputFileFlag != "" {
+		data, err := os.ReadFile(*inputFileFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: failed to read input file: %v\n", err)
+			os.Exit(1)
+		}
+		inputText = string(data)
+	}
+
+	idFile, err := os.CreateTemp("", "ai6-run-*.id")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: failed to create temp file: %v\n", err)
+		os.Exit(1)
+	}
+	idFile.Close()
+	defer os.Remove(idFile.Name())
+
+	cfg := ServeConfig{
+		Session:      *sessionFlag,
+		SystemPrompt: *systemPromptFlag,
+		Timeout:      *timeoutFlag,
+		HTTP:         *httpFlag,
+		Name:         *nameFlag,
+		Role:         *roleFlag,
+		Model:        *modelFlag,
+	}
+
+	backend := strings.TrimSpace(*backendFlag)
+	if backend == "" {
+		backend = defaultRun6Backend
+	}
+	sp, err := startRun6ServeProcess(backend, cfg, idFile.Name(), strings.TrimSpace(*idFlag))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: failed to start ai6 serve process: %v\n", err)
+		os.Exit(1)
+	}
+	sp.meta, err = waitForRunMeta(idFile.Name(), sp, 60*time.Second)
+	if err != nil {
+		sp.stop()
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	// ai6 writes id-file / run.json before opening the ACP unix socket, so a
+	// plain dial here races startup. Wait for the socket file to exist first.
+	if err := waitForRun6Socket(tui.SocketPath("", sp.meta.ID), sp, 60*time.Second); err != nil {
+		sp.stop()
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	client, sid, err := connectACP(tui.SocketPath("", sp.meta.ID))
+	if err != nil {
+		sp.stop()
+		sp.wait()
+		fmt.Fprintf(os.Stderr, "error: cannot attach to ai6 agent: %v\n", err)
+		os.Exit(1)
+	}
+	if inputText != "" {
+		if err := client.PromptAsync(sid, inputText); err != nil {
+			fmt.Fprintf(os.Stderr, "warn: failed to send initial input: %v\n", err)
+		}
+	}
+
+	model := newRunModel(sp.meta, client, sid)
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	go model.consumeACP(client.Updates(), p)
+	if _, err := p.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	}
+
+	sp.stop()
+	sp.wait()
+
+	if m, err := tui.LoadRunMeta(tui.RunMetaPath("", sp.meta.ID)); err == nil && m.Status == tui.StatusFailed {
+		os.Exit(1)
+	}
+}
+
+// startRun6ServeProcess is startServeProcess with an explicit backend path and
+// ai6's --id flag. Everything else (detached process group, flags, stdout)
+// stays identical so TUI cleanup can reuse serveProcess.stop/wait.
+func startRun6ServeProcess(binPath string, cfg ServeConfig, idFile, id string) (*serveProcess, error) {
+	args := []string{"serve"}
+	if id != "" {
+		args = append(args, "--id", id)
+	}
+	args = append(args, "--id-file", idFile)
+	if cfg.Session != "" {
+		args = append(args, "--session", cfg.Session)
+	}
+	if cfg.SystemPrompt != "" {
+		args = append(args, "--system-prompt", cfg.SystemPrompt)
+	}
+	if cfg.Timeout > 0 {
+		args = append(args, "--timeout", cfg.Timeout.String())
+	}
+	if cfg.HTTP != "" {
+		args = append(args, "--http", cfg.HTTP)
+	}
+	if cfg.Name != "" {
+		args = append(args, "--name", cfg.Name)
+	}
+	if cfg.Role != "" {
+		args = append(args, "--role", cfg.Role)
+	}
+	if cfg.Model != "" {
+		args = append(args, "--model", cfg.Model)
+	}
+
+	cmd := exec.Command(binPath, args...)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	sp := &serveProcess{cmd: cmd, exited: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(sp.exited)
+	}()
+	return sp, nil
+}
+
+func waitForRun6Socket(path string, sp *serveProcess, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-sp.exited:
+			return fmt.Errorf("ai6 serve process exited during startup (see %s)", serveErrorLogHint)
+		default:
+		}
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for ai6 ACP socket at %s", path)
+}

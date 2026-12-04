@@ -1,0 +1,39 @@
+{
+  "id": "ctl/protocol-prompt",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §3 CtlMsg、§5 R7.4/R7.5；锚点 /Users/genius/project/ai/docs/rpc-protocol.md 的 session/prompt 形状与 pkg/protocol/acp.go 的 update 通知（ai6 只借通知形状，不实现 ACP 握手）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "prompt-cli",
+    "request_id": 7,
+    "method": "prompt",
+    "params": {
+      "text": "hello ctl",
+      "source": "watch"
+    },
+    "events": []
+  },
+  "expect": {
+    "request": {
+      "id": 7,
+      "method": "prompt",
+      "params": {
+        "text": "hello ctl",
+        "source": "watch"
+      }
+    },
+    "response": {
+      "id": 7,
+      "result": {
+        "queued": true
+      }
+    },
+    "agent_calls": [
+      "prompt|hello ctl|watch"
+    ],
+    "close_calls": 0
+  }
+}

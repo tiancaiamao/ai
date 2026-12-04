@@ -1,0 +1,26 @@
+{
+  "id": "context/thresholds/small-window",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:70-98 DefaultLLMDecideConfig（0 < contextWindow < 800000 时按 25%/75%/35%/50% 派生）；docs/modules/05-context.md §5 R5.2、§7",
+  "normalize": ["sort:fields"],
+  "input": {
+    "contextWindow": 32000,
+    "cases": [
+      {"tokens": 24000, "toolCallsSinceCheck": 0},
+      {"tokens": 8000, "toolCallsSinceCheck": 0}
+    ]
+  },
+  "expect": {
+    "soft": 8000,
+    "hard": 24000,
+    "tierMedium": 11200,
+    "tierHigh": 16000,
+    "intervalLow": 15,
+    "intervalMedium": 10,
+    "intervalHigh": 7,
+    "keepRecent": 5,
+    "decisions": ["Force", "None"],
+    "repeat_100_hash_same": true
+  },
+  "comment": "32000 * 25%/75%/35%/50% = 8000/24000/11200/16000；tokens == hard → Force，tokens == soft 且计数 0 → None。整数除法取整由 Go/TA 的 Int 除法一致给出。"
+}

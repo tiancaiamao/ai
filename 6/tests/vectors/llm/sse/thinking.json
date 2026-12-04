@@ -1,0 +1,13 @@
+{
+  "id": "llm/sse/thinking",
+  "module": "llm",
+  "source": "原项目 pkg/llm/client_test.go:676-680（reasoning_content）；pkg/llm/anthropic.go:239-267（content_block_delta 的 text_delta/thinking_delta/input_json_delta）；docs/modules/02-llm.md §5 R2.6、§7",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+        "sse": "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think-a\"}}]}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think-b\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1}\"}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "events": ["start", "thinking_delta:think-a", "thinking_delta:think-b", "text_delta:answer", "tool_call_delta:||{\"a\":1}", "text_delta:!", "done"]
+  }
+}

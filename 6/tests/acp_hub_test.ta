@@ -1,0 +1,338 @@
+// tests/acp_hub_test.ta — W2-2：Hub 多连接路由 L1 向量入口。
+// 只用 fake Conn 驱动；六个向量逐条对应原版 pkg/transport/hub_test.go，另加写失败隔离。
+// 断言 FAIL 由 harness.finish 强制非零退出；gate-integrity 自动枚举该文件。
+
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/hub" as hub
+import "ai6:modules/agent/types" as types
+import "ai6:tests/fake_conn" as fake_conn
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+import "tinyactor:lib/time" as time
+
+type ReadDone { ReadDone(tag : String, text : String) }
+type RpcWrite { RpcWrite(frame : String) }
+type RpcDone { RpcDone(code : Int, order : List(String)) }
+
+
+fn jstr(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn feed_line(fc, text) {
+  fake_conn.feed_bytes(fc, str.concat(text, "\n"))
+  0
+}
+
+fn attach(h, id) {
+  let fc = fake_conn.new(id)
+  let _ = hub.add_conn(h, fake_conn.conn_of(fc))
+  fc
+}
+
+fn read_inbound(h) {
+  let read = conn.read_line(hub.conn_of(h))
+  let _ = read(self())
+  recv()
+}
+
+
+fn hub_text(msg) {
+  match msg {
+    conn.Line(text) -> text
+    _ -> "UNEXPECTED"
+  }
+}
+
+fn wait_removed(h, id, tries) {
+  if tries == 0 { false } else {
+    if list.member(id, hub.removed(h)) {
+      true
+    } else {
+      let _ = time.sleep(5)
+      wait_removed(h, id, tries - 1)
+    }
+  }
+}
+
+fn req(method, id_text, who) {
+  str.join(["{\"id\":", id_text, ",\"jsonrpc\":\"2.0\",\"method\":\"", method,
+    "\",\"params\":{\"who\":\"", who, "\"}}"], "")
+}
+
+fn load_req(id_text) {
+  str.join(["{\"id\":", id_text,
+    ",\"jsonrpc\":\"2.0\",\"method\":\"session/load\",\"params\":{}}"], "")
+}
+
+fn update(session) {
+  str.join(["{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"",
+    session, "\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}"], "")
+}
+
+fn response(uid, result) {
+  str.join(["{\"id\":", str.from_int(uid), ",\"jsonrpc\":\"2.0\",\"result\":\"", result, "\"}"], "")
+}
+
+fn ok_response(uid) {
+  str.join(["{\"id\":", str.from_int(uid), ",\"jsonrpc\":\"2.0\",\"result\":{}}"], "")
+}
+
+fn error_response(uid) {
+  str.join(["{\"id\":", str.from_int(uid),
+    ",\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"busy\"}}"], "")
+}
+
+fn internal_id(text) {
+  let v = json.parse(text)
+  json.int_value(json.object_get(v, "id"))
+}
+
+fn req_who(text) {
+  jstr(json.object_get(json.parse(text), "params"), "who", "")
+}
+
+
+fn write_hub(h, text) {
+  conn.write_line(hub.conn_of(h), str.concat(text, "\n"))
+}
+
+fn test_response_routing() {
+  let v = harness.load_vector("tests/vectors/hub/response-routing.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  feed_line(a, req("doit", "1", "A"))
+  let ma = hub_text(read_inbound(h))
+  feed_line(b, req("doit", "1", "B"))
+  let mb = hub_text(read_inbound(h))
+  let uid_a = internal_id(ma)
+  let uid_b = internal_id(mb)
+  let code_a = write_hub(h, response(uid_a, "toA"))
+  let code_b = write_hub(h, response(uid_b, "toB"))
+  let wa = fake_conn.wait_writes(a, 1, 200)
+  let wb = fake_conn.wait_writes(b, 1, 200)
+  harness.check("route: vector id", harness.vector_id(v) == "transport/hub-response-routing") +
+    harness.check("route: ids remapped and distinct", uid_a != uid_b) +
+
+  harness.expect_str("route: server sees A request", req_who(ma), "A") +
+  harness.expect_str("route: server sees B request", req_who(mb), "B") +
+  harness.expect_int("route: write A result", code_a, 0) +
+  harness.expect_int("route: write B result", code_b, 0) +
+  harness.expect_str("route: A wire frame", str.join(wa, "|"), jstr(expect, "response_a", "")) +
+  harness.expect_str("route: B wire frame", str.join(wb, "|"), jstr(expect, "response_b", "")) +
+  harness.expect_int("route: no cross talk to A", list.length(wa), 1) +
+  harness.expect_int("route: no cross talk to B", list.length(wb), 1)
+}
+
+
+fn test_broadcast_notification() {
+  let v = harness.load_vector("tests/vectors/hub/notification-broadcast.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  let code = write_hub(h, update("s"))
+  let wa = fake_conn.wait_writes(a, 1, 200)
+  let wb = fake_conn.wait_writes(b, 1, 200)
+  harness.check("broadcast: vector id", harness.vector_id(v) == "transport/hub-notification-broadcast") +
+  harness.expect_int("broadcast: write result", code, 0) +
+  harness.expect_str("broadcast: A frame", str.join(wa, "|"), jstr(expect, "frame", "")) +
+  harness.expect_str("broadcast: B frame", str.join(wb, "|"), jstr(expect, "frame", "")) +
+  harness.check("broadcast: both received", list.length(wa) == 1 && list.length(wb) == 1)
+}
+
+fn test_load_success() {
+  let v = harness.load_vector("tests/vectors/hub/load-routing.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  feed_line(a, load_req("1"))
+  let uid_a = internal_id(hub_text(read_inbound(h)))
+  feed_line(b, load_req("1"))
+  write_hub(h, update("a"))
+  write_hub(h, ok_response(uid_a))
+  let wa = fake_conn.wait_writes(a, 2, 200)
+  let wb = fake_conn.wait_writes(b, 1, 20)
+  let mb = hub_text(read_inbound(h))
+  harness.check("load-ok: vector id", harness.vector_id(v) == "transport/hub-load-routing") +
+  harness.check("load-ok: B load id differs", internal_id(mb) != uid_a) +
+  harness.expect_str("load-ok: replay then response to A", str.join(wa, "|"),
+    str.join([jstr(expect, "update_frame", ""), jstr(expect, "response_frame", "")], "|")) +
+  harness.expect_str("load-ok: B sees nothing", str.join(wb, "|"), "") +
+  harness.expect_int("load-ok: A write count", list.length(wa), 2) +
+  harness.expect_int("load-ok: B write count", list.length(wb), 0)
+}
+
+fn test_load_failure_broadcasts() {
+  let v = harness.load_vector("tests/vectors/hub/load-failure-broadcast.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  feed_line(a, load_req("1"))
+  let uid_a = internal_id(hub_text(read_inbound(h)))
+  feed_line(b, load_req("1"))
+  write_hub(h, update("s"))
+  write_hub(h, error_response(uid_a))
+  let wa = fake_conn.wait_writes(a, 2, 200)
+  let wb = fake_conn.wait_writes(b, 1, 200)
+  let mb = hub_text(read_inbound(h))
+  harness.check("load-fail: vector id", harness.vector_id(v) == "transport/hub-load-failure-broadcast") +
+    harness.check("load-fail: B load id differs", internal_id(mb) != uid_a) +
+    harness.expect_str("load-fail: A replay then error", str.join(wa, "|"),
+      str.join([jstr(expect, "update_frame", ""), jstr(expect, "error_frame", "")], "|")) +
+    harness.expect_str("load-fail: B gets replay broadcast", str.join(wb, "|"),
+      jstr(expect, "update_frame", "")) +
+    harness.expect_int("load-fail: A write count", list.length(wa), 2) +
+    harness.expect_int("load-fail: B write count", list.length(wb), 1)
+}
+
+fn test_load_disconnect_drops() {
+  let v = harness.load_vector("tests/vectors/hub/load-disconnect-drops.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  feed_line(a, load_req("1"))
+  let uid_a = internal_id(hub_text(read_inbound(h)))
+  fake_conn.feed_eof(a)
+  let removed = wait_removed(h, "A", 20)
+  write_hub(h, update("s"))
+  write_hub(h, ok_response(uid_a))
+  let wb = fake_conn.wait_writes(b, 1, 30)
+  harness.check("load-drop: vector id", harness.vector_id(v) == "transport/hub-load-disconnect-drops") +
+    harness.check("load-drop: A removed", removed) +
+    harness.expect_str("load-drop: B sees nothing", str.join(wb, "|"), "") +
+    harness.expect_int("load-drop: B write count", list.length(wb), json.int_value(json.object_get(expect, "b_writes")))
+}
+
+fn read_worker(h, main_pid) {
+  let read = conn.read_line(hub.conn_of(h))
+  let _ = read(self())
+  match recv() {
+    conn.Line(text) -> let _ = send(main_pid, ReadDone("line", text))
+    'eof -> let _ = send(main_pid, ReadDone("eof", ""))
+  }
+}
+
+fn test_close_unblocks_read() {
+  let v = harness.load_vector("tests/vectors/hub/close-unblocks-read.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let me = self()
+  let _ = spawn(fn { read_worker(h, me) })
+  let _ = time.sleep(20)
+  let closed = hub.close(h)
+  match recv() {
+    ReadDone(tag, _) -> harness.check("close: vector id", harness.vector_id(v) == "transport/hub-close-unblocks-read") +
+      harness.expect_int("close: hub close result", closed, 0) +
+      harness.expect_str("close: blocked read unblocked", tag, jstr(expect, "tag", ""))
+  }
+}
+
+fn test_write_failure_isolation() {
+  let v = harness.load_vector("tests/vectors/hub/write-failure-isolation.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  let _ = fake_conn.fail_writes(a, true)
+  let code = write_hub(h, update("s"))
+  let wa = fake_conn.wait_writes(a, 1, 20)
+  let wb = fake_conn.wait_writes(b, 1, 200)
+  let removed = wait_removed(h, "A", 20)
+  feed_line(b, req("doit", "1", "B"))
+  let mb = hub_text(read_inbound(h))
+  let uid_b = internal_id(mb)
+  let code2 = write_hub(h, response(uid_b, "ok"))
+  let wb2 = fake_conn.wait_writes(b, 2, 200)
+  harness.check("isolate: vector id", harness.vector_id(v) == "transport/hub-write-failure-isolation") +
+    harness.expect_int("isolate: failed write result", code, -1) +
+    harness.expect_str("isolate: failed conn wrote nothing", str.join(wa, "|"), "") +
+    harness.expect_str("isolate: B still got broadcast", str.join(wb, "|"), jstr(expect, "frame", "")) +
+    harness.check("isolate: failed conn removed", removed) +
+        harness.expect_str("isolate: server still reads", req_who(mb), "B") +
+    harness.expect_int("isolate: later response result", code2, 0) +
+    harness.expect_str("isolate: B later response", str.join(wb2, "|"),
+      str.join([jstr(expect, "frame", ""), jstr(expect, "response_frame_b", "")], "|"))
+}
+
+// 同一 actor 邮箱里同时排入 RPC 触发与 agent 事件：写 RPC 的同步收口
+// 只能取走 WriteReply，事件必须留给顶层 receive，两者都到且顺序不乱。
+fn rpc_caller(h, main, code, text, order) {
+  if code != -99 && text != "" {
+    let _ = send(main, RpcDone(code, order))
+    0
+  } else {
+    receive {
+      RpcWrite(frame) -> {
+        let result = conn.write_line(hub.conn_of(h), frame)
+        rpc_caller(h, main, result, text, list.append(order, cons("rpc", nil)))
+      }
+      types.TurnEventValue(event) -> {
+        let seen = match event {
+          types.ToolEnd(_, ok, _) -> if ok { "ok" } else { "bad" }
+          _ -> "other"
+        }
+        rpc_caller(h, main, code, seen, list.append(order, cons("event", nil)))
+      }
+    }
+  }
+}
+
+fn case_mailbox_rpc_events(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let fc = attach(h, jstr(input, "conn_id", ""))
+  let me = self()
+  let caller = spawn(fn { rpc_caller(h, me, -99, "", nil) })
+  let event = json.object_get(input, "event")
+  let ok = json.bool_value(json.object_get(event, "ok"))
+  let id = jstr(event, "id", "")
+  let output = jstr(event, "output", "")
+  let _ = send(caller, RpcWrite(jstr(input, "frame", "")))
+  let _ = send(caller, types.TurnEventValue(types.ToolEnd(id, ok, output)))
+    let got = harness.wait_recv("mailbox RPC + event", 3000, "caller", "<none>",
+    RpcDone(-99, nil), fn(msg) {
+      match msg {
+        RpcDone(code, order) -> option.Some(RpcDone(code, order))
+        _ -> option.None
+      }
+    })
+
+    let writes = fake_conn.wait_writes(fc, 1, 200)
+  let want_order = list.map(fn(x) {
+    if json.is_string(x) { json.string_value(x) } else { "" }
+  }, json.array_items(json.object_get(expect, "order")))
+  harness.failed(got) +
+  match harness.value(got) {
+    RpcDone(code, order) ->
+      harness.expect_int("mailbox: write result", code,
+        json.int_value(json.object_get(expect, "write_result"))) +
+      harness.expect_list_str("mailbox: rpc/event order", order, want_order)
+    _ -> 1
+  } +
+  harness.expect_str("mailbox: wire frame", str.join(writes, ""),
+    jstr(expect, "wire_frame", ""))
+
+}
+
+fn main() {
+  let failed = test_response_routing() + test_broadcast_notification() + test_load_success() +
+    test_load_failure_broadcasts() + test_load_disconnect_drops() + test_close_unblocks_read() +
+    test_write_failure_isolation() + case_mailbox_rpc_events("tests/vectors/acp/mailbox-rpc-events.json")
+
+
+  if failed != 0 { harness.finish("acp_hub", failed) } else { print("acp_hub: PASS") }
+}

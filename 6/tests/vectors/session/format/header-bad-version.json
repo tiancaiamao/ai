@@ -1,0 +1,12 @@
+{
+  "id": "session/format/header-bad-version",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/entries.go:16,33-38 CurrentSessionVersion；规格推导 docs/design/session-and-resume.md §3.1（版本不识别拒绝）",
+  "normalize": [],
+  "input": {
+    "line": "{\"cwd\":\"/tmp\",\"id\":\"s-1\",\"timestamp\":\"2026-11-27T00:00:00Z\",\"type\":\"session\",\"version\":2}"
+  },
+  "expect": {
+    "error_kind": "bad-header"
+  }
+}

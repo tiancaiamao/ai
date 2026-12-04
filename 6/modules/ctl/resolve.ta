@@ -1,0 +1,134 @@
+// modules/ctl/resolve.ta — send/watch/kill 的 run 目标解析（fix-r1 项 3）。
+// registry 是唯一事实来源：精确 id 优先，其次唯一前缀；显式 --id-file 直接读取。
+// 失败区分歧义（code 2）与未命中/文件缺失（code 1），不再把缺失伪装成 bad id file。
+
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/common" as common
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/registry" as registry
+import "ai6:modules/ctl/types" as ctl
+
+pub type Resolution {
+  Resolved(id : String, file : String)
+  Failed(code : Int, msg : String)
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn from_file(deps, file) {
+  let text = ctl.fs_read(ctl.deps_fs(deps), file)
+  if null?(text) {
+    Failed(1, str.concat("id file not found: ", file))
+  } else {
+    match json.try_parse(text) {
+      result.Err(_) -> {
+        // 原版 id-file 只含 id + "\n"；纯文本取 trim 后的 id，socket 从内部 run.json 取。
+        let plain = str.trim(text)
+        if str.length(plain) == 0 {
+          Failed(1, str.concat("bad id file: ", file))
+        } else {
+          Resolved(plain, str.concat(paths.run_dir(ctl.deps_home(deps), plain), "/run.json"))
+        }
+      }
+      result.Ok(v) -> {
+        // 兼容 ai6 旧格式 JSON（含 socket）。
+        let id = js(v, "id", "")
+        if str.length(id) == 0 {
+          Failed(1, str.concat("bad id file: ", file))
+        } else {
+          Resolved(id, file)
+        }
+      }
+    }
+  }
+}
+
+fn candidate(fields, exact, prefix, hits, exact_hit) {
+  match fields {
+    nil -> if exact_hit { Resolved(exact, "") } else {
+      match hits {
+        nil -> Failed(1, str.concat("no running run found matching \"",
+          str.concat(prefix, "\"")))
+        cons(only, nil) -> Resolved(only, "")
+        cons(_, cons(_, _)) -> Failed(1, str.concat("ambiguous run id \"", str.concat(prefix,
+          str.concat("\": ", str.join(list.reverse(hits), ", ")))))
+      }
+    }
+    cons(f, rest) -> {
+      let id = json.string_value(json.field_key(f))
+      let status = json.string_value(json.field_value(f))
+            // D21：run.json 落盘四态；可清理的是 running / failed，killed/done 不解析。
+      let visible = status == "running" || status == "failed"
+      let is_exact = visible && id == exact
+      let is_prefix = visible && str.length(prefix) > 0 && common.starts_with(id, prefix)
+      candidate(rest, exact, prefix,
+                if is_prefix && list.member(id, hits) == false { cons(id, hits) } else { hits },
+        exact_hit || is_exact)
+    }
+  }
+}
+
+// 解析结果中的 file 为实际 id-file 路径；registry 命中时取该 run 的注册副本。
+pub fn resolve(deps, id, id_file) {
+  if str.length(id) > 0 && str.length(id_file) > 0 {
+    Failed(2, "ambiguous: specify either --id or --id-file")
+  } else if str.length(id_file) > 0 {
+    from_file(deps, id_file)
+  } else if str.length(id) == 0 {
+    Failed(1, "missing run id: use --id or --id-file")
+  } else {
+    let reg = registry.load(deps)
+    match candidate(json.object_fields(reg), id, id, nil, false) {
+      Resolved(found, _) -> Resolved(found,
+        str.concat(paths.run_dir(ctl.deps_home(deps), found), "/run.json"))
+      Failed(code, msg) -> Failed(code, msg)
+    }
+  }
+}
+// W3-2：--since 机器模式的目标解析：原版 resolveRunForMachineWatch
+// （/Users/genius/project/ai/subcommand/run/watch_model.go:852-889）不看 run 状态，
+// 已完成 run 也能读 events.jsonl；显式 id 先精确命中，其次按前缀在全部 run 里找。
+fn prefix_hits(ids, prefix, hits) {
+  match ids {
+    nil -> hits
+    cons(id, rest) -> prefix_hits(rest, prefix,
+      if common.starts_with(id, prefix) && list.member(id, hits) == false {
+        cons(id, hits)
+      } else { hits })
+  }
+}
+
+fn machine_hit(hits, prefix) {
+  match hits {
+    nil -> Failed(1, str.concat("no run found matching \"", str.concat(prefix, "\"")))
+    cons(only, nil) -> Resolved(only, "")
+    cons(_, cons(_, _)) -> Failed(2, str.concat("ambiguous prefix \"", str.concat(prefix,
+      str.concat("\" matches ", str.concat(str.from_int(list.length(hits)), " runs")))))
+  }
+}
+
+pub fn machine(deps, id, id_file) {
+  if str.length(id) > 0 && str.length(id_file) > 0 {
+    Failed(2, "ambiguous: specify either --id or --id-file")
+  } else if str.length(id_file) > 0 {
+    from_file(deps, id_file)
+  } else if str.length(id) == 0 {
+    Failed(1, "missing run id: use --id or --id-file")
+  } else {
+    let ids = registry.all_ids(deps)
+    let hit = if list.member(id, ids) {
+      Resolved(id, "")
+    } else { machine_hit(prefix_hits(ids, id, nil), id) }
+    match hit {
+      Resolved(found, _) -> Resolved(found,
+        str.concat(paths.run_dir(ctl.deps_home(deps), found), "/run.json"))
+      Failed(code, msg) -> Failed(code, msg)
+    }
+  }
+}

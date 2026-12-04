@@ -1,0 +1,14 @@
+{
+  "id": "ctl/context-usage",
+  "module": "ctl",
+  "source": "原源码 /Users/genius/project/ai/pkg/protocol/acp.go:673-685（usage_update: used=Usage.TotalTokens, size=ContextWindow，仅 assistant+size>0 发）；.pge/w3-decisions.md D19（W3-4a 先加 ContextUsage 语义与 ACP 映射，不动 stdout 字面行）",
+  "normalize": [],
+  "input": {
+    "used": 123,
+    "size": 456
+  },
+  "expect": {
+    "wire": "{\"sessionUpdate\":\"usage_update\",\"size\":456,\"used\":123}",
+    "legacy_wire": "{\"input\":12,\"output\":34,\"type\":\"TokenUsage\"}"
+  }
+}

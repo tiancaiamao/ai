@@ -1,0 +1,188 @@
+// modules/context/idle.ta — R5.11–R5.15 idle compaction 状态机（P3-T2d）。
+// timer/clock/epoch/事件/session/LLM 全部经 IdleDeps 与 ContextDeps 注入；
+// 本文件不读写文件、网络、时钟，也不调用 sleep。
+
+import "ai6:modules/context/compact" as compact
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+const IDLE_DELAY_MS = 295000
+
+// epoch 从 0 起，第一次 TurnEnd 变为 1（与原版 scheduleIdleCompaction 的 ++ 对齐）。
+// armedEpoch < 0 表示当前无 timer；queued 是 compaction 进行中到达的 prompt。
+pub type IdleState {
+  IdleState(epoch : Int, armedEpoch : Int, running : Bool, auto : Bool, queued : List(String))
+}
+
+// arm/cancel/note/prompt/run 都是窄接口：fake 在内存中记录，P4 可换成 actor timer。
+pub type IdleDeps { IdleDeps(arm, cancel, note, prompt, run) }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+pub fn new_state(auto) { IdleState(0, -1, false, auto, nil) }
+
+// provider_of: 取当前模型的 provider 字段，不看 api 字符串。
+pub fn provider_of(model) {
+  str.lower(str.trim(js(model, "provider", "")))
+}
+
+pub fn idle_delay_ms(provider) {
+  let p = str.lower(str.trim(provider))
+  if p == "anthropic" || p == "openai" || p == "zai" { IDLE_DELAY_MS } else { 0 }
+}
+
+pub fn epoch_of(state) {
+  match state {
+    IdleState(epoch, _, _, _, _) -> epoch
+  }
+}
+
+fn note(deps, text) {
+  match deps {
+    IdleDeps(_, _, sink, _, _) -> sink(text)
+  }
+}
+
+fn cancel_timer(state, deps) {
+  match state {
+    IdleState(epoch, armed, running, auto, queued) -> {
+      if armed >= 0 {
+        let _ = match deps {
+          IdleDeps(_, cancel, _, _, _) -> cancel()
+        }
+        IdleState(epoch, -1, running, auto, queued)
+      } else {
+        state
+      }
+    }
+  }
+}
+
+// turn_end: epoch+1；先取消旧 timer，再按 delay 与 auto 决定是否安排一次。
+pub fn turn_end(state, delay, deps) {
+  match cancel_timer(state, deps) {
+    IdleState(epoch, _, running, auto, queued) -> {
+      let nextEpoch = epoch + 1
+      if delay > 0 && auto {
+        let _ = match deps {
+          IdleDeps(arm, _, _, _, _) -> arm(nextEpoch, delay)
+        }
+        IdleState(nextEpoch, nextEpoch, running, auto, queued)
+      } else {
+        IdleState(nextEpoch, -1, running, auto, queued)
+      }
+    }
+  }
+}
+
+// prompt: 任何用户输入都使 epoch+1 并取消未触发的 timer；
+// compaction 进行中只排队，等 finish 再入队，避免与 AgentContext 竞态。
+pub fn prompt(state, text, deps) {
+  match cancel_timer(state, deps) {
+    IdleState(epoch, armed, running, auto, queued) -> {
+      if running {
+        IdleState(epoch + 1, armed, running, auto, list.append(queued, cons(text, nil)))
+      } else {
+        let _ = match deps {
+          IdleDeps(_, _, _, enqueue, _) -> enqueue(text)
+        }
+        IdleState(epoch + 1, armed, running, auto, queued)
+      }
+    }
+  }
+}
+
+// set_config: auto=false 立即取消当前 idle 周期；重新 true 不安排 timer。
+pub fn set_config(state, auto, deps) {
+  match state {
+    IdleState(epoch, armed, running, oldAuto, queued) -> {
+      if auto || oldAuto == false {
+        IdleState(epoch, armed, running, auto, queued)
+      } else {
+        match cancel_timer(state, deps) {
+          IdleState(e, _, r, _, q) -> IdleState(e + 1, -1, r, auto, q)
+        }
+      }
+    }
+  }
+}
+
+// begin/finish: 模拟原版 idleCompactMu 的锁窗口；fire 复用同一对操作。
+pub fn begin(state, deps) {
+  match state {
+    IdleState(epoch, armed, _, auto, queued) -> {
+      let _ = note(deps, "idle.running")
+      IdleState(epoch, armed, true, auto, queued)
+    }
+  }
+}
+
+fn flush(pending, deps) {
+  if null?(pending) {
+    nil
+  } else {
+    let _ = match deps {
+      IdleDeps(_, _, _, enqueue, _) -> enqueue(car(pending))
+    }
+    flush(cdr(pending), deps)
+  }
+}
+
+pub fn finish(state, deps) {
+  match state {
+    IdleState(epoch, armed, running, auto, queued) -> {
+      if running {
+        let _ = flush(queued, deps)
+        IdleState(epoch, -1, false, auto, nil)
+      } else {
+        state
+      }
+    }
+  }
+}
+
+fn result_kind(r) {
+  match r {
+    compact.CompactResult(_, _, _, _, _, kind, _) -> kind
+  }
+}
+
+// fire: 定时器回调。epoch 不匹配（stale）、busy、auto=false 或低于 soft 阈值都直接跳过。
+pub fn fire(state, epoch, tokens, busy, deps, idleDeps) {
+  match state {
+    IdleState(current, _, running, auto, queued) -> {
+      if epoch != current {
+        let _ = note(idleDeps, str.concat("idle.stale@", str.from_int(epoch)))
+        state
+      } else if running {
+        let _ = note(idleDeps, "idle.skip:running")
+        state
+      } else if busy {
+        let _ = note(idleDeps, "idle.skip:busy")
+        state
+      } else if auto == false {
+        let _ = note(idleDeps, "idle.skip:auto-off")
+        state
+      } else if tokens < compact.soft_limit(deps) {
+        let _ = note(idleDeps, "idle.skip:below-threshold")
+        state
+      } else {
+        let started = IdleState(current, -1, true, auto, queued)
+        let r = match idleDeps {
+          IdleDeps(_, _, _, _, run) -> run()
+        }
+                let kind = result_kind(r)
+        let _ = if kind != "success" {
+          note(idleDeps, str.concat("idle.failed:", kind))
+        } else {
+          false
+        }
+        finish(started, idleDeps)
+      }
+    }
+  }
+}

@@ -1,0 +1,259 @@
+// modules/ctl/protocol.ta — 本地 JSONL 控制协议的编解码与事件环形缓存（R7.4/R7.7）。
+// 只处理值：socket 收发、agent 调用、时间都由 CtlDeps 注入，本文件不含副作用。
+
+import "ai6:modules/agent/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type Entry {
+  Entry(seq : Int, event : types.TurnEvent)
+}
+
+pub type Request {
+  Request(id : Int, method : String, params : json.Json)
+}
+
+pub fn entry_seq(e) {
+  match e { Entry(seq, _) -> seq }
+}
+
+pub fn entry_event(e) {
+  match e { Entry(_, event) -> event }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+// TurnEvent 的 JSON 形状只来自 agent/types.ta 的真实构造器字段。
+pub fn event_to_json(event) {
+  match event {
+    types.TurnStart -> obj([dict.Entry("type", json.JStr("TurnStart"))])
+    types.TurnEnd(reason) -> obj([
+      dict.Entry("type", json.JStr("TurnEnd")),
+      dict.Entry("reason", json.JStr(reason))
+    ])
+    types.TextDelta(s) -> obj([
+      dict.Entry("type", json.JStr("TextDelta")),
+      dict.Entry("text", json.JStr(s))
+    ])
+    types.ThinkingDelta(s) -> obj([
+      dict.Entry("type", json.JStr("ThinkingDelta")),
+      dict.Entry("text", json.JStr(s))
+    ])
+    types.ToolStart(id, name) -> obj([
+      dict.Entry("type", json.JStr("ToolStart")),
+      dict.Entry("id", json.JStr(id)),
+      dict.Entry("name", json.JStr(name))
+    ])
+    types.ToolEnd(id, ok, output) -> obj([
+      dict.Entry("type", json.JStr("ToolEnd")),
+      dict.Entry("id", json.JStr(id)),
+      dict.Entry("ok", json.JBool(ok)),
+      dict.Entry("output", json.JStr(output))
+    ])
+    types.TokenUsage(input, output) -> obj([
+      dict.Entry("type", json.JStr("TokenUsage")),
+      dict.Entry("input", json.JInt(input)),
+      dict.Entry("output", json.JInt(output))
+    ])
+    types.ContextUsage(used, size) -> obj([
+      dict.Entry("type", json.JStr("ContextUsage")),
+      dict.Entry("used", json.JInt(used)),
+      dict.Entry("size", json.JInt(size))
+    ])
+    types.CompactionAsk -> obj([dict.Entry("type", json.JStr("CompactionAsk"))])
+    types.CompactionStart -> obj([dict.Entry("type", json.JStr("CompactionStart"))])
+    types.CompactionEnd(summary) -> obj([
+      dict.Entry("type", json.JStr("CompactionEnd")),
+      dict.Entry("summary", json.JStr(summary))
+    ])
+    types.Error(msg, stack) -> obj([
+      dict.Entry("type", json.JStr("Error")),
+      dict.Entry("message", json.JStr(msg)),
+      dict.Entry("stack", json.JStr(stack))
+    ])
+  }
+}
+
+pub fn event_from_json(v) {
+  let t = js(v, "type", "")
+  if t == "TurnStart" {
+    result.Ok(types.TurnStart)
+  } else if t == "TurnEnd" {
+    result.Ok(types.TurnEnd(js(v, "reason", "")))
+  } else if t == "TextDelta" {
+    result.Ok(types.TextDelta(js(v, "text", "")))
+  } else if t == "ThinkingDelta" {
+    result.Ok(types.ThinkingDelta(js(v, "text", "")))
+  } else if t == "ToolStart" {
+    result.Ok(types.ToolStart(js(v, "id", ""), js(v, "name", "")))
+  } else if t == "ToolEnd" {
+    result.Ok(types.ToolEnd(js(v, "id", ""), jb(v, "ok", false), js(v, "output", "")))
+  } else if t == "TokenUsage" {
+    result.Ok(types.TokenUsage(ji(v, "input", 0), ji(v, "output", 0)))
+  } else if t == "ContextUsage" {
+    result.Ok(types.ContextUsage(ji(v, "used", 0), ji(v, "size", 0)))
+  } else if t == "CompactionAsk" {
+    result.Ok(types.CompactionAsk)
+  } else if t == "CompactionStart" {
+    result.Ok(types.CompactionStart)
+  } else if t == "CompactionEnd" {
+    result.Ok(types.CompactionEnd(js(v, "summary", "")))
+  } else if t == "Error" {
+    result.Ok(types.Error(js(v, "message", ""), js(v, "stack", "")))
+  } else {
+    result.Err(str.concat("unknown event type: ", t))
+  }
+}
+
+// D19：ContextUsage 与原版 usage_update 的字节形状（pkg/protocol/acp.go:673-685）。
+// 本棒只提供编解码函数，不改 agent 发出的事实事件，也不切 stdout 消费者。
+pub fn context_usage_update(used, size) {
+  obj([
+    dict.Entry("sessionUpdate", json.JStr("usage_update")),
+    dict.Entry("used", json.JInt(used)),
+    dict.Entry("size", json.JInt(size))
+  ])
+}
+
+pub fn context_usage_from_update(v) {
+  if js(v, "sessionUpdate", "") == "usage_update" {
+    result.Ok(types.ContextUsage(ji(v, "used", 0), ji(v, "size", 0)))
+  } else {
+    result.Err(str.concat("unknown sessionUpdate: ", js(v, "sessionUpdate", "")))
+  }
+}
+
+pub fn request_json(id, method, params) {
+  obj([
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ])
+}
+
+pub fn request_line(id, method, params) {
+  json.write(request_json(id, method, params))
+}
+
+pub fn parse_request(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> result.Err("bad_json")
+    result.Ok(v) -> {
+      let method = js(v, "method", "")
+      let params = json.object_get(v, "params")
+      if str.length(method) == 0 {
+        result.Err("bad_request")
+      } else {
+        let p = if null?(params) { obj(nil) } else { params }
+        result.Ok(Request(ji(v, "id", 0), method, p))
+      }
+    }
+  }
+}
+
+pub fn result_json(id, value) {
+  obj([
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("result", value)
+  ])
+}
+
+pub fn error_json(id, code, message) {
+  obj([
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("error", obj([
+      dict.Entry("code", json.JStr(code)),
+      dict.Entry("message", json.JStr(message))
+    ]))
+  ])
+}
+
+pub fn update_json(seq, event) {
+  obj([
+    dict.Entry("method", json.JStr("update")),
+    dict.Entry("params", obj([
+      dict.Entry("event", event_to_json(event)),
+      dict.Entry("seq", json.JInt(seq))
+    ]))
+  ])
+}
+
+pub fn decode_update(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> result.Err("bad_json")
+    result.Ok(v) -> {
+      if js(v, "method", "") != "update" {
+        result.Err("not_update")
+      } else {
+        let params = json.object_get(v, "params")
+        match event_from_json(json.object_get(params, "event")) {
+          result.Err(msg) -> result.Err(msg)
+          result.Ok(event) -> result.Ok(Entry(ji(params, "seq", 0), event))
+        }
+      }
+    }
+  }
+}
+
+fn last_entry_from(entries, last) {
+  match entries {
+    nil -> last
+    cons(e, rest) -> last_entry_from(rest, e)
+  }
+}
+
+pub fn last_entry(entries) {
+  last_entry_from(entries, Entry(0, types.TurnStart))
+}
+
+fn last_seq(entries) { entry_seq(last_entry(entries)) }
+
+pub fn append_event(entries, event) {
+  let seq = last_seq(entries) + 1
+  list.append(entries, cons(Entry(seq, event), nil))
+}
+
+fn has_seq(entries, seq) {
+  list.foldl(fn(found, e) { found || entry_seq(e) == seq }, false, entries)
+}
+
+fn range_complete(entries, from, to) {
+  list.foldl(fn(ok, seq) { ok && has_seq(entries, seq) }, true, list.range(from, to + 1))
+}
+
+// 回放前先校验连续段：缺段返回 gap，不让 watch 静默丢事件。
+// 空缓存没有任何段，也就没有可缺的段：seq ≥ from 的回放为空，返回 Ok(nil)。
+pub fn cache_from(entries, from) {
+  match entries {
+    nil -> result.Ok(nil)
+    cons(first, _) -> {
+      let last = last_seq(entries)
+            // from == last+1 是断线重连的合法续订阅点：缓存里没有缺段，回放为空。
+      if from < entry_seq(first) || from > last + 1 {
+        result.Err("gap")
+      } else if range_complete(entries, from, last) == false {
+        result.Err("gap")
+      } else {
+        result.Ok(list.filter(fn(e) { entry_seq(e) >= from }, entries))
+      }
+    }
+  }
+}

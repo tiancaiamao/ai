@@ -1,0 +1,88 @@
+{
+  "id": "agent/malformed-tool-args",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/tool_exec.go:80-120（参数解析失败转为错误结果）；规格推导 docs/modules/06-agent.md §5 R6.2、§6、§7，docs/design.md §5 P0 Feature 4(6)",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-malformed",
+      "text": "read bad",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [],
+    "expected_concurrency": 0,
+    "release_order": [],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"path\":",
+        "done:1:0"
+      ],
+      [
+        "start",
+        "text_delta:recovered",
+        "done:0:1"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "Error",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "Error:invalid tool args|{\"path\":",
+      "ToolEnd:c1|false|invalid tool args: {\"path\":",
+      "TokenUsage:1|0",
+      "TextDelta:recovered",
+      "TokenUsage:0|1",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|read bad||",
+      "assistant|||c1:read:{\"path\":",
+      "toolResult|invalid tool args: {\"path\":|c1|",
+      "assistant|recovered||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|read bad||"
+      ],
+      [
+        "system|sys||",
+        "user|read bad||",
+        "assistant|||c1:read:{\"path\":",
+        "toolResult|invalid tool args: {\"path\":|c1|"
+      ]
+    ],
+    "tool_calls": [],
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

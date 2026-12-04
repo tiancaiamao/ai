@@ -33,6 +33,8 @@ func main() {
 		acp.ACPSubcommand()
 	case "run":
 		run.RunSubcommand(binPath)
+	case "run6":
+		run.Run6Subcommand(binPath)
 	case "serve":
 		run.ServeSubcommand(binPath)
 	case "watch":

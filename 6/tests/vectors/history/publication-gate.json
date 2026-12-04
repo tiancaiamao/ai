@@ -1,0 +1,20 @@
+{
+  "id": "history/publication-gate",
+  "module": "history",
+  "source": "设计契约：docs/design/GAPS.md G8.5「无归档则命令不发布（避免可用但搜不到）」；.pge/w8-audit.md §1 G8.5（compactions/archived_NNNNN.jsonl 写侧已有，读侧/发布门缺）；docs/design/session-and-resume.md §6（archived_%05d.jsonl 命名）；原版 pkg/compact/compact.go:592-635 只写 archived_* 分页。向量为契约推导，非原版逐字行为",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-history",
+    "gitRoot": "/repo",
+    "sessionId": "sess-h",
+    "cases": [
+      {"name": "no-compactions-dir", "names": [], "gate": false},
+      {"name": "snapshot-only", "names": ["compaction_c-1.jsonl"], "gate": false},
+      {"name": "has-archive-page", "names": ["compaction_c-1.jsonl", "archived_00001.jsonl"], "gate": true},
+      {"name": "lookalike-names", "names": ["archived_notes.jsonl", "notes_archived_00001.jsonl", "archived_1.jsonl"], "gate": false}
+    ]
+  },
+  "expect": {
+    "gates": [false, false, true, false]
+  }
+}

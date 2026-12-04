@@ -1,0 +1,57 @@
+{
+  "id": "session/wal/explicit-ts",
+  "module": "session",
+  "source": "实测（orchestrator R2 问题1）：WAL 的 assistant(toolCalls) 条目虽在工具完成后写入，ts 必须是工具回合开始时刻；否则 seq2→seq3 只有 2ms，无法证明工具真的等待了 2s。规格锚点 docs/modules/04-session.md §3（WAL 行格式 ts 字段）。",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "home": "/home/ai6-explicit-ts",
+    "sessionId": "s-explicit-ts",
+    "now": "2026-11-21T00:00:09Z",
+    "snapshotInterval": -1,
+    "appends": [
+      {
+        "etype": "msg",
+        "ts": "2026-11-21T00:00:01Z",
+        "payload": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "a"
+            }
+          ]
+        }
+      },
+      {
+        "etype": "msg",
+        "payload": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expect": {
+    "lines": 3,
+    "seq": [
+      1,
+      2
+    ],
+    "appended_order": [
+      "user:a",
+      "assistant:b"
+    ],
+    "file_text": "{\"cwd\":\"/home/ai6-explicit-ts\",\"id\":\"s-explicit-ts\",\"timestamp\":\"2026-11-21T00:00:09Z\",\"type\":\"session\",\"version\":1}\n{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"a\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:01Z\",\"type\":\"message\"}\n{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"b\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:09Z\",\"type\":\"message\"}\n",
+    "parent_chain": [
+      "",
+      "e1"
+    ]
+  }
+}

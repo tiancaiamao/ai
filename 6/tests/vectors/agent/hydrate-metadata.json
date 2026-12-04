@@ -1,0 +1,56 @@
+{
+  "id": "agent/hydrate-metadata",
+  "module": "agent",
+  "source": "任务书 W4-5 元数据对账 + /tmp/W4-4-report.md Risks：Hydrated 的 toolName/stopReason/isError/摘要/unknown 不得在 HydrateAgent 入口外丢失；原版 /Users/genius/project/ai/pkg/context/message.go:34-42,120-145；ai6 modules/agent/hydrate.ta",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "hydrate_full_entries": [
+      {
+        "type": "message",
+        "id": "meta-call-1",
+        "message": {
+          "role": "assistant",
+          "timestamp": 100,
+          "stopReason": "tool_calls",
+          "content": [
+            {"type": "thinking", "thinking": "checking"},
+            {"type": "toolCall", "id": "meta-call-1", "name": "bash", "arguments": {"command": "echo hi"}}
+          ]
+        }
+      },
+      {
+        "type": "message",
+        "id": "meta-result-1",
+        "message": {
+          "role": "toolResult",
+          "timestamp": 101,
+          "toolCallId": "meta-call-1",
+          "toolName": "bash",
+          "isError": true,
+          "content": [{"type": "text", "text": "tool failed"}]
+        }
+      },
+      {
+        "type": "compaction",
+        "id": "meta-summary-1",
+        "summary": "META-SUMMARY-W45",
+        "timestamp": "2026-12-01T00:00:00Z"
+      }
+    ],
+    "hydrate_seq": 51,
+    "prompt": {"sessionId": "s-meta", "text": "继续", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys-meta",
+    "now": "2026-12-01T00:00:00Z",
+    "llm_script": [["text_delta:done", "done:1:1"]]
+  },
+  "expect": {
+    "meta_check": true,
+    "events": ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "event_details": ["TurnStart", "TextDelta:done", "TokenUsage:1|1", "TurnEnd:done"],
+    "llm_calls": 1,
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": ["done"],
+    "actor_pid_same": true
+  }
+}

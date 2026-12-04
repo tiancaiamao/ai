@@ -1,0 +1,111 @@
+{
+  "id": "agent/tool-call-fragments-multi",
+  "module": "agent",
+  "source": "OpenAI chat completions 流式协议：多个 tool_calls 按 index 归并，分片可交错；原版归并行为 /Users/genius/project/ai/pkg/llm/anthropic.go:226-286（partial.ToolCalls[deltaEvent.Index]）",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-frag-multi",
+      "text": "read two files",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "content"
+      }
+    ],
+    "expected_concurrency": 2,
+    "release_order": [
+      0,
+      1
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:0|c1|read|",
+        "tool_call_delta:1|c2|read|",
+        "tool_call_delta:0|||{\"path\":",
+        "tool_call_delta:1|||{\"path\":",
+        "tool_call_delta:0|||\"a.txt\"}",
+        "tool_call_delta:1|||\"b.txt\"}",
+        "done:1:0"
+      ],
+      [
+        "start",
+        "text_delta:done",
+        "done:0:1"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolStart",
+      "ToolEnd",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolStart:c2|read",
+      "ToolEnd:c1|true|content",
+      "ToolEnd:c2|true|content",
+      "TokenUsage:1|0",
+      "TextDelta:done",
+      "TokenUsage:0|1",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|read two files||",
+      "assistant|||c1:read:{\"path\":\"a.txt\"},c2:read:{\"path\":\"b.txt\"}",
+      "toolResult|content|c1|",
+      "toolResult|content|c2|",
+      "assistant|done||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|read two files||"
+      ],
+      [
+        "system|sys||",
+        "user|read two files||",
+        "assistant|||c1:read:{\"path\":\"a.txt\"},c2:read:{\"path\":\"b.txt\"}",
+        "toolResult|content|c1|",
+        "toolResult|content|c2|"
+      ]
+    ],
+    "tool_calls": [
+      "read|{\"path\":\"a.txt\"}",
+      "read|{\"path\":\"b.txt\"}"
+    ],
+    "tool_concurrency_reached": true,
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

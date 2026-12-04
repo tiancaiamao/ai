@@ -1,0 +1,24 @@
+{
+  "id": "deps/bash-timeout-process-group",
+  "module": "deps",
+  "source": "原源码 pkg/tools/bash.go:211-260（timeout 秒数、0=不限时、Setpgid 后 kill(-pgid,SIGKILL)）；实测 F-GS1-2（管道/后代拖死 bash 工具）。tinyactor 新增 lib/process.pid + kill_tree 的进程组语义见 tinyactor/docs/ux-log.md §19。",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "marker": "/tmp/ai6-bash-timeout-grandchild.marker",
+    "timeout_sec": 1,
+    "command": "echo partial; (sleep 2; touch @MARKER@) & sleep 5",
+    "wait_ms": 2500,
+    "unlimited_command": "echo unlimited-ok"
+  },
+  "expect": {
+    "timed_out": true,
+    "code_nonzero": true,
+        "stdout_contains": "partial",
+    "min_elapsed_ms": 800,
+    "grandchild_marker_exists": false,
+    "unlimited_timed_out": false,
+    "unlimited_stdout_contains": "unlimited-ok"
+  }
+}

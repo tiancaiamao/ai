@@ -1,0 +1,18 @@
+{
+  "id": "config/model-display-name",
+  "module": "config",
+  "source": "R5 任务 5：/Users/genius/project/ai/pkg/config/models.go 的 models.json name 字段；原版 render.go:596-600 显示 name，缺失回落 id",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6"},
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{\"opencode\":{\"models\":[{\"id\":\"hy4-flash-free\",\"name\":\"Hy4 flash Free\"},{\"id\":\"glm-5.3\"}]}}}"
+    }
+  },
+  "expect": {
+    "models.count": 2,
+    "found.id": "hy4-flash-free",
+    "found.name": "Hy4 flash Free"
+  }
+}

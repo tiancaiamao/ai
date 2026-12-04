@@ -1,0 +1,523 @@
+// modules/llm/client.ta — P2-T3：stream actor（R2.1–R2.10 的运行时层）。
+// 只把 LLMRequest 编码成 HTTP 请求、读取响应并复用 sse/providers 的纯函数；
+// 凭据、连接（scheme → TLS/明文）与 socket 读写都经 LLMDeps 注入，
+// 不直接读写文件、不访问其他业务模块、不硬编码 tcp/tls 调用。
+
+import "ai6:modules/config" as config
+import "ai6:modules/llm/providers" as providers
+import "ai6:modules/llm/sse" as sse
+import "ai6:modules/llm/types" as types
+import "tinyactor:lib/chunked" as chunked
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/url" as url
+
+// Target：URL 解析后的连接目标；scheme 决定默认端口与是否启用 TLS。
+type Target {
+  Target(scheme : String, host : String, port : Int, path : String)
+}
+
+// Body：HTTP body 的增量解码状态。chunked framing 先剥离，payload 再喂 SSE。
+type Body {
+  Body(sse : types.SseState, chunks : chunked.ChunkState, isChunked : Bool)
+}
+
+type BodyStep {
+  BodyStep(body : Body, stop : Bool)
+}
+
+type Step {
+  Step(st : types.SseState, stop : Bool)
+}
+
+type ErrorBody {
+  ErrorBody(cancelled : Bool, body : String)
+}
+
+fn terminal(e) {
+  match e {
+    types.Done(_) -> true
+    types.Error(_, _) -> true
+    _ -> false
+  }
+}
+
+fn emit(caller, events) {
+  if null?(events) {
+    false
+  } else {
+    let e = car(events)
+    send(caller, e)
+    terminal(e) || emit(caller, cdr(events))
+  }
+}
+
+fn status_of(head) {
+  let nl = str.index_of(head, "\r\n")
+  let line = if nl < 0 { head } else { str.substr(head, 0, nl) }
+  let sp = str.index_of(line, " ")
+  if sp < 0 { 0 } else { str.to_int(str.substr(line, sp + 1, 3)) }
+}
+
+fn has_chunked(head) {
+  let low = str.lower(head)
+  str.index_of(low, "transfer-encoding") >= 0 && str.index_of(low, "chunked") >= 0
+}
+
+// connect_target：scheme 决定默认端口（Go http.Client 的同款推断）。
+fn connect_target(base) {
+  match url.parse(base) {
+    result.Err(_) -> Target("", "127.0.0.1", 80, "")
+    result.Ok(url.MkUrl(scheme, _, host, port, path, _, _)) ->
+      Target(scheme, if host == "" { "127.0.0.1" } else { host },
+        if port == "" {
+          if scheme == "https" { 443 } else { 80 }
+        } else { str.to_int(port) }, path)
+  }
+}
+
+fn trim_slashes(s) {
+  if str.length(s) == 0 || str.substr(s, str.length(s) - 1, 1) != "/" {
+    s
+  } else {
+    trim_slashes(str.substr(s, 0, str.length(s) - 1))
+  }
+}
+
+// request_path：原版 client.go:166 只补 "/chat/completions"；baseUrl 已含 /v1 时不重复。
+fn request_path(base, api) {
+  match connect_target(base) {
+    Target(_, _, _, path) -> {
+      let anthropic = api == "anthropic" || api == "anthropic-messages"
+      let suffix = if anthropic { "/v1/messages" } else { "/chat/completions" }
+      if str.index_of(path, suffix) >= 0 { path } else {
+        str.concat(trim_slashes(path), suffix)
+      }
+    }
+  }
+}
+
+// auth_headers：原版 client.go:178 的 opencode session header。
+fn auth_headers(deps, api, provider, session_id) {
+  match deps {
+    types.LLMDeps(_, _, _, _, _, _, key, _, _) -> {
+      let anthropic = api == "anthropic" || api == "anthropic-messages"
+      let auth = if anthropic {
+        str.concat("x-api-key: ", str.concat(key,
+          "\r\nanthropic-version: 2023-06-01\r\n"))
+      } else {
+        str.concat("Authorization: Bearer ", str.concat(key, "\r\n"))
+      }
+      let session = if provider == "opencode" && str.length(session_id) > 0 {
+        str.concat("x-opencode-session: ", str.concat(session_id, "\r\n"))
+      } else { "" }
+      str.concat(auth, session)
+    }
+  }
+}
+
+fn http_request(req, deps) {
+  match req {
+    types.LLMRequest(model, _, _, _, _, session_id) -> match model {
+      config.Model(_, provider, base, api, _, _, _, _, _) -> {
+        match providers.encode_request_with_warnings(api, req) {
+          types.EncodedRequest(body, _) -> {
+            match connect_target(base) {
+              Target(_, host, port, _) -> {
+                let headers = str.concat(str.concat(
+                  str.concat("POST ", str.concat(request_path(base, api), " HTTP/1.1\r\nHost: ")),
+                  str.concat(host, str.concat(":", str.concat(str.from_int(port), "\r\n")))),
+                  str.concat("Content-Type: application/json\r\n",
+                    str.concat(auth_headers(deps, api, provider, session_id),
+                      str.concat("Content-Length: ", str.concat(str.from_int(str.length(body)),
+                        "\r\nConnection: close\r\n\r\n")))))
+                                str.concat(headers, body)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn connect(req, deps, timeout_ms) {
+  match req {
+    types.LLMRequest(model, _, _, _, _, _) -> match model {
+      config.Model(_, _, base, _, _, _, _, _, _) -> match connect_target(base) {
+        Target(scheme, host, port, _) -> match deps {
+          types.LLMDeps(connect_fn, _, _, _, _, _, _, _, _) ->
+            connect_fn(scheme, host, port, timeout_ms)
+        }
+      }
+    }
+  }
+}
+
+// socket_read：读一次，deadline = min(chunk 间隔上限, 总时限剩余)。
+// read_fn 超时 → Err("timeout")；总时限耗尽（rem 归零）→ Err("total timeout")。
+// chunkTimeoutMs/totalTimeoutMs 为 0 表示该层不限；两限都关时传 ms=0
+// 交由 read_fn 自行解释（真实适配器 0 = 不带 deadline）。
+fn socket_read(deps, conn, n, start) {
+  match deps {
+    types.LLMDeps(_, read_fn, _, _, _, now_fn, _, _, chunk_ms, total_ms) -> {
+      if chunk_ms <= 0 && total_ms <= 0 {
+        read_fn(conn, n, 0)
+      } else {
+        let rem = if total_ms <= 0 {
+          chunk_ms
+        } else {
+          let r = start + total_ms - now_fn()
+          if r < 0 { 0 } else { r }
+        }
+        if rem == 0 {
+          result.Err("total timeout")
+        } else if chunk_ms > 0 && chunk_ms < rem {
+          read_fn(conn, n, chunk_ms)
+        } else {
+          read_fn(conn, n, rem)
+        }
+      }
+    }
+  }
+}
+
+// now_ms：总时限的时钟注入（测试可用 fake 时钟确定性驱动）。
+fn now_ms(deps) {
+  match deps {
+    types.LLMDeps(_, _, _, _, _, now_fn, _, _, _, _) -> now_fn()
+  }
+}
+
+fn socket_write(deps, conn, text, timeout_ms) {
+  match deps {
+    types.LLMDeps(_, _, write_fn, _, _, _, _, _, _) -> write_fn(conn, text, timeout_ms)
+  }
+}
+
+fn socket_close(deps, conn) {
+  match deps {
+    types.LLMDeps(_, _, _, close_fn, _, _, _, _, _) -> match close_fn(conn) {
+      _ -> 0
+    }
+  }
+}
+
+// HeadInfo：HTTP 头解析结果；Ok(None) 表示取消已处理。
+type HeadInfo {
+  HeadInfo(status : Int, isChunked : Bool, tail : String)
+}
+
+// poll_cancel：在每次 socket read 之后检查取消，保证 socket 始终由当前 actor 独占。
+// TLS handle 绑定 owner actor，不能把 read 转交给另一个 actor。
+fn poll_cancel(caller, conn, deps) {
+  match recv_after(0) {
+    types.Cancel -> {
+      let _ = socket_close(deps, conn)
+      send(caller, types.Error("cancelled", "stream cancelled"))
+      true
+    }
+    _ -> false
+  }
+}
+
+fn decode_sse(caller, st, chunk) {
+  match sse.sse_decode(chunk, st) {
+    types.Decoded(frames, st2) -> {
+      let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
+      Step(st2, stop)
+    }
+  }
+}
+
+// feed_sse：chunked 解码得到的 payload 片段逐个喂给 SSE 解码器。
+fn feed_sse(caller, st, parts) {
+  if null?(parts) {
+    Step(st, false)
+  } else {
+    match sse.sse_decode(car(parts), st) {
+      types.Decoded(frames, st2) -> {
+        let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
+        if stop { Step(st2, true) } else { feed_sse(caller, st2, cdr(parts)) }
+      }
+    }
+  }
+}
+
+// feed_bytes：200 响应的增量 body 解码。framing 与 SSE 分片独立，跨 TCP 分片由各自状态机累积。
+fn feed_bytes(caller, body, bytes) {
+  match body {
+    Body(sst, cst, is_chunked) -> if is_chunked {
+      match chunked.decode(bytes, cst) {
+        chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts) {
+          Step(sst2, stop) -> BodyStep(Body(sst2, cst2, true), stop)
+        }
+      }
+    } else {
+      match decode_sse(caller, sst, bytes) {
+        Step(sst2, stop) -> BodyStep(Body(sst2, cst, false), stop)
+      }
+    }
+  }
+}
+
+fn chunk_done(body) {
+  match body {
+    Body(_, cst, is_chunked) -> is_chunked && chunked.done(cst)
+  }
+}
+
+fn finish_sse(caller, st) {
+  match sse.finish(st) {
+    types.Decoded(frames, _) -> emit(caller, list.flat_map(sse.frame_to_events, frames))
+  }
+}
+
+// finish_body：EOF 或 chunked 终止块到达时 flush 尾部；chunked 错误也是 transport。
+fn finish_body(caller, body) {
+  match body {
+    Body(sst, cst, is_chunked) -> if is_chunked {
+      match chunked.finish(cst) {
+        chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts) {
+          Step(sst2, stop) -> if stop {
+            true
+          } else if str.length(chunked.error(cst2)) > 0 {
+            send(caller, types.Error("transport", chunked.error(cst2)))
+            true
+          } else {
+            finish_sse(caller, sst2)
+          }
+        }
+      }
+    } else {
+      finish_sse(caller, sst)
+    }
+  }
+}
+
+fn end_body(caller, deps, conn, body) {
+  let got = finish_body(caller, body)
+  let _ = socket_close(deps, conn)
+  if got {
+    true
+  } else {
+    send(caller, types.Error("transport", "unexpected eof"))
+    true
+  }
+}
+
+// read_head：在当前 actor 内读 HTTP 头，避免把 TLS handle 交给别的 actor。
+// start：本次 attempt 的起始毫秒（总时限锚点）。
+fn read_head(caller, conn, deps, acc, start) {
+  match socket_read(deps, conn, 4096, start) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(option.None) -> result.Err("unexpected eof before head")
+    result.Ok(option.Some(s)) -> {
+      if poll_cancel(caller, conn, deps) {
+        result.Ok(option.None)
+      } else {
+        let all = str.concat(acc, s)
+        let idx = str.index_of(all, "\r\n\r\n")
+        if idx < 0 {
+          read_head(caller, conn, deps, all, start)
+        } else {
+          let head = str.substr(all, 0, idx)
+          let tail = str.substr(all, idx + 4, str.length(all) - idx - 4)
+          result.Ok(option.Some(HeadInfo(status_of(head), has_chunked(head), tail)))
+        }
+      }
+    }
+    _ -> result.Err("transport read failed")
+  }
+}
+
+// sse_loop：终止帧到达后立即停止读，不等待 EOF。
+fn sse_loop(caller, conn, deps, body, start) {
+  match socket_read(deps, conn, 4096, start) {
+    result.Err(msg) -> {
+      let _ = socket_close(deps, conn)
+      // R2.11：流中（终端帧之前）超时不重试——部分 delta 已发给 caller，
+      // 整流重试会造成事件重复发射；直接以 Error("timeout") 终止。
+      if msg == "timeout" || msg == "total timeout" {
+        send(caller, types.Error("timeout", msg))
+      } else {
+        send(caller, types.Error("transport", "transport read failed"))
+      }
+      true
+    }
+    result.Ok(option.None) -> end_body(caller, deps, conn, body)
+    result.Ok(option.Some(bytes)) -> {
+      if poll_cancel(caller, conn, deps) {
+        true
+      } else {
+        match feed_bytes(caller, body, bytes) {
+          BodyStep(body2, stop) -> if stop {
+            let _ = socket_close(deps, conn)
+            true
+          } else if chunk_done(body2) {
+            end_body(caller, deps, conn, body2)
+          } else {
+            sse_loop(caller, conn, deps, body2, start)
+          }
+        }
+      }
+    }
+    _ -> {
+      let _ = socket_close(deps, conn)
+      send(caller, types.Error("transport", "transport read failed"))
+      true
+    }
+  }
+}
+
+fn error_loop(caller, conn, deps, acc, start) {
+  match socket_read(deps, conn, 4096, start) {
+    result.Err(msg) -> {
+      let _ = socket_close(deps, conn)
+      if msg == "timeout" || msg == "total timeout" {
+        send(caller, types.Error("timeout", msg))
+      } else {
+        send(caller, types.Error("transport", "transport read failed"))
+      }
+      ErrorBody(true, "")
+    }
+    result.Ok(option.None) -> {
+      let _ = socket_close(deps, conn)
+      ErrorBody(false, acc)
+    }
+    result.Ok(option.Some(chunk)) -> {
+      if poll_cancel(caller, conn, deps) {
+        ErrorBody(true, "")
+      } else {
+        error_loop(caller, conn, deps, str.concat(acc, chunk), start)
+      }
+    }
+    _ -> error_loop(caller, conn, deps, acc, start)
+  }
+}
+
+fn retry(kind, status, body, deps, req, caller, attempt, start) {
+  if providers.is_retryable(kind, status) == false ||
+     attempt >= providers.max_retries(kind) {
+    send(caller, types.Error(kind, body))
+    true
+  } else {
+    match deps {
+      types.LLMDeps(_, _, _, _, sleep_fn, _, _, base, _, _) -> {
+        let _ = sleep_fn(providers.backoff_ms(base, attempt))
+        attempt_request(req, caller, deps, attempt + 1, start)
+      }
+    }
+  }
+}
+
+fn handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start) {
+  if status >= 200 && status < 300 {
+    match feed_bytes(caller, Body(sse.state_new(), chunked.state_new(), is_chunked), tail) {
+      BodyStep(body, stop) -> if stop {
+        let _ = socket_close(deps, conn)
+        true
+      } else if chunk_done(body) {
+        end_body(caller, deps, conn, body)
+      } else {
+        sse_loop(caller, conn, deps, body, start)
+      }
+    }
+  } else {
+    // TA 的 match 臂里 `true`/`false` 是变量而非字面量，必须用 guard 分支。
+    match error_loop(caller, conn, deps, tail, start) {
+      ErrorBody(cancelled, body) -> {
+        if cancelled {
+          // 取消或传输错误（含超时）已经在 error_loop 中发出终端事件。
+          true
+        } else {
+          let kind = providers.classify_error(status, body)
+          retry(kind, status, body, deps, req, caller, attempt, start)
+        }
+      }
+    }
+  }
+}
+
+// request_budget：一次 LLM 请求的总时限剩余（整段预算，跨重试不重置）。
+// total<=0 时返回 0 表示不限；时钟由注入的 now 提供。
+fn request_budget(deps, start) {
+  match deps {
+    types.LLMDeps(_, _, _, _, _, now_fn, _, _, _, total) ->
+      if total <= 0 {
+        0
+      } else {
+        let r = start + total - now_fn()
+        if r < 0 { 0 } else { r }
+      }
+  }
+}
+
+fn attempt_request(req, caller, deps, attempt, start) {
+  let budget = request_budget(deps, start)
+  match deps {
+    types.LLMDeps(_, _, _, _, _, _, _, _, _, total) ->
+    if total > 0 && budget == 0 {
+      send(caller, types.Error("timeout", "total timeout"))
+      true
+    } else {
+      // 连接上限 3s（与原实现一致），但不得超过总时限剩余。
+      let connect_ms = if budget <= 0 { 0 } else if budget < 3000 { budget } else { 3000 }
+      match connect(req, deps, connect_ms) {
+        result.Err(_) -> {
+          send(caller, types.Error("transport", "connect failed"))
+          true
+        }
+        result.Ok(conn) -> {
+          match socket_write(deps, conn, http_request(req, deps), budget) {
+            result.Err("timeout") -> {
+              let _ = socket_close(deps, conn)
+              // 写出计入整段总时限；此时尚未发射任何 delta，可整流重试。
+              retry("timeout", 0, "timeout", deps, req, caller, attempt, start)
+            }
+            result.Err(_) -> {
+              let _ = socket_close(deps, conn)
+              send(caller, types.Error("transport", "write failed"))
+              true
+            }
+            result.Ok(_) -> match read_head(caller, conn, deps, "", start) {
+              result.Err(msg) -> {
+                let _ = socket_close(deps, conn)
+                if msg == "timeout" || msg == "total timeout" {
+                  // R2.11：头阶段超时尚无事件发射给 caller，可整流重试
+                  //（timeout 在 providers 记为可重试，上限 1）。
+                  retry("timeout", 0, msg, deps, req, caller, attempt, start)
+                } else {
+                  send(caller, types.Error("transport", msg))
+                  true
+                }
+              }
+              result.Ok(option.None) -> true
+              result.Ok(option.Some(HeadInfo(status, is_chunked, tail))) ->
+                handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start)
+              _ -> {
+                let _ = socket_close(deps, conn)
+                send(caller, types.Error("transport", "unexpected message"))
+                true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// stream：每次调用生成一个 actor；该 actor 独占 socket（含 TLS handle）与 SSE 状态。
+// 总时限在 stream 入口锚定一次，重试共享同一预算（有意偏离 Go 的每 attempt 新 context；
+// 避免重试无限续命，判定表见 docs/modules/02-llm.md R2.11-D 与 tests/ORIGIN.md）。
+pub fn stream(req : types.LLMRequest, caller : Pid, deps : types.LLMDeps) -> Pid {
+  spawn(fn {
+    let start = now_ms(deps)
+    send(caller, types.Start)
+    attempt_request(req, caller, deps, 0, start)
+  })
+}
+

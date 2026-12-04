@@ -1,0 +1,16 @@
+{
+  "id": "acp/turn-end-error-visible",
+  "module": "acp",
+  "source": "实测 .pge/eval-W3-1.md P1-1（LLM 失败时 trace reason=error 但 stdout TurnEnd(done)、WAL 仅 user）；.pge/tasks/task-W3-4a-events-context-error.md 目标 3；原源码 pkg/protocol/acp.go:760-789（AgentEnd(error) → _turn_end.success/error）",
+  "normalize": [],
+  "input": {
+    "error": "rate limit exceeded",
+    "stack": "rate_limit",
+    "reason": "error"
+  },
+  "expect": {
+    "variants": ["_error", "_turn_end"],
+    "success": false,
+    "turn_end_reason": "error: rate limit exceeded"
+  }
+}

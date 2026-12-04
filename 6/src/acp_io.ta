@@ -1,0 +1,26 @@
+// src/acp_io.ta — W2-1：旧 ACP stdio 入口，保留为薄适配（先加后删）。
+// 真正的分帧与 stdio 连接实现分别在 modules/transport/framing 与 src/transport_stdio；
+// 本文件只为既有调用点保留同名函数/类型，不复制任何 framing 或 fd 逻辑。
+
+import "ai6:modules/transport/framing" as framing
+import "ai6:src/transport_stdio" as stdio
+import "tinyactor:lib/list" as list
+
+// Scan 兼容类型：字段与 framing.Scan 一致，仅用于旧调用点。
+pub type Scan {
+  Scan(lines : List(String), rest : String)
+}
+
+pub fn scan(rest, chunk) {
+  match framing.scan(rest, chunk) {
+    framing.Scan(lines, next) -> Scan(lines, next)
+  }
+}
+
+pub fn flush(rest) { framing.flush(rest) }
+
+pub fn frame_text(frame) { framing.frame_text(frame) }
+
+pub fn log(text) { stdio.log(text) }
+
+pub fn start_conn() { stdio.start_conn() }

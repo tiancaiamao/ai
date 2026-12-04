@@ -1,0 +1,20 @@
+{
+  "id": "tools/env/quote",
+  "module": "tools",
+  "source": "契约 I6/W7-D1/W7-D2：Go 侧不解析 $NAME，值经 export NAME='…' 单引号字面量传递，' 转义为 '\\''，空格/引号在单引号内保留，由 /bin/sh 展开还原原值；原版锚点 pkg/tools/bash.go:267-268（cmd.Env 机制不同，可观察行为等价，非等价断言）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "printf %s \"$K\""},
+    "proc": {"code": 0, "stdout": "he said 'hi' twice", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": [],
+      "env": {"set": {"K": "he said 'hi' twice"}}}
+  },
+  "expect": {
+    "ok": true,
+    "output": "he said 'hi' twice",
+    "proc_calls": [["/bin/sh", "-c", "export K='he said '\\''hi'\\'' twice'; printf %s \"$K\""]],
+    "proc_env_set": ["K=he said 'hi' twice"],
+    "proc_env_unset": []
+  }
+}

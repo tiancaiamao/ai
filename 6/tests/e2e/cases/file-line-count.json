@@ -1,0 +1,26 @@
+{
+  "id": "file-line-count",
+  "origin": "设计推导：需要工具+计算+数值答案的任务，答案可确定性判定（防『流程绿但答错』），比内容引用更难被关键词碰巧命中。 fixture 从 /tmp 移入 repo（确定性：read 工具可直接读，路径在 allowedRoots 内）。",
+  "role": "coder",
+  "timeout_sec": 240,
+  "fixture": {
+    "tests/tmp/e2e/count.txt": "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\nseventeen\neighteen\nnineteen\ntwenty\ntwenty-one\ntwenty-two\ntwenty-three\ntwenty-four\ntwenty-five\ntwenty-six\ntwenty-seven\ntwenty-eight\ntwenty-nine\nthirty\nthirty-one\nthirty-two\nthirty-three\nthirty-four\nthirty-five\nthirty-six\nthirty-seven\n"
+  },
+  "cleanup_files": [
+    "tests/tmp/e2e/count.txt"
+  ],
+  "prompts": [
+    "用 read(path=\"tests/tmp/e2e/count.txt\") 读取文件并数行数。只回答阿拉伯数字，不要任何其他文字。"
+  ],
+  "answer": {
+    "must_contain": [
+      "37"
+    ],
+    "must_not_contain": [
+      "36",
+      "38"
+    ]
+  },
+  "tool_error_allowlist": [],
+  "max_tool_calls": 6
+}

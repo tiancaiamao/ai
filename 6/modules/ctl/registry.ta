@@ -1,0 +1,205 @@
+// modules/ctl/registry.ta — run registry 索引缓存（R7.10/R7.11/R7.12）。
+// registry.json 只是可丢失的索引缓存，不是准入计数来源：缺失或截断都从 runs/* 重建。
+// 唯一准入闸门是 live+subagent ≤5（C12/O16/A5）：PID 存活且带 subagent 标记才计数，
+// 第 6 个在写 id-file / 注册前拒绝。原版无此 run 上限，属 ai6 运维超集（非等价）。
+// D20：run.json 是唯一权威；status.json / registry.json 只是可丢失缓存。
+// load() 把 PID 已死或复用的 running 写穿为 failed（D21），再返回收敛后的视图。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/types" as ctl
+
+fn empty() { json.JObj(dict.str_new()) }
+
+const MAX_LIVE_SUBAGENTS = 5
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+// tmp + rename：读 registry.json 的进程永远看不到半截 JSON。
+fn atomic_write(deps, path, content) {
+  let fs = ctl.deps_fs(deps)
+  let tmp = str.concat(path, ".tmp")
+  let _ = ctl.fs_write(fs, tmp, content)
+  ctl.fs_rename(fs, tmp, path)
+}
+
+fn save_cache(deps, reg) {
+  let _ = atomic_write(deps, paths.registry_path(ctl.deps_home(deps)), json.write(reg))
+  reg
+}
+
+fn write_status(deps, id, status) {
+  let fs = ctl.deps_fs(deps)
+  let dir = paths.run_dir(ctl.deps_home(deps), id)
+  let _ = ctl.fs_mkdir_p(fs, dir)
+  let content = json.write(json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("status", json.JStr(status))
+  ])))
+  atomic_write(deps, paths.status_path(dir), content)
+}
+
+// D20：目录扫描只读 run.json；registry.json / status.json 不参与裁决，
+// 因此缓存缺失、截断或多出旧条目都不会改变 ls 的可见集合。
+fn fields_from_dir(deps, name) {
+  if str.length(name) == 0 { nil } else {
+    let dir = paths.run_dir_from_name(ctl.deps_home(deps), name)
+    let text = ctl.fs_read(ctl.deps_fs(deps), str.concat(dir, "/run.json"))
+    match json.try_parse(text) {
+      result.Err(_) -> nil
+      result.Ok(v) -> {
+        let id = js(v, "id", "")
+        let status = js(v, "status", "")
+        if str.length(id) == 0 || str.length(status) == 0 { nil }
+        else { cons(dict.Entry(id, json.JStr(status)), nil) }
+      }
+    }
+  }
+}
+
+fn pid_of(v) {
+  let p = json.object_get(v, "pid")
+  if json.is_int(p) { json.int_value(p) } else { 0 }
+}
+
+fn pid_alive(deps, pid) {
+  if pid <= 0 {
+    false
+  } else {
+    match ctl.deps_ops(deps) {
+      ctl.CtlOps(_, _, alive, _, _, _, _) -> alive(pid)
+    }
+  }
+}
+
+// 旧 run.json 没有 pid_start_time 时退化为只看 PID 存活；新 run 必须带该字段。
+fn pid_reused(deps, v, pid) {
+  let recorded = json.object_get(v, "pid_start_time")
+  if json.is_int(recorded) == false { false } else {
+    let current = ctl.deps_pid_start_time(deps, pid)
+    current <= 0 || json.int_value(recorded) - current > 1 || current - json.int_value(recorded) > 1
+  }
+}
+
+// D21：落盘状态只用 running/done/failed/killed；写穿 run.json 并同步缓存。
+fn write_meta_status(deps, id, status, finished_at) {
+  let fs = ctl.deps_fs(deps)
+  let path = str.concat(paths.run_dir(ctl.deps_home(deps), id), "/run.json")
+  match json.try_parse(ctl.fs_read(fs, path)) {
+    result.Err(_) -> 0
+    result.Ok(v) -> if json.is_object(v) == false { 0 } else {
+      let next = json.JObj(dict.insert(dict.insert(json.object_dict(v), "status",
+        json.JStr(status)), "finished_at", json.JInt(finished_at)))
+      ctl.fs_write(fs, path, json.write(next))
+    }
+  }
+}
+
+fn scan_raw(deps) {
+  let names = ctl.fs_list_dir(ctl.deps_fs(deps), paths.runs_root(ctl.deps_home(deps)))
+  json.JObj(dict.str_from_list(list.flat_map(fn(name) { fields_from_dir(deps, name) }, names)))
+}
+
+// PID 死 / 复用：原版 ls.go:52-58 写穿 failed + FinishedAt=now。
+fn reconcile_one(deps, id, status) {
+  if status != "running" { dict.Entry(id, json.JStr(status)) } else {
+    let dir = paths.run_dir(ctl.deps_home(deps), id)
+    let v = json.try_parse(ctl.fs_read(ctl.deps_fs(deps), str.concat(dir, "/run.json")))
+    let dead = match v {
+      result.Err(_) -> false
+      result.Ok(meta) -> {
+        let pid = pid_of(meta)
+        pid <= 0 || pid_alive(deps, pid) == false || pid_reused(deps, meta, pid)
+      }
+    }
+    if dead {
+      let now_sec = ctl.deps_now_sec(deps)
+      let _ = write_meta_status(deps, id, "failed", now_sec)
+      let _ = write_status(deps, id, "failed")
+      let _ = save_cache(deps, set_status(scan_raw(deps), id, "failed"))
+      dict.Entry(id, json.JStr("failed"))
+    } else {
+      dict.Entry(id, json.JStr(status))
+    }
+  }
+}
+
+// W3-2：全部 run id（任何状态）——`--since` 机器模式解析用；只读扫描，不做 PID 对账、不写穿。
+pub fn all_ids(deps) {
+  list.map(fn(f) { json.string_value(json.field_key(f)) },
+    json.object_fields(scan_raw(deps)))
+}
+
+pub fn load(deps) {
+  json.JObj(dict.str_from_list(list.map(fn(f) {
+    reconcile_one(deps, json.string_value(json.field_key(f)),
+      json.string_value(json.field_value(f)))
+  }, json.object_fields(scan_raw(deps)))))
+}
+
+// 子 agent 由调用方在 ~/.ai/runs/<id>/subagent 落标记；文件存在即计入 C12 口径。
+fn has_subagent_marker(deps, id) {
+  let path = str.concat(paths.run_dir(ctl.deps_home(deps), id), "/subagent")
+  null?(ctl.fs_read(ctl.deps_fs(deps), path)) == false
+}
+
+fn live_subagent(deps, f) {
+  let id = json.string_value(json.field_key(f))
+  let status = json.string_value(json.field_value(f))
+  let text = ctl.fs_read(ctl.deps_fs(deps),
+    str.concat(paths.run_dir(ctl.deps_home(deps), id), "/run.json"))
+  let pid = match json.try_parse(text) {
+    result.Ok(meta) -> pid_of(meta)
+    result.Err(_) -> 0
+  }
+  status == "running" && pid > 0 && pid_alive(deps, pid) && has_subagent_marker(deps, id)
+}
+
+// 只用磁盘事实 + ops.alive 计数；registry.json 缺失/截断不参与准入裁决。
+pub fn live_subagent_count(deps) {
+  list.foldl(fn(n, f) { if live_subagent(deps, f) { n + 1 } else { n } },
+    0, json.object_fields(scan_raw(deps)))
+}
+
+// 在 serve 写 id-file / listen / 登记之前调用；第 6 个返回固定文案。
+pub fn acquire_slot(deps) {
+  if live_subagent_count(deps) >= MAX_LIVE_SUBAGENTS {
+    result.Err("limit reached: max 5 concurrent runs")
+  } else {
+    result.Ok(0)
+  }
+}
+
+pub fn set_status(reg, id, status) {
+  json.JObj(dict.insert(json.object_dict(reg), id, json.JStr(status)))
+}
+
+// 新 run 登记：权威 run.json 已在 serve/acp 写好，status.json 与缓存同步 running。
+pub fn register_run(deps, id) {
+  let _ = write_status(deps, id, "running")
+  save_cache(deps, set_status(scan_raw(deps), id, "running"))
+}
+
+pub fn mark_stopped(deps, id) {
+  mark_status(deps, id, "killed")
+}
+
+pub fn mark_status(deps, id, status) {
+  let finished_at = if status == "running" { 0 } else { ctl.deps_now_sec(deps) }
+  let _ = write_meta_status(deps, id, status, finished_at)
+  let _ = write_status(deps, id, status)
+  save_cache(deps, set_status(scan_raw(deps), id, status))
+}
+
+// release_slot 只动缓存；权威状态由 mark_status 写进 run.json。
+pub fn release_slot(deps, id) {
+  let next = json.JObj(dict.remove(json.object_dict(scan_raw(deps)), id))
+  save_cache(deps, next)
+}

@@ -1,0 +1,74 @@
+{
+  "id": "agent/cancel-tool",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/agent.go:528-531（Abort 取消 ctx）、/Users/genius/project/ai/pkg/agent/executor.go:50-59（在途工具收到 context done）；规格推导 docs/modules/06-agent.md §5 R6.9、§7、docs/design.md §5 P0 Feature 4(5)",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-cancel-tool",
+      "text": "tool cancel",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "should-not-run"
+      }
+    ],
+    "hold_tools": true,
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{}",
+        "done:1:1"
+      ]
+    ],
+    "cancel_after_events": 2,
+    "cancel_twice": true
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "TurnEnd(cancelled)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "TurnEnd:cancelled"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult"
+    ],
+    "wal_details": [
+      "user|tool cancel||",
+      "assistant|||c1:read:{}",
+      "toolResult|Command canceled.\n\nOutput:\n|c1|"
+    ],
+    "llm_calls": 1,
+    "tool_calls": [
+      "read|{}"
+    ],
+    "cancel_records": [
+      "tool"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "cancelled"
+    ]
+  }
+}

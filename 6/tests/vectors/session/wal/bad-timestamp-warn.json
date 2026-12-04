@@ -1,0 +1,25 @@
+{
+  "id": "session/wal/bad-timestamp-warn",
+  "module": "session",
+  "source": "原版 /Users/genius/project/ai/pkg/session/entries.go:80（header/entry timestamp 只用 RFC3339Nano）与 :112-120（timestampToMillis 仅解析 RFC3339Nano，失败回退 now）；实测 ~/.ai/sessions/** 300 份抽样 numeric=0；返工判据 .pge/eval-A3.md §8/§9",
+  "normalize": [],
+  "input": {
+    "home": "/home/u",
+    "gitRoot": "/repo/main",
+    "sessionId": "s-bad-ts",
+    "now": "2026-11-21T00:00:00Z",
+    "lines": [
+      "{\"cwd\":\"/repo/main\",\"id\":\"s-bad-ts\",\"timestamp\":\"1795804156468\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"keep\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"1795804156575\",\"type\":\"message\"}\n"
+    ],
+    "snapshotRef": "",
+    "snapshot": ""
+  },
+  "expect": {
+    "messages": [
+      "keep"
+    ],
+    "warnings": 1,
+    "lastSeq": 1
+  }
+}

@@ -1,0 +1,148 @@
+// modules/auth.ta — P8：provider API key 解析（纯函数）。
+// 文件读取只发生在 CLI/deps 组装层；这里只消费注入的 env / fs 字典。
+// 规则来自原版 pkg/config/auth.go：默认 auth-first，AI_API_KEY_SOURCE=env 时 env 优先。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn object_expiry(entry) {
+  let v = json.object_get(entry, "expires")
+  if json.is_int(v) { str.from_int(json.int_value(v))
+  } else if json.is_string(v) { str.trim(json.string_value(v)) } else { "" }
+}
+
+// codex OAuth 条目取 access；过期只报错，不自动 refresh（偏差记入 ORIGIN）。
+fn oauth_access(entry, now_ms) {
+  if str.lower(object_str(entry, "type")) == "oauth" {
+    let access = object_str(entry, "access")
+    let expires = object_expiry(entry)
+    let limit = str.to_int(expires)
+    if str.length(access) == 0 {
+      result.Ok("")
+    } else if str.length(expires) > 0 && limit > 0 && str.to_int(now_ms) >= limit {
+      result.Err("codex OAuth access token expired; refresh required")
+    } else {
+      result.Ok(access)
+    }
+  } else {
+    result.Ok("")
+  }
+}
+
+
+fn env_str(env, name) {
+  match dict.get(env, name) {
+
+    option.Some(v) -> str.trim(v)
+    option.None -> ""
+  }
+}
+
+fn provider_key(provider) {
+  let p = str.lower(str.trim(provider))
+  if str.length(p) == 0 { "zai" } else { p }
+}
+
+fn auth_path(env) {
+  path.join(str.concat(env_str(env, "HOME"), "/.ai"), "auth.json")
+}
+
+// env_var: provider 专属环境变量名，供 deps 从真实 os.getenv 读取后注入。
+pub fn env_var(provider) {
+  str.concat(str.upper(provider_key(provider)), "_API_KEY")
+}
+
+fn entry_for(fields, key) {
+  match fields {
+    nil -> nil
+    cons(f, rest) -> if str.lower(json.string_value(json.field_key(f))) == key {
+      json.field_value(f)
+    } else {
+      entry_for(rest, key)
+    }
+  }
+}
+
+fn object_str(entry, name) {
+  let v = json.object_get(entry, name)
+  if json.is_string(v) { str.trim(json.string_value(v)) } else { "" }
+}
+
+fn key_from_entry(entry) {
+  if json.is_string(entry) {
+    str.trim(json.string_value(entry))
+  } else if json.is_object(entry) {
+    let api_key = object_str(entry, "apiKey")
+    let key = object_str(entry, "key")
+    let token = object_str(entry, "token")
+    if str.length(api_key) > 0 { api_key } else if str.length(key) > 0 { key } else { token }
+  } else {
+    ""
+  }
+}
+
+fn key_from_auth(env, fs, provider) {
+  match dict.get(fs, auth_path(env)) {
+    option.None -> result.Ok("")
+    option.Some(text) -> match json.try_parse(text) {
+      result.Err(_) -> result.Ok("")
+      result.Ok(root) -> match entry_for(json.object_fields(root), provider) {
+        nil -> result.Ok("")
+        entry -> {
+          let basic = key_from_entry(entry)
+          if str.length(basic) > 0 {
+            result.Ok(basic)
+          } else {
+            oauth_access(entry, env_str(env, "AI6_NOW_MS"))
+          }
+        }
+      }
+    }
+  }
+}
+
+
+// env_key: provider 专属变量优先，AI_API_KEY 是 ai6 既有注入方式的回退。
+fn key_from_env(env, provider) {
+  let specific = env_str(env, env_var(provider))
+  if str.length(specific) > 0 { specific } else { env_str(env, "AI_API_KEY") }
+}
+
+fn missing_error(env, provider) {
+  let head = str.concat("missing API key for provider ", provider)
+  let detail = str.concat(str.concat(": set ", env_var(provider)), " or add ")
+  result.Err(str.concat(str.concat(head, detail), auth_path(env)))
+}
+
+// resolve: 返回 key 字符串；缺 key 时 Err 只包含 provider / 环境变量名 / 路径，不含 key 值。
+pub fn resolve(env, fs, provider) {
+  let p = provider_key(provider)
+  match key_from_auth(env, fs, p) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(auth_value) -> {
+      let env_value = key_from_env(env, p)
+      if str.lower(str.trim(env_str(env, "AI_API_KEY_SOURCE"))) == "env" {
+        if str.length(env_value) > 0 {
+          result.Ok(env_value)
+        } else if str.length(auth_value) > 0 {
+          result.Ok(auth_value)
+        } else {
+          missing_error(env, p)
+        }
+      } else {
+        if str.length(auth_value) > 0 {
+          result.Ok(auth_value)
+        } else if str.length(env_value) > 0 {
+          result.Ok(env_value)
+        } else {
+          missing_error(env, p)
+        }
+      }
+    }
+  }
+}

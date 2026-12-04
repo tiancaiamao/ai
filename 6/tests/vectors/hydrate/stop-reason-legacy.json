@@ -1,0 +1,49 @@
+{
+  "id": "hydrate/stop-reason-legacy",
+  "module": "agent/hydrate",
+  "source": "原版 /Users/genius/project/ai/pkg/session/entries.go:163-250（stopReason omitempty）；ai6 写侧 modules/agent/loop.ta:404-420；用户验收场景「缺失 stopReason 的旧数据」",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "s1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "new"
+            }
+          ],
+          "timestamp": 1,
+          "stopReason": "stop"
+        }
+      },
+      {
+        "type": "message",
+        "id": "s2",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "old"
+            }
+          ],
+          "timestamp": 1
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "assistant|new||||stop=stop|tool=|err=false/false|kind=message|summary=|unknown=0",
+      "assistant|old||||stop=|tool=|err=false/false|kind=message|summary=|unknown=0"
+    ]
+  }
+}

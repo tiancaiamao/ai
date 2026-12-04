@@ -1,0 +1,23 @@
+{
+  "id": "harness/fake-llm-deterministic",
+  "module": "harness",
+  "source": "docs/modules/09-test-harness.md §3/§6；design.md §6.3（按调用序号返回脚本响应、请求体写 JSONL）；规格推导",
+  "normalize": ["trim:trailing", "sort:fields"],
+  "input": {
+    "script": [
+      "data: {\"choices\":[{\"delta\":{\"content\":\"h\"}}]}\n\n",
+      "data: [DONE]\n\n"
+    ],
+    "requests": [
+      "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"one\"}]}",
+      "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"two\"}]}"
+    ]
+  },
+  "expect": {
+    "responses": [
+      "data: {\"choices\":[{\"delta\":{\"content\":\"h\"}}]}\n\n",
+      "data: [DONE]\n\n"
+    ],
+    "requests_jsonl": "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"one\"}]}\n{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"two\"}]}\n"
+  }
+}

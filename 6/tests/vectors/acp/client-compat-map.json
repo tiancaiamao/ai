@@ -1,0 +1,60 @@
+{
+  "id": "acp/client-compat-map",
+  "module": "acp",
+  "source": ".pge/tasks/task-W2-4-acp-client.md 目标 3；tests/e2e/run_cases.py + tests/daily_smoke.sh 既有事件行断言（W3 G3.6 前的受限映射）",
+  "normalize": [],
+  "input": {
+    "cases": [
+      {
+        "name": "agent text maps to TextDelta",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hello"}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "TextDelta", "text": "hello"}, "seq": 1}}],
+        "turn_end": false
+      },
+      {
+        "name": "replayed user chunk stays invisible",
+        "replay": true,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "old prompt"}}}},
+        "lines": [],
+        "turn_end": false
+      },
+      {
+        "name": "live prompt echo synthesizes TurnStart",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "new prompt"}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "TurnStart"}, "seq": 1}}],
+        "turn_end": false
+      },
+      {
+        "name": "tool call maps to ToolStart",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read", "kind": "read", "status": "pending", "rawInput": {}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "ToolStart", "id": "c1", "name": "read"}, "seq": 1}}],
+        "turn_end": false
+      },
+      {
+        "name": "tool call update maps to ToolEnd",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "title": "read", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "done"}}]}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "ToolEnd", "id": "c1", "ok": true, "output": "done"}, "seq": 1}}],
+        "turn_end": false
+      },
+      {
+        "name": "turn end maps to done",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "_turn_end", "_meta": {"success": true}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "TurnEnd", "reason": "done"}, "seq": 1}}],
+        "turn_end": true
+      },
+      {
+        "name": "failed turn end maps to error reason",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "_turn_end", "_meta": {"success": false, "error": "boom"}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "TurnEnd", "reason": "error: boom"}, "seq": 1}}],
+        "turn_end": true
+      }
+    ]
+  },
+  "expect": {}
+}

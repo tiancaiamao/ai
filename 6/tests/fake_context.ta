@@ -1,0 +1,446 @@
+// tests/fake_context.ta — context L1 注入式假：脚本化 ask/summary、事件/entry/配对可见性收集器。
+// 只在内存 recorder 中记录调用，不碰真实磁盘、网络、时钟或 sleep；无调试打印。
+
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/context/messages" as messages
+import "ai6:modules/context/types" as types
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type FakeContext { FakeContext(pid : Pid) }
+
+type AskCall { AskCall(req : compact.AskRequest, reply : Pid) }
+type SummaryCall { SummaryCall(req : compact.SummaryRequest, reply : Pid) }
+type EmitCall { EmitCall(event : compact.ContextEvent) }
+type AppendCall { AppendCall(entry : compact.CompactEntry) }
+type NextCall { NextCall(text : String) }
+type LogCall { LogCall(text : String) }
+type CompactCall { CompactCall(msgs : List(types.Message)) }
+type Fetch { Fetch(what : String, reply : Pid) }
+type Reply {
+  Texts(items : List(String))
+  Count(n : Int)
+  Scripted(value : result.Result(String, String))
+}
+
+type Recorder {
+  Recorder(askScript, summaryScript, asks, summaries, events, entries, nextReq, logs,
+    compacted, ai, si)
+}
+
+fn script_at(script, index) {
+  let item = list.nth(script, index)
+  if null?(item) { result.Err("no-script") } else { item }
+}
+
+fn event_text(event) {
+  match event {
+    compact.CompactionAsk(_) -> "CompactionAsk"
+    compact.CompactionStart -> "CompactionStart"
+    compact.CompactionEnd(_, _, _) -> "CompactionEnd"
+    compact.Error(kind) -> str.concat("Error:", kind)
+    compact.CompactionStartSource(source) -> str.concat("CompactionStart|", source)
+    compact.CompactionEndSource(summary, _, _, source, error) ->
+      str.concat("CompactionEnd|", str.concat(source, str.concat("|", str.concat(
+        if str.length(error) == 0 { "ok" } else { str.concat("err:", error) },
+        str.concat("|", summary)))))
+  }
+}
+
+fn entry_text(entry) {
+  match entry {
+    compact.CompactEntry(summary, ref, before, after) ->
+      str.concat("Compact|", str.concat(summary, str.concat("|", str.concat(ref,
+        str.concat("|", str.concat(str.from_int(before), str.concat("|", str.from_int(after))))))))
+  }
+}
+
+fn summary_request_text(req) {
+  match req {
+    compact.SummaryRequest(prompt, msgs) ->
+      str.concat(prompt, str.concat("\n", messages.render(msgs)))
+  }
+}
+
+fn raw_text(msgs) {
+  str.join(list.map(messages.message_text, msgs), "\n")
+}
+
+// 压缩后消息的可观察视图：只用 role 与 visible，不读模块内部状态。
+fn compact_view(m) {
+  str.concat(if messages.visible(m) { "V|" } else { "H|" }, messages.role(m))
+}
+
+fn recorder(st) {
+  match recv() {
+    AskCall(req, reply) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) -> {
+          let prompt = match req {
+            compact.AskRequest(p, _, _) -> p
+          }
+          let _ = send(reply, Scripted(script_at(a, ai)))
+          recorder(Recorder(a, b, cons(prompt, asks), summaries, events, entries,
+            nextReq, logs, compacted, ai + 1, si))
+        }
+      }
+    }
+    SummaryCall(req, reply) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) -> {
+          let _ = send(reply, Scripted(script_at(b, si)))
+          recorder(Recorder(a, b, asks, cons(summary_request_text(req), summaries), events,
+            entries, nextReq, logs, compacted, ai, si + 1))
+        }
+      }
+    }
+    EmitCall(event) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) ->
+          recorder(Recorder(a, b, asks, summaries, cons(event_text(event), events), entries,
+            nextReq, logs, compacted, ai, si))
+      }
+    }
+    AppendCall(entry) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) ->
+          recorder(Recorder(a, b, asks, summaries, events, cons(entry_text(entry), entries),
+            nextReq, logs, compacted, ai, si))
+      }
+    }
+    NextCall(text) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) ->
+          recorder(Recorder(a, b, asks, summaries, events, entries, cons(text, nextReq), logs,
+            compacted, ai, si))
+      }
+    }
+    LogCall(text) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) ->
+          recorder(Recorder(a, b, asks, summaries, events, entries, nextReq, cons(text, logs),
+            compacted, ai, si))
+      }
+    }
+    CompactCall(msgs) -> {
+      match st {
+        Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) ->
+          recorder(Recorder(a, b, asks, summaries, events, entries, nextReq, logs,
+            list.append(list.reverse(list.map(compact_view, msgs)), compacted), ai, si))
+      }
+    }
+    Fetch(what, reply) -> {
+      match st {
+        Recorder(_, _, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) -> {
+          if what == "ask" {
+            let _ = send(reply, Texts(list.reverse(asks)))
+          } else if what == "summary_request" {
+            let _ = send(reply, Texts(list.reverse(summaries)))
+          } else if what == "summary_count" {
+            let _ = send(reply, Count(si))
+          } else if what == "events" {
+            let _ = send(reply, Texts(list.reverse(events)))
+          } else if what == "entries" {
+            let _ = send(reply, Texts(list.reverse(entries)))
+          } else if what == "next" {
+            let _ = send(reply, Texts(list.reverse(nextReq)))
+          } else if what == "compacted" {
+            let _ = send(reply, Texts(list.reverse(compacted)))
+          } else {
+            let _ = send(reply, Texts(list.reverse(logs)))
+          }
+          recorder(st)
+        }
+      }
+    }
+  }
+}
+
+pub fn new(askScript, summaryScript) {
+  FakeContext(spawn(fn { recorder(Recorder(askScript, summaryScript, nil, nil, nil, nil,
+    nil, nil, nil, 0, 0)) }))
+}
+
+pub fn deps(fc, cfg, system, tools, toolResultChars) {
+  match fc {
+    FakeContext(pid) -> compact.ContextDeps(system, tools, cfg,
+      fn(req) {
+        let _ = send(pid, AskCall(req, self()))
+        match recv() {
+          Scripted(value) -> value
+          _ -> result.Err("bad-ask-reply")
+        }
+      },
+      fn(req) {
+        let _ = send(pid, SummaryCall(req, self()))
+        match recv() {
+          Scripted(value) -> value
+          _ -> result.Err("bad-summary-reply")
+        }
+      },
+      fn(event) { send(pid, EmitCall(event)) },
+      fn(entry) { send(pid, AppendCall(entry)) }, toolResultChars)
+  }
+}
+
+fn fetch_texts(fc, what) {
+  match fc {
+    FakeContext(pid) -> {
+      let _ = send(pid, Fetch(what, self()))
+      match recv() {
+        Texts(items) -> items
+        _ -> nil
+      }
+    }
+  }
+}
+
+pub fn ask_prompts(fc) { fetch_texts(fc, "ask") }
+pub fn summary_requests(fc) { fetch_texts(fc, "summary_request") }
+pub fn events(fc) { fetch_texts(fc, "events") }
+pub fn entries(fc) { fetch_texts(fc, "entries") }
+pub fn next_requests(fc) { fetch_texts(fc, "next") }
+pub fn session_logs(fc) { fetch_texts(fc, "logs") }
+pub fn compact_views(fc) { fetch_texts(fc, "compacted") }
+
+pub fn summary_call_count(fc) {
+  match fc {
+    FakeContext(pid) -> {
+      let _ = send(pid, Fetch("summary_count", self()))
+      match recv() {
+        Count(n) -> n
+        _ -> -1
+      }
+    }
+  }
+}
+
+pub fn record_next_request(fc, text) {
+  match fc {
+    FakeContext(pid) -> send(pid, NextCall(text))
+  }
+}
+
+// 调用方把压缩后的消息交给 fake，用 role + visible 观察配对结果。
+pub fn record_compacted(fc, msgs) {
+  match fc {
+    FakeContext(pid) -> send(pid, CompactCall(msgs))
+  }
+}
+
+// 调用方把原始消息（含 visible:false）交给 session 日志记录。
+pub fn log_messages(fc, msgs) {
+  match fc {
+    FakeContext(pid) -> send(pid, LogCall(raw_text(msgs)))
+  }
+}
+
+// ---- P3-T2d：FakeIdle —— 纯内存 clock/timer/epoch recorder，无真实时钟 ----
+
+pub type FakeIdle { FakeIdle(pid : Pid) }
+
+type IArm { IArm(epoch : Int, delay : Int, reply : Pid) }
+type ICancel { ICancel(reply : Pid) }
+type IAdvance { IAdvance(ms : Int, reply : Pid) }
+type IFireDue { IFireDue(reply : Pid) }
+type INote { INote(text : String) }
+type IPrompt { IPrompt(text : String) }
+type IResult { IResult(msgs : List(types.Message)) }
+type IFetch { IFetch(what : String, reply : Pid) }
+type IInt { IInt(n : Int) }
+type ITexts { ITexts(items : List(String)) }
+
+type IdleRecorder {
+  IdleRecorder(now : Int, armedEpoch : Int, dueAt : Int, trace : List(String),
+    prompts : List(String), results : List(String))
+}
+
+fn idle_recorder(st) {
+  match recv() {
+    IArm(epoch, delay, reply) -> {
+      match st {
+        IdleRecorder(now, _, _, trace, prompts, results) -> {
+          let _ = send(reply, IInt(epoch))
+          idle_recorder(IdleRecorder(now, epoch, now + delay,
+            list.append(trace, cons(str.concat("timer.arm:",
+              str.concat(str.from_int(delay), str.concat("|", str.from_int(epoch)))), nil)),
+            prompts, results))
+        }
+      }
+    }
+    ICancel(reply) -> {
+      match st {
+        IdleRecorder(now, _, _, trace, prompts, results) -> {
+          let _ = send(reply, IInt(0))
+          idle_recorder(IdleRecorder(now, -1, -1,
+            list.append(trace, cons("timer.cancel", nil)), prompts, results))
+        }
+      }
+    }
+    IAdvance(ms, reply) -> {
+      match st {
+        IdleRecorder(now, armed, due, trace, prompts, results) -> {
+          let _ = send(reply, IInt(0))
+          let line = if ms > 0 {
+            str.concat("clock:+", str.from_int(ms))
+          } else { "clock:+0" }
+          idle_recorder(IdleRecorder(now + ms, armed, due,
+            list.append(trace, cons(line, nil)), prompts, results))
+        }
+      }
+    }
+    IFireDue(reply) -> {
+      match st {
+        IdleRecorder(now, armed, due, trace, prompts, results) -> {
+          if armed >= 0 && now >= due {
+            let _ = send(reply, IInt(armed))
+            idle_recorder(IdleRecorder(now, -1, -1,
+              list.append(trace, cons(str.concat("timer.fire@", str.from_int(armed)), nil)),
+              prompts, results))
+          } else {
+            let _ = send(reply, IInt(-1))
+            idle_recorder(IdleRecorder(now, armed, due,
+              list.append(trace, cons("timer.none", nil)), prompts, results))
+          }
+        }
+      }
+    }
+    INote(text) -> {
+      match st {
+        IdleRecorder(now, armed, due, trace, prompts, results) ->
+          idle_recorder(IdleRecorder(now, armed, due,
+            list.append(trace, cons(str.concat("note:", text), nil)), prompts, results))
+      }
+    }
+    IPrompt(text) -> {
+      match st {
+        IdleRecorder(now, armed, due, trace, prompts, results) ->
+          idle_recorder(IdleRecorder(now, armed, due,
+            list.append(trace, cons(str.concat("prompt:", text), nil)),
+            list.append(prompts, cons(text, nil)), results))
+      }
+    }
+    IResult(msgs) -> {
+      match st {
+        IdleRecorder(now, armed, due, trace, prompts, results) ->
+          idle_recorder(IdleRecorder(now, armed, due, trace, prompts,
+            list.append(results, list.map(messages.message_text, msgs))))
+      }
+    }
+    IFetch(what, reply) -> {
+      if what == "trace" {
+        let _ = send(reply, ITexts(trace_of(st)))
+      } else if what == "prompts" {
+        let _ = send(reply, ITexts(prompts_of(st)))
+      } else {
+        let _ = send(reply, ITexts(results_of(st)))
+      }
+      idle_recorder(st)
+    }
+  }
+}
+
+fn trace_of(st) {
+  match st {
+    IdleRecorder(_, _, _, trace, _, _) -> trace
+  }
+}
+
+fn prompts_of(st) {
+  match st {
+    IdleRecorder(_, _, _, _, prompts, _) -> prompts
+  }
+}
+
+fn results_of(st) {
+  match st {
+    IdleRecorder(_, _, _, _, _, results) -> results
+  }
+}
+
+pub fn new_idle() {
+  FakeIdle(spawn(fn { idle_recorder(IdleRecorder(0, -1, -1, nil, nil, nil)) }))
+}
+
+pub fn arm(fi, epoch, delay) {
+  match fi {
+    FakeIdle(pid) -> {
+      let _ = send(pid, IArm(epoch, delay, self()))
+      match recv() {
+        IInt(_) -> true
+        _ -> false
+      }
+    }
+  }
+}
+
+pub fn cancel(fi) {
+  match fi {
+    FakeIdle(pid) -> {
+      let _ = send(pid, ICancel(self()))
+      match recv() {
+        IInt(_) -> true
+        _ -> false
+      }
+    }
+  }
+}
+
+pub fn advance(fi, ms) {
+  match fi {
+    FakeIdle(pid) -> {
+      let _ = send(pid, IAdvance(ms, self()))
+      match recv() {
+        IInt(_) -> true
+        _ -> false
+      }
+    }
+  }
+}
+
+pub fn fire_due(fi) {
+  match fi {
+    FakeIdle(pid) -> {
+      let _ = send(pid, IFireDue(self()))
+      match recv() {
+        IInt(n) -> n
+        _ -> -1
+      }
+    }
+  }
+}
+
+pub fn note(fi, text) {
+  match fi {
+    FakeIdle(pid) -> send(pid, INote(text))
+  }
+}
+
+pub fn prompt(fi, text) {
+  match fi {
+    FakeIdle(pid) -> send(pid, IPrompt(text))
+  }
+}
+
+pub fn record_result(fi, msgs) {
+  match fi {
+    FakeIdle(pid) -> send(pid, IResult(msgs))
+  }
+}
+
+fn fetch_idle(fi, what) {
+  match fi {
+    FakeIdle(pid) -> {
+      let _ = send(pid, IFetch(what, self()))
+      match recv() {
+        ITexts(items) -> items
+        _ -> nil
+      }
+    }
+  }
+}
+
+pub fn trace(fi) { fetch_idle(fi, "trace") }
+pub fn prompts(fi) { fetch_idle(fi, "prompts") }
+pub fn result_texts(fi) { fetch_idle(fi, "results") }

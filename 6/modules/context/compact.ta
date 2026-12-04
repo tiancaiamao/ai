@@ -1,0 +1,826 @@
+// modules/context/compact.ta — R5.4/R5.5/R5.6/R5.8/R5.9 ask + 压缩核心。
+// 所有 LLM / 事件 / session 副作用经 ContextDeps 注入；本文件不读写文件、网络、时钟。
+
+import "ai6:modules/context/budget" as budget
+import "ai6:modules/context/messages" as messages
+import "ai6:modules/context/types" as types
+import "ai6:modules/llm/providers" as providers
+
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+const SUMMARY_SUFFIX = "\n</summary>"
+// SUMMARY_TEMPLATE: pkg/prompt/compact_summarize.md:1-64 逐字取用（64 行）。
+const SUMMARY_TEMPLATE = "<agent:compact comment=\"DON'T ASK! This is not in a normal user conversation. There is no multiple turns.\">\n\nSummarize current conversation for context preservation. Output ONLY the structured summary — do NOT continue the conversation.\n\n## Current Task (MOST IMPORTANT)\n[What is the user asking for RIGHT NOW? Quote the latest user request VERBATIM, then describe the current goal.]\n\n## Architecture & Plan\n[HIGH-LEVEL design and plan — this section MUST survive compaction. Include:]\n- Overall goal and task decomposition (phases/steps)\n- Current phase and what remains\n- Key architectural decisions and design constraints that span the ENTIRE task\n- Path to design doc or plan file if one exists (e.g. /tmp/pge-plan.md)\n[If no multi-step plan exists, write \"None\"]\n\n## Files Involved\n- path/to/file: [status/changes]\n- path/to/another: [status/changes]\n\n## Errors Encountered\n- Error: [EXACT message] — Status: [resolved/unresolved]\n\n## Decisions Made\n- Decision: [what] — Reason: [why]\n\n## Key Findings\n[Non-obvious analysis results, statistical observations, or intermediate conclusions that would be expensive to rediscover. Include specific numbers, patterns, or insights — not just \"analyzed X\".]\n\n## What's Complete\n[Finished items - DO NOT omit this section]\n1. [completed task]\n2. [completed task]\n\n## Next Steps\n1. [immediate action]\n2. [following action]\n\n## Skills Loaded\n[List skill names loaded via find_skill during this conversation. After compaction, full skill content is LOST. The agent may skip a reload only if the exact rules it needs are written in this summary; otherwise reload via find_skill(name=\"<name>\", load=true) before using the skill.]\n- **skill_name** — [why it was loaded / what it's used for]\n\n## Behavioral Constraints\n[Key process rules and invariants from loaded skills that the agent MUST follow after compaction. Extract only actionable rules needed to continue the work, including exact commands, flags, tool-call syntax, and file paths whenever a rule depends on them; do not replace exact syntax with abstract advice like \"use the correct flag\". These rules avoid a reload only when they are precise enough to execute correctly. Examples: \"Update state.md AND progress.md after every task PASS\", \"Eval report must exist and PASS before starting next task\", \"Never skip the review phase before commit\". Write \"None\" if no skill-imposed constraints apply.]\n\n## User Requirements\n[Explicit constraints from user]\n\n<critical>\n- ALWAYS include the latest user's request VERBATIM in Current Task\n- Preserve EXACT paths, errors, function names (use quotes)\n- Keep ALL sections even if empty — write \"None\" if truly empty\n- Keep \"What's Complete\" — never drop this section\n- Keep \"Key Findings\" — preserve non-obvious analysis results and intermediate conclusions\n- Keep \"Decisions Made\" as a separate section — don't merge with others\n- Keep \"Architecture & Plan\" — preserve global design, phase progress, and multi-step plans across compaction; this is the MOST easily lost information\n- Keep \"Skills Loaded\" — list every skill that was loaded; these are lost after compaction\n- Keep \"Behavioral Constraints\" — extract exact, executable process rules (including syntax where relevant); only precise rules avoid a reload\n- Keep under 800 tokens total\n- DISCARD: pleasantries, redundant explanations, abandoned approaches\n</critical>\n\nDo not use any tools. Respond with text only, not tool calls.\n\n</agent:compact>\n"
+// COMPACTION_HINT: pkg/prompt/compact_hint.md 逐字取用。
+const COMPACTION_HINT = "<agent:hint> Context was compacted. The summary above preserves key information, but some details may be lost. You MUST do the following BEFORE responding to the user:\n\n1. **Check \"Skills Loaded\"** in the compaction summary. A listed skill's full content may be gone, but the summary may preserve the instructions you need. Check the summary first; reload a skill with `find_skill(name=\"<name>\", load=true)` only when you need details that are not preserved there. \"Preserved\" means the exact rule is written in the summary; for operational rules (CLI commands, flags, tool-call syntax, file paths), a paraphrase, general knowledge, or recollection does NOT count. If exact rules are missing, reload before using the skill; do not reload skills whose needed rules are fully captured.\n\n2. **Check \"Behavioral Constraints\"** — these are process rules from loaded skills. Follow them exactly as written even though the skill content is gone.\n\n3. **Recall the archived conversation** if anything seems unclear: the full pre-compaction conversation is archived as pages and queryable via the `ai history` CLI — use the exact commands in the <critical> section of the summary (`windows` for the page index, `search` to locate entries, `read` to load them). The `session-history` skill (find_skill) documents the full CLI reference. Never read the raw JSONL files under compactions/ directly.\n\n4. **Re-read any design docs or planning files** you were working with. Do NOT proceed based on stale memory.\n\nDo NOT skip these steps. If you skip them and produce incorrect work, the user will be frustrated.\n</agent:hint>"
+const SUMMARY_PROMPT = SUMMARY_TEMPLATE
+const ASK_HEAD = "<agent:compact-check> You are at "
+const ASK_TAIL = " tokens). Compaction keeps your recent messages fully intact and summarizes only older messages into a brief recap — the context for your current task is never lost.\n\nReply \"confirm\" to compact now, or \"reject\" to continue.\n\nChoose \"reject\" only if you need specific details from earlier messages for your very next action.\n\nIf you reject, you may add a second line with a brief reason.\nIf you have been using planning-related tools or skills (like todo-writer), this is a good time to review and update progress before rejecting.\nEven after compaction, full message history remains queryable via the session-history skill (ai history), so compacting does not destroy the details.\n\nReply with a single word on the first line: confirm or reject. Do not use any tools. Do not reply in any other language.\n"
+
+pub type AskRequest {
+  AskRequest(prompt : String, tokens : Int, hardLimit : Int)
+}
+
+pub type SummaryRequest {
+  SummaryRequest(prompt : String, messages : List(messages.LLMMessage))
+}
+
+// RequestShape: 与正常 turn 逐字一致的 system/tools/thinking/prefix/sessionID，
+// 加上确定性 canary 种子与窗口参数；由 deps 装配层构造，本层只做纯组装。
+pub type RequestShape {
+  RequestShape(system : String, tools : List(types.ToolDef), thinking : String,
+    prefix : String, sessionID : String, runID : String, sessionDir : String,
+    seed : String, limit : budget.LimitCfg)
+}
+
+
+pub type SummaryPlan {
+  SummaryPlan(maxAttempts : Int, backoff1Ms : Int, backoff2Ms : Int)
+}
+
+pub type Canary { Canary(value : String, message : types.Message) }
+pub type CanaryVerdict { CanaryVerdict(kind : String, reason : String) }
+
+// SplitPlan: no-op 时不发 CompactionStart、不写 entry；budgetTokens 由
+// EffectiveTokenLimit/2 与 dynamic_threshold×0.3 双重钳制后得到。
+pub type SplitPlan {
+  SplitPlan(noop : Bool, old : List(types.Message), recent : List(types.Message),
+    budgetTokens : Int)
+}
+
+
+pub type ContextEvent {
+  CompactionAsk(tokens : Int)
+  CompactionStart
+  CompactionEnd(summary : String, tokensBefore : Int, tokensAfter : Int)
+  Error(kind : String)
+  // R5.12/R5.15 的 idle 专用变体：trigger=idle 与 Auto=true 从原版 CompactionInfo 编码而来；
+  // error 为空表示成功，非空表示失败（原版 End 事件携带 error 字段）。
+  CompactionStartSource(source : String)
+  CompactionEndSource(summary : String, tokensBefore : Int, tokensAfter : Int,
+    source : String, error : String)
+}
+
+pub type CompactEntry {
+  CompactEntry(summary : String, snapshotRef : String, tokensBefore : Int, tokensAfter : Int)
+}
+
+pub type CompactResult {
+  CompactResult(summary : String, tokensBefore : Int, tokensAfter : Int,
+    messagesBefore : Int, messagesAfter : Int, kind : String,
+    messages : List(types.Message))
+}
+
+// AskState: 旧构造保持兼容；canary 状态从消息读回期望值，forced 仅用于 trace reason。
+pub type AskState {
+  AskState(lastAskCount : Int)
+  AskStateWithCanary(lastAskCount : Int, expected : String, forced : Bool)
+}
+
+
+pub type CheckOutcome {
+  CheckOutcome(state : AskState, decision : String, kind : String,
+    messages : List(types.Message))
+}
+
+// tools 仍是确定性 token 估算所需的 schema；ask/summary/emit/sessionAppend 是窄接口。
+pub type ContextDeps {
+  ContextDeps(system : String, tools : List(types.ToolDef), cfg : types.BudgetCfg,
+    ask, summary, emit, sessionAppend, toolResultChars : Int)
+  // 新增变体携带完整请求形状；旧 ContextDeps(...) 调用点继续可用。
+  ContextDepsWithShape(system : String, tools : List(types.ToolDef), cfg : types.BudgetCfg,
+    ask, summary, emit, sessionAppend, toolResultChars : Int, shape : RequestShape)
+}
+
+
+type Split { Split(old : List(types.Message), recent : List(types.Message)) }
+type SummaryResult { SummaryResult(summary : String, tokensAfter : Int, tooLarge : Bool) }
+
+const ASK_CANARY_HEAD = "--- Context Retention Check ---\nReport the <agent:canary> value from the conversation.\nLine 1: the canary value only (no backticks, no quotes, no extra text).\nLine 2: \"confirm\" to compact now, or \"reject\" to continue.\n\n---\n\n"
+
+pub fn ask_canary_instruction(expected) {
+
+  str.concat(ASK_CANARY_HEAD, str.concat("Expected value: ", str.concat(expected, "\n\n")))
+}
+
+pub fn ask_prompt(tokens, hardLimit) {
+
+  let pct = str.from_int(tokens * 100 / hardLimit)
+  str.concat(ASK_HEAD, str.concat(pct, str.concat("% (", str.concat(str.from_int(tokens),
+        str.concat(" / ", str.concat(str.from_int(hardLimit), ASK_TAIL))))))
+}
+
+pub fn summary_prefix() { SUMMARY_PREFIX }
+pub fn summary_suffix() { SUMMARY_SUFFIX }
+pub fn new_state() { AskState(0) }
+
+// 对外读取接口（F3a 装配层用）：模板/计划/hint 都是稳定常量，不依赖 deps。
+pub fn summary_template() { SUMMARY_TEMPLATE }
+pub fn compaction_hint() { COMPACTION_HINT }
+pub fn summary_plan() { SummaryPlan(3, 2000, 4000) }
+
+pub fn no_shape() {
+  RequestShape("", nil, "", "", "", "", "", "", budget.LimitCfg(0, 0, 0, 0, 0))
+}
+
+pub fn make_shape(system, tools, thinking, prefix, sessionID, runID, sessionDir, seed, limit) {
+  RequestShape(system, tools, thinking, prefix, sessionID, runID, sessionDir, seed, limit)
+}
+
+pub fn shape_system(shape) { match shape { RequestShape(s, _, _, _, _, _, _, _, _) -> s } }
+pub fn shape_tools(shape) { match shape { RequestShape(_, t, _, _, _, _, _, _, _) -> t } }
+pub fn shape_thinking(shape) { match shape { RequestShape(_, _, t, _, _, _, _, _, _) -> t } }
+pub fn shape_prefix(shape) { match shape { RequestShape(_, _, _, p, _, _, _, _, _) -> p } }
+pub fn shape_session_id(shape) { match shape { RequestShape(_, _, _, _, s, _, _, _, _) -> s } }
+pub fn shape_run_id(shape) { match shape { RequestShape(_, _, _, _, _, r, _, _, _) -> r } }
+pub fn shape_session_dir(shape) { match shape { RequestShape(_, _, _, _, _, _, d, _, _) -> d } }
+pub fn shape_seed(shape) { match shape { RequestShape(_, _, _, _, _, _, _, s, _) -> s } }
+pub fn shape_limit(shape) { match shape { RequestShape(_, _, _, _, _, _, _, _, l) -> l } }
+
+// with_shape: 旧 ContextDeps 调用点保持不变，需要完整形状时显式包装。
+pub fn with_shape(deps, shape) {
+  match parts(deps) {
+    DepsParts(system, tools, cfg, ask, summary, emit, append, limit, _) ->
+      ContextDepsWithShape(system, tools, cfg, ask, summary, emit, append, limit, shape)
+  }
+}
+
+pub fn deps_shape(deps) { shape_of(deps) }
+
+// summary_request_for: [system?, prefix as user, 完整 old 前缀, 官方模板] 的只读描述。
+pub fn summary_request_for(shape, old) {
+  match shape {
+    RequestShape(system, tools, thinking, prefix, sessionID, runID, sessionDir, seed, limit) ->
+      SummaryRequest(SUMMARY_TEMPLATE,
+        messages.build_request_messages(old, system, prefix, SUMMARY_TEMPLATE))
+  }
+}
+
+pub fn request_prompt(req) { match req { SummaryRequest(prompt, _) -> prompt } }
+pub fn request_messages(req) { match req { SummaryRequest(_, msgs) -> msgs } }
+
+pub fn ask_request_for(shape, tokens, hardLimit, expected) {
+  let base = ask_prompt(tokens, hardLimit)
+  if str.length(expected) == 0 {
+    AskRequest(base, tokens, hardLimit)
+  } else {
+        AskRequest(str.concat(ask_canary_instruction(expected), base), tokens, hardLimit)
+
+  }
+}
+
+// 确定性 canary：种子为空视为无熵，回退 deadbeefcafe；否则做 32-bit 哈希取 12 hex。
+pub fn make_canary(seed) {
+  if str.length(seed) == 0 {
+    Canary("deadbeefcafe", messages.canary_message("deadbeefcafe"))
+  } else {
+    let value = str.pad_start(str.to_base(canary_hash(seed, 0, 0), 16), 12, 48)
+    Canary(value, messages.canary_message(value))
+  }
+}
+
+fn canary_hash(seed, i, acc) {
+  if i >= str.length(seed) {
+    acc % 4294967296
+  } else {
+    let ch = str.lower(str.substr(seed, i, 1))
+    let pos = str.index_of("0123456789abcdef", ch)
+    let digit = if pos < 0 { 0 } else { pos }
+    canary_hash(seed, i + 1, (acc * 31 + digit + 1) % 4294967296)
+  }
+}
+
+pub fn canary_message(c) { match c { Canary(_, msg) -> msg } }
+pub fn canary_value(c) { match c { Canary(value, _) -> value } }
+
+// find_canary: 从最新消息往回读，期望值唯一真源是消息本身。
+fn newest_canary(rest) {
+  if null?(rest) {
+    ""
+  } else {
+    let value = messages.canary_value(car(rest))
+    if str.length(value) > 0 { value } else { newest_canary(cdr(rest)) }
+  }
+}
+
+pub fn find_canary(msgs) { newest_canary(list.reverse(msgs)) }
+
+pub fn strip_answer(s) {
+  str.replace(str.replace(str.replace(str.replace(str.replace(str.replace(str.replace(str.trim(s),
+    "`", ""), "\"", ""), "'", ""), "“", ""), "”", ""), "‘", ""), "’", "")
+}
+
+// canary_verdict: 首行报值不符 → forced（W6-D1），符合才看第二行 confirm/reject。
+pub fn canary_verdict(answer, expected) {
+  let lines = str.split(str.trim(answer), "\n")
+  let first = str.lower(strip_answer(car(lines)))
+  if str.length(expected) == 0 || str.length(first) == 0 ||
+      str.index_of(first, str.lower(expected)) < 0 {
+    CanaryVerdict("forced", "canary_failed")
+  } else {
+    let second = if null?(cdr(lines)) { "" } else { str.lower(car(cdr(lines))) }
+    if str.index_of(second, "confirm") >= 0 {
+      CanaryVerdict("yes", "canary_ok")
+    } else {
+      CanaryVerdict("no", "canary_ok")
+    }
+  }
+}
+
+pub fn shell_quote(s) { str.concat("'", str.concat(str.replace(s, "'", "'\\''"), "'")) }
+
+// archive_note: I7/I8 的 history 指引；没有 runID/sessionDir 时为空，不打扰既有调用点。
+pub fn archive_note(runID, sessionDir) {
+  if str.length(runID) == 0 && str.length(sessionDir) == 0 {
+    ""
+  } else {
+    let flag = if str.length(runID) > 0 {
+      str.concat("--id ", runID)
+    } else {
+      str.concat("--session ", shell_quote(sessionDir))
+    }
+    str.join([
+      "<critical>",
+      "The full conversation before this summary is archived as pages (one per compaction).",
+      "This summary may omit important details — analysis results, intermediate findings, discussion context.",
+      "If anything seems incomplete or you are unsure what was discussed earlier, recall it via the history CLI BEFORE asking the user:",
+      str.concat("  ai history windows ", str.concat(flag, "        # index of all pages (TOC of this session)")),
+      str.concat("  ai history search \"<keyword>\" ", str.concat(flag, "  # locate entries (bounded output)")),
+      str.concat("  ai history read --entry <id> ", str.concat(flag, "      # read one entry in full (paginated)")),
+      "For the full CLI reference, load the `session-history` skill (find_skill) or run `ai history --help`.",
+      "Never read or grep the raw JSONL files under compactions/ directly — a single line can be megabytes.",
+      "</critical>"
+    ], "\n")
+  }
+}
+
+fn has_any(lst) { if null?(lst) { false } else { true } }
+
+fn message_tokens(m) { budget.message_chars(m) / 4 }
+
+fn tokens_of(msgs) {
+  if null?(msgs) { 0 } else { message_tokens(car(msgs)) + tokens_of(cdr(msgs)) }
+}
+
+fn take_last(n, msgs) {
+  let len = list.length(msgs)
+  if n <= 0 || len <= n { msgs } else { take_last(n, cdr(msgs)) }
+}
+
+// take_recent: msgs 须按「最新→最旧」传入（调用方先 reverse）；acc 用 cons 回填，
+// 因此返回的自然顺序仍是原始 oldest-first。至少保留最后一条，故 acc 为空时不检查预算。
+fn take_recent(msgs, cap, acc) {
+  if null?(msgs) {
+    acc
+  } else {
+    let m = car(msgs)
+    let used = tokens_of(acc)
+    if has_any(acc) && (used + message_tokens(m) > cap) {
+      acc
+    } else {
+      take_recent(cdr(msgs), cap, cons(m, acc))
+    }
+  }
+}
+
+// split_plan: <=50 条且全部放得下 → no-op；>50 条强制保留 max(10, 30%)。
+pub fn split_plan(msgs, budgetTokens) {
+  let cap = if budgetTokens > 0 { budgetTokens } else { 1 }
+  let count = list.length(msgs)
+  let minKeep = if count > 50 { let k = count * 30 / 100; if k > 10 { k } else { 10 } } else { 0 }
+  if count <= 50 && tokens_of(msgs) <= cap {
+    SplitPlan(true, nil, msgs, cap)
+  } else {
+            let greedy = take_recent(list.reverse(msgs), cap, nil)
+    let recent = if list.length(greedy) < minKeep { take_last(minKeep, msgs) } else { greedy }
+    SplitPlan(false, list.take(count - list.length(recent), msgs), recent, cap)
+  }
+}
+
+pub fn split_noop(p) { match p { SplitPlan(noop, _, _, _) -> noop } }
+pub fn split_old_messages(p) { match p { SplitPlan(_, old, _, _) -> old } }
+pub fn split_recent_messages(p) { match p { SplitPlan(_, _, recent, _) -> recent } }
+pub fn split_budget_tokens(p) { match p { SplitPlan(_, _, _, b) -> b } }
+
+// soft_limit: 原版 Compactor.IdleCompactThreshold() 直接返回 llmDecideConfig.SoftThreshold。
+pub fn soft_limit(deps) {
+  match cfg_of(deps) {
+    types.BudgetCfg(soft, _, _, _, _, _, _, _) -> soft
+  }
+}
+
+
+type DepsParts {
+  DepsParts(system, tools, cfg, ask, summary, emit, sessionAppend, toolResultChars, shapes)
+}
+
+
+// parts: 一个 match 收敛两种依赖构造，避免每个 helper 重复分派。
+fn parts(deps) {
+  match deps {
+    ContextDeps(system, tools, cfg, ask, summary, emit, append, limit) ->
+      DepsParts(system, tools, cfg, ask, summary, emit, append, limit, nil)
+    ContextDepsWithShape(system, tools, cfg, ask, summary, emit, append, limit, shape) ->
+      DepsParts(system, tools, cfg, ask, summary, emit, append, limit, cons(shape, nil))
+  }
+}
+
+fn cfg_of(deps) {
+  match parts(deps) {
+    DepsParts(_, _, cfg, _, _, _, _, _, _) -> cfg
+  }
+}
+
+fn system_of(deps) {
+  match parts(deps) {
+    DepsParts(system, _, _, _, _, _, _, _, _) -> system
+  }
+}
+
+fn tools_of(deps) {
+  match parts(deps) {
+    DepsParts(_, tools, _, _, _, _, _, _, _) -> tools
+  }
+}
+
+fn hard_limit(deps) {
+  match cfg_of(deps) {
+    types.BudgetCfg(_, hard, _, _, _, _, _, _) -> hard
+  }
+}
+
+fn keep_recent(deps) {
+  match cfg_of(deps) {
+    types.BudgetCfg(_, _, _, _, _, _, _, keep) -> keep
+  }
+}
+
+fn call_ask(deps, req) {
+  match parts(deps) {
+    DepsParts(_, _, _, ask, _, _, _, _, _) -> ask(req)
+  }
+}
+
+fn call_summary(deps, req) {
+  match parts(deps) {
+    DepsParts(_, _, _, _, summary, _, _, _, _) -> summary(req)
+  }
+}
+
+fn emit(deps, event) {
+  match parts(deps) {
+    DepsParts(_, _, _, _, _, sink, _, _, _) -> sink(event)
+  }
+}
+
+fn append_session(deps, entry) {
+  match parts(deps) {
+    DepsParts(_, _, _, _, _, _, append, _, _) -> append(entry)
+  }
+}
+
+fn tool_result_chars(deps) {
+  match parts(deps) {
+    DepsParts(_, _, _, _, _, _, _, limit, _) -> limit
+  }
+}
+
+fn shape_list(deps) {
+  match parts(deps) {
+    DepsParts(_, _, _, _, _, _, _, _, shapes) -> shapes
+  }
+}
+
+fn shape_of(deps) {
+  match shape_list(deps) {
+    nil -> no_shape()
+    cons(shape, _) -> shape
+  }
+}
+
+fn has_shape(deps) { if null?(shape_list(deps)) { false } else { true } }
+
+// truncate_text: 与 pkg/session/history.go:501-508 的说明格式一致；ASCII 下字节数即 rune 数。
+fn truncate_text(s, limit) {
+  let n = str.length(s)
+  if limit <= 0 || n <= limit {
+    s
+  } else {
+    str.concat(str.substr(s, 0, limit), str.concat("…[truncated, ",
+      str.concat(str.from_int(n), " chars total]")))
+  }
+}
+
+// 摘要输入只截断 tool result 的 Text block；Image / ToolCall / Thinking 原样保留。
+fn truncate_block(block, limit) {
+  match block {
+    types.Text(s) -> types.Text(truncate_text(s, limit))
+    _ -> block
+  }
+}
+
+fn truncate_summary_input(msgs, limit) {
+  list.map(fn(m) {
+    if str.length(messages.tool_result_id(m)) == 0 {
+      m
+    } else {
+      match m {
+        types.Message(role, content, visible) ->
+          types.Message(role, list.map(fn(b) { truncate_block(b, limit) }, content), visible)
+      }
+    }
+    }, msgs)
+}
+
+
+
+pub fn outcome_state(o) {
+  match o {
+    CheckOutcome(state, _, _, _) -> state
+  }
+}
+
+pub fn outcome_decision(o) {
+  match o {
+    CheckOutcome(_, decision, _, _) -> decision
+  }
+}
+
+pub fn outcome_kind(o) {
+  match o {
+    CheckOutcome(_, _, kind, _) -> kind
+  }
+}
+
+pub fn outcome_last_count(o) {
+  match o {
+    CheckOutcome(state, _, _, _) -> state_last_count(state)
+  }
+}
+
+pub fn state_last_count(state) {
+  match state {
+    AskState(last) -> last
+    AskStateWithCanary(last, _, _) -> last
+  }
+}
+
+pub fn new_canary_state(expected) { AskStateWithCanary(0, expected, false) }
+
+pub fn state_expected(state) {
+  match state {
+    AskState(_) -> ""
+    AskStateWithCanary(_, expected, _) -> expected
+  }
+}
+
+pub fn state_forced(state) {
+  match state {
+    AskState(_) -> false
+    AskStateWithCanary(_, _, forced) -> forced
+  }
+}
+
+pub fn with_forced(state, forced) {
+  match state {
+    AskState(last) -> AskStateWithCanary(last, "", forced)
+    AskStateWithCanary(last, expected, _) -> AskStateWithCanary(last, expected, forced)
+  }
+}
+
+
+pub fn outcome_messages(o) {
+  match o {
+    CheckOutcome(_, _, _, msgs) -> msgs
+  }
+}
+
+fn from_result(result, state, decision) {
+  match result {
+    CompactResult(_, _, _, _, _, kind, msgs) -> CheckOutcome(state, decision, kind, msgs)
+  }
+}
+
+// confirmed: 原版首行包含 confirm 即 yes；这里保守归一为 confirm/yes，
+// 空响应由调用方按错误 fallback 处理，其他文本视为 no。
+fn confirmed(answer) {
+  let first = str.lower(str.trim(car(str.split(str.trim(answer), "\n"))))
+  first == "confirm" || first == "yes"
+}
+
+// check: 每 Ask 一次（yes/no/error）都把 lastAskCount 记为当前计数；Force 不更新。
+// canary_forced 覆盖 yes/no 为强制压缩一次（W6-D1），且不在本层重试 ask。
+pub fn check(messages, tokens, toolCalls, state, deps) {
+  let last = state_last_count(state)
+  let forced = state_forced(state)
+  let decision = budget.decide_with_canary(tokens, toolCalls - last, cfg_of(deps), forced)
+  match decision {
+    types.None -> CheckOutcome(state, "None", "none", messages)
+    types.Force -> from_result(compact(messages, deps), with_forced(state, false), "Force")
+    types.Ask -> ask_branch(messages, tokens, toolCalls, state, deps)
+  }
+}
+
+fn ask_branch(messages, tokens, toolCalls, state, deps) {
+  let _ = emit(deps, CompactionAsk(tokens))
+  // I4：canary 唯一真源是消息，不从 AskState 的内存副本回读。
+  let expected = find_canary(messages)
+  let req = ask_request_for(deps_shape(deps), tokens, hard_limit(deps), expected)
+  let next = if str.length(expected) > 0 {
+    AskStateWithCanary(toolCalls, expected, false)
+  } else {
+    AskState(toolCalls)
+  }
+  match call_ask(deps, req) {
+    result.Err(_) -> from_result(compact(messages, deps), next, "Ask")
+    result.Ok(answer) -> {
+      if str.length(str.trim(answer)) == 0 {
+        from_result(compact(messages, deps), next, "Ask")
+      } else {
+        if str.length(expected) > 0 {
+          match canary_verdict(answer, expected) {
+            CanaryVerdict("forced", _) ->
+              from_result(compact(messages, deps), next, "canary_forced")
+            CanaryVerdict("yes", _) -> from_result(compact(messages, deps), next, "Ask")
+            CanaryVerdict(_, _) -> CheckOutcome(next, "Ask", "no-ask", messages)
+          }
+        } else if confirmed(answer) {
+          from_result(compact(messages, deps), next, "Ask")
+        } else {
+          CheckOutcome(next, "Ask", "no-ask", messages)
+        }
+      }
+    }
+  }
+}
+
+fn split_old(n, messages) {
+  if n <= 0 {
+    Split(nil, messages)
+  } else if null?(messages) {
+    Split(nil, nil)
+  } else {
+    match split_old(n - 1, cdr(messages)) {
+      Split(old, recent) -> Split(cons(car(messages), old), recent)
+    }
+  }
+}
+
+fn summary_message(summary) {
+  types.Message("user", cons(types.Text(str.concat(SUMMARY_PREFIX,
+    str.concat(summary, SUMMARY_SUFFIX))), nil), true)
+}
+
+// old_call_ids / last_visible_result_id: 等价原版 oldToolCallIDs 与 grace=1 的受保护 result。
+fn old_call_ids(old) {
+  list.filter(fn(id) { str.length(id) > 0 }, list.map(messages.tool_call_id, old))
+}
+
+fn last_visible_result_id(recent) {
+  list.foldl(fn(last, m) {
+    let id = messages.tool_result_id(m)
+    if messages.visible(m) && str.length(id) > 0 { id } else { last }
+  }, "", recent)
+}
+
+// pair_one: 旧 call 的结果归档为不可见；assistant 中旧 call 被过滤，空壳整条隐藏。
+fn pair_one(m, oldIds, graceId) {
+  let rid = messages.tool_result_id(m)
+  if str.length(rid) > 0 && list.member(rid, oldIds) && rid != graceId {
+    messages.with_visibility(m, false)
+  } else {
+    let cid = messages.tool_call_id(m)
+    if str.length(cid) > 0 && list.member(cid, oldIds) {
+      let kept = list.filter(fn(b) {
+        match b {
+          types.ToolCall(_, _) -> false
+          _ -> true
+        }
+      }, messages.blocks(m))
+      if null?(kept) {
+        messages.with_visibility(m, false)
+      } else {
+        types.Message("assistant", kept, messages.visible(m))
+      }
+    } else {
+      m
+    }
+  }
+}
+
+fn pair_recent(recent, old) {
+  let ids = old_call_ids(old)
+  let grace = last_visible_result_id(recent)
+  list.map(fn(m) { pair_one(m, ids, grace) }, recent)
+}
+
+// W6-FINAL/F2：生产 summary_answer 直接 forward llm 的 Error kind（rate_limit /
+// timeout / ...），不能再只认测试用的字面 "retryable"。分类复用 llm 模块既有
+// providers.is_retryable（401/403/context_length 仍不重试），假错误串继续兼容。
+fn is_retryable(err) {
+  let e = str.lower(err)
+  str.index_of(e, "retryable") >= 0 || providers.is_retryable(e, 0)
+}
+
+
+fn backoff_ms(attempt) {
+  match summary_plan() {
+    SummaryPlan(_, b1, b2) -> if attempt == 1 { b1 } else { b2 }
+  }
+}
+
+fn summary_request(old, recent, deps) {
+  if has_shape(deps) {
+    summary_request_for(shape_of(deps), old)
+  } else {
+    SummaryRequest(SUMMARY_PROMPT,
+      messages.build_llm_messages(truncate_summary_input(old, tool_result_chars(deps)),
+        system_of(deps)))
+  }
+}
+
+// try_summary: 可重试错误最多 3 次（退避 2s/4s 仅记为事件，不在本层 sleep）；
+// 「摘要成功但仍超 window」沿用既有的第二次调用语义。
+fn try_summary(old, recent, deps, attempt) {
+  match call_summary(deps, summary_request(old, recent, deps)) {
+    result.Err(e) -> {
+      let plan = summary_plan()
+      if is_retryable(e) && attempt < 3 {
+        match plan {
+          SummaryPlan(maxAttempts, _, _) -> {
+            let _ = emit(deps, Error(str.concat("summary-retry:", str.concat(str.from_int(attempt),
+              str.concat(":", str.from_int(backoff_ms(attempt)))))))
+            if attempt + 1 <= maxAttempts {
+              try_summary(old, recent, deps, attempt + 1)
+            } else {
+              result.Err(e)
+            }
+          }
+        }
+      } else {
+        result.Err(e)
+      }
+    }
+    result.Ok(raw) -> {
+      let thinking = shape_thinking(shape_of(deps))
+      let summary = if str.length(str.trim(raw)) == 0 && str.length(thinking) > 0 {
+        thinking
+      } else {
+        raw
+      }
+      if str.length(str.trim(summary)) == 0 {
+        result.Err("empty-summary")
+      } else {
+        let after = budget.estimate_tokens(system_of(deps), tools_of(deps),
+          cons(summary_message(summary), recent))
+        if attempt < 2 && after >= hard_limit(deps) {
+          try_summary(old, recent, deps, attempt + 1)
+        } else {
+          result.Ok(SummaryResult(summary, after, after >= hard_limit(deps)))
+        }
+      }
+    }
+  }
+}
+
+// full_compact: 使用注入的 RequestShape 走 token 感知切分 / 官方模板 /
+// archive note / hint / canary 重种；no-op 不发事件、不写 entry。
+fn full_compact(msgs, deps, idle) {
+  let shape = shape_of(deps)
+  let limit = shape_limit(shape)
+  let plan = split_plan(msgs, budget.keep_recent_budget(limit))
+  let before = budget.estimate_tokens(system_of(deps), tools_of(deps), msgs)
+  if split_noop(plan) {
+    CompactResult("", before, before, list.length(msgs), list.length(msgs), "noop", msgs)
+  } else {
+    let old = split_old_messages(plan)
+    let recent = split_recent_messages(plan)
+    if idle {
+      let _ = emit(deps, CompactionStartSource("idle"))
+    } else {
+      let _ = emit(deps, CompactionStart)
+    }
+    match try_summary(old, recent, deps, 1) {
+      result.Err(_) -> {
+        if idle { idle_failure(before, msgs, deps) } else { failure(before, msgs, recent, deps) }
+      }
+      result.Ok(sr) -> {
+        match sr {
+          SummaryResult(summary, _, tooLarge) -> {
+            if tooLarge {
+              if idle { idle_failure(before, msgs, deps) } else { failure(before, msgs, recent, deps) }
+            } else {
+              let paired = pair_recent(recent, old)
+              let note = archive_note(shape_run_id(shape), shape_session_dir(shape))
+              let summaryText = if str.length(note) == 0 {
+                summary
+              } else {
+                str.concat(note, str.concat("\n\n", summary))
+              }
+              let kept = list.append(cons(summary_message(summaryText), nil), paired)
+              let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
+              if idle {
+                let _ = emit(deps, CompactionEndSource(summary, before, after, "idle", ""))
+              } else {
+                let _ = emit(deps, CompactionEnd(summary, before, after))
+              }
+              let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
+              let _ = append_session(deps, CompactEntry(summary, ref, before, after))
+              let cleaned = messages.without_canaries(kept)
+              let canary = make_canary(shape_seed(shape))
+              let output = list.append(
+                list.append(cleaned, cons(messages.hint_message(COMPACTION_HINT), nil)),
+                cons(canary_message(canary), nil))
+              CompactResult(summary, before, after, list.length(msgs), list.length(kept),
+                "success", output)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// compact: 失败即内存 no-op（W6-D2）；成功发 End + 一条 Compact entry。
+pub fn compact(msgs, deps) {
+  if has_shape(deps) {
+    full_compact(msgs, deps, false)
+  } else {
+    match split_old(list.length(msgs) - keep_recent(deps), msgs) {
+      Split(old, recent) -> {
+        let before = budget.estimate_tokens(system_of(deps), tools_of(deps), msgs)
+        let _ = emit(deps, CompactionStart)
+        match try_summary(old, recent, deps, 1) {
+          result.Err(_) -> failure(before, msgs, recent, deps)
+          result.Ok(sr) -> {
+            match sr {
+              SummaryResult(summary, _, tooLarge) -> {
+                if tooLarge { failure(before, msgs, recent, deps) } else {
+                  let paired = pair_recent(recent, old)
+                  let kept = list.append(cons(summary_message(summary), nil), paired)
+                  let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
+                  let _ = emit(deps, CompactionEnd(summary, before, after))
+                  let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
+                  let _ = append_session(deps, CompactEntry(summary, ref, before, after))
+                  CompactResult(summary, before, after, list.length(msgs),
+                    list.length(kept), "success", kept)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// idle_compact: 失败保留旧上下文，End 事件带 error；成功与 compact 同源。
+pub fn idle_compact(msgs, deps) {
+  if has_shape(deps) {
+    full_compact(msgs, deps, true)
+  } else {
+    match split_old(list.length(msgs) - keep_recent(deps), msgs) {
+      Split(old, recent) -> {
+        let before = budget.estimate_tokens(system_of(deps), tools_of(deps), msgs)
+        let _ = emit(deps, CompactionStartSource("idle"))
+        match try_summary(old, recent, deps, 1) {
+          result.Err(_) -> idle_failure(before, msgs, deps)
+          result.Ok(sr) -> {
+            match sr {
+              SummaryResult(summary, _, tooLarge) -> {
+                if tooLarge {
+                  idle_failure(before, msgs, deps)
+                } else {
+                  let paired = pair_recent(recent, old)
+                  let kept = list.append(cons(summary_message(summary), nil), paired)
+                  let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
+                  let _ = emit(deps, CompactionEndSource(summary, before, after, "idle", ""))
+                  let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
+                  let _ = append_session(deps, CompactEntry(summary, ref, before, after))
+                  CompactResult(summary, before, after, list.length(msgs),
+                    list.length(kept), "success", kept)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn idle_failure(before, msgs, deps) {
+  let _ = emit(deps, CompactionEndSource("", before, before, "idle", "compact-llm-failed"))
+  CompactResult("", before, before, list.length(msgs), list.length(msgs),
+    "compact-llm-failed", msgs)
+}
+
+// W6-D2: 摘要失败不改内存上下文，也不截断成最近 N 条。
+fn failure(before, msgs, _, deps) {
+  let _ = emit(deps, Error("compact-llm-failed"))
+  CompactResult("", before, before, list.length(msgs), list.length(msgs),
+    "failed", msgs)
+}

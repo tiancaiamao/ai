@@ -1,0 +1,43 @@
+{
+  "id": "ctl/kill-force",
+  "module": "ctl",
+  "source": "原源码 /Users/genius/project/ai/subcommand/kill/kill.go:21,74-105（--force 直接 killRun/SIGKILL，仅 PID==PGID 时组杀）+ 任务书 W3-3 目标 1/3、D23；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "target": "run-A",
+    "registry": {
+      "run-A": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-home/.ai/runs/run-A/run.json": "{\"id\":\"run-A\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"role\":\"coder\",\"name\":\"run-A\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}"
+    },
+    "wait_result": "alive",
+    "alive_pids": [
+      "9101"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "force": true,
+    "cancel_calls": 0,
+    "shutdown_lines": 0,
+    "kill_signals": [
+      "KILL"
+    ],
+    "wait_calls": [],
+    "ordered_steps": [
+      "9101|KILL"
+    ],
+    "killed_pids": [
+      "9101"
+    ],
+    "forbidden_call": "killtmux|",
+    "registry_after": {
+      "run-A": "killed"
+    },
+    "ls_lines": [
+      "run-A killed -"
+    ]
+  }
+}

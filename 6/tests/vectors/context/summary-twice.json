@@ -1,0 +1,160 @@
+{
+  "id": "context/summary-twice",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact_summary.go:70-135 摘要重试仅针对可重试 LLM 错误（本向量为「大小触发二次」的设计推导，区别于错误重试）；docs/modules/05-context.md §5 R5.9、§6「summary 本身超过 window → 二次摘要（最多 2 次）」、§7",
+  "normalize": [
+    "sort:fields",
+    "spec:docs/modules/05-context.md §6",
+    "script:llm=no-network",
+    "render:llm-message=role|text"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 60,
+      "tierMedium": 30,
+      "tierHigh": 45,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "messages": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "ask": [],
+    "summary": [
+      "LONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKER",
+      "SHORT-SUMMARY",
+      "THIRD-SHOULD-NOT-BE-USED"
+    ],
+    "checks": [
+      {
+        "tokens": 95,
+        "toolCalls": 0
+      }
+    ]
+  },
+  "expect": {
+    "decisions": [
+      "Force"
+    ],
+    "lastAskCounts": [
+      "0"
+    ],
+    "askPrompts": [],
+    "summaryCallCount": 2,
+    "summaryIncludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "summaryExcludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "events": [
+      "CompactionStart",
+      "CompactionEnd"
+    ],
+    "entries": [
+      "Compact|SHORT-SUMMARY|snapshot-34.json|34|42"
+    ],
+    "compactKinds": [
+      "success"
+    ],
+    "summaryMessages": [
+      "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nSHORT-SUMMARY\n</summary>"
+    ],
+    "finalIncludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05",
+      "SHORT-SUMMARY"
+    ],
+    "finalExcludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "LONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKER"
+    ],
+    "builtIncludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05",
+      "SHORT-SUMMARY"
+    ],
+    "builtExcludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "LONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKERLONG-SUMMARY-MARKER"
+    ],
+    "sessionLogIncludes": [],
+    "errorLeakFree": []
+  },
+  "comment": "第一次 summary 注入后 82 tokens >= window 60 → 第二次短 summary 成功；恰好 2 次调用，第三次脚本未使用；事件仍只有一轮 Start/End。"
+}

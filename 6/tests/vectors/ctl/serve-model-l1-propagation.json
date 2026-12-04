@@ -1,0 +1,20 @@
+{
+  "id": "ctl/serve-model-l1-propagation",
+  "module": "ctl",
+  "source": "原版 cmd/ai/usage.go:33/46 --model（provider/id 语法）；pkg/app/rpc_app.go:516 ResolveModelOption；`.pge/eval-W3-1.md` P1-2（serve --model 只影响 legacy wrapper，ACP 路径仍用 build 默认模型）；任务书 W3-4a 目标 4（回退 src/deps.ta/src/main.ta 两行时 L1 必须红）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "model_flag": "p2/m2",
+    "default_model_id": "m1",
+    "target_model_id": "m2",
+    "target_provider": "p2",
+    "llm_script": ["start", "done"]
+  },
+  "expect": {
+    "apply_exit": 0,
+    "request_body_model": "m2",
+    "llm_requests": 1
+  }
+}

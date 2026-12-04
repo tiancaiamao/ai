@@ -1,0 +1,87 @@
+{
+ "id": "history-cli/misuse",
+ "module": "history-cli",
+ "source": "契约 docs/design/history-cli.md H5（window id 误交 entry 寻址：指向 list --window 并提示保留原 --id/--session，不给拼好的整条命令）；数据层来源 原项目 pkg/session/history.go:295-320 与 W8-3a 向量 history/id-kind-misuse.json；GAPS §10 G8.4（read 与 list 的 --entry 同样拦截）",
+ "normalize": [],
+ "input": {
+  "lines": [
+   "{\"type\":\"session\",\"version\":1,\"id\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+   "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before-1\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"first compact\",\"tokensBefore\":1000}\n",
+   "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":3,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after-1\"}],\"timestamp\":0}}\n"
+  ],
+  "cases": [
+   {
+    "case": "read-entry-is-window-id",
+    "action": "read",
+    "args": [
+     "--entry",
+     "c-1"
+    ],
+    "exit": 1,
+    "err_contains": "list --window",
+    "err_contains2": "keep --id/--session"
+   },
+   {
+    "case": "list-entry-is-window-id",
+    "action": "list",
+    "args": [
+     "--entry",
+     "c-1"
+    ],
+    "exit": 1,
+    "err_contains": "list --window"
+   },
+   {
+    "case": "read-entry-found",
+    "action": "read",
+    "args": [
+     "--entry",
+     "e-2"
+    ],
+    "exit": 0,
+    "out_contains": "entry_id: e-2",
+    "out_contains2": "total_chars: 7"
+   },
+   {
+    "case": "read-entry-not-found",
+    "action": "read",
+    "args": [
+     "--entry",
+     "e-404"
+    ],
+    "exit": 1,
+    "err_contains": "entry-not-found: e-404"
+   },
+   {
+    "case": "read-without-entry",
+    "action": "read",
+    "args": [],
+    "exit": 1,
+    "err_contains": "read requires --entry <entry-id>"
+   },
+   {
+    "case": "search-without-query",
+    "action": "search",
+    "args": [
+     "--id",
+     "r1"
+    ],
+    "exit": 1,
+    "err_contains": "search requires <query>"
+   },
+   {
+    "case": "unknown-action-flag",
+    "action": "search",
+    "args": [
+     "q",
+     "--offset-chars",
+     "5"
+    ],
+    "exit": 1,
+    "err_contains": "accepted flags: --id --session --json --window --role --no-tool --limit --case-sensitive"
+   }
+  ]
+ },
+ "expect": {}
+}

@@ -1,0 +1,187 @@
+// modules/ctl/types.ta — ctl 结构层的 ADT 与 Deps（P5-T1a）。
+// 所有外部副作用都通过函数字段注入；业务代码不含文件/端口/进程操作。
+
+// Fs 的函数字段不标类型：TA typechecker 对 ADT 内函数签名标注有限制。
+pub type Fs {
+  Fs(read, write, mkdir_p, rename, list_dir)
+}
+
+pub type ProcCall {
+  ProcCall(argv : List(String), stdin : String, cwd : String, timeoutSec : Int)
+}
+
+pub type ProcOutcome {
+  ProcOutcome(code : Int, stdout : String, stderr : String, timedOut : Bool)
+}
+
+pub type Proc {
+  Proc(run)
+}
+
+// home 决定 registry 根目录；now/new_id/new_pid/port/listen/协议 IO 全部由注入方提供。
+// 函数字段不标类型：TA typechecker 对 ADT 内函数签名标注有限制。
+pub type CtlDeps {
+  CtlDeps(home : String, fs : Fs, proc : Proc, now, now_sec, cwd, pid_start_time,
+    new_id, new_pid, port, listen, enqueue, cancel, output, arm_timeout, cancel_timeout,
+    connect, send_line, close_line, ops)
+}
+
+// T1c 新注入面：agent 配置/TurnEnd 转发与进程存活探测；函数字段不标类型同 CtlDeps。
+pub type CtlOps {
+  CtlOps(set_config, turn_end, alive, wait_exit, kill_pid, cmd_run, get_config, warn)
+}
+
+// ctl → agent 的控制消息，agent actor 独占 idle / 队列状态。
+pub type AgentConfigMsg { AgentConfigMsg(key : String, value : Bool) }
+pub type AgentTurnMsg { AgentTurnMsg(reason : String) }
+
+// 控制连接的窄句柄：真实实现T2用 loopback，L1 fake 只记录行。
+pub type Socket { Socket(id : String) }
+
+pub fn socket_id(s) {
+  match s { Socket(id) -> id }
+}
+
+pub type ServeResult {
+  ServeResult(code : Int, stderr : String, id : String, id_file_content : String,
+    socket : String, run_dir : String, session_id : String)
+}
+
+pub fn deps_home(d) {
+  match d { CtlDeps(h, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> h }
+}
+
+pub fn deps_fs(d) {
+  match d { CtlDeps(_, fs, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> fs }
+}
+
+pub fn deps_proc(d) {
+  match d { CtlDeps(_, _, proc, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> proc }
+}
+
+pub fn deps_now(d) {
+  match d { CtlDeps(_, _, _, now, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> now() }
+}
+
+// D20：run.json 的 started_at / finished_at 用注入的 epoch 秒，fake 可替换。
+pub fn deps_now_sec(d) {
+  match d { CtlDeps(_, _, _, _, now_sec, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> now_sec() }
+}
+
+// D20：cwd 是进程注入面事实，不让 ctl 模块直接调文件系统。
+pub fn deps_cwd(d) {
+  match d { CtlDeps(_, _, _, _, _, cwd, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> cwd() }
+}
+
+// D20：PID 启动时间由注入的 ps -o lstart= seam 提供，取不到返回 0。
+pub fn deps_pid_start_time(d, pid) {
+  match d { CtlDeps(_, _, _, _, _, _, f, _, _, _, _, _, _, _, _, _, _, _, _, _) -> f(pid) }
+}
+
+pub fn deps_new_id(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, new_id, _, _, _, _, _, _, _, _, _, _, _, _) -> new_id() }
+}
+
+pub fn deps_new_pid(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, new_pid, _, _, _, _, _, _, _, _, _, _, _) -> new_pid() }
+}
+
+pub fn deps_port(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, port, _, _, _, _, _, _, _, _, _, _) -> port() }
+}
+
+pub fn deps_listen(d, addr) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, listen, _, _, _, _, _, _, _, _, _) -> listen(addr) }
+}
+
+pub fn deps_enqueue(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, enqueue, _, _, _, _, _, _, _, _) -> enqueue }
+}
+
+pub fn deps_cancel(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, cancel, _, _, _, _, _, _, _) -> cancel }
+}
+
+pub fn deps_output(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, output, _, _, _, _, _, _) -> output }
+}
+
+pub fn deps_arm_timeout(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, arm, _, _, _, _, _) -> arm }
+}
+
+pub fn deps_cancel_timeout(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, cancel_timer, _, _, _, _) -> cancel_timer }
+}
+
+pub fn deps_connect(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, connect, _, _, _) -> connect }
+}
+
+pub fn deps_send_line(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, send_line, _, _) -> send_line }
+}
+
+pub fn deps_close_line(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, close_line, _) -> close_line }
+}
+
+pub fn deps_ops(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, ops) -> ops }
+}
+
+pub fn ops_cmd_run(ops) {
+  match ops { CtlOps(_, _, _, _, _, cmd_run, _) -> cmd_run }
+}
+
+pub fn ops_get_config(ops) {
+  match ops { CtlOps(_, _, _, _, _, _, get_config, _) -> get_config }
+}
+
+pub fn ops_warn(ops, text) {
+  match ops { CtlOps(_, _, _, _, _, _, _, warn) -> warn(text) }
+}
+
+
+pub fn proc_call_argv(call) {
+  match call { ProcCall(argv, _, _, _) -> argv }
+}
+
+pub fn fs_read(fs, path) {
+  match fs { Fs(read, _, _) -> read(path) }
+}
+
+pub fn fs_write(fs, path, content) {
+  match fs { Fs(_, write, _) -> write(path, content) }
+}
+
+pub fn fs_mkdir_p(fs, path) {
+  match fs { Fs(_, _, mkdir_p, _, _) -> mkdir_p(path) }
+}
+
+pub fn fs_rename(fs, old, new) {
+  match fs { Fs(_, _, _, rename, _) -> rename(old, new) }
+}
+
+pub fn fs_list_dir(fs, path) {
+  match fs { Fs(_, _, _, _, list_dir) -> list_dir(path) }
+}
+
+pub fn proc_run(proc, call) {
+  match proc { Proc(run) -> run(call) }
+}
+
+// 统一错误出口：限流/参数错误都以 code + stderr 呈现给 CLI。
+pub fn ok_result(id, content, socket, run_dir, session_id) {
+  ServeResult(code: 0, stderr: "", id: id, id_file_content: content,
+    socket: socket, run_dir: run_dir, session_id: session_id)
+}
+
+pub fn err_result(code, msg) {
+  ServeResult(code: code, stderr: msg, id: "", id_file_content: "",
+    socket: "", run_dir: "", session_id: "")
+}
+
+pub fn result_session_id(r) {
+  match r { ServeResult(_, _, _, _, _, _, session_id) -> session_id }
+}

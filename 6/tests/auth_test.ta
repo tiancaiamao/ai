@@ -1,0 +1,72 @@
+// tests/auth_test.ta — L1：auth.json / env 的 API key 解析向量（P8 AC1）。
+// 断言只读 auth.resolve 的可观察返回值；向量里都是假 key，真 key 不进入测试产物。
+
+import "ai6:modules/auth" as auth
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn string_dict(v) {
+  dict.str_from_list(list.map(fn(f) {
+    let value = json.field_value(f)
+    dict.Entry(json.string_value(json.field_key(f)),
+      if json.is_string(value) { json.string_value(value) } else { "" })
+  }, json.object_fields(v)))
+}
+
+fn run_vector(path) {
+  let vec = harness.load_vector(path)
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let provider = json.string_value(json.object_get(input, "provider"))
+  let env = string_dict(json.object_get(input, "env"))
+  let fs = string_dict(json.object_get(input, "files"))
+  let label = harness.vector_id(vec)
+  match auth.resolve(env, fs, provider) {
+    result.Ok(key) -> {
+      let want = json.object_get(expect, "key")
+      if json.is_string(want) {
+        harness.expect_str(str.concat(label, " key"), key, json.string_value(want))
+      } else {
+        harness.expect_str(str.concat(label, " key"), key, "<error>")
+      }
+    }
+    result.Err(msg) -> {
+      let want = json.object_get(expect, "error")
+      if json.is_string(want) {
+        harness.expect_str(str.concat(label, " error"), msg, json.string_value(want))
+      } else {
+        harness.expect_str(str.concat(label, " error"), msg, "<key>")
+      }
+    }
+  }
+}
+
+fn main() {
+  let paths = [
+    "tests/vectors/auth/string-entry.json",
+    "tests/vectors/auth/object-entry.json",
+    "tests/vectors/auth/key-over-token.json",
+    "tests/vectors/auth/case-insensitive.json",
+    "tests/vectors/auth/missing-file.json",
+    "tests/vectors/auth/missing-provider.json",
+    "tests/vectors/auth/env-source.json",
+    "tests/vectors/auth/env-fallback.json",
+    "tests/vectors/auth/ai-api-key-compat.json",
+    "tests/vectors/auth/codex-access.json",
+    "tests/vectors/auth/codex-no-access.json",
+    "tests/vectors/auth/codex-expired.json"
+  ]
+  let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths)
+  if failures == 0 {
+    print("PASS (12 auth vectors)")
+  } else {
+    print(str.concat("FAILURES: ", str.from_int(failures)))
+    harness.finish("auth", failures)
+  }
+}

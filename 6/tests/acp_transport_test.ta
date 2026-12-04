@@ -1,0 +1,194 @@
+// tests/acp_transport_test.ta — W2-1：transport framing 与窄 Conn 的 L1 向量入口。
+// 用 fake 双向 Conn 驱动真实 ACP server actor；不发真实 fd、不开 socket、不改 wire。
+// 每条向量来源见 tests/ORIGIN.md；FAIL 由 harness.finish 强制非零退出。
+
+import "ai6:modules/acp/protocol" as protocol
+import "ai6:modules/acp/server" as server
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/framing" as framing
+import "ai6:tests/fake_conn" as fake_conn
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+type ShutdownMsg { ShutdownMsg(reply : Pid) }
+type Fx { Fx(fc : fake_conn.FakeConn, pid : Pid, rec : Pid) }
+
+fn shutdown_loop(n) {
+  receive {
+    ShutdownMsg(reply) -> {
+      let _ = send(reply, n)
+      shutdown_loop(n + 1)
+    }
+  }
+}
+
+fn shutdown_count(rec) {
+  let _ = send(rec, ShutdownMsg(self()))
+  match recv() { n -> n }
+}
+
+fn wait_shutdown(rec, want, tries) {
+  if tries == 0 { shutdown_count(rec) } else {
+    let got = shutdown_count(rec)
+    if got >= want { got } else {
+      let _ = time.sleep(5)
+      wait_shutdown(rec, want, tries - 1)
+    }
+  }
+}
+
+fn idle_agent() {
+  receive { _ -> 0 }
+}
+
+fn jstr(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jint(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn new_fx(id) {
+  let fc = fake_conn.new(id)
+  let rec = spawn(fn { shutdown_loop(0) })
+  let new_session = fn() { "" }
+  let models = fn() { nil }
+  let commands = fn() { nil }
+  let has_session = fn(_sid) { false }
+  let history = fn(_sid) { nil }
+  let hydrate = fn(_sid, _sink) { false }
+  let start_turn = fn(_sid, _text, _sink) { spawn(fn { idle_agent() }) }
+  let cancel = fn(_agent) { 0 }
+  let enqueue = fn(_agent, _text, _source) { 0 }
+  let set_model = fn(_id, value) { value }
+  let run_command = fn(_name, _args) { protocol.CommandFail("unused") }
+  let shutdown = fn() {
+    let _ = send(rec, ShutdownMsg(self()))
+    0
+  }
+  let get_config = fn(_key, default) { default }
+  let rt = server.Runtime(new_session, models, commands, has_session, history, hydrate,
+    start_turn, cancel, enqueue, set_model, run_command, shutdown, get_config)
+  let pid = server.start(rt, fake_conn.conn_of(fc))
+  Fx(fc, pid, rec)
+}
+
+fn fx_conn(fx) { match fx { Fx(fc, _, _) -> fc } }
+fn fx_rec(fx) { match fx { Fx(_, _, rec) -> rec } }
+
+fn feed_chunks(fc, chunks) {
+  list.each(fn(chunk) {
+    fake_conn.feed_bytes(fc, json.string_value(chunk))
+    0
+  }, chunks)
+}
+
+fn join_lines(lines) { str.join(lines, "|") }
+
+fn test_split() {
+  let v = harness.load_vector("tests/vectors/transport/framing-split-fake-conn.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let ids = json.array_items(json.object_get(input, "conn_ids"))
+  let chunks = json.array_items(json.object_get(input, "chunks"))
+  let want_count = jint(expect, "writes", 0)
+  let want_frame = jstr(expect, "frame", "")
+  let f1 = new_fx(json.string_value(list.nth(ids, 0)))
+  let f2 = new_fx(json.string_value(list.nth(ids, 1)))
+  let c1 = fx_conn(f1)
+  let c2 = fx_conn(f2)
+  feed_chunks(c1, chunks)
+  feed_chunks(c2, chunks)
+  let w1 = fake_conn.wait_writes(c1, want_count, 200)
+  let w2 = fake_conn.wait_writes(c2, want_count, 200)
+  harness.check("split: vector id", harness.vector_id(v) == "transport/framing-split-fake-conn") +
+  harness.expect_int("split: fake stdio writes", list.length(w1), want_count) +
+  harness.expect_int("split: fake socket writes", list.length(w2), want_count) +
+  harness.expect_str("split: fake stdio bytes", join_lines(w1), want_frame) +
+  harness.expect_str("split: fake socket bytes", join_lines(w2), want_frame) +
+  harness.check("split: two conns byte-equal", join_lines(w1) == join_lines(w2))
+}
+
+fn test_tail_eof() {
+  let v = harness.load_vector("tests/vectors/transport/framing-tail-eof.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let ids = json.array_items(json.object_get(input, "conn_ids"))
+  let tail = jstr(input, "tail", "")
+  let want_count = jint(expect, "writes", 0)
+  let want_frame = jstr(expect, "frame", "")
+  let want_no_result = json.is_bool(json.object_get(expect, "has_result")) == false ||
+    json.bool_value(json.object_get(expect, "has_result")) == false
+  let f1 = new_fx(json.string_value(list.nth(ids, 0)))
+  let f2 = new_fx(json.string_value(list.nth(ids, 1)))
+  let c1 = fx_conn(f1)
+  let c2 = fx_conn(f2)
+  fake_conn.feed_bytes(c1, tail)
+  fake_conn.feed_bytes(c2, tail)
+  fake_conn.feed_eof(c1)
+  fake_conn.feed_eof(c2)
+  let w1 = fake_conn.wait_writes(c1, want_count, 200)
+  let w2 = fake_conn.wait_writes(c2, want_count, 200)
+  let has_result = str.index_of(join_lines(w1), "\"result\"") >= 0
+  harness.check("tail: vector id", harness.vector_id(v) == "transport/framing-tail-eof") +
+  harness.expect_int("tail: fake stdio writes", list.length(w1), want_count) +
+  harness.expect_int("tail: fake socket writes", list.length(w2), want_count) +
+  harness.expect_str("tail: fake stdio bytes", join_lines(w1), want_frame) +
+  harness.expect_str("tail: fake socket bytes", join_lines(w2), want_frame) +
+  harness.check("tail: no legal result frame", want_no_result && has_result == false)
+}
+
+fn test_write_failure() {
+  let v = harness.load_vector("tests/vectors/transport/conn-write-failure.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let frame = jstr(input, "frame", "")
+  let want = jint(expect, "failed_code", 0)
+  let fc = fake_conn.new("write-fail")
+  fake_conn.fail_writes(fc, true)
+  let got_helper = framing.write_line(fn(_bytes) { -1 }, frame)
+  let got_conn = conn.write_line(fake_conn.conn_of(fc), frame)
+  harness.check("write-fail: vector id", harness.vector_id(v) == "transport/conn-write-failure") +
+  harness.expect_int("write-fail: framing writer result", got_helper, want) +
+  harness.expect_int("write-fail: fake Conn result", got_conn, want) +
+  harness.check("write-fail: not silent success", got_helper != 0 && got_conn != 0)
+}
+
+fn test_identity_close() {
+  let v = harness.load_vector("tests/vectors/transport/conn-identity-close.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let ids = json.array_items(json.object_get(input, "conn_ids"))
+  let want_shutdown = jint(expect, "shutdown_calls", 0)
+  let want_closed = json.bool_value(json.object_get(expect, "closed")) == true ||
+    jint(expect, "closed", 0) == 2
+  let f1 = new_fx(json.string_value(list.nth(ids, 0)))
+  let f2 = new_fx(json.string_value(list.nth(ids, 1)))
+  let c1 = fx_conn(f1)
+  let c2 = fx_conn(f2)
+  fake_conn.feed_eof(c1)
+  fake_conn.feed_eof(c2)
+  let closed1 = fake_conn.wait_closed(c1, 200)
+  let closed2 = fake_conn.wait_closed(c2, 200)
+  let shutdown1 = wait_shutdown(fx_rec(f1), want_shutdown, 200)
+  let shutdown2 = wait_shutdown(fx_rec(f2), want_shutdown, 200)
+  let id1 = conn.id(fake_conn.conn_of(c1))
+  let id2 = conn.id(fake_conn.conn_of(c2))
+  harness.check("identity: vector id", harness.vector_id(v) == "transport/conn-identity-close") +
+  harness.expect_str("identity: first conn id", id1, json.string_value(list.nth(ids, 0))) +
+  harness.expect_str("identity: second conn id", id2, json.string_value(list.nth(ids, 1))) +
+  harness.check("identity: ids distinct", id1 != id2) +
+  harness.check("identity: shutdown calls", shutdown1 == want_shutdown && shutdown2 == want_shutdown) +
+  harness.check("identity: both closed", want_closed && closed1 && closed2)
+}
+
+fn main() {
+  let failed = test_split() + test_tail_eof() + test_write_failure() + test_identity_close()
+  if failed != 0 { harness.finish("acp_transport", failed) } else { print("acp_transport: PASS") }
+}

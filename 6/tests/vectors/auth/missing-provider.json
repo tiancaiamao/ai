@@ -1,0 +1,21 @@
+{
+  "id": "auth/missing-provider",
+  "module": "auth",
+  "source": "原版 /Users/genius/project/ai/pkg/config/auth.go ResolveAPIKeyWithProxy/resolveAPIKeyFromAuth（auth-first、provider 专属 env、大小写不敏感 provider 键）；P8 AC1；auth.json 中 provider entry 缺失时报明确缺 key 错误",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "provider": "opencode",
+    "env": {
+      "HOME": "/home/ai6"
+    },
+    "files": {
+      "/home/ai6/.ai/auth.json": "{\"zai\": \"other-provider-key\"}"
+    }
+  },
+  "expect": {
+    "error": "missing API key for provider opencode: set OPENCODE_API_KEY or add /home/ai6/.ai/auth.json"
+  }
+}

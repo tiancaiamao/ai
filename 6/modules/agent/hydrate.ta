@@ -1,0 +1,371 @@
+// modules/agent/hydrate.ta — W4-1：WAL/快照 → llm.Message 的唯一水合解码器（纯旁路）。
+// 只吃 Phase A 的 canonical 表示（format.ta 已解析的 entry / replay(store) 状态），
+// 不读文件、不起 actor、不碰 Deps；错误沿用 format.ta 的 JSON 文本 kind/detail。
+//
+// 边界：
+// - 主投影 message(h) 是 llm.Message；Hydrated 额外携带 llm.Message 放不下的
+//   stopReason / toolName / isError / 摘要 / 未知块，供水合调用方按需要做配对与回写。
+// - 孤立 tool_call / tool_result 一律原样返回，不补结果、不修复配对
+//   （原版 GetMessages: entries.go:183-248 也是原样返回；配对清洗发生在
+//   ConvertMessagesToLLM: conversion.go:135-213，那是下游另一层的事）。
+// - 压缩摘要必须保留；unknown block 原样透传并计数，不静默丢弃。
+// - 尚未接入 session/load（.pge/w4-decisions.md D7：先旁路，后切换）。
+
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/session/format" as format
+import "tinyactor:lib/bool" as bool
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const COMPACT_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+const COMPACT_SUFFIX = "\n</summary>"
+const BRANCH_PREFIX = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+const BRANCH_SUFFIX = "\n</summary>"
+// ai6 snapshot 缺 snapshotRef 时的 lazy 回退文本（session/actor.ta:631）。
+const LAZY_PREFIX = "[Previous conversation summary]\n\n"
+
+pub type Hydrated {
+  Hydrated(message : llm.Message, canonical : json.Json, stopReason : String,
+    toolName : String, isError : Bool, hasIsError : Bool,
+    kind : String, summary : String, unknown : List(json.Json), entryId : String)
+}
+
+fn jstr(s) { json.JStr(s) }
+
+fn field(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn bad(detail) {
+  result.Err(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("detail", jstr(detail)), dict.Entry("kind", jstr("bad-entry"))
+  ]))))
+}
+
+// ---------- 摘要 ----------
+
+fn drop_prefix(prefix, s) {
+  if str.index_of(s, prefix) == 0 {
+    str.substr(s, str.length(prefix), str.length(s) - str.length(prefix))
+  } else { s }
+}
+
+fn drop_suffix(suffix, s) {
+  let start = str.length(s) - str.length(suffix)
+  if start >= 0 && str.substr(s, start, str.length(suffix)) == suffix {
+    str.substr(s, 0, start)
+  } else { s }
+}
+
+fn extract_summary(text, prefix, suffix) {
+  drop_suffix(suffix, drop_prefix(prefix, text))
+}
+
+fn is_summary_text(text) {
+  str.index_of(text, COMPACT_PREFIX) == 0 || str.index_of(text, BRANCH_PREFIX) == 0 ||
+    str.index_of(text, LAZY_PREFIX) == 0
+}
+
+fn summary_kind(m, text) {
+  let meta_kind = field(json.object_get(m, "metadata"), "kind", "")
+  if meta_kind == "runtimeState" { "runtimeState" }
+  else if meta_kind == "branchSummary" || str.index_of(text, BRANCH_PREFIX) == 0 { "branchSummary" }
+  else if meta_kind == "compactionSummary" || is_summary_text(text) { "compactionSummary" }
+  else { "message" }
+}
+
+fn summary_of(kind, text) {
+  if kind == "branchSummary" { extract_summary(text, BRANCH_PREFIX, BRANCH_SUFFIX) }
+  else if str.index_of(text, COMPACT_PREFIX) == 0 { extract_summary(text, COMPACT_PREFIX, COMPACT_SUFFIX) }
+  else if str.index_of(text, LAZY_PREFIX) == 0 { drop_prefix(LAZY_PREFIX, text) }
+  else if kind == "compactionSummary" { text }
+  else { "" }
+}
+
+fn summary_message(entry, prefix, suffix, kind) {
+  let summary = field(entry, "summary", "")
+  // 原版 compactionSummaryMessage / GetMessages：摘要为空时返回零消息，调用方跳过。
+  if summary == "" {
+    result.Ok(Hydrated(llm.Message("", "", "", nil, ""), json.JNull, "", "",
+      false, false, kind, "", nil, field(entry, "id", "")))
+    } else {
+    let text = str.concat(prefix, str.concat(summary, suffix))
+    match format.decode_message(json.JObj(dict.str_from_list([
+      dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+        dict.Entry("text", jstr(text)), dict.Entry("type", jstr("text"))
+      ])), nil))),
+      dict.Entry("role", jstr("user")), dict.Entry("timestamp", json.JInt(0))
+    ]))) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(m) -> result.Ok(Hydrated(llm.Message("user", text, "", nil, ""), m, "", "",
+        false, false, kind, summary, nil, field(entry, "id", "")))
+    }
+  }
+}
+
+// ---------- blocks：只消费 format.decode_message 的结构化结果 ----------
+
+fn block_type(b) { field(b, "type", "") }
+
+fn text_of(blocks, ty, key, acc) {
+  match blocks {
+    nil -> acc
+    cons(b, rest) -> if block_type(b) == ty {
+      text_of(rest, ty, key, str.concat(acc, field(b, key, "")))
+    } else { text_of(rest, ty, key, acc) }
+  }
+}
+
+fn block_calls(blocks, acc) {
+  match blocks {
+    nil -> acc
+    cons(b, rest) -> if block_type(b) == "toolCall" {
+      block_calls(rest, cons(llm.ToolCall(field(b, "id", ""), field(b, "name", ""),
+        json.write(json.object_get(b, "arguments"))), acc))
+    } else { block_calls(rest, acc) }
+  }
+}
+
+type SynthCall {
+  SynthCall(block : json.Json, call : llm.ToolCall)
+}
+
+fn synth_block(sc) { match sc { SynthCall(b, _) -> b } }
+fn synth_call(sc) { match sc { SynthCall(_, c) -> c } }
+
+fn has_block_id(blocks, id) {
+  match blocks {
+    nil -> false
+    cons(b, rest) -> if block_type(b) == "toolCall" && field(b, "id", "") == id {
+      true
+    } else { has_block_id(rest, id) }
+  }
+}
+
+// 顶层 toolCalls（语义 payload 的 argumentsJson 形状）补齐为 canonical toolCall 块，
+// 避免二次写回时丢掉调用；已存在于 content 块的 id 不重复合成。
+fn top_level_calls(source, decoded_blocks) {
+  let calls = json.object_get(source, "toolCalls")
+  if bool.not(json.is_array(calls)) { result.Ok(nil) } else {
+    top_level_calls_go(json.array_items(calls), decoded_blocks, nil)
+  }
+}
+
+fn top_level_calls_go(items, decoded_blocks, acc) {
+  match items {
+    nil -> result.Ok(list.reverse(acc))
+    cons(c, rest) -> {
+      let id = field(c, "id", "")
+      let name = field(c, "name", "")
+      let args_json = field(c, "argumentsJson", "")
+      if has_block_id(decoded_blocks, id) ||
+        has_block_id(list.map(synth_block, acc), id) {
+        top_level_calls_go(rest, decoded_blocks, acc)
+      } else {
+        match json.try_parse(args_json) {
+          result.Err(_) -> bad("toolCall argumentsJson must be an object")
+          result.Ok(args) -> if bool.not(json.is_object(args)) {
+            bad("toolCall argumentsJson must be an object")
+          } else {
+            let block = json.JObj(dict.str_from_list([
+              dict.Entry("arguments", args), dict.Entry("id", jstr(id)),
+              dict.Entry("name", jstr(name)), dict.Entry("type", jstr("toolCall"))
+            ]))
+            let call = llm.ToolCall(id, name, args_json)
+            top_level_calls_go(rest, decoded_blocks, cons(SynthCall(block, call), acc))
+          }
+        }
+      }
+    }
+  }
+}
+
+// format.decode_block 对未知块返回 JNull（format.ta:247-249）；这里按原始 content
+// 顺序把未解出的块原样留下，既不丢弃也不把它塞进 content 文本。
+fn unknown_blocks(raw_blocks, decoded_blocks) {
+  match raw_blocks {
+    nil -> nil
+    cons(raw, rest) -> match decoded_blocks {
+      nil -> cons(raw, unknown_blocks(rest, nil))
+      cons(decoded, drest) ->
+        if block_type(raw) == block_type(decoded) {
+          unknown_blocks(rest, drest)
+        } else { cons(raw, unknown_blocks(rest, decoded_blocks)) }
+    }
+  }
+}
+
+fn raw_content_blocks(source) {
+  let c = json.object_get(source, "content")
+  if json.is_array(c) { json.array_items(c) } else { nil }
+}
+
+// 按原始 content 顺序重建：已解出的块用 canonical 规范化结果，未知块保留原 JSON。
+fn interleave_blocks(raw_blocks, decoded_blocks) {
+  match raw_blocks {
+    nil -> decoded_blocks
+    cons(raw, rest) -> match decoded_blocks {
+      nil -> raw_blocks
+      cons(decoded, drest) ->
+        if block_type(raw) == block_type(decoded) {
+          cons(decoded, interleave_blocks(rest, drest))
+        } else { cons(raw, interleave_blocks(rest, decoded_blocks)) }
+    }
+  }
+}
+
+
+
+// ---------- 单条 entry / canonical 消息 ----------
+
+fn decode_canonical(source, entry_id) {
+  match format.decode_message(source) {
+    result.Err(err) -> result.Err(err)
+    result.Ok(m) -> {
+      let decoded_blocks = json.array_items(json.object_get(m, "content"))
+      match top_level_calls(source, decoded_blocks) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(pairs) -> {
+          let synth_blocks = list.map(synth_block, pairs)
+          let synth_calls = list.map(synth_call, pairs)
+          let unknown = unknown_blocks(raw_content_blocks(source), decoded_blocks)
+          let canonical = json.JObj(dict.insert(json.object_dict(m), "content",
+            json.JArr(list.append(interleave_blocks(raw_content_blocks(source), decoded_blocks),
+              synth_blocks))))
+          let content = text_of(decoded_blocks, "text", "text", "")
+          let reasoning = text_of(decoded_blocks, "thinking", "thinking", "")
+          let calls = list.append(list.reverse(block_calls(decoded_blocks, nil)), synth_calls)
+          let kind = summary_kind(m, content)
+          let is_err = json.object_get(m, "isError")
+          let has_err = json.is_bool(is_err)
+          let id = if entry_id == "" { field(m, "entryId", "") } else { entry_id }
+          result.Ok(Hydrated(
+            llm.Message(field(m, "role", ""), content, field(m, "toolCallId", ""),
+              calls, reasoning),
+            canonical, field(m, "stopReason", ""), field(m, "toolName", ""),
+            if has_err { json.bool_value(is_err) } else { false }, has_err,
+            kind, summary_of(kind, content), unknown, id))
+        }
+      }
+    }
+  }
+}
+
+pub fn decode_entry(entry) {
+  if bool.not(json.is_object(entry)) { bad("entry is not an object") } else {
+    let ty = field(entry, "type", "")
+    if ty == "" { decode_canonical(entry, "") }
+    else if ty == "message" {
+      decode_canonical(json.object_get(entry, "message"), field(entry, "id", ""))
+    } else if ty == "compaction" {
+      summary_message(entry, COMPACT_PREFIX, COMPACT_SUFFIX, "compactionSummary")
+    } else if ty == "branch_summary" {
+      summary_message(entry, BRANCH_PREFIX, BRANCH_SUFFIX, "branchSummary")
+    } else { bad("unsupported entry type") }
+  }
+}
+
+// replay(store) 的快照 + 近期窗口：每条 canonical 消息都走同一个解码器；
+// 快照有摘要而窗口中没有时，把摘要放在最前面（原版 buildSessionContext 的顺序）。
+pub fn decode_history(state) {
+  if bool.not(json.is_object(state)) { bad("state is not an object") } else {
+    let decoded = list.foldl(fn(acc, m) {
+      match decode_canonical(m, "") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(h) -> match acc {
+          result.Err(err) -> result.Err(err)
+          result.Ok(hs) -> if role(h) == "" {
+            result.Ok(hs)
+          } else { result.Ok(list.append(hs, cons(h, nil))) }
+        }
+      }
+    }, result.Ok(nil), json.array_items(json.object_get(state, "messages")))
+    match decoded {
+      result.Err(err) -> result.Err(err)
+      result.Ok(hs) -> {
+        let has_summary = list.foldl(fn(yes, h) { yes || kind(h) != "message" }, false, hs)
+        let compaction = json.object_get(state, "lastCompaction")
+        if has_summary || bool.not(json.is_object(compaction)) || field(compaction, "summary", "") == "" { result.Ok(hs) } else {
+          let summary_entry = if field(compaction, "type", "") == "" {
+            json.JObj(dict.insert(json.object_dict(compaction), "type", jstr("compaction")))
+          } else { compaction }
+          match decode_entry(summary_entry) {
+            result.Err(err) -> result.Err(err)
+            result.Ok(h) -> result.Ok(cons(h, hs))
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------- 投影 ----------
+
+pub fn message(h) {
+  match h { Hydrated(m, _, _, _, _, _, _, _, _, _) -> m }
+}
+pub fn llm_messages(hs) { list.map(message, hs) }
+pub fn canonical(h) {
+  match h { Hydrated(_, c, _, _, _, _, _, _, _, _) -> c }
+}
+pub fn role(h) {
+  match h { Hydrated(m, _, _, _, _, _, _, _, _, _) -> match m { llm.Message(r, _, _, _, _) -> r } }
+}
+pub fn content(h) {
+  match h { Hydrated(m, _, _, _, _, _, _, _, _, _) -> match m { llm.Message(_, c, _, _, _) -> c } }
+}
+pub fn tool_call_id(h) {
+  match h { Hydrated(m, _, _, _, _, _, _, _, _, _) -> match m { llm.Message(_, _, id, _, _) -> id } }
+}
+pub fn tool_calls(h) {
+  match h { Hydrated(m, _, _, _, _, _, _, _, _, _) -> match m { llm.Message(_, _, _, cs, _) -> cs } }
+}
+pub fn reasoning(h) {
+  match h { Hydrated(m, _, _, _, _, _, _, _, _, _) -> match m { llm.Message(_, _, _, _, r) -> r } }
+}
+pub fn stop_reason(h) {
+  match h { Hydrated(_, _, s, _, _, _, _, _, _, _) -> s }
+}
+pub fn tool_name(h) {
+  match h { Hydrated(_, _, _, n, _, _, _, _, _, _) -> n }
+}
+pub fn is_error(h) {
+  match h { Hydrated(_, _, _, _, e, _, _, _, _, _) -> e }
+}
+pub fn has_is_error(h) {
+  match h { Hydrated(_, _, _, _, _, has, _, _, _, _) -> has }
+}
+pub fn kind(h) {
+  match h { Hydrated(_, _, _, _, _, _, k, _, _, _) -> k }
+}
+pub fn summary(h) {
+  match h { Hydrated(_, _, _, _, _, _, _, s, _, _) -> s }
+}
+pub fn unknown_count(h) {
+  match h { Hydrated(_, _, _, _, _, _, _, _, u, _) -> list.length(u) }
+}
+pub fn entry_id(h) {
+  match h { Hydrated(_, _, _, _, _, _, _, _, _, id) -> id }
+}
+pub fn error_kind(err) { format.error_kind(err) }
+
+fn call_str(c) {
+  match c { llm.ToolCall(id, name, args) -> str.concat(id, str.concat(":", str.concat(name, str.concat(":", args)))) }
+}
+fn calls_str(calls) { str.join(list.map(call_str, calls), ",") }
+fn bool_str(b) { if b { "true" } else { "false" } }
+
+// 向量签名：role|content|toolCallId|calls|reasoning|stop=|tool=|err=|kind=|summary=|unknown=
+pub fn signature(h) {
+  str.join([
+    role(h), content(h), tool_call_id(h), calls_str(tool_calls(h)), reasoning(h),
+    str.concat("stop=", stop_reason(h)), str.concat("tool=", tool_name(h)),
+    str.concat("err=", str.concat(bool_str(is_error(h)), str.concat("/", bool_str(has_is_error(h))))),
+    str.concat("kind=", kind(h)), str.concat("summary=", summary(h)),
+    str.concat("unknown=", str.from_int(unknown_count(h)))
+  ], "|")
+}

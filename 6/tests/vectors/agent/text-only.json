@@ -1,0 +1,14 @@
+{
+  "id": "agent/text-only",
+  "module": "agent",
+  "source": "原项目 pkg/agent/event.go:60-67（turn_start/turn_end/text_delta）；docs/modules/06-agent.md §7 首个向量；design.md §5 P0 Feature 4(1)",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "llm_script": ["start", "text_delta:hi", "done"],
+    "prompt": "hi"
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "wal_messages": ["user", "assistant"]
+  }
+}

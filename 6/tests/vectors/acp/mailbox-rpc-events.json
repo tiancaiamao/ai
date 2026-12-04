@@ -1,0 +1,17 @@
+{
+  "id": "acp/mailbox-rpc-events",
+  "module": "acp",
+  "source": "规格推导：W2-4b「RPC 回复与 agent 事件同时在邮箱里时，两者都不丢、顺序不乱」；实测锚点 /tmp/T-ADT-indep.md diag11 TADT-WRITE-STOLE-TOOLEND×2、diag8 WriteReply×3/Ack×25",
+  "normalize": [],
+  "input": {
+    "conn_id": "MAILBOX",
+    "frame": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"x\"}}}}\n",
+    "event": {"type": "ToolEnd", "id": "evt-1", "ok": true, "output": "done"}
+  },
+  "expect": {
+    "write_result": 0,
+    "event_seen": "ok",
+    "order": ["rpc", "event"],
+    "wire_frame": "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"x\"}}}}\n"
+  }
+}

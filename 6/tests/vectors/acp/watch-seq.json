@@ -1,0 +1,11 @@
+{
+  "id": "acp/watch-seq",
+  "module": "acp",
+  "source": "原源码 /Users/genius/project/ai/subcommand/run/watch_model.go:616-653 followWatch（每 update seq++，结束 stderr __seq:%d 单行）；docs/design/agent-control.md §3.3 C8/D5/D9（__seq 不每行输出）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "from_seq": 5,
+    "rows": 6,
+    "from_seq_next": 11
+  }
+}

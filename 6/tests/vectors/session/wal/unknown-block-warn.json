@@ -1,0 +1,25 @@
+{
+  "id": "session/wal/unknown-block-warn",
+  "module": "session",
+  "source": "评测反馈 .pge/eval-A1.md 风险 4（decode_block 静默丢弃未知 block）；规格推导 docs/design/session-and-resume.md §3.5",
+  "normalize": [],
+  "input": {
+    "home": "/home/u",
+    "gitRoot": "/repo/main",
+    "sessionId": "s-unknown",
+    "now": "2026-11-21T00:00:00Z",
+    "lines": [
+      "{\"cwd\":\"/repo/main\",\"id\":\"s-unknown\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"keep\",\"type\":\"text\"},{\"text\":\"drop\",\"type\":\"future\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:01Z\",\"type\":\"message\"}\n"
+    ],
+    "snapshotRef": "",
+    "snapshot": ""
+  },
+  "expect": {
+    "messages": [
+      "keep"
+    ],
+    "warnings": 1,
+    "lastSeq": 1
+  }
+}

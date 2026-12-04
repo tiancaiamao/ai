@@ -1,0 +1,187 @@
+// modules/ctl/flags.ta — CLI flag 解析（R7.2/R7.3）。
+// 只认已知 flag；未知 flag 返回可打印错误，由 CLI 决定是否非零退出。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn bool_flags() {
+  cons("--follow", cons("--pretty", cons("--wait", cons("--summary",
+    cons("--force", cons("--help", nil))))))
+}
+
+fn value_flags() {
+  cons("--id", cons("--id-file", cons("--input", cons("--input-file",
+    cons("--name", cons("--role", cons("--session", cons("--since",
+    cons("--system-prompt",
+    cons("--model", cons("--timeout", cons("--max-turns", cons("--http", nil)))))))))))))
+}
+
+fn key_of(flag) { str.substr(flag, 2, str.length(flag) - 2) }
+
+fn defaults() {
+  dict.str_from_list([
+    dict.Entry("id", json.JStr("")),
+    dict.Entry("id-file", json.JStr("")),
+    dict.Entry("input", json.JStr("")),
+    dict.Entry("input-file", json.JStr("")),
+    dict.Entry("name", json.JStr("")),
+    dict.Entry("role", json.JStr("")),
+    dict.Entry("session", json.JStr("")),
+    dict.Entry("since", json.JStr("-1")),
+    dict.Entry("system-prompt", json.JStr("")),
+    dict.Entry("model", json.JStr("")),
+    dict.Entry("timeout", json.JStr("")),
+    dict.Entry("max-turns", json.JStr("0")),
+    dict.Entry("http", json.JStr("")),
+    dict.Entry("follow", json.JBool(false)),
+    dict.Entry("pretty", json.JBool(false)),
+    dict.Entry("wait", json.JBool(false)),
+    dict.Entry("summary", json.JBool(false)),
+    dict.Entry("force", json.JBool(false)),
+    dict.Entry("help", json.JBool(false))
+  ])
+}
+
+fn parse_loop(rest, d) {
+  match rest {
+    nil -> result.Ok(json.JObj(d))
+    cons(a, xs) -> {
+      if a == "-h" {
+        parse_loop(xs, dict.insert(d, "help", json.JBool(true)))
+      } else if str.length(a) >= 2 && str.substr(a, 0, 2) == "--" {
+        if list.member(a, bool_flags()) {
+          parse_loop(xs, dict.insert(d, key_of(a), json.JBool(true)))
+        } else if list.member(a, value_flags()) {
+          match xs {
+            nil -> result.Err(str.concat("flag needs an argument: ", a))
+            cons(v, ys) -> parse_loop(ys, dict.insert(d, key_of(a), json.JStr(v)))
+          }
+        } else {
+          result.Err(str.concat("unknown flag: ", a))
+        }
+      } else {
+        parse_loop(xs, d)
+      }
+    }
+  }
+}
+
+pub fn parse(argv) { parse_loop(argv, defaults()) }
+
+// 每个子命令的用法文本：与 parse 接受的 flag 集合逐项对应，含默认值说明。
+// 锚点：原版 subcommand/*/*.go 的 flag.NewFlagSet(...).PrintDefaults()。
+pub fn usage(cmd) {
+  if cmd == "serve" {
+    str.join(["usage: ai serve --id <id> --id-file <path> [options]",
+      "  --id <id>            run id（默认自动生成）",
+      "  --id-file <path>     id-file 路径（默认 ~/.ai/runs/<id>/id.json）",
+      "  --role <role>        agent 角色（default coder）",
+      "  --name <name>        run 名称（默认 id 前 8 位）",
+      "  --input-file <path>  初始 prompt 文件（默认从 stdin 读）",
+      "  --model <provider/id>  模型（默认 config 模型）",
+      "  --timeout <dur>      运行超时（default 0，不限）",
+      "  --help, -h           print this help"], "\n")
+  } else if cmd == "send" {
+    str.join(["usage: ai send --id <id> [--wait] <text>",
+      "  --id <id>            run id（精确或唯一前缀）",
+      "  --id-file <path>     id-file 路径（默认 ~/.ai/runs/<id>/id.json）",
+      "  --wait               等待本轮 TurnEnd",
+      "  --summary            只打印最终 assistant 文本",
+      "  --timeout <dur>      等待超时（default 4m，0=不限）",
+      "  --help, -h           print this help"], "\n")
+  } else if cmd == "watch" {
+    str.join(["usage: ai watch --id <id> [options]",
+      "  --id <id>            run id（精确或唯一前缀）",
+      "  --id-file <path>     id-file 路径（默认 ~/.ai/runs/<id>/id.json）",
+      "  --follow             跟随直到 TurnEnd",
+      "  --pretty             缩进输出（样式可忽略）",
+      "  --session <seq>      从 seq 开始回放（default 1）",
+      "  --since <n>          events.jsonl 字节旁路：从第 n 字节读到末尾并不连 ACP（default -1=不用）",
+      "  --timeout <dur>      跟随超时（default 10m，0=不限）",
+      "  --help, -h           print this help"], "\n")
+  } else if cmd == "kill" {
+    str.join(["usage: ai kill <id> [options]",
+      "  --id <id>            run id（精确或唯一前缀）",
+      "  --id-file <path>     id-file 路径（默认 ~/.ai/runs/<id>/id.json）",
+      "  --force              SIGKILL 快杀，跳过 graceful shutdown",
+      "  --help, -h           print this help"], "\n")
+  } else if cmd == "ls" {
+    str.join(["usage: ai ls [options]",
+      "  --help, -h           print this help"], "\n")
+  } else if cmd == "acp" {
+    str.join(["usage: ai acp [options]",
+      "  --help, -h           print this help"], "\n")
+  } else {
+    str.join(["ai6 — TinyActor rewrite",
+      "usage: bin/ai <command> [options]",
+      "commands: serve, watch, send, kill, ls, acp",
+      "  --help, -h           print this help"], "\n")
+  }
+}
+
+pub fn string(f, key, default) {
+  let v = json.object_get(f, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+pub fn bool(f, key) {
+  let v = json.object_get(f, key)
+  json.is_bool(v) && json.bool_value(v)
+}
+
+// --system-prompt 解析（锚点 subcommand/helpers/helpers.go:12-35）：
+// 纯文本直接覆盖；@file 读文件；空路径报错；>64KB 截断并 warn；空串由调用方回退 role prompt。
+pub fn resolve_system_prompt(flag, role_prompt, read_file, warn) {
+  if str.length(flag) == 0 {
+    result.Ok(role_prompt)
+  } else if str.char_at(flag, 0) == 64 {
+    let path = str.trim(str.substr(flag, 1, str.length(flag) - 1))
+    if str.length(path) == 0 {
+      result.Err("empty file path after '@' in --system-prompt")
+    } else {
+      match read_file(path) {
+        text -> {
+          if null?(text) {
+            result.Err(str.concat("read system-prompt file \"",
+              str.concat(path, "\"")))
+          } else if str.length(text) > 65536 {
+            let _ = warn(str.concat("system-prompt file too large, truncating to 64KB size=",
+              str.from_int(str.length(text))))
+            result.Ok(str.substr(text, 0, 65536))
+          } else { result.Ok(text) }
+        }
+      }
+    }
+  } else { result.Ok(flag) }
+}
+
+// 原版默认：send --wait 4m、watch --follow 10m；0=不限（锚点 send.go:24 / watch_model.go:413）。
+pub fn default_timeout_ms(cmd) {
+  if cmd == "send" { 240000 } else if cmd == "watch" { 600000 } else { 0 }
+}
+
+// 只解析原版常见 duration 形态：<n>s / <n>m / <n>h / <n>（秒）；0 表示不限。
+pub fn duration_ms(text, default_ms) {
+  let t = str.trim(text)
+  if str.length(t) == 0 { default_ms } else {
+    let last = str.char_at(t, str.length(t) - 1)
+    let digits = if last == 115 || last == 109 || last == 104 {
+      str.substr(t, 0, str.length(t) - 1)
+    } else { t }
+    let n = str.to_int(digits)
+    let unit = if last == 109 { 60000 } else if last == 104 { 3600000 } else { 1000 }
+    if n == 0 { 0 } else { n * unit }
+  }
+}
+
+// 超时提示：send/watch 都带 STILL IN FLIGHT + 未完成 + watch 重试建议（锚点 send.go:98-147）。
+pub fn timeout_message(cmd, text) {
+  let label = if str.length(str.trim(text)) > 0 { str.trim(text) } else {
+    if cmd == "watch" { "10m" } else { "4m" }
+  }
+    str.concat("--- timeout after ", str.concat(label,
+    ": agent's turn is STILL IN FLIGHT（未完成）。请用 `ai watch --id <id> --follow` 继续查看，或 `ai send --id <id> <text>` 重试。"))
+}

@@ -1,0 +1,33 @@
+{
+  "id": "config/skill-discovery-collision",
+  "module": "config",
+  "source": "原项目 pkg/skill/loader.go:60-90（同名冲突先到胜，后者诊断）；用户 R4 验收 5",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "env": {
+      "HOME": "/home/ai6",
+      "AI_CWD": "/work"
+    },
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+      "/home/ai6/.ai/skills/first/SKILL.md": "---\nname: shared\ndescription: First description\n---\nbody\n",
+      "/work/.agents/skills/second/SKILL.md": "---\nname: shared\ndescription: Second description\n---\nbody\n"
+    }
+  },
+  "expect": {
+    "skills.count": 1,
+    "skills.names": [
+      "shared"
+    ],
+    "skills.paths": [
+      "/home/ai6/.ai/skills/first/SKILL.md"
+    ],
+    "warnings": [
+      "WARN skill second: duplicate name shared, skipped"
+    ]
+  }
+}

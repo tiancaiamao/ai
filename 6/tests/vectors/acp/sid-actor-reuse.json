@@ -1,0 +1,23 @@
+{
+  "id": "acp/sid-actor-reuse",
+  "module": "acp",
+  "source": "用户验收场景 + 规格推导：.pge/tasks/task-W4-3-sid-actor.md「同 sid 两次 prompt 的 actor_pid 相同且第二次请求体含第一轮 user+assistant」；docs/design.md D7（一 session 一长寿命 actor）、D5（sid→actor 一进程多 session 并存）；docs/design/architecture.md I1（一进程一 App + 一长寿命 Agent，turn 不创建/销毁 agent）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "sessionId": "sid-w43-reuse-7c31",
+    "system": "sys-w43-reuse",
+    "prompts": ["W43-FIRST-TOKEN-7c31", "W43-SECOND-QUESTION"],
+    "llm_script": [
+      ["text_delta:W43-FIRST-REPLY", "done:11:1"],
+      ["text_delta:W43-SECOND-REPLY", "done:22:1"]
+    ]
+  },
+  "expect": {
+    "llm_requests": 2,
+    "turn_ends": 2,
+    "pid_count": 1,
+    "second_body_has_first_user": true,
+    "second_body_has_first_assistant": true,
+    "wire_has_actor_pid": false
+  }
+}

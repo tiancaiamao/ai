@@ -1,0 +1,104 @@
+{
+  "id": "hydrate/history-summary",
+  "module": "agent/hydrate",
+  "source": "设计推导 .pge/w4-decisions.md D2（水合用 replay 快照 + 近期窗口，摘要必须保留）；原版 /Users/genius/project/ai/pkg/session/entries.go:88-103,201-243",
+  "normalize": [],
+  "input": {
+    "states": [
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "recent"
+              }
+            ],
+            "timestamp": 1
+          }
+        ],
+        "lastCompaction": {
+          "type": "compaction",
+          "id": "k1",
+          "timestamp": "2026-09-05T23:54:34.797049Z",
+          "summary": "Earlier we did X",
+          "snapshotRef": "k1.snap",
+          "tokensBefore": 10,
+          "firstKeptEntryId": "m1"
+        }
+      },
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nInner\n</summary>"
+              }
+            ],
+            "timestamp": 1,
+            "metadata": {
+              "kind": "compactionSummary"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "recent"
+              }
+            ],
+            "timestamp": 1
+          }
+        ],
+        "lastCompaction": {
+          "type": "compaction",
+          "id": "k1",
+          "timestamp": "2026-09-05T23:54:34.797049Z",
+          "summary": "Earlier we did X",
+          "snapshotRef": "k1.snap",
+          "tokensBefore": 10,
+          "firstKeptEntryId": "m1"
+        }
+      },
+      {
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "recent"
+              }
+            ],
+            "timestamp": 1
+          }
+        ],
+        "lastCompaction": {
+          "type": "compaction",
+          "id": "k1",
+          "timestamp": "2026-09-05T23:54:34.797049Z",
+          "summary": ""
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      [
+        "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nEarlier we did X\n</summary>||||stop=|tool=|err=false/false|kind=compactionSummary|summary=Earlier we did X|unknown=0",
+        "user|recent||||stop=|tool=|err=false/false|kind=message|summary=|unknown=0"
+      ],
+      [
+        "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nInner\n</summary>||||stop=|tool=|err=false/false|kind=compactionSummary|summary=Inner|unknown=0",
+        "user|recent||||stop=|tool=|err=false/false|kind=message|summary=|unknown=0"
+      ],
+      [
+        "user|recent||||stop=|tool=|err=false/false|kind=message|summary=|unknown=0"
+      ]
+    ]
+  }
+}

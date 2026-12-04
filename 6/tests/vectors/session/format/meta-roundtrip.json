@@ -1,0 +1,48 @@
+{
+  "id": "session/format/meta-roundtrip",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/manager.go:14-29 SessionMeta、:391-405 saveMeta；实测 ~/.ai/sessions/--Applications-ZCode.app--/06a7bc28-7005-47c9-a82e-ef721af35648/meta.json",
+  "normalize": [],
+  "input": {
+    "meta": {
+      "id": "s-1",
+      "name": "default",
+      "title": "Default Session",
+      "createdAt": "2026-11-27T00:00:00Z",
+      "updatedAt": "2026-11-27T00:00:02Z",
+      "messageCount": 3,
+      "workspace": "/Users/genius/project/ai6",
+      "currentWorkdir": "/Users/genius/project/ai6/sub",
+      "role": "coder",
+      "unknown": "drop me"
+    },
+    "empty": {
+      "id": "s-1",
+      "workspace": "",
+      "currentWorkdir": "",
+      "role": ""
+    }
+  },
+  "expect": {
+    "meta": {
+      "id": "s-1",
+      "name": "default",
+      "title": "Default Session",
+      "createdAt": "2026-11-27T00:00:00Z",
+      "updatedAt": "2026-11-27T00:00:02Z",
+      "messageCount": 3,
+      "workspace": "/Users/genius/project/ai6",
+      "currentWorkdir": "/Users/genius/project/ai6/sub",
+      "role": "coder"
+    },
+    "line": "{\"createdAt\":\"2026-11-27T00:00:00Z\",\"currentWorkdir\":\"/Users/genius/project/ai6/sub\",\"id\":\"s-1\",\"messageCount\":3,\"name\":\"default\",\"role\":\"coder\",\"title\":\"Default Session\",\"updatedAt\":\"2026-11-27T00:00:02Z\",\"workspace\":\"/Users/genius/project/ai6\"}\n",
+    "empty": {
+      "id": "s-1",
+      "name": "",
+      "title": "",
+      "createdAt": "",
+      "updatedAt": "",
+      "messageCount": 0
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "id": "ctl/serve-unknown-pid-view",
+  "module": "ctl",
+  "source": "用户机器实测：registry running 条目缺 run.json/pid 时无法确认死亡，读视图不得误判 stale；原 R7.11「不得把 running 误判为 stale 而释放并发槽」中的槽位概念撤销，只保留只读过滤语义。",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-unknown-home",
+    "new_id": "run-new",
+    "id_file": "/tmp/ai6-unknown-home/new.id",
+    "pid": 7100,
+    "port": 47011,
+    "now": "2026-11-22T02:01:00Z",
+    "registry": {
+      "run-u1": "running",
+      "run-u2": "running",
+      "run-u3": "running",
+      "run-u4": "running",
+      "run-u5": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-unknown-home/.ai/runs/run-u1/run.json": "{\"id\":\"run-u1\",\"pid\":9201,\"socket\":\"127.0.0.1:47001\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-unknown-home/.ai/runs/run-u2/run.json": "{\"id\":\"run-u2\",\"pid\":9202,\"socket\":\"127.0.0.1:47002\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-unknown-home/.ai/runs/run-u3/run.json": "{\"id\":\"run-u3\",\"pid\":7100,\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-unknown-home/.ai/runs/run-u4/run.json": "{\"id\":\"run-u4\",\"pid\":7100,\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-unknown-home/.ai/runs/run-u5/run.json": "{\"id\":\"run-u5\",\"pid\":7100,\"status\":\"running\",\"finished_at\":0}"
+    },
+    "alive_pids": [
+      "7100"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "registry_after": {
+      "run-u1": "failed",
+      "run-u2": "failed",
+      "run-u3": "running",
+      "run-u4": "running",
+      "run-u5": "running",
+      "run-new": "running"
+    },
+    "view_after": {
+      "run-u1": "failed",
+      "run-u2": "failed",
+      "run-u3": "running",
+      "run-u4": "running",
+      "run-u5": "running",
+      "run-new": "running"
+    },
+    "new_id_file_writes": 1,
+    "listen_count": 1,
+    "failed_write_paths": [
+      "/tmp/ai6-unknown-home/.ai/runs/run-u1/run.json",
+      "/tmp/ai6-unknown-home/.ai/runs/run-u2/run.json"
+    ]
+  }
+}

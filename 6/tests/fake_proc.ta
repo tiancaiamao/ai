@@ -1,0 +1,322 @@
+// tests/fake_proc.ta — 脚本化假 Proc：不发子进程、不碰文件。
+// 每次调用记录 ProcCall 到 actor 邮箱；测试结束后通过 calls() 取出，
+// 因此「是否启动子进程」和 argv/timeout 都是可观察证据。
+
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+type RecordCall {
+  RecordCall(call : types.ProcCall)
+}
+
+type NextIndex {
+  NextIndex(reply : Pid)
+}
+
+type FetchCalls {
+  FetchCalls(reply : Pid)
+}
+
+type IndexReply {
+  IndexReply(index : Int)
+}
+
+type CallsReply {
+  CallsReply(calls : List(types.ProcCall))
+}
+
+pub type FakeProc {
+  FakeProc(proc : types.Proc, recorder : Pid)
+}
+
+// recorder: 按到达顺序缓存调用；NextIndex 让脚本按调用序号取结果。
+fn recorder(calls, index) {
+  match recv() {
+    RecordCall(c) -> recorder(list.append(calls, cons(c, nil)), index)
+    NextIndex(reply) -> {
+      let _ = send(reply, IndexReply(index))
+      recorder(calls, index + 1)
+    }
+    FetchCalls(reply) -> {
+      let _ = send(reply, CallsReply(calls))
+      recorder(calls, index)
+    }
+  }
+}
+
+fn next_index(pid) {
+  let _ = send(pid, NextIndex(self()))
+  match recv() {
+    IndexReply(i) -> i
+  }
+}
+
+pub fn new(script) {
+  let pid = spawn(fn { recorder(nil, 0) })
+  let runner = fn(call) {
+    let _ = send(pid, RecordCall(call))
+    let picked = list.nth(script, next_index(pid))
+    if null?(picked) {
+      types.ProcOutcome(code: -1, stdout: "", stderr: "fake proc script exhausted", timedOut: false)
+    } else {
+      picked
+    }
+  }
+  FakeProc(types.Proc(runner), pid)
+}
+
+pub fn proc(fp) {
+  match fp {
+    FakeProc(p, _) -> p
+  }
+}
+
+pub fn calls(fp) {
+  match fp {
+    FakeProc(_, pid) -> {
+      let _ = send(pid, FetchCalls(self()))
+      match recv() {
+        CallsReply(xs) -> xs
+      }
+    }
+  }
+}
+
+// ---------- 注入式假 FS（与假 Proc 同一测试基础设施） ----------
+// 所有文件读写都经 types.Fs 的函数字段；记录调用与内容，测试不碰真实文件。
+
+type FsReadMsg { FsReadMsg(path : String, reply : Pid) }
+type FsWriteMsg { FsWriteMsg(path : String, content : String, reply : Pid) }
+type FsMkdirMsg { FsMkdirMsg(path : String, reply : Pid) }
+type FetchFsCalls { FetchFsCalls(reply : Pid) }
+type FetchFsContent { FetchFsContent(path : String, reply : Pid) }
+type FsTextReply { FsTextReply(text : String) }
+type FsCallsReply { FsCallsReply(calls : List(String)) }
+type FsIntReply { FsIntReply(code : Int) }
+
+pub type FakeFs {
+  FakeFs(fs : types.Fs, recorder : Pid)
+}
+
+fn fs_record(calls, op, path) {
+  list.append(calls, cons(str.concat(op, str.concat(":", path)), nil))
+}
+
+fn fs_recorder(files, calls) {
+  match recv() {
+    FsReadMsg(path, reply) -> {
+      let _ = send(reply, FsTextReply(option.unwrap_or(nil, dict.get(files, path))))
+      fs_recorder(files, fs_record(calls, "read", path))
+    }
+    FsWriteMsg(path, content, reply) -> {
+      let _ = send(reply, FsIntReply(0))
+      fs_recorder(dict.insert(files, path, content), fs_record(calls, "write", path))
+    }
+    FsMkdirMsg(path, reply) -> {
+      let _ = send(reply, FsIntReply(0))
+      fs_recorder(files, fs_record(calls, "mkdir", path))
+    }
+    FetchFsCalls(reply) -> {
+      let _ = send(reply, FsCallsReply(calls))
+      fs_recorder(files, calls)
+    }
+    FetchFsContent(path, reply) -> {
+      let _ = send(reply, FsTextReply(option.unwrap_or(nil, dict.get(files, path))))
+      fs_recorder(files, calls)
+    }
+  }
+}
+
+// new_fs: files 是 path -> content 的 Dict，模拟已存在的文件树。
+pub fn new_fs(files) {
+  let pid = spawn(fn { fs_recorder(files, nil) })
+  let reader = fn(path) {
+    let _ = send(pid, FsReadMsg(path, self()))
+    match recv() {
+      FsTextReply(text) -> text
+    }
+  }
+  let writer = fn(path, content) {
+    let _ = send(pid, FsWriteMsg(path, content, self()))
+    match recv() {
+      FsIntReply(code) -> code
+    }
+  }
+  let mkdir = fn(path) {
+    let _ = send(pid, FsMkdirMsg(path, self()))
+    match recv() {
+      FsIntReply(code) -> code
+    }
+  }
+  FakeFs(types.Fs(reader, writer, mkdir), pid)
+}
+
+pub fn fs(ff) {
+  match ff {
+    FakeFs(f, _) -> f
+  }
+}
+
+pub fn fs_calls(ff) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchFsCalls(self()))
+      match recv() {
+        FsCallsReply(calls) -> calls
+      }
+    }
+  }
+}
+
+pub fn fs_content(ff, path) {
+  match ff {
+    FakeFs(_, pid) -> {
+      let _ = send(pid, FetchFsContent(path, self()))
+      match recv() {
+        FsTextReply(text) -> text
+      }
+    }
+  }
+}
+
+// repeat: 倍增构造长输出，避免 20000 次线性拼接。
+fn repeat(s, n) {
+  if n <= 0 {
+    ""
+  } else {
+    if n == 1 {
+      s
+    } else {
+      if n / 2 * 2 == n {
+        let half = repeat(s, n / 2)
+        str.concat(half, half)
+      } else {
+        str.concat(repeat(s, n - 1), s)
+      }
+    }
+  }
+}
+
+// ---------- 阻塞式假 Proc（并发向量用） ----------
+// runner 记录 ProcCall 后向 controller 报到并等待 'proceed；测试用
+// wait_started/release_all 确定性驱动「同时运行」与「释放 slot」，不用真实 sleep。
+
+type BlockStart { BlockStart(pid : Pid) }
+type BlockRelease { BlockRelease(reply : Pid) }
+type BlockWait { BlockWait(n : Int, reply : Pid) }
+type BlockPending { BlockPending(n : Int, reply : Pid) }
+type BlockWaitReply { BlockWaitReply(ok : Bool) }
+
+pub type BlockingProc {
+  BlockingProc(proc : types.Proc, recorder : Pid, controller : Pid)
+}
+
+fn resolve_block_waits(waits, count) {
+  if null?(waits) {
+    nil
+  } else {
+    let w = car(waits)
+    match w {
+      BlockPending(n, reply) -> {
+        if count >= n {
+          let _ = send(reply, BlockWaitReply(true))
+          resolve_block_waits(cdr(waits), count)
+        } else {
+          cons(w, resolve_block_waits(cdr(waits), count))
+        }
+      }
+    }
+  }
+}
+
+fn block_controller(started, waits, count) {
+  receive {
+    BlockStart(pid) -> {
+      let next = count + 1
+      block_controller(cons(pid, started), resolve_block_waits(waits, next), next)
+    }
+    BlockRelease(reply) -> {
+      list.each(fn(p) { send(p, 'proceed) }, started)
+      let _ = send(reply, 'released)
+      block_controller(nil, waits, 0)
+    }
+    BlockWait(n, reply) -> {
+      if count >= n {
+        let _ = send(reply, BlockWaitReply(true))
+        block_controller(started, waits, count)
+      } else {
+        block_controller(started, cons(BlockPending(n, reply), waits), count)
+      }
+    }
+  }
+}
+
+pub fn new_blocking(script) {
+  let pid = spawn(fn { recorder(nil, 0) })
+  let controller = spawn(fn { block_controller(nil, nil, 0) })
+  let runner = fn(call) {
+    let _ = send(pid, RecordCall(call))
+    let picked = list.nth(script, next_index(pid))
+    send(controller, BlockStart(self()))
+    receive { 'proceed -> 0 }
+    if null?(picked) {
+      types.ProcOutcome(code: -1, stdout: "", stderr: "fake proc script exhausted", timedOut: false)
+    } else {
+      picked
+    }
+  }
+  BlockingProc(types.Proc(runner), pid, controller)
+}
+
+pub fn blocking_proc(bp) {
+  match bp {
+    BlockingProc(p, _, _) -> p
+  }
+}
+
+pub fn blocking_calls(bp) {
+  match bp {
+    BlockingProc(_, pid, _) -> {
+      let _ = send(pid, FetchCalls(self()))
+      receive { CallsReply(xs) -> xs }
+    }
+  }
+}
+
+pub fn wait_started(bp, n) {
+  match bp {
+    BlockingProc(_, _, controller) -> {
+      let _ = send(controller, BlockWait(n, self()))
+      receive { BlockWaitReply(ok) -> ok }
+    }
+  }
+}
+
+pub fn release_all(bp) {
+  match bp {
+    BlockingProc(_, _, controller) -> {
+      let _ = send(controller, BlockRelease(self()))
+      receive { 'released -> true }
+    }
+  }
+}
+
+// outcome_from: 向量里的 stdout 可以是固定文本，也可以是 {"repeat":..,"times":..}。
+pub fn outcome_from(v) {
+  let out = json.object_get(v, "stdout")
+  let stdout = if json.is_string(out) {
+    json.string_value(out)
+  } else {
+    repeat(json.string_value(json.object_get(out, "repeat")),
+      json.int_value(json.object_get(out, "times")))
+  }
+  types.ProcOutcome(
+    code: json.int_value(json.object_get(v, "code")),
+    stdout: stdout,
+    stderr: json.string_value(json.object_get(v, "stderr")),
+    timedOut: json.bool_value(json.object_get(v, "timedOut")))
+}

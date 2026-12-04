@@ -1,0 +1,48 @@
+{
+  "id": "ctl/watch-follow-exit",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.8（--follow 收到 TurnEnd 后打印剩余事件并 0 退出）；锚点 /Users/genius/project/ai/subcommand/run/watch_model.go:539-546（ended=true → 0）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "follow-cli",
+    "from_seq": 1,
+    "follow": true,
+    "timeout": "",
+    "events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "streamed"
+        }
+      }
+    ],
+    "live_event": {
+      "type": "TurnEnd",
+      "reason": "done"
+    }
+  },
+  "expect": {
+    "exit_code": 0,
+    "printed_seqs": [
+      1,
+      2,
+      3
+    ],
+    "printed_types": [
+      "TurnStart",
+      "TextDelta",
+      "TurnEnd"
+    ],
+    "last_reason": "done"
+  }
+}

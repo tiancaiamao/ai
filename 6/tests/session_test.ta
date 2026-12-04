@@ -1,0 +1,1793 @@
+// tests/session_test.ta — L1：session 原版格式写入 / 重放 golden 向量。
+// 向量只读；actor 的文件副作用经 fake_session 注入，不打开真实文件、不读系统时钟。
+// 断言失败时 label 携带 vector id + path + got/want（复用 tests/harness.ta）。
+
+import "ai6:modules/session/actor" as actor
+import "ai6:modules/session/catalog" as catalog
+import "ai6:modules/session/format" as format
+
+import "ai6:tests/fake_session" as fake_session
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn js(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+fn jb(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_bool(v) { json.bool_value(v) } else { default }
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) { vec_str(v, path, what, str.from_int(got), str.from_int(want)) }
+fn vec_bool(v, path, what, got, want) { vec_str(v, path, what, if got { "true" } else { "false" }, if want { "true" } else { "false" }) }
+fn vec_list(v, path, what, got, want) { harness.expect_list_str(label(v, path, what), got, want) }
+fn vec_int_list(v, path, what, got, want) {
+  vec_str(v, path, what, str.join(list.map(str.from_int, got), "|"), str.join(list.map(str.from_int, want), "|"))
+}
+
+fn input_of(v) { json.object_get(v, "input") }
+fn expect_of(v) { json.object_get(v, "expect") }
+fn lines_of(v) { list.map(json.string_value, json.array_items(json.object_get(input_of(v), "lines"))) }
+
+fn msg_text(m) {
+  match json.array_items(json.object_get(m, "content")) {
+    nil -> ""
+    cons(first, _) -> js(first, "text", "")
+  }
+}
+fn msg_texts(msgs) { list.map(msg_text, msgs) }
+fn payload_text(reply) {
+  match reply {
+    actor.Appended(_, e) -> {
+      let m = json.object_get(e, "message")
+      str.concat(js(m, "role", ""), str.concat(":", msg_text(m)))
+    }
+    _ -> "error"
+  }
+}
+fn reply_seq(reply) {
+  match reply { actor.Appended(n, _) -> n; _ -> -1 }
+}
+fn reply_error_kind(reply) {
+  match reply { actor.Error(kind, _) -> kind; _ -> "" }
+}
+
+// ---------- 注入 ----------
+
+type NextEntryMsg { NextEntryMsg(reply : Pid) }
+type EntryIdReplyA5 { EntryIdReplyA5(id : String) }
+
+// A5：并发 writer 完成信号（只带 seq，避免把 actor.Reply 当消息类型复用）。
+type WriterDoneA5 {
+  WriterDoneA5(seq : Int)
+}
+
+fn id_loop(prefix, n) {
+  receive {
+    NextEntryMsg(reply) -> {
+      let id = str.concat(prefix, str.from_int(n))
+      let _ = send(reply, EntryIdReplyA5(id))
+      id_loop(prefix, n + 1)
+    }
+  }
+}
+
+fn next_id(pid) {
+  let _ = send(pid, NextEntryMsg(self()))
+  receive {
+    // 类型化等待：owner 在等 id 时不能把另一个 writer 的 AppendMsg 当 id 消费。
+    EntryIdReplyA5(id) -> id
+  }
+}
+
+fn meta_context(role, cwd) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("cwd", json.JStr(cwd)),
+    dict.Entry("role", json.JStr(role))
+  ]))
+}
+
+fn make_deps_ctx(home, root, sid, interval, now, ff, warn, id_pid, ctx) {
+  actor.Deps(home, interval, fn() { now }, fn() { sid },
+    fn() { next_id(id_pid) }, fake_session.fs(ff), fn() { root },
+    fn() { ctx }, warn, fn(ts) { ts })
+}
+
+fn make_deps_ex(home, root, sid, interval, now, ff, warn, id_pid) {
+  make_deps_ctx(home, root, sid, interval, now, ff, warn, id_pid,
+    meta_context("test", root))
+}
+
+fn make_deps(home, root, sid, interval, now, ff, id_pid) {
+  make_deps_ex(home, root, sid, interval, now, ff, fn(_) { 0 }, id_pid)
+}
+
+fn actor_deps_ex(v, ff, warn, id_pid) {
+  let input = input_of(v)
+  let home = js(input, "home", "")
+  let root = js(input, "gitRoot", home)
+  let sid = js(input, "sessionId", "")
+  make_deps_ctx(home, root, sid,
+    json.int_value(json.object_get(input, "snapshotInterval")),
+    js(input, "now", ""), ff, warn, id_pid,
+    meta_context(js(input, "role", ""), js(input, "cwd", root)))
+}
+
+fn actor_deps(v, ff, id_pid) { actor_deps_ex(v, ff, fn(_) { 0 }, id_pid) }
+
+fn wal_path(v) {
+  let input = input_of(v)
+  actor.messages_path(js(input, "home", ""), js(input, "gitRoot", js(input, "home", "")),
+    js(input, "sessionId", ""))
+}
+
+fn state_seq(s) { json.int_value(json.object_get(s, "lastSeq")) }
+fn state_messages(s) { json.array_items(json.object_get(s, "messages")) }
+
+// 语义 payload：只带业务字段 + 显式 ts；entry 字段留给 session 侧生成。
+fn semantic_of(a, default_ts) {
+  let p = json.object_get(a, "payload")
+  let payload = if json.is_object(p) { p } else { json.object_get(a, "message") }
+  let ts = js(a, "ts", default_ts)
+  actor.message(json.JObj(dict.insert(json.object_dict(payload), "timestamp",
+    json.JStr(ts))))
+}
+
+fn semantic_msg(m) {
+  actor.message(json.JObj(dict.insert(json.object_dict(m), "timestamp", json.JStr(""))))
+}
+
+fn append_all(store, appends, now) {
+  list.map(fn(a) { actor.append_message(store, semantic_of(a, now)) }, appends)
+}
+
+fn text_or_empty(t) { if null?(t) { "" } else { t } }
+fn line_count(text) {
+  if text == "" { 0 } else {
+    list.length(list.filter(fn(line) { line != "" }, str.split(text, "\n")))
+  }
+}
+
+// 半行截断仍留在 append-only 文件里（S1）；只数可解析的完整 JSON 行。
+fn valid_line_count(text) {
+  list.length(list.filter(fn(line) {
+    match json.try_parse(line) {
+      result.Err(_) -> false
+      result.Ok(_) -> true
+    }
+  }, str.split(text, "\n")))
+}
+
+fn drop_entry_id(m) {
+  match m { json.JObj(d) -> json.JObj(dict.remove(d, "entryId")); _ -> m }
+}
+
+// ---------- 纯格式向量 ----------
+
+fn run_bytes(path) {
+  let v = harness.load_vector(path)
+  let got = format.encode_entry(json.object_get(input_of(v), "entry"))
+  match got {
+    result.Err(err) -> vec_str(v, path, "encode error", format.error_kind(err), "")
+    result.Ok(line) -> vec_str(v, path, "encoded line bytes", line, js(expect_of(v), "line", ""))
+  }
+}
+
+fn check_error(v, path, want, res) {
+  let kind = js(want, "kind", "")
+  match res {
+    result.Ok(st) -> vec_str(v, path, "error kind", str.concat("Ok(", str.concat(json.write(st), ")")), kind)
+    result.Err(err) -> {
+      let detail = format.error_string(err, "detail")
+      kind_fold(v, path, want, err, detail)
+    }
+  }
+}
+
+fn kind_fold(v, path, want, err, detail) {
+  vec_str(v, path, "error kind", format.error_kind(err), js(want, "kind", "")) +
+    vec_int(v, path, "error seq", format.error_int(err, "seq"), json.int_value(json.object_get(want, "seq"))) +
+    vec_int(v, path, "error want", format.error_int(err, "want"), json.int_value(json.object_get(want, "want"))) +
+    vec_int(v, path, "error got", format.error_int(err, "got"), json.int_value(json.object_get(want, "got"))) +
+    vec_bool(v, path, "detail contains marker",
+      str.index_of(detail, js(want, "detail_contains", "")) >= 0, true)
+}
+
+fn run_seq_gap(path) {
+  let v = harness.load_vector(path)
+  check_error(v, path, json.object_get(expect_of(v), "error"), format.replay(lines_of(v)))
+}
+
+fn run_bad_entry(path) {
+  let v = harness.load_vector(path)
+  check_error(v, path, json.object_get(expect_of(v), "error"), format.replay(lines_of(v)))
+}
+
+fn state_of(v, path) {
+  match format.replay(lines_of(v)) {
+    result.Err(err) -> {
+      let _ = vec_str(v, path, "replay error kind", format.error_kind(err), "")
+      json.JNull
+    }
+    result.Ok(st) -> st
+  }
+}
+
+fn run_compact(path) {
+  let v = harness.load_vector(path)
+  let st = state_of(v, path)
+  let e = expect_of(v)
+  let msgs = json.array_items(json.object_get(st, "messages"))
+  let c = json.object_get(st, "lastCompaction")
+  vec_int(v, path, "lastSeq", json.int_value(json.object_get(st, "lastSeq")),
+    json.int_value(json.object_get(e, "lastSeq"))) +
+    vec_str(v, path, "lastCompaction id", js(c, "entryId", ""), js(e, "lastCompaction", "")) +
+    vec_str(v, path, "snapshotRef", js(c, "snapshotRef", ""), js(e, "snapshotRef", "")) +
+    vec_list(v, path, "messages", msg_texts(msgs),
+      list.map(json.string_value, json.array_items(json.object_get(e, "messages")))) +
+    list.foldl(fn(n, t) {
+      n + vec_bool(v, path, str.concat("absent: ", json.string_value(t)),
+        list.member(json.string_value(t), msg_texts(msgs)), false)
+    }, 0, json.array_items(json.object_get(e, "absent_texts")))
+}
+
+fn state_text(st) {
+  str.concat(str.from_int(json.int_value(json.object_get(st, "lastSeq"))),
+    str.concat("|", json.write(json.object_get(st, "messages"))))
+}
+
+fn repeat_replay(n, lines, baseline) {
+  if n <= 0 { 0 } else {
+    let here = match format.replay(lines) {
+      result.Err(err) -> str.concat("Err(", str.concat(format.error_kind(err), ")"))
+      result.Ok(st) -> state_text(st)
+    }
+    let diff = if here == baseline { 0 } else { 1 }
+    let rest = repeat_replay(n - 1, lines, baseline)
+    diff + rest
+  }
+}
+
+fn run_deterministic(path) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let e = expect_of(v)
+  let lines = lines_of(v)
+  let repeats = json.int_value(json.object_get(input, "rounds"))
+  match format.replay(lines) {
+    result.Err(err) -> vec_str(v, path, "replay error kind", format.error_kind(err), "")
+    result.Ok(first) -> {
+      let texts = msg_texts(json.array_items(json.object_get(first, "messages")))
+      vec_int(v, path, "entry count", line_count(str.join(lines, "\n")) - 1,
+        json.int_value(json.object_get(input, "count"))) +
+        vec_int(v, path, "lastSeq", json.int_value(json.object_get(first, "lastSeq")),
+          json.int_value(json.object_get(e, "lastSeq"))) +
+        vec_int(v, path, "message count", list.length(texts),
+          json.int_value(json.object_get(e, "message_count"))) +
+        vec_str(v, path, "first message", car(texts), js(e, "first_text", "")) +
+        vec_str(v, path, "last message", car(list.reverse(texts)), js(e, "last_text", "")) +
+        vec_int(v, path, "deterministic replays", repeat_replay(repeats - 1, lines, state_text(first)), 0)
+    }
+  }
+}
+
+fn run_snapshot_eq(path) {
+  let v = harness.load_vector(path)
+  let e = expect_of(v)
+  let interval = json.int_value(json.object_get(input_of(v), "interval"))
+  let st = state_of(v, path)
+  let msgs = json.array_items(json.object_get(st, "messages"))
+  match format.snapshot_text(list.take(interval, list.map(drop_entry_id, msgs))) {
+    result.Err(err) -> vec_str(v, path, "snapshot error", format.error_kind(err), "")
+    result.Ok(snap) -> {
+      let snap_lines = list.filter(fn(l) { l != "" }, str.split(snap, "\n"))
+      let decoded = list.map(fn(l) {
+        match json.try_parse(l) {
+          result.Err(_) -> json.JNull
+          result.Ok(m) -> match format.decode_message(m) {
+            result.Err(_) -> json.JNull
+            result.Ok(x) -> x
+          }
+        }
+      }, snap_lines)
+      let prefix = list.take(interval, list.map(drop_entry_id, msgs))
+      vec_int(v, path, "snapshot seq", list.length(decoded),
+        json.int_value(json.object_get(e, "snapshotSeq"))) +
+        vec_int(v, path, "lastSeq", json.int_value(json.object_get(st, "lastSeq")),
+          json.int_value(json.object_get(e, "lastSeq"))) +
+        vec_int(v, path, "message count", list.length(msgs),
+          json.int_value(json.object_get(e, "message_count"))) +
+        vec_bool(v, path, "snapshot == full prefix", json.write(json.JArr(decoded)) == json.write(json.JArr(prefix)),
+          json.bool_value(json.object_get(e, "equal")))
+    }
+  }
+}
+
+// ---------- actor 向量 ----------
+
+type WarnAdd { WarnAdd(text : String) }
+type WarnGet { WarnGet(reply : Pid) }
+type WarnReply { WarnReply(lines : List(String)) }
+
+fn warnings_loop(lines) {
+  receive {
+    WarnAdd(text) -> warnings_loop(list.append(lines, cons(text, nil)))
+    WarnGet(reply) -> {
+      let _ = send(reply, WarnReply(lines))
+      warnings_loop(lines)
+    }
+  }
+}
+
+fn warn_add_msg(pid, text) { let _ = send(pid, WarnAdd(text)); 0 }
+fn warn_lines(pid) {
+  let _ = send(pid, WarnGet(self()))
+  match recv() { WarnReply(lines) -> lines }
+}
+
+fn run_append_order(path) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let e = expect_of(v)
+  let home = js(input, "home", "")
+  let sid = js(input, "sessionId", "")
+  let now = js(input, "now", "")
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop("e", 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let replies = append_all(store, json.array_items(json.object_get(input, "appends")), now)
+  let file_text = text_or_empty(fake_session.fs_content(ff, wal_path(v)))
+  let entries = list.map(fn(r) {
+    match r { actor.Appended(_, entry) -> entry; _ -> json.JNull }
+  }, replies)
+  vec_int(v, path, "file line count", line_count(file_text),
+    json.int_value(json.object_get(e, "lines"))) +
+    vec_str(v, path, "file bytes", file_text, js(e, "file_text", "")) +
+    vec_int_list(v, path, "append seq", list.map(reply_seq, replies),
+      list.map(json.int_value, json.array_items(json.object_get(e, "seq")))) +
+    vec_list(v, path, "Appended order", list.map(payload_text, replies),
+      list.map(json.string_value, json.array_items(json.object_get(e, "appended_order")))) +
+    vec_list(v, path, "parent chain", list.map(fn(x) { js(x, "parentId", "") }, entries),
+      list.map(json.string_value, json.array_items(json.object_get(e, "parent_chain")))) +
+    vec_int(v, path, "Replay lastSeq", state_seq(actor.replay(store)),
+      car(list.reverse(list.map(json.int_value, json.array_items(json.object_get(e, "seq")))))) +
+    vec_int(v, path, "Replay message count", list.length(state_messages(actor.replay(store))),
+      list.length(json.array_items(json.object_get(e, "appended_order"))))
+}
+
+fn run_isolation(path) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let old_path = js(input, "oldPath", "")
+  let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(old_path, js(input, "oldContent", ""))]), nil)
+  let id_pid = spawn(fn { id_loop("iso-", 1) })
+  let store = actor.new(actor_deps(v, ff, id_pid))
+  let replies = append_all(store, json.array_items(json.object_get(input, "appends")), js(input, "now", ""))
+  let calls = fake_session.fs_calls(ff)
+  let e = expect_of(v)
+  let forbidden = js(e, "forbidden_prefix", "")
+  let allowed = js(e, "allowed_prefix", "")
+  let writes = list.filter(fn(c) { str.index_of(c, "write:") == 0 }, calls)
+  vec_int(v, path, "old directory accesses",
+    list.length(list.filter(fn(c) { str.index_of(c, forbidden) >= 0 }, calls)),
+    json.int_value(json.object_get(e, "forbidden_accesses"))) +
+    vec_int(v, path, "writes outside sessions",
+      list.length(list.filter(fn(c) { str.index_of(c, allowed) < 0 }, writes)),
+      json.int_value(json.object_get(e, "outside_writes"))) +
+    vec_int(v, path, "new WAL writes", list.length(writes),
+      json.int_value(json.object_get(e, "new_writes"))) +
+    vec_bool(v, path, "old directory unchanged",
+      js(input, "oldContent", "") == text_or_empty(fake_session.fs_content(ff, old_path)),
+      json.bool_value(json.object_get(e, "old_unchanged"))) +
+    vec_int(v, path, "append seq", reply_seq(car(replies)),
+      json.int_value(json.object_get(e, "lastSeq")))
+}
+
+fn run_paths(path) {
+  let v = harness.load_vector(path)
+  let cases = json.array_items(json.object_get(input_of(v), "cases"))
+  let dirs = list.map(fn(c) {
+    actor.session_dir(js(c, "home", ""), js(c, "root", ""), js(c, "id", ""))
+  }, cases)
+  let names = list.map(fn(c) { js(c, "name", "") }, cases)
+  let wants = list.map(fn(c) { js(c, "session_dir", "") }, cases)
+  let e = expect_of(v)
+  let a = list.nth(dirs, 1)
+  let b = list.nth(dirs, 2)
+  vec_list(v, path, "case names", names, ["dot-dir", "worktree-a", "worktree-b", "windows-colon", "non-git"]) +
+    vec_int(v, path, "case count", list.length(cases), json.int_value(json.object_get(e, "case_count"))) +
+    vec_list(v, path, "session dirs", dirs, wants) +
+    vec_str(v, path, "worktree A dir", if null?(a) { "" } else { a }, js(e, "worktree_a_dir", "")) +
+    vec_str(v, path, "worktree B dir", if null?(b) { "" } else { b }, js(e, "worktree_b_dir", "")) +
+    vec_bool(v, path, "linked worktree dirs differ", if null?(a) || null?(b) { false } else { a != b },
+      json.bool_value(json.object_get(e, "distinct_worktrees")))
+}
+
+fn run_meta_file(path) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop("meta-", 1) })
+  let store = actor.new(actor_deps(v, ff, id_pid))
+  let _ = append_all(store, json.array_items(json.object_get(input, "appends")), js(input, "now", ""))
+  let meta_path = actor.meta_path(js(input, "home", ""), js(input, "gitRoot", ""), js(input, "sessionId", ""))
+  match format.decode_meta(text_or_empty(fake_session.fs_content(ff, meta_path))) {
+    result.Err(err) -> vec_str(v, path, "meta decode", format.error_kind(err), "ok") +
+      vec_str(v, path, "meta bytes", text_or_empty(fake_session.fs_content(ff, meta_path)), "")
+    result.Ok(meta) -> vec_str(v, path, "meta.json fields", json.write(meta),
+      json.write(json.object_get(expect_of(v), "meta")))
+  }
+}
+
+fn run_actor_replay(path, want_messages, want_warnings, want_seq) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let home = js(input, "home", "")
+  let root = js(input, "gitRoot", home)
+  let sid = js(input, "sessionId", "")
+  let lines = json.array_items(json.object_get(input, "lines"))
+  let snap = actor.snapshot_path_ref(home, root, sid, js(input, "snapshotRef", ""))
+  let files = dict.str_from_list([
+    dict.Entry(actor.messages_path(home, root, sid),
+      str.concat(str.join(list.map(json.string_value, lines), "\n"), "\n")),
+    dict.Entry(snap, js(input, "snapshot", ""))
+  ])
+  let ff = fake_session.new_fs(files, nil)
+  let warn_pid = spawn(fn { warnings_loop(nil) })
+  let id_pid = spawn(fn { id_loop("replay-", 1) })
+  let deps = actor.Deps(home, -1, fn() { js(input, "now", "") }, fn() { sid },
+    fn() { next_id(id_pid) }, fake_session.fs(ff), fn() { root },
+    fn() { meta_context("", root) }, fn(text) { warn_add_msg(warn_pid, text) }, fn(ts) { ts })
+  let store = actor.new(deps)
+  let s = actor.replay(store)
+  vec_list(v, path, "messages", msg_texts(state_messages(s)),
+    list.map(json.string_value, want_messages)) +
+    vec_int(v, path, "lastSeq", state_seq(s), want_seq) +
+    vec_int(v, path, "warnings", list.length(warn_lines(warn_pid)), want_warnings) +
+    vec_int(v, path, "snapshotRef reads",
+      list.length(list.filter(fn(c) { c == str.concat("read:", snap) }, fake_session.fs_calls(ff))),
+      if js(input, "snapshotRef", "") == "" { 0 } else { 1 }) +
+    vec_str(v, path, "snapshotRef path", snap, js(expect_of(v), "snapshot_path", snap))
+}
+
+fn run_legacy_load(path) {
+  let v = harness.load_vector(path)
+  let e = expect_of(v)
+  run_actor_replay(path, json.array_items(json.object_get(e, "messages")),
+    json.int_value(json.object_get(e, "warnings")),
+    json.int_value(json.object_get(e, "lastSeq")))
+}
+
+fn run_snapshot_missing(path) {
+  let v = harness.load_vector(path)
+  let e = expect_of(v)
+  let fails = run_actor_replay(path,
+    json.array_items(json.object_get(e, "messages")), 1,
+    json.int_value(json.object_get(e, "lastSeq")))
+  let lines = lines_of(v)
+  match format.replay(lines) {
+    result.Err(err) -> fails + vec_str(v, path, "fallback error kind", format.error_kind(err),
+      js(e, "fallback_error_kind", ""))
+    result.Ok(_) -> fails + vec_str(v, path, "fallback error kind", "ok", js(e, "fallback_error_kind", ""))
+  }
+}
+
+fn run_unknown_block(path) {
+  let v = harness.load_vector(path)
+  let e = expect_of(v)
+  run_actor_replay(path, json.array_items(json.object_get(e, "messages")),
+    json.int_value(json.object_get(e, "warnings")),
+    json.int_value(json.object_get(e, "lastSeq")))
+}
+
+fn run_partial(path) {
+  let v = harness.load_vector(path)
+  let e = expect_of(v)
+  let input = input_of(v)
+  let home = js(input, "home", "")
+  let root = js(input, "gitRoot", home)
+  let sid = js(input, "sessionId", "")
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(actor.messages_path(home, root, sid), str.join(lines_of(v), "\n"))
+  ]), nil)
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps(home, root, sid, -1, js(input, "now", ""), ff, id_pid))
+  let s = actor.replay(store)
+  let next = actor.append_message(store, semantic_of(dict.str_from_list([
+    dict.Entry("payload", msg_payload("x")), dict.Entry("ts", json.JStr(js(input, "now", "")))
+  ]), ""))
+  let text = text_or_empty(fake_session.fs_content(ff, actor.messages_path(home, root, sid)))
+  let base = str.join(lines_of(v), "\n")
+  let ended_with_newline = str.substr(base, str.length(base) - 1, 1) == "\n"
+  // S1：O_APPEND 直接接到旧字节后；若尾部是半行，新行会与之相连而不可解析。
+  let want_valid = valid_line_count(base) + if ended_with_newline { 1 } else { 0 }
+  vec_str(v, path, "replay error kind", "", js(e, "error_kind", "")) +
+    vec_int(v, path, "lastSeq", state_seq(s), json.int_value(json.object_get(e, "lastSeq"))) +
+    vec_list(v, path, "visible messages", msg_texts(state_messages(s)),
+      list.map(json.string_value, json.array_items(json.object_get(e, "messages")))) +
+    vec_int(v, path, "next seq", reply_seq(next), json.int_value(json.object_get(e, "next_seq"))) +
+    vec_int(v, path, "valid lines after append", valid_line_count(text), want_valid)
+}
+
+// ---------- 内联边界 ----------
+
+fn inline_str(id, what, got, want) {
+  harness.expect_str(str.concat(id, str.concat(" (inline:tests/session_test.ta): ", what)), got, want)
+}
+fn inline_int(id, what, got, want) { inline_str(id, what, str.from_int(got), str.from_int(want)) }
+fn inline_int_list(id, what, got, want) {
+  inline_str(id, what, str.join(list.map(str.from_int, got), "|"),
+    str.join(list.map(str.from_int, want), "|"))
+}
+fn inline_bool(id, what, got, want) { inline_str(id, what, if got { "true" } else { "false" }, if want { "true" } else { "false" }) }
+
+fn base_input() { input_of(harness.load_vector("tests/vectors/session/wal/append-order.json")) }
+
+fn msg_payload(text) {
+  json.object_get(json.object_get(input_of(harness.load_vector("tests/vectors/session/wal/bytes.json")), "entry"), "message")
+}
+
+fn msg_input(text) { semantic_msg(msg_payload(text)) }
+
+fn check_write_failure() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let sid = "s-write-fail"
+  let path = actor.messages_path(home, home, sid)
+  let ff = fake_session.new_fs(dict.str_new(), cons(path, nil))
+  let id_pid = spawn(fn { id_loop("wf-", 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, js(input, "now", ""), ff, id_pid))
+  let before = text_or_empty(fake_session.fs_content(ff, path))
+  let failed = actor.append_message(store, msg_input("x"))
+  let after = text_or_empty(fake_session.fs_content(ff, path))
+  let next = actor.append_message(store, msg_input("y"))
+  inline_str("write-failure", "error kind", reply_error_kind(failed), "write") +
+    inline_int("write-failure", "seq not consumed", reply_seq(failed), -1) +
+    inline_int("write-failure", "file line count", line_count(after), line_count(before)) +
+    inline_int("write-failure", "next seq", reply_seq(next), 1)
+}
+
+fn check_too_large() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let sid = "s-too-large"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop("tl-", 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, js(input, "now", ""), ff, id_pid))
+  let big = semantic_msg(json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")), dict.Entry("text", json.JStr(str.pad_start("", 4194305, 120)))
+    ])), nil)))
+  ])))
+  let r = actor.append_message(store, big)
+  let text = text_or_empty(fake_session.fs_content(ff, actor.messages_path(home, home, sid)))
+  inline_str("too-large", "error kind", reply_error_kind(r), "too-large") +
+    inline_int("too-large", "file line count", line_count(text), 0)
+}
+
+fn check_snapshot_interval() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let sid = "s-snapshot"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps(home, home, sid, 2, js(input, "now", ""), ff, id_pid))
+  let _ = actor.append_message(store, msg_input("x"))
+  let second = actor.append_message(store, msg_input("y"))
+  let snap_id = str.concat(sid, "-entry-3")
+  let snap_path = actor.snapshot_path(home, home, sid, snap_id)
+  let written = text_or_empty(fake_session.fs_content(ff, snap_path))
+  let expected = match format.snapshot_text(state_messages(actor.replay(store))) {
+    result.Err(_) -> ""
+    result.Ok(text) -> text
+  }
+  inline_int("snapshot-interval", "seq", reply_seq(second), 2) +
+    inline_str("snapshot-interval", "snapshot bytes", written, expected)
+}
+
+fn check_default_interval() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let sid = "s-default"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps(home, home, sid, 0, js(input, "now", ""), ff, id_pid))
+  list.each(fn(i) { let _ = actor.append_message(store, msg_input(str.from_int(i))) }, list.range(1, 101))
+  let snap_id = str.concat(sid, "-entry-101")
+  inline_str("default-interval", "no snapshot at 50",
+    text_or_empty(fake_session.fs_content(ff, actor.snapshot_path(home, home, sid, str.concat(sid, "-entry-51")))), "") +
+    inline_str("default-interval", "snapshot at 100",
+      text_or_empty(fake_session.fs_content(ff, actor.snapshot_path(home, home, sid, snap_id))),
+      match format.snapshot_text(state_messages(actor.replay(store))) {
+        result.Err(_) -> ""
+        result.Ok(text) -> text
+      })
+}
+
+fn check_compact() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let now = js(input, "now", "")
+  let sid = "s-compact"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let _ = actor.append_message(store, msg_input("x"))
+  let compacted = actor.append_compaction(store, "S", json.JArr(nil), json.JArr(nil), 10)
+  let snap_id = str.concat(sid, "-entry-2")
+  let snap_path = actor.snapshot_path(home, home, sid, snap_id)
+  let written = text_or_empty(fake_session.fs_content(ff, snap_path))
+  let state_after = actor.replay(store)
+  let fail_sid = "s-compact-fail"
+  let fail_ff = fake_session.new_fs(dict.str_new(), cons(
+    actor.snapshot_path(home, home, fail_sid, str.concat(fail_sid, "-entry-2")), nil))
+  let fail_id_pid = spawn(fn { id_loop(str.concat(fail_sid, "-entry-"), 1) })
+  let fail_store = actor.new(make_deps(home, home, fail_sid, -1, now, fail_ff, fail_id_pid))
+  let _ = actor.append_message(fail_store, msg_input("x"))
+  let wal_path_fail = actor.messages_path(home, home, fail_sid)
+  let log_before = text_or_empty(fake_session.fs_content(fail_ff, wal_path_fail))
+  let failed = actor.append_compaction(fail_store, "S", json.JArr(nil), json.JArr(nil), 10)
+  let log_after = text_or_empty(fake_session.fs_content(fail_ff, wal_path_fail))
+  let next = actor.append_message(fail_store, msg_input("y"))
+  inline_int("compact", "seq", reply_seq(compacted), 2) +
+    inline_bool("compact", "snapshot written", str.length(written) > 0, true) +
+    inline_int("compact", "visible messages", list.length(state_messages(state_after)), 1) +
+    inline_str("compact-failure", "error kind", reply_error_kind(failed), "snapshot-write") +
+    inline_str("compact-failure", "WAL unchanged", log_after, log_before) +
+    inline_int("compact-failure", "seq after failed compact", reply_seq(next), 2)
+}
+
+fn archive_msg(text, kind, ts) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)), dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("metadata", json.JObj(dict.str_from_list([
+      dict.Entry("kind", json.JStr(kind))
+    ]))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(ts))
+  ]))
+}
+
+fn archive_tool_msg(text, kind, call_id, ts) {
+  let base = archive_msg(text, kind, ts)
+  let fields = json.object_dict(base)
+  json.JObj(dict.insert(dict.insert(fields, "toolCallId", json.JStr(call_id)),
+    "toolName", json.JStr("bash")))
+}
+
+fn archive_lines(ff, path) {
+  let text = text_or_empty(fake_session.fs_content(ff, path))
+  list.filter(fn(line) { line != "" }, str.split(text, "\n"))
+}
+
+fn archive_metadata_kind(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> ""
+    result.Ok(v) -> js(json.object_get(v, "metadata"), "kind", "")
+  }
+}
+
+fn check_archive_paging() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let now = js(input, "now", "")
+  let sid = "s-archive"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let warn_pid = spawn(fn { warnings_loop(nil) })
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps_ex(home, home, sid, -1, now, ff,
+    fn(t) { warn_add_msg(warn_pid, t) }, id_pid))
+  let _ = actor.append_message(store, msg_input("x"))
+  let archived = json.JArr(cons(archive_tool_msg("cut-one", "tool_result_archived", "call-1", 1001),
+    cons(archive_msg("cut-two", "compaction_hint", 1002), nil)))
+  let compacted = actor.append_compaction(store, "S", json.JArr(nil), archived, 10)
+  let p1 = actor.archive_path(home, home, sid, 1)
+  let lines1 = archive_lines(ff, p1)
+  let kinds = list.map(archive_metadata_kind, lines1)
+  let wal_lines = archive_lines(ff, actor.messages_path(home, home, sid))
+  let more = json.JArr(list.map(fn(i) {
+    archive_msg(str.concat("page-two-", str.from_int(i)), "compaction_hint", 2000 + i)
+  }, list.range(1, 5)))
+  let second = actor.append_compaction(store, "S2", json.JArr(nil), more, 20)
+  let p2 = actor.archive_path(home, home, sid, 2)
+  let lines2 = archive_lines(ff, p2)
+  let fail_sid = "s-archive-fail"
+  let fail_path = actor.archive_path(home, home, fail_sid, 1)
+  let fail_ff = fake_session.new_fs(dict.str_new(), cons(fail_path, nil))
+  let fail_warn_pid = spawn(fn { warnings_loop(nil) })
+  let fail_id_pid = spawn(fn { id_loop(str.concat(fail_sid, "-entry-"), 1) })
+  let fail_store = actor.new(make_deps_ex(home, home, fail_sid, -1, now, fail_ff,
+    fn(t) { warn_add_msg(fail_warn_pid, t) }, fail_id_pid))
+  let _ = actor.append_message(fail_store, msg_input("x"))
+  let failed = actor.append_compaction(fail_store, "S", json.JArr(nil), archived, 10)
+  let fail_wal = archive_lines(fail_ff, actor.messages_path(home, home, fail_sid))
+  let seed_files = dict.insert(dict.str_new(), str.concat(
+    actor.compactions_dir(home, home, sid), "/archived_zzz"), "not a page")
+  let seed_ff = fake_session.new_fs(seed_files, nil)
+  let seed_id_pid = spawn(fn { id_loop("seed-", 1) })
+  let seed_store = actor.new(make_deps_ex(home, home, sid, -1, now, seed_ff,
+    fn(_) { 0 }, seed_id_pid))
+  let _ = actor.append_message(seed_store, msg_input("x"))
+  let _ = actor.append_compaction(seed_store, "S", json.JArr(nil), archived, 10)
+  inline_int("archive/shape", "page 1 lines", list.length(lines1), 2) +
+    inline_str("archive/shape", "first kind", car(kinds), "tool_result_archived") +
+    inline_str("archive/shape", "second kind", car(cdr(kinds)), "compaction_hint") +
+    inline_bool("archive/shape", "no header", str.index_of(car(lines1), "\"type\":\"session\"") < 0, true) +
+    inline_int("archive/shape", "WAL only appends", list.length(wal_lines), 3) +
+    inline_int("archive/shape", "compaction seq", reply_seq(compacted), 2) +
+    inline_int("archive/paging", "page 2 lines", list.length(lines2), 4) +
+    inline_int("archive/paging", "page 2 seq", reply_seq(second), 3) +
+        inline_bool("archive/paging", "page 1 intact", list.length(archive_lines(ff, p1)) == 2, true) +
+    inline_int("archive/write-fail", "compaction seq", reply_seq(failed), 2) +
+        inline_int("archive/write-fail", "WAL lines", list.length(fail_wal), 3) +
+    inline_bool("archive/write-fail", "WAL compaction entry",
+      str.index_of(car(list.reverse(fail_wal)), "\"type\":\"compaction\"") >= 0, true) +
+    inline_int("archive/write-fail", "warnings", list.length(warn_lines(fail_warn_pid)), 1) +
+    inline_bool("archive/write-fail", "no half page", null?(fake_session.fs_content(fail_ff, fail_path)), true) +
+        inline_int("archive/count-prefix", "index after prefixed file", list.length(
+      archive_lines(seed_ff, actor.archive_path(home, home, sid, 2))), 2)
+}
+
+// W6-F4/G6.13：按 F2 producer `archived_message_json` 同形状构造归档行。
+// 来源：`modules/agent/loop.ta:552,968-1010`（text block / tool_call block /
+// entryId / metadata.kind / 字符串 timestamp / toolCallId）；原版 AgentMessage
+// 见 `pkg/context/message.go:35-38,79-84,104`；契约 `docs/modules/04-session.md` R4.22、
+// `docs/design/session-and-resume.md` §6；G6.14 上限为 ai6 自加 IPC 缓解（W6-D5，非等价）。
+// 这些断言刻意不用上面的 `archive_msg` 简化 helper。
+fn f2_obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn f2_text_block(text) {
+  f2_obj([
+    dict.Entry("type", json.JStr("text")),
+    dict.Entry("text", json.JStr(text))
+  ])
+}
+
+fn f2_call_block(id, name, args) {
+  let parsed = match json.try_parse(args) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JStr(args)
+  }
+  f2_obj([
+    dict.Entry("arguments", parsed),
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("name", json.JStr(name)),
+    dict.Entry("type", json.JStr("tool_call"))
+  ])
+}
+
+fn f2_archived(role, blocks, kind, entry_id, ts, tool_call_id) {
+  f2_obj([
+    dict.Entry("content", json.JArr(blocks)),
+    dict.Entry("entryId", json.JStr(entry_id)),
+    dict.Entry("metadata", f2_obj([dict.Entry("kind", json.JStr(kind))])),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("timestamp", json.JStr(ts)),
+    dict.Entry("toolCallId", json.JStr(tool_call_id))
+  ])
+}
+
+fn f2_block_asserts(id, what, got, want) {
+  list.foldl(fn(acc, i) {
+    let g = json.array_get(got, i)
+    let w = json.array_get(want, i)
+    let p = str.concat(what, str.concat(":block[", str.concat(str.from_int(i), "]")))
+    acc +
+      inline_str(id, str.concat(p, ".type"), js(g, "type", ""), js(w, "type", "")) +
+      inline_str(id, str.concat(p, ".text"), js(g, "text", ""), js(w, "text", "")) +
+      inline_str(id, str.concat(p, ".id"), js(g, "id", ""), js(w, "id", "")) +
+      inline_str(id, str.concat(p, ".name"), js(g, "name", ""), js(w, "name", "")) +
+      inline_str(id, str.concat(p, ".arguments"),
+        json.write(json.object_get(g, "arguments")),
+        json.write(json.object_get(w, "arguments")))
+  }, 0, list.range(0, json.array_size(want)))
+}
+
+fn f2_line_asserts(id, what, line, want) {
+  match json.try_parse(line) {
+    result.Err(_) -> inline_bool(id, str.concat(what, ":line parses"), false, true)
+    result.Ok(got) -> {
+      let gcontent = json.object_get(got, "content")
+      let wcontent = json.object_get(want, "content")
+      inline_bool(id, str.concat(what, ":content is array"), json.is_array(gcontent), true) +
+        inline_int(id, str.concat(what, ":content block count"),
+          json.array_size(gcontent), json.array_size(wcontent)) +
+        f2_block_asserts(id, what, gcontent, wcontent) +
+        inline_str(id, str.concat(what, ":entryId"),
+          json.write(json.object_get(got, "entryId")),
+          json.write(json.object_get(want, "entryId"))) +
+        inline_str(id, str.concat(what, ":metadata.kind"),
+          js(json.object_get(got, "metadata"), "kind", ""),
+          js(json.object_get(want, "metadata"), "kind", "")) +
+        inline_str(id, str.concat(what, ":timestamp"),
+          json.write(json.object_get(got, "timestamp")),
+          json.write(json.object_get(want, "timestamp"))) +
+        inline_str(id, str.concat(what, ":toolCallId"),
+          json.write(json.object_get(got, "toolCallId")),
+          json.write(json.object_get(want, "toolCallId"))) +
+        inline_str(id, str.concat(what, ":role"),
+          js(got, "role", ""), js(want, "role", "")) +
+        inline_bool(id, str.concat(what, ":no session header"),
+          str.index_of(line, "\"type\":\"session\"") < 0, true) +
+        inline_bool(id, str.concat(what, ":no top-level toolCalls"),
+          json.is_null(json.object_get(got, "toolCalls")) ||
+            null?(json.object_get(got, "toolCalls")), true)
+    }
+  }
+}
+
+fn check_archive_f2_shape() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let now = js(input, "now", "")
+  let sid = "s-archive-f2"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let _ = actor.append_message(store, msg_input("x"))
+  let assistant = f2_archived("assistant",
+    list.append(cons(f2_text_block("run pwd"), nil),
+      cons(f2_call_block("call-7", "bash", "{\"cmd\":\"pwd\"}"), nil)),
+    "assistant", "archived-0", now, "")
+  let tool_result = f2_archived("toolResult",
+    cons(f2_text_block("/repo"), nil), "tool_result_archived",
+    "archived-1", now, "call-7")
+  let user = f2_archived("user",
+    cons(f2_text_block("question"), nil), "user", "archived-2", now, "")
+  let archived = json.JArr(cons(assistant, cons(tool_result, cons(user, nil))))
+  let compacted = actor.append_compaction(store, "S-f2", json.JArr(nil), archived, 10)
+  let lines = archive_lines(ff, actor.archive_path(home, home, sid, 1))
+  let wal = archive_lines(ff, actor.messages_path(home, home, sid))
+  let per_line = if list.length(lines) >= 3 {
+    f2_line_asserts("archive/f2-shape", "assistant", list.nth(lines, 0), assistant) +
+      f2_line_asserts("archive/f2-shape", "tool_result", list.nth(lines, 1), tool_result) +
+      f2_line_asserts("archive/f2-shape", "user", list.nth(lines, 2), user)
+  } else {
+    inline_bool("archive/f2-shape", "three page lines present", false, true)
+  }
+  per_line +
+    inline_int("archive/f2-shape", "page lines", list.length(lines), 3) +
+    inline_int("archive/f2-shape", "WAL lines", list.length(wal), 3) +
+    inline_int("archive/f2-shape", "compaction seq", reply_seq(compacted), 2) +
+    inline_bool("archive/f2-shape", "WAL compaction entry",
+      str.index_of(car(list.reverse(wal)), "\"type\":\"compaction\"") >= 0, true)
+}
+
+fn f2_wal_seq(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> -1
+    result.Ok(v) -> if json.is_object(v) && json.is_int(json.object_get(v, "seq")) {
+      json.int_value(json.object_get(v, "seq"))
+    } else { -1 }
+  }
+}
+
+fn f2_wal_seqs(lines) {
+  list.filter(fn(n) { n >= 0 }, list.map(f2_wal_seq, lines))
+}
+
+fn f2_field_str(line, key) {
+  match json.try_parse(line) {
+    result.Err(_) -> ""
+    result.Ok(v) -> js(v, key, "")
+  }
+}
+
+fn check_archive_f2_cap() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let now = js(input, "now", "")
+  let sid = "s-archive-f2-cap"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let _ = actor.append_message(store, msg_input("x"))
+  // W6-D5：140 条 / 128 条保留是 producer 的分片元数据，session owner 只负责原样落盘。
+  let shard = f2_obj([
+    dict.Entry("keptBytes", json.JInt(0)),
+    dict.Entry("keptEntries", json.JInt(128)),
+    dict.Entry("strategy", json.JStr("keep_recent_tail")),
+    dict.Entry("totalBytes", json.JInt(0)),
+    dict.Entry("totalEntries", json.JInt(140)),
+    dict.Entry("truncated", json.JBool(true))
+  ])
+  let keptEntries = json.int_value(json.object_get(shard, "keptEntries"))
+  let archived = json.JArr(list.map(fn(i) {
+    f2_archived("user",
+      cons(f2_text_block(str.concat("cap-", str.from_int(i))), nil), "user",
+      str.concat("archived-", str.from_int(i + 12)), now, "")
+  }, list.range(0, keptEntries)))
+  let first = actor.append_compaction(store, "S-cap", json.JArr(nil), archived, 10)
+  let more = json.JArr(cons(f2_archived("user",
+    cons(f2_text_block("after-cap"), nil), "user", "archived-140", now, ""), nil))
+  let second = actor.append_compaction(store, "S-cap2", json.JArr(nil), more, 20)
+  let p1 = actor.archive_path(home, home, sid, 1)
+  let p2 = actor.archive_path(home, home, sid, 2)
+  let p3 = actor.archive_path(home, home, sid, 3)
+  let page1 = archive_lines(ff, p1)
+  let page2 = archive_lines(ff, p2)
+  let wal = archive_lines(ff, actor.messages_path(home, home, sid))
+  let head_tail = if list.length(page1) >= keptEntries {
+    inline_str("archive/f2-cap", "first entryId",
+      f2_field_str(list.nth(page1, 0), "entryId"), "archived-12") +
+      inline_str("archive/f2-cap", "last entryId",
+        f2_field_str(list.nth(page1, keptEntries - 1), "entryId"), "archived-139")
+  } else {
+    inline_bool("archive/f2-cap", "capped page present", false, true)
+  }
+  head_tail +
+    inline_int("archive/f2-cap", "shard keptEntries", keptEntries, 128) +
+    inline_int("archive/f2-cap", "page 1 lines = keptEntries", list.length(page1), keptEntries) +
+    inline_int("archive/f2-cap", "page 2 lines", list.length(page2), 1) +
+    inline_bool("archive/f2-cap", "page 1 intact",
+      list.length(archive_lines(ff, p1)) == keptEntries, true) +
+    inline_bool("archive/f2-cap", "no half page", null?(fake_session.fs_content(ff, p3)), true) +
+    inline_int("archive/f2-cap", "WAL lines", list.length(wal), 4) +
+    inline_int_list("archive/f2-cap", "WAL seqs", f2_wal_seqs(wal), [1, 2, 3]) +
+    inline_int("archive/f2-cap", "first compaction seq", reply_seq(first), 2) +
+    inline_int("archive/f2-cap", "second compaction seq", reply_seq(second), 3) +
+    inline_int("archive/f2-cap", "WAL compaction entries",
+      list.length(list.filter(fn(line) {
+        str.index_of(line, "\"type\":\"compaction\"") >= 0
+      }, wal)), 2)
+}
+
+fn check_meta() {
+  let input = base_input()
+  let home = js(input, "home", "")
+  let sid = "s-meta"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop("sm-", 1) })
+  let store = actor.new(make_deps(home, home, sid, -1, js(input, "now", ""), ff, id_pid))
+  let _ = actor.append_message(store, msg_input("x"))
+  let info = actor.append_info(store, "named", "Named", js(input, "now", ""))
+  let path = actor.messages_path(home, home, sid)
+  let text = text_or_empty(fake_session.fs_content(ff, path))
+  let lines = str.split(text, "\n")
+  let last = car(list.reverse(list.filter(fn(line) { line != "" }, lines)))
+  let parsed = match json.try_parse(last) {
+    result.Err(_) -> json.JNull
+    result.Ok(x) -> x
+  }
+  inline_int("meta", "seq", reply_seq(info), 2) +
+    inline_str("meta", "entry type", js(parsed, "type", ""), "session_info") +
+    inline_str("meta", "name", js(parsed, "name", ""), "named") +
+    inline_int("meta", "visible messages", list.length(state_messages(actor.replay(store))), 1)
+}
+
+// W4-6 必修 1：switch_session 后 replay/append 都必须落在目标 sid 的 WAL。
+fn check_switch_session() {
+  let home = "/home/switch-session"
+  let old_sid = "s-switch-old"
+  let next_sid = "s-switch-next"
+  let old_wal = actor.messages_path(home, home, old_sid)
+  let next_wal = actor.messages_path(home, home, next_sid)
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(old_wal, str.concat(test_header(old_sid),
+      message_line("e-switch-old", "", 1, "OLD-SWITCH-SENTINEL"))),
+    dict.Entry(next_wal, str.concat(test_header(next_sid),
+      message_line("e-switch-next", "", 1, "NEXT-SWITCH-SENTINEL")))
+  ]), nil)
+  let id_pid = spawn(fn { id_loop("switch-entry-", 1) })
+  let store = lazy_store(home, home, old_sid, ff, "switch-store-")
+  let before = str.join(msg_texts(state_messages(actor.replay(store))), "|")
+  let switched = actor.switch_session(store, next_sid)
+  let after = str.join(msg_texts(state_messages(actor.replay(store))), "|")
+  let appended_payload = json.JObj(dict.insert(json.object_dict(
+    msg_obj("user", "APPENDED-SWITCH-SENTINEL")), "timestamp", json.JStr("")))
+  let _ = actor.append_message(store, actor.message(appended_payload))
+  let old_text = text_or_empty(fake_session.fs_content(ff, old_wal))
+  let next_text = text_or_empty(fake_session.fs_content(ff, next_wal))
+  inline_str("session/switch", "replay before", before, "OLD-SWITCH-SENTINEL") +
+    inline_bool("session/switch", "switch ready", switched, true) +
+    inline_str("session/switch", "replay after", after, "NEXT-SWITCH-SENTINEL") +
+    inline_bool("session/switch", "old WAL unchanged",
+      str.index_of(old_text, "APPENDED-SWITCH-SENTINEL") < 0, true) +
+    inline_bool("session/switch", "new WAL gets append",
+      str.index_of(next_text, "APPENDED-SWITCH-SENTINEL") >= 0, true)
+}
+
+// A5：常规 append 不读旧文件、只写新增行；同时验证锁与 fsync 记账。
+fn check_append_io() {
+  let sid = "s-append-io"
+  let home = "/home/append-io"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let before = str.concat(test_header(sid), message_line("old", "", 1, "old"))
+  let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, before)]), nil)
+  let store = lazy_store(home, root, sid, ff, "aio-")
+  let io0 = fake_session.fs_io(ff)
+  let replied = actor.append_message(store, msg_input("new"))
+  let after = text_or_empty(fake_session.fs_content(ff, wal))
+  let io1 = fake_session.fs_io(ff)
+  let calls = fake_session.fs_calls(ff)
+  let read_delta = list.nth(io1, 0) - list.nth(io0, 0)
+  let write_delta = list.nth(io1, 1) - list.nth(io0, 1)
+  let sync_delta = list.nth(io1, 2) - list.nth(io0, 2)
+  print(str.concat("append-io file_bytes=", str.concat(str.from_int(str.length(after)),
+    str.concat(" write_bytes=", str.concat(str.from_int(write_delta),
+      str.concat(" read_bytes=", str.from_int(read_delta)))))))
+  inline_int("append-io", "seq", reply_seq(replied), 2) +
+    inline_int("append-io", "read bytes", read_delta, 0) +
+    inline_int("append-io", "write bytes", write_delta, str.length(after) - str.length(before)) +
+    inline_int("append-io", "fsync count", sync_delta, 1) +
+    inline_int("append-io", "append calls", count_exact(calls, str.concat("append:", wal)), 1) +
+    inline_int("append-io", "rewrite calls", count_exact(calls, str.concat("write:", wal)), 0) +
+    inline_int("append-io", "lock calls", count_exact(calls,
+      str.concat("lock:", str.concat(wal, ".lock"))), 1) +
+    inline_int("append-io", "unlock calls", count_exact(calls,
+      str.concat("unlock:", str.concat(wal, ".lock"))), 1) +
+    inline_bool("append-io", "old bytes kept",
+      str.substr(after, 0, str.length(before)) == before, true)
+}
+
+// A5：lazy 态直接追加不回写重建子集，seq/parentId 连续，快照内容完整。
+fn check_lazy_append() {
+  let sid = "s-lazy-append"
+  let home = "/home/lazy-append"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let snap0 = actor.snapshot_path_ref(home, root, sid, "compactions/compaction_c1.jsonl")
+  let before = str.concat(test_header(sid), str.join([
+    message_line("m1", "", 1, "m1"),
+    compaction_line("c1", "m1", 2, "compactions/compaction_c1.jsonl", "S")
+  ], ""))
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, before), dict.Entry(snap0, snapshot_text(["snap-1"]))
+  ]), nil)
+  let id_pid = spawn(fn { id_loop("la-", 1) })
+  let store = actor.new(make_deps(home, root, sid, 1, test_ts(), ff, id_pid))
+  let replied = actor.append_message(store, msg_input("after"))
+  let after = text_or_empty(fake_session.fs_content(ff, wal))
+  let calls = fake_session.fs_calls(ff)
+  let msgs = actor.visible_messages(store)
+  let last = list.nth(msgs, list.length(msgs) - 1)
+  let snap = text_or_empty(fake_session.fs_content(ff,
+    actor.snapshot_path(home, root, sid, "la-2")))
+  inline_int("lazy-append", "seq", reply_seq(replied), 3) +
+    inline_str("lazy-append", "parentId", parent_sig(json.object_get(last, "parentId")),
+      "c1") +
+    inline_bool("lazy-append", "old bytes kept",
+      str.substr(after, 0, str.length(before)) == before, true) +
+    inline_int("lazy-append", "append calls", count_exact(calls, str.concat("append:", wal)), 1) +
+    inline_int("lazy-append", "rewrite calls", count_exact(calls, str.concat("write:", wal)), 0) +
+    inline_str("lazy-append", "snapshot content", snap,
+      match format.snapshot_text(state_messages(actor.replay(store))) {
+        result.Err(_) -> ""
+        result.Ok(text) -> text
+      })
+}
+
+// A5：半行截断仍只重放完整前缀；EnsureFullyLoaded 与 lazy 结果一致。
+fn check_append_crash_prefix() {
+  let sid = "s-crash-prefix"
+  let home = "/home/crash"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let snap_ref = "compactions/compaction_c1.jsonl"
+  let snap = actor.snapshot_path_ref(home, root, sid, snap_ref)
+  let half = "{\"type\":\"message\",\"id\":\"cut"
+  let before = str.concat(str.join([
+    test_header(sid),
+    message_line("m1", "", 1, "m1"),
+    compaction_line("c1", "m1", 2, snap_ref, "S"),
+    message_line("m3", "c1", 3, "m3")
+  ], ""), half)
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, before), dict.Entry(snap, snapshot_text(["snap-1"]))
+  ]), nil)
+  let store = lazy_store(home, root, sid, ff, "crash-")
+  let lazy_msgs = actor.visible_messages(store)
+  print(str.concat("append/crash-prefix visible=", str.concat(str.from_int(list.length(lazy_msgs)),
+    str.concat(" lastSeq=", str.from_int(state_seq(actor.replay(store)))))))
+  let before_reads = count_exact(fake_session.fs_calls(ff), str.concat("read:", wal))
+  let full = actor.ensure_fully_loaded(store)
+  let full_msgs = actor.visible_messages(store)
+  let after_reads = count_exact(fake_session.fs_calls(ff), str.concat("read:", wal))
+  inline_int("append/crash-prefix", "visible count", list.length(lazy_msgs), 2) +
+    inline_int("append/crash-prefix", "lastSeq", state_seq(full), 3) +
+    inline_str("append/crash-prefix", "lazy equals full", chain_of(lazy_msgs),
+      chain_of(full_msgs)) +
+    inline_int("append/crash-prefix", "full read once", after_reads - before_reads, 1)
+}
+
+// A5：同一 store 的两个 writer 并发追加——owner 串行化 + 锁内 append，
+// 不互相截断，seq 与 parentId 链连续。
+fn check_concurrent_writers() {
+  let sid = "s-concurrent"
+  let home = "/home/concurrent"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let before = str.concat(test_header(sid), message_line("m1", "", 1, "m1"))
+  let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, before)]), nil)
+  let id_pid = spawn(fn { id_loop("cw-", 1) })
+    let store = actor.new(make_deps(home, root, sid, -1, test_ts(), ff, id_pid))
+  let parent = self()
+
+  let _w1 = spawn(fn {
+    let r = actor.append_message(store, msg_input("writer-1"))
+    let _ = send(parent, WriterDoneA5(reply_seq(r)))
+  })
+  let _w2 = spawn(fn {
+    let r = actor.append_message(store, msg_input("writer-2"))
+    let _ = send(parent, WriterDoneA5(reply_seq(r)))
+  })
+  let a = match recv() { WriterDoneA5(n) -> n }
+  let b = match recv() { WriterDoneA5(n) -> n }
+
+
+  let after = text_or_empty(fake_session.fs_content(ff, wal))
+  let lines = list.filter(fn(line) { line != "" }, str.split(after, "\n"))
+  let e2 = match json.try_parse(list.nth(lines, 2)) {
+    result.Ok(x) -> x
+    result.Err(_) -> json.JNull
+  }
+  let e3 = match json.try_parse(list.nth(lines, 3)) {
+    result.Ok(x) -> x
+    result.Err(_) -> json.JNull
+  }
+  let s2 = json.int_value(json.object_get(e2, "seq"))
+  let s3 = json.int_value(json.object_get(e3, "seq"))
+  let mid = if s2 == 2 { e2 } else { e3 }
+  let last = if s2 == 2 { e3 } else { e2 }
+  let parent_id = json.object_get(last, "parentId")
+  let parent_text = if json.is_string(parent_id) {
+    json.string_value(parent_id)
+  } else { "" }
+  let calls = fake_session.fs_calls(ff)
+  print(str.concat("concurrent writer seqs=", str.concat(str.from_int(a),
+    str.concat(",", str.from_int(b)))))
+  inline_bool("concurrent", "writer seqs 2/3",
+    (a == 2 && b == 3) || (a == 3 && b == 2), true) +
+    inline_int("concurrent", "valid lines", valid_line_count(after), 4) +
+    inline_bool("concurrent", "seq chain 1,2,3",
+      (s2 == 2 && s3 == 3) || (s2 == 3 && s3 == 2), true) +
+    inline_str("concurrent", "last parentId", parent_text, js(mid, "id", "")) +
+    inline_bool("concurrent", "prefix kept",
+      str.substr(after, 0, str.length(before)) == before, true) +
+    inline_int("concurrent", "append calls", count_exact(calls, str.concat("append:", wal)), 2) +
+    inline_int("concurrent", "rewrite calls", count_exact(calls, str.concat("write:", wal)), 0)
+}
+
+// A5：`.lock` 被占时返回 Error("lock")，不写任何字节。
+fn check_lock_conflict() {
+  let sid = "s-lock-conflict"
+  let home = "/home/lock-conflict"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let before = str.concat(test_header(sid), message_line("m1", "", 1, "m1"))
+  let lock_path = str.concat(wal, ".lock")
+  let ff = fake_session.new_fs_locked(dict.str_from_list([dict.Entry(wal, before)]), nil,
+    lock_path)
+  let store = lazy_store(home, root, sid, ff, "lock-")
+  let failed = actor.append_message(store, msg_input("blocked"))
+  let after = text_or_empty(fake_session.fs_content(ff, wal))
+  let calls = fake_session.fs_calls(ff)
+  print(str.concat("lock-conflict error=", reply_error_kind(failed)))
+  inline_str("lock-conflict", "error kind", reply_error_kind(failed), "lock") +
+    inline_int("lock-conflict", "lock failures",
+      count_exact(calls, str.concat("lock-fail:", lock_path)), 1) +
+    inline_int("lock-conflict", "append calls", count_exact(calls,
+      str.concat("append:", wal)), 0) +
+    inline_bool("lock-conflict", "file unchanged", after == before, true)
+}
+
+fn run_vector(path, run) {
+
+  let v = harness.load_vector(path)
+  let shape = json.is_object(json.object_get(v, "input")) &&
+    json.is_object(json.object_get(v, "expect")) &&
+    json.is_array(json.object_get(v, "normalize"))
+  let shape_fails = vec_bool(v, path, "vector has input/expect/normalize", shape, true)
+  print(str.concat("== ", str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, ") ==")))))
+  shape_fails + run(path)
+}
+
+
+// ---------- A4：lazy 加载内联向量（IO 经 fake Fs seam 计数） ----------
+
+fn jso(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn test_ts() { "2026-11-21T00:00:00Z" }
+
+fn test_header(id) {
+  match format.encode_header(jso([
+    dict.Entry("cwd", json.JStr("/repo/main")),
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("timestamp", json.JStr(test_ts())),
+    dict.Entry("type", json.JStr("session")),
+    dict.Entry("version", json.JInt(1))
+  ])) {
+    result.Ok(text) -> text
+    result.Err(_) -> ""
+  }
+}
+
+fn msg_obj(role, text) {
+  jso([
+    dict.Entry("content", json.JArr(cons(jso([
+      dict.Entry("text", json.JStr(text)), dict.Entry("type", json.JStr("text"))
+    ]), nil))),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("timestamp", json.JInt(0))
+  ])
+}
+
+fn parent_json(parent) {
+  if parent == "" { json.JNull } else { json.JStr(parent) }
+}
+
+fn message_line(id, parent, seq, text) {
+  str.concat(json.write(jso([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("message", msg_obj("user", text)),
+    dict.Entry("parentId", parent_json(parent)),
+    dict.Entry("seq", json.JInt(seq)),
+    dict.Entry("timestamp", json.JStr(test_ts())),
+    dict.Entry("type", json.JStr("message"))
+  ])), "\n")
+}
+
+fn compaction_line(id, parent, seq, ref, summary) {
+  str.concat(json.write(jso([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("parentId", parent_json(parent)),
+    dict.Entry("seq", json.JInt(seq)),
+    dict.Entry("snapshotRef", json.JStr(ref)),
+    dict.Entry("summary", json.JStr(summary)),
+    dict.Entry("timestamp", json.JStr(test_ts())),
+    dict.Entry("type", json.JStr("compaction"))
+  ])), "\n")
+}
+
+fn snapshot_text(texts) {
+  str.join(list.map(fn(t) {
+    str.concat(json.write(msg_obj("user", t)), "\n")
+  }, texts), "")
+}
+
+fn pad6(n) { str.pad_start(str.from_int(n), 6, 48) }
+
+fn bulk_messages(n, start_seq, prefix, first_parent, fixed) {
+  list.map(fn(k) {
+    let i = start_seq + k - 1
+    let suffix = if fixed { pad6(i) } else { str.from_int(i) }
+    let id = str.concat(prefix, suffix)
+    let parent = if k == 1 { first_parent } else {
+      str.concat(prefix, if fixed { pad6(i - 1) } else { str.from_int(i - 1) })
+    }
+    message_line(id, parent, i, str.concat("msg-", suffix))
+  }, list.range(1, n + 1))
+}
+
+fn parent_sig(p) {
+  if json.is_string(p) { json.string_value(p) }
+  else if json.is_null(p) { "-" }
+  else { "?" }
+}
+
+fn msg_sig(m) {
+  str.join([js(m, "role", ""), msg_text(m), js(m, "entryId", ""),
+    parent_sig(json.object_get(m, "parentId"))], "|")
+}
+
+fn chain_of(msgs) { str.join(list.map(msg_sig, msgs), "\n") }
+
+fn lazy_store(home, root, sid, ff, prefix) {
+  let id_pid = spawn(fn { id_loop(prefix, 1) })
+  actor.new(make_deps(home, root, sid, -1, test_ts(), ff, id_pid))
+}
+
+fn lazy_store_warn(home, root, sid, ff, prefix, warn_pid) {
+  let id_pid = spawn(fn { id_loop(prefix, 1) })
+  actor.new(make_deps_ex(home, root, sid, -1, test_ts(), ff,
+    fn(t) { warn_add_msg(warn_pid, t) }, id_pid))
+}
+
+fn count_exact(calls, want) {
+  list.length(list.filter(fn(c) { c == want }, calls))
+}
+
+// A4-1：~10 万行 + 三次压缩；只预读 header + 尾部窗口 + 快照，且可见序列与全量一致。
+// 10 万行用 session_info 撑大文件（不进 messages），末尾三次 compaction + message。
+fn info_line(seq) {
+  str.concat(json.write(jso([
+    dict.Entry("id", json.JStr(str.concat("i", str.from_int(seq)))),
+    dict.Entry("name", json.JStr("")),
+    dict.Entry("parentId", json.JNull),
+    dict.Entry("seq", json.JInt(seq)),
+    dict.Entry("timestamp", json.JStr(test_ts())),
+    dict.Entry("title", json.JStr("")),
+    dict.Entry("type", json.JStr("session_info"))
+  ])), "\n")
+}
+
+fn bulk_line(k) {
+  if k <= 99994 { info_line(k) } else if k == 99995 {
+    message_line("m1", "", 99995, "m1")
+  } else if k == 99996 {
+    compaction_line("c1", "m1", 99996,
+      "compactions/compaction_c1.jsonl", "S1")
+  } else if k == 99997 {
+    message_line("m2", "c1", 99997, "m2")
+  } else if k == 99998 {
+    compaction_line("c2", "m2", 99998,
+      "compactions/compaction_c2.jsonl", "S2")
+  } else if k == 99999 {
+    message_line("m3", "c2", 99999, "m3")
+  } else if k == 100000 {
+    compaction_line("c3", "m3", 100000,
+      "compactions/compaction_c3.jsonl", "S3")
+  } else { message_line("m4", "c3", 100001, "m4") }
+}
+
+fn check_lazy_bytes() {
+  let sid = "s-lazy-bytes"
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let ref = "compactions/compaction_c3.jsonl"
+  let snap = actor.snapshot_path_ref(home, root, sid, ref)
+  let text = str.concat(test_header(sid),
+    str.join(list.map(bulk_line, list.range(1, 100002)), ""))
+  let snap_body = snapshot_text(["snap-1", "snap-2"])
+  let files = dict.str_from_list([
+    dict.Entry(wal, text),
+    dict.Entry(actor.snapshot_path_ref(home, root, sid,
+      "compactions/compaction_c1.jsonl"), snap_body),
+    dict.Entry(actor.snapshot_path_ref(home, root, sid,
+      "compactions/compaction_c2.jsonl"), snap_body),
+    dict.Entry(snap, snap_body)
+  ])
+  let ff = fake_session.new_fs(files, nil)
+  let store = lazy_store(home, root, sid, ff, "bytes-")
+  let lazy_msgs = actor.visible_messages(store)
+  let load_bytes = fake_session.fs_bytes(ff)
+  let full = actor.ensure_fully_loaded(store)
+  let full_chain = chain_of(actor.visible_messages(store))
+  let size = str.length(text)
+  print(str.concat("lazy/bytes file_bytes=", str.concat(str.from_int(size),
+    str.concat(" load_read_bytes=", str.from_int(load_bytes)))))
+  inline_str("lazy/bytes", "visible chain", chain_of(lazy_msgs), full_chain) +
+    inline_int("lazy/bytes", "visible count", list.length(lazy_msgs), 3) +
+    inline_int("lazy/bytes", "lazy lastSeq", state_seq(actor.replay(store)), 100001) +
+    inline_int("lazy/bytes", "full lastSeq", state_seq(full), 100001) +
+    inline_bool("lazy/bytes", "read bytes << file", load_bytes * 8 < size, true)
+}
+
+// A4-2：有快照 / 快照缺失 / 无 compaction 三种文件的 lazy ↔ 全量可见序列一致。
+fn check_lazy_equivalence(sid, text, snap, snap_body, want_count) {
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let files = if snap == "" {
+    dict.str_from_list([dict.Entry(wal, text)])
+  } else {
+    dict.str_from_list([dict.Entry(wal, text), dict.Entry(snap, snap_body)])
+  }
+  let ff = fake_session.new_fs(files, nil)
+  let store = lazy_store(home, root, sid, ff, "eq-")
+  let lazy_chain = chain_of(actor.visible_messages(store))
+  let _ = actor.ensure_fully_loaded(store)
+  inline_str(str.concat("lazy/equivalence/", sid), "visible chain", lazy_chain,
+    chain_of(actor.visible_messages(store))) +
+    inline_int(str.concat("lazy/equivalence/", sid), "visible count",
+      list.length(actor.visible_messages(store)), want_count)
+}
+
+fn check_lazy_equivalences() {
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let snap_sid = "s-eq-snapshot"
+  let snap_ref = "compactions/compaction_c3.jsonl"
+  let snap_path = actor.snapshot_path_ref(home, root, snap_sid, snap_ref)
+  let snap_body = snapshot_text(["snap-1"])
+  let snap_text = str.concat(test_header(snap_sid), str.join([
+    message_line("m1", "", 1, "m1"),
+    message_line("m2", "m1", 2, "m2"),
+    compaction_line("c3", "m2", 3, snap_ref, "S"),
+    message_line("m4", "c3", 4, "after")
+  ], ""))
+  let missing_sid = "s-eq-missing"
+  let missing_text = str.concat(test_header(missing_sid), str.join([
+    message_line("m1", "", 1, "m1"),
+    message_line("m2", "m1", 2, "m2"),
+    compaction_line("c3", "m2", 3, "compactions/compaction_absent.jsonl", "S"),
+    message_line("m4", "c3", 4, "after")
+  ], ""))
+  let plain_sid = "s-eq-plain"
+  let plain_text = str.concat(test_header(plain_sid), str.join([
+    message_line("m1", "", 1, "p1"),
+    message_line("m2", "m1", 2, "p2"),
+    message_line("m3", "m2", 3, "p3")
+  ], ""))
+  check_lazy_equivalence(snap_sid, snap_text, snap_path, snap_body, 2) +
+    check_lazy_equivalence(missing_sid, missing_text, "", "", 2) +
+    check_lazy_equivalence(plain_sid, plain_text, "", "", 3)
+}
+
+// A4-3：尾部窗口按 256KB→512KB→1MB 翻倍；最近 compaction 在 ~0.9MB 之前。
+fn check_lazy_doubling() {
+  let sid = "s-lazy-double"
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let ref = "compactions/compaction_c9.jsonl"
+  let snap = actor.snapshot_path_ref(home, root, sid, ref)
+  let before = bulk_messages(6500, 1, "m", "", true)
+  let centry = compaction_line("c9", "m006500", 6501, ref, "S9")
+  let after = bulk_messages(5000, 6502, "m", "c9", true)
+  let text = str.concat(test_header(sid), str.join(list.append(before,
+    list.append(cons(centry, nil), after)), ""))
+  let distance = str.length(text) - str.length(test_header(sid)) - 6500 * str.length(car(before))
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, text), dict.Entry(snap, snapshot_text(["snap-wide"]))
+  ]), nil)
+  let store = lazy_store(home, root, sid, ff, "double-")
+  let len = actor.visible_messages(store)
+  let windows = drop_first(fake_session.fs_range_lengths(ff))
+  print(str.concat("lazy/doubling file_bytes=", str.concat(str.from_int(str.length(text)),
+    str.concat(" compaction_distance=", str.concat(str.from_int(distance),
+      str.concat(" windows=", str.join(list.map(str.from_int, windows), ",")))))))
+  inline_bool("lazy/doubling", "compaction tail distance in (512KB,1MB)",
+    distance > 524288 && distance < 1048576, true) +
+    inline_int_list("lazy/doubling", "window sizes", windows,
+      [262144, 524288, 1048576]) +
+    inline_bool("lazy/doubling", "read bytes < file",
+      fake_session.fs_bytes(ff) < str.length(text), true) +
+    inline_bool("lazy/doubling", "visible after compaction", list.length(len) > 0, true)
+}
+
+fn drop_first(xs) {
+  match xs {
+    nil -> nil
+    cons(_, rest) -> rest
+  }
+}
+
+// A4-4：窗口切在行中 / legacy 行 / 只有 header / 无 header，四种边界都不崩。
+fn boundary_store(sid, text, snap, snap_body, warn_pid) {
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let files = if snap == "" {
+    dict.str_from_list([dict.Entry(wal, text)])
+  } else {
+    dict.str_from_list([dict.Entry(wal, text), dict.Entry(snap, snap_body)])
+  }
+  let ff = fake_session.new_fs(files, nil)
+  lazy_store_warn(home, root, sid, ff, "edge-", warn_pid)
+}
+
+fn check_lazy_boundaries() {
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let mid_sid = "s-edge-midline"
+  let mid_ref = "compactions/compaction_c2.jsonl"
+  let mid_snap = actor.snapshot_path_ref(home, root, mid_sid, mid_ref)
+  let mid_text = str.concat(test_header(mid_sid), str.join([
+    message_line("m1", "", 1, str.pad_start("", 300000, 120)),
+    compaction_line("c2", "m1", 2, mid_ref, "S"),
+    message_line("m3", "c2", 3, "after")
+  ], ""))
+  let leg_sid = "s-edge-legacy"
+  let leg_ref = "compactions/compaction_c2.jsonl"
+  let leg_snap = actor.snapshot_path_ref(home, root, leg_sid, leg_ref)
+  let centry = compaction_line("c2", "legacy", 2, leg_ref, "S")
+  let tail = message_line("m3", "c2", 3, "after")
+  let legacy_len = 262144 - str.length(centry) - str.length(tail)
+  let pad = message_line("pad", "", 1, str.pad_start("", 1000, 120))
+  let base_legacy = str.concat(json.write(jso([
+    dict.Entry("type", json.JStr("message")),
+    dict.Entry("message", msg_obj("user", "x"))
+  ])), "\n")
+  let legacy = str.concat(json.write(jso([
+    dict.Entry("type", json.JStr("message")),
+    dict.Entry("message", msg_obj("user", str.pad_start("",
+      legacy_len - str.length(base_legacy) + 1, 120)))
+  ])), "\n")
+  let leg_text = str.concat(test_header(leg_sid), str.join([
+    pad, legacy, centry, tail
+  ], ""))
+  let only_sid = "s-edge-header-only"
+  let no_header_sid = "s-edge-no-header"
+  let warn_pid = spawn(fn { warnings_loop(nil) })
+  let mid = boundary_store(mid_sid, mid_text, mid_snap,
+    snapshot_text(["snap-mid"]), warn_pid)
+  let leg = boundary_store(leg_sid, leg_text, leg_snap,
+    snapshot_text(["snap-leg"]), warn_pid)
+  let only = boundary_store(only_sid, test_header(only_sid), "", "", warn_pid)
+  let no_header = boundary_store(no_header_sid,
+    message_line("m1", "", 1, "orphan"), "", "", warn_pid)
+  let mid_store = mid
+  let leg_store = leg
+  let only_store = only
+  let no_header_store = no_header
+  inline_str("lazy/boundary-midline", "visible chain", chain_of(actor.visible_messages(mid_store)),
+    "user|snap-mid|c2:snap:1|-\nuser|after|m3|c2") +
+    inline_str("lazy/boundary-legacy-line", "visible chain",
+      chain_of(actor.visible_messages(leg_store)),
+      "user|snap-leg|c2:snap:1|-\nuser|after|m3|c2") +
+    inline_int("lazy/boundary-header-only", "visible count",
+      list.length(actor.visible_messages(only_store)), 0) +
+    inline_int("lazy/boundary-no-header", "visible count",
+      list.length(actor.visible_messages(no_header_store)), 0) +
+    inline_bool("lazy/boundary-no-header", "warned",
+      list.length(warn_lines(warn_pid)) > 0, true)
+}
+
+// A4-5：需要完整历史的入口显式升级；同一会话只全扫一次。
+fn check_ensure_once() {
+  let sid = "s-ensure-once"
+  let home = "/home/lazy"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let snap = actor.snapshot_path_ref(home, root, sid,
+    "compactions/compaction_c5.jsonl")
+  let text = str.concat(test_header(sid), str.join([
+    message_line("m1", "", 1, "m1"),
+    compaction_line("c5", "m1", 2, "compactions/compaction_c5.jsonl", "S"),
+    message_line("m3", "c5", 3, "after")
+  ], ""))
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, text), dict.Entry(snap, snapshot_text(["snap-ensure"]))
+  ]), nil)
+  let store = lazy_store(home, root, sid, ff, "ensure-")
+  let before = count_exact(fake_session.fs_calls(ff), str.concat("read:", wal))
+  let _ = actor.ensure_fully_loaded(store) // /messages index→entryId
+  let after_messages = count_exact(fake_session.fs_calls(ff), str.concat("read:", wal))
+  let _ = actor.ensure_fully_loaded(store) // ai history
+  let after_history = count_exact(fake_session.fs_calls(ff), str.concat("read:", wal))
+  let _ = actor.ensure_fully_loaded(store) // 导出 / 归档
+  let after_export = count_exact(fake_session.fs_calls(ff), str.concat("read:", wal))
+  inline_int("lazy/ensure-messages", "full reads", after_messages - before, 1) +
+    inline_int("lazy/ensure-history", "full reads", after_history - before, 1) +
+    inline_int("lazy/ensure-export", "full reads", after_export - before, 1) +
+    inline_str("lazy/ensure-once", "visible chain",
+      chain_of(actor.visible_messages(store)),
+      "user|snap-ensure|c5:snap:1|-\nuser|after|m3|c5")
+}
+
+
+// A4-6：真实语料回归（env 启用）。清单项可以是会话目录，也可以是 <sid>/messages.jsonl；
+// 两种输入都先归一到目录，再拆出 home / root / sid 并复用 actor.messages_path 得到真实 WAL。
+fn corpus_marker() { "/.ai/sessions/" }
+fn corpus_wal_suffix() { "/messages.jsonl" }
+
+fn corpus_dir(entry) {
+  let raw = str.trim(entry)
+  let i = str.index_of(raw, corpus_marker())
+  let rel = if i < 0 {
+    raw
+  } else {
+    let start = i + str.length(corpus_marker())
+    str.substr(raw, start, str.length(raw) - start)
+  }
+  let suffix = corpus_wal_suffix()
+  let n = str.length(rel)
+      let base = if n >= str.length(suffix) &&
+      str.substr(rel, n - str.length(suffix), str.length(suffix)) == suffix {
+    str.substr(rel, 0, n - str.length(suffix))
+  } else { rel }
+  let trimmed = if str.length(base) > 0 && str.substr(base, str.length(base) - 1, 1) == "/" {
+    str.substr(base, 0, str.length(base) - 1)
+  } else { base }
+  if i < 0 { trimmed } else {
+    str.concat(corpus_home(entry), str.concat(corpus_marker(), trimmed))
+  }
+}
+
+fn corpus_home(entry) {
+  let raw = str.trim(entry)
+  let i = str.index_of(raw, corpus_marker())
+  if i < 0 { "" } else { str.substr(raw, 0, i) }
+}
+
+fn corpus_root(entry) {
+  let rev = list.reverse(str.split(corpus_dir(entry), "/"))
+  if null?(rev) || null?(cdr(rev)) { "" } else {
+    let parent = car(cdr(rev))
+    let n = str.length(parent)
+    if n >= 4 && str.substr(parent, 0, 2) == "--" && str.substr(parent, n - 2, 2) == "--" {
+      str.substr(parent, 2, n - 4)
+    } else { "" }
+  }
+}
+
+fn corpus_sid(entry) {
+  let parts = str.split(corpus_dir(entry), "/")
+  if null?(parts) { "" } else { car(list.reverse(parts)) }
+}
+
+fn text_bytes(t) { if null?(t) { 0 } else { str.length(t) } }
+fn kv(k, v) { str.concat(k, str.concat("=", v)) }
+fn stat_bad(s) { list.nth(s, 0) }
+fn stat_cmp(s) { list.nth(s, 1) }
+fn stat_min(s) { list.nth(s, 2) }
+fn stat_max(s) { list.nth(s, 3) }
+
+fn corpus_one(entry) {
+  let dir = corpus_dir(entry)
+  let sid = corpus_sid(entry)
+  let home = corpus_home(entry)
+  let root = corpus_root(entry)
+  let wal = actor.messages_path(home, root, sid)
+  let raw_wal = file.read(wal)
+  let wal_bytes = text_bytes(raw_wal)
+  let snap_dir = str.concat(dir, "/compactions")
+  let listing = fs.list_dir(snap_dir)
+  let snap_err = match listing { result.Ok(_) -> false; result.Err(_) -> true }
+  let names = match listing { result.Ok(xs) -> xs; result.Err(_) -> nil }
+  let snap_pairs = list.map(fn(n) {
+    let p = str.concat(snap_dir, str.concat("/", n))
+    cons(p, cons(file.read(p), nil))
+  }, names)
+  let snaps = list.map(fn(pair) {
+    dict.Entry(car(pair), text_or_empty(car(cdr(pair))))
+  }, snap_pairs)
+  let ff = fake_session.new_fs(dict.str_from_list(
+    cons(dict.Entry(wal, text_or_empty(raw_wal)), snaps)), nil)
+  let store = lazy_store(home, root, sid, ff, "corpus-")
+  let lazy_msgs = actor.visible_messages(store)
+  let lazy_chain = chain_of(lazy_msgs)
+  let _ = actor.ensure_fully_loaded(store)
+  let full_msgs = actor.visible_messages(store)
+  let full_chain = chain_of(full_msgs)
+  let bad_wal = inline_bool("real-corpus/wal-nonempty", "WAL readable and nonempty", wal_bytes > 0, true)
+  let bad_snap_dir = inline_bool("real-corpus/snapshot-dir", "snapshot dir readable", snap_err == false, true)
+  let bad_snap_count = inline_bool("real-corpus/snapshot-count", "snapshot files present", list.length(names) > 0, true)
+  let empty_snaps = list.length(list.filter(fn(pair) {
+    text_bytes(car(cdr(pair))) == 0
+  }, snap_pairs))
+  let bad_snap_contents = inline_int("real-corpus/snapshot-empty", "empty snapshot files", empty_snaps, 0)
+  let nonempty = str.length(lazy_chain) > 0 && str.length(full_chain) > 0
+  let bad_chain = inline_bool("real-corpus/visible-nonempty", "visible chain nonempty", nonempty, true)
+  let bad_cmp = if nonempty {
+    inline_str("real-corpus/lazy-vs-full", "visible chain", lazy_chain, full_chain)
+  } else { 0 }
+  print(str.concat("real-corpus ", str.join([
+    kv("sid", sid), kv("dir", dir), kv("wal", wal),
+    kv("wal_bytes", str.from_int(wal_bytes)),
+    kv("snapshots", str.from_int(list.length(names))),
+    kv("lazy_visible", str.from_int(list.length(lazy_msgs))),
+    kv("full_visible", str.from_int(list.length(full_msgs)))
+  ], " ")))
+  let bad = bad_wal + bad_snap_dir + bad_snap_count + bad_snap_contents + bad_chain + bad_cmp
+  let cmp = if nonempty { 1 } else { 0 }
+  let visible = list.length(full_msgs)
+  cons(bad, cons(cmp, cons(if nonempty { visible } else { 0 },
+    cons(if nonempty { visible } else { 0 }, nil))))
+}
+
+fn check_real_corpus() {
+  match os.getenv("AI6_CORPUS_LIST") {
+    option.None -> 0
+    option.Some(list_path) -> {
+      let raw = file.read(list_path)
+      let text = text_or_empty(raw)
+      let dirs = list.filter(fn(d) { str.length(str.trim(d)) > 0 }, str.split(text, "\n"))
+      let bad_list = inline_bool("real-corpus/list-readable", "list file readable", null?(raw) == false, true) +
+        inline_bool("real-corpus/list-nonempty", "list has sessions", list.length(dirs) > 0, true)
+      let initial = cons(bad_list, cons(0, cons(-1, cons(0, nil))))
+      let acc = list.foldl(fn(a, d) {
+        let r = corpus_one(d)
+        let bad = stat_bad(a) + stat_bad(r)
+        let cmp = stat_cmp(a) + stat_cmp(r)
+        let mn = stat_min(a)
+        let rm = stat_min(r)
+        let next_min = if stat_cmp(r) == 0 { mn }
+          else if mn < 0 || rm < mn { rm } else { mn }
+        let next_max = if stat_max(r) > stat_max(a) { stat_max(r) } else { stat_max(a) }
+        cons(bad, cons(cmp, cons(next_min, cons(next_max, nil))))
+      }, initial, dirs)
+            let compared = stat_cmp(acc)
+      let bad_compared = inline_bool("real-corpus/compared-min", "compared >= 24", compared >= 24, true)
+      print(str.concat("real-corpus ", str.join([
+        kv("count", str.from_int(list.length(dirs))),
+        kv("compared", str.from_int(compared)),
+        kv("mismatches", str.from_int(stat_bad(acc))),
+        kv("min_visible", str.from_int(if compared == 0 { 0 } else { stat_min(acc) })),
+        kv("max_visible", str.from_int(stat_max(acc)))
+      ], " ")))
+            inline_int("real-corpus/total", "guard failures", stat_bad(acc) + bad_compared, 0)
+    }
+  }
+}
+
+// G8.2：扫会话目录生成 /resume 列表快照。meta.json 权威；缺失时只读 WAL header
+// 的 4096 字节窗口（S12），不因列表读整个 WAL。
+fn run_resume_list(path) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let e = expect_of(v)
+  let root = js(input, "root", "")
+  let files = dict.str_from_list(list.map(fn(f) {
+    dict.Entry(json.string_value(json.field_key(f)), json.string_value(json.field_value(f)))
+  }, json.object_fields(json.object_get(input, "files"))))
+  let ff = fake_session.new_fs(files, nil)
+  let rows = catalog.snapshot(fake_session.fs(ff), root)
+    let want = json.array_items(json.object_get(e, "rows"))
+  vec_list(v, path, "ids", list.map(catalog.row_id, rows),
+
+    list.map(fn(x) { js(x, "id", "") }, want)) +
+  vec_list(v, path, "workspaces", list.map(catalog.row_workspace, rows),
+    list.map(fn(x) { js(x, "workspace", "") }, want)) +
+  vec_list(v, path, "roles", list.map(catalog.row_role, rows),
+    list.map(fn(x) { js(x, "role", "") }, want)) +
+  vec_list(v, path, "updatedAt", list.map(catalog.row_updated_at, rows),
+    list.map(fn(x) { js(x, "updatedAt", "") }, want)) +
+  vec_str(v, path, "formatted snapshot", catalog.format(rows), js(e, "format", "")) +
+  vec_bool(v, path, "no-meta path reads only bounded header window",
+    list.member(4096, fake_session.fs_range_lengths(ff)), true)
+}
+
+fn main() {
+  let failures =
+    run_vector("tests/vectors/session/resume-list-g82.json", run_resume_list) +
+    run_vector("tests/vectors/session/wal/bytes.json", run_bytes) +
+    run_vector("tests/vectors/session/wal/partial-line.json", run_partial) +
+
+    run_vector("tests/vectors/session/wal/seq-gap.json", run_seq_gap) +
+    run_vector("tests/vectors/session/wal/bad-entry.json", run_bad_entry) +
+    run_vector("tests/vectors/session/wal/replay-deterministic.json", run_deterministic) +
+    run_vector("tests/vectors/session/wal/compact-apply.json", run_compact) +
+    run_vector("tests/vectors/session/wal/snapshot-equivalence.json", run_snapshot_eq) +
+    run_vector("tests/vectors/session/wal/snapshot-missing.json", run_snapshot_missing) +
+    run_vector("tests/vectors/session/wal/meta-only.json", run_actor_replay_of("meta-only")) +
+    run_vector("tests/vectors/session/wal/append-order.json", run_append_order) +
+    run_vector("tests/vectors/session/wal/explicit-ts.json", run_append_order) +
+    run_vector("tests/vectors/session/wal/isolation.json", run_isolation) +
+    run_vector("tests/vectors/session/wal/paths.json", run_paths) +
+    run_vector("tests/vectors/session/wal/meta.json", run_meta_file) +
+    run_vector("tests/vectors/session/wal/legacy-load.json", run_legacy_load) +
+    run_vector("tests/vectors/session/wal/unknown-block-warn.json", run_unknown_block) +
+    run_vector("tests/vectors/session/wal/bad-timestamp-warn.json", run_unknown_block) +
+    run_vector("tests/vectors/session/runtime-state-kind.json", run_append_order) +
+    check_write_failure() + check_too_large() + check_snapshot_interval() +
+                                check_default_interval() + check_compact() + check_archive_paging() +
+    check_archive_f2_shape() + check_archive_f2_cap() + check_meta() +
+    check_switch_session() + check_append_io() + check_lazy_append() + check_append_crash_prefix() +
+    check_concurrent_writers() + check_lock_conflict() +
+    check_lazy_bytes() + check_lazy_equivalences() + check_lazy_doubling() +
+
+    check_lazy_boundaries() + check_ensure_once() + check_real_corpus()
+  if failures == 0 { print("session: PASS (18 vectors)"); 0 }
+  else { print(str.concat("session: FAIL (", str.concat(str.from_int(failures), " assertions)"))); harness.finish("session", failures) }
+}
+
+fn run_actor_replay_of(kind) {
+  fn(path) {
+    let v = harness.load_vector(path)
+    let e = expect_of(v)
+    let msgs = if kind == "meta-only" {
+      json.array_items(json.object_get(e, "messages"))
+    } else { nil }
+    let fails = run_actor_replay(path, msgs,
+      json.int_value(json.object_get(e, "warnings")),
+      json.int_value(json.object_get(e, "lastSeq")))
+    let st = state_of(v, path)
+    fails + vec_str(v, path, "meta name", js(st, "name", ""), js(json.object_get(e, "meta"), "name", "")) +
+      vec_str(v, path, "meta title", js(st, "title", ""), js(json.object_get(e, "meta"), "title", ""))
+  }
+}

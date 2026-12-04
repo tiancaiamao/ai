@@ -1,0 +1,29 @@
+{
+  "id": "context/decide/tiers",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:717-740 llmDecideInterval（>=TierHigh 用 IntervalHigh，>=TierMedium 用 IntervalMedium，否则 IntervalLow）、:70-98 DefaultLLMDecideConfig；docs/modules/05-context.md §5 R5.3、§7",
+  "normalize": ["sort:fields"],
+  "input": {
+    "contextWindow": 1000000,
+    "cases": [
+      {"tokens": 99999, "toolCallsSinceCheck": 12},
+      {"tokens": 110000, "toolCallsSinceCheck": 9},
+      {"tokens": 110000, "toolCallsSinceCheck": 12},
+      {"tokens": 130000, "toolCallsSinceCheck": 6},
+      {"tokens": 130000, "toolCallsSinceCheck": 12}
+    ]
+  },
+  "expect": {
+    "soft": 80000,
+    "hard": 200000,
+    "tierMedium": 100000,
+    "tierHigh": 120000,
+    "intervalLow": 15,
+    "intervalMedium": 10,
+    "intervalHigh": 7,
+    "keepRecent": 5,
+    "decisions": ["None", "None", "Ask", "None", "Ask"],
+    "repeat_100_hash_same": true
+  },
+  "comment": "110000 落在 medium（>=100000, <120000）→ interval=10：9 次 None、12 次 Ask；130000 落在 high（>=120000）→ interval=7：6 次 None、12 次 Ask；99999 仍是 low（15）→ 12 次 None。"
+}

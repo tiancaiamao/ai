@@ -1,0 +1,363 @@
+// modules/tools/skill_stats.ta — skill 使用统计的纯规则：按 session 衰减、单调合并落盘、候选集选择。
+// 时间由调用方注入整数逻辑时钟；文件读写只经注入的 StatsIo，本模块不碰真实文件系统。
+
+import "ai6:modules/config" as config
+import "tinyactor:lib/bool" as bool
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/math" as math
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+pub type Entry {
+  Entry(name : String, count : Int, score : Float, lastDecay : Int,
+    lastUsed : Int, lastShown : Int)
+}
+
+pub type Stats {
+  Stats(version : Int, topN : Int, decayStep : Int, entries : List(Entry), path : String)
+}
+
+// 函数字段不带类型标注：仓库现有的注入窄接口约定。
+pub type StatsIo { StatsIo(read, write, rename) }
+
+pub type Selection { Selection(names : List(String), omitted : List(String)) }
+
+// 每 4 个 session 分数减半；用整数 step 表达，与 wall-clock 无关。
+fn session_factor() { math.pow(0.5, 0.25) }
+
+fn max_int(a, b) { if a > b { a } else { b } }
+
+fn jstr(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jint(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn entry_name(e) { match e { Entry(n, _, _, _, _, _) -> n } }
+fn entry_count(e) { match e { Entry(_, c, _, _, _, _) -> c } }
+fn entry_last_decay(e) { match e { Entry(_, _, _, d, _, _) -> d } }
+fn entry_last_used(e) { match e { Entry(_, _, _, _, u, _) -> u } }
+fn entry_last_shown(e) { match e { Entry(_, _, _, _, _, s) -> s } }
+
+// 有效分：把 LastDecay 时刻锚定的 Score 折算到给定 step。
+fn effective_at(e, step) {
+  match e {
+    Entry(_, _, score, last_decay, _, _) -> {
+      let n = step - last_decay
+      if n <= 0 { score } else { score * math.pow(session_factor(), int.to_float(n)) }
+    }
+  }
+}
+
+// 把条目重锚到 ref step：Score 变成该 step 的有效分，LastDecay 变为 ref。
+fn reanchor(e, ref) {
+  match e {
+    Entry(name, count, _, _, last_used, last_shown) ->
+      Entry(name, count, effective_at(e, ref), ref, last_used, last_shown)
+  }
+}
+
+fn find_entry(entries, name) {
+  match entries {
+    nil -> option.None
+    cons(e, rest) -> if entry_name(e) == name {
+      option.Some(e)
+    } else {
+      find_entry(rest, name)
+    }
+  }
+}
+
+fn replace_entry(entries, name, fresh) {
+  match entries {
+    nil -> cons(fresh, nil)
+    cons(e, rest) -> if entry_name(e) == name {
+      cons(fresh, rest)
+    } else {
+      cons(e, replace_entry(rest, name, fresh))
+    }
+  }
+}
+
+// ---------- 对外访问器 ----------
+
+pub fn empty() { Stats(version: 1, topN: 10, decayStep: 0, entries: nil, path: "") }
+
+pub fn with_path(st, p) { match st { Stats(version, top, step, entries, _) ->
+  Stats(version: version, topN: top, decayStep: step, entries: entries, path: p) } }
+
+pub fn path_of(st) { match st { Stats(_, _, _, _, p) -> p } }
+
+pub fn decay_step(st) { match st { Stats(_, _, step, _, _) -> step } }
+
+pub fn score_of(st, name) {
+  match st {
+    Stats(_, _, step, entries, _) -> match find_entry(entries, name) {
+      option.None -> 0.0
+      option.Some(e) -> effective_at(e, step)
+    }
+  }
+}
+
+pub fn count_of(st, name) {
+  match st {
+    Stats(_, _, _, entries, _) -> match find_entry(entries, name) {
+      option.None -> 0
+      option.Some(e) -> entry_count(e)
+    }
+  }
+}
+
+pub fn last_used_of(st, name) {
+  match st {
+    Stats(_, _, _, entries, _) -> match find_entry(entries, name) {
+      option.None -> 0
+      option.Some(e) -> entry_last_used(e)
+    }
+  }
+}
+
+// 0 表示从未展示，探索位据此优先选中。
+pub fn last_shown_of(st, name) {
+  match st {
+    Stats(_, _, _, entries, _) -> match find_entry(entries, name) {
+      option.None -> 0
+      option.Some(e) -> entry_last_shown(e)
+    }
+  }
+}
+
+// ---------- JSON 编解码 ----------
+
+fn decode_entry(v) {
+  let score_v = json.object_get(v, "score")
+  let score = if json.is_float(score_v) {
+    json.float_value(score_v)
+  } else {
+    int.to_float(json.int_value(score_v))
+  }
+  Entry(name: jstr(v, "name", ""), count: jint(v, "count", 0), score: score,
+    lastDecay: jint(v, "lastDecay", 0), lastUsed: jint(v, "lastUsed", 0),
+    lastShown: jint(v, "lastShown", 0))
+}
+
+pub fn decode(v) {
+  Stats(version: jint(v, "version", 1), topN: jint(v, "topN", 10),
+    decayStep: jint(v, "decayStep", 0),
+    entries: list.map(decode_entry, json.array_items(json.object_get(v, "entries"))),
+    path: "")
+}
+
+fn encode_entry(e) {
+  match e {
+    Entry(name, count, score, last_decay, last_used, last_shown) -> json.JObj(
+      dict.str_from_list([
+        dict.Entry("name", json.JStr(name)),
+        dict.Entry("count", json.JInt(count)),
+        dict.Entry("score", json.JFloat(score)),
+        dict.Entry("lastDecay", json.JInt(last_decay)),
+        dict.Entry("lastUsed", json.JInt(last_used)),
+        dict.Entry("lastShown", json.JInt(last_shown))
+      ]))
+  }
+}
+
+pub fn encode(st) {
+  match st {
+    Stats(version, top, step, entries, _) -> json.write(json.JObj(
+      dict.str_from_list([
+        dict.Entry("version", json.JInt(version)),
+        dict.Entry("topN", json.JInt(top)),
+        dict.Entry("decayStep", json.JInt(step)),
+        dict.Entry("entries", json.JArr(list.map(encode_entry, entries)))
+      ])))
+  }
+}
+
+// ---------- 记账与持久化 ----------
+
+pub fn load(path, deps) {
+  match deps {
+    StatsIo(read, _, _) -> match read(path) {
+      option.None -> with_path(empty(), path)
+      option.Some(text) -> {
+        let v = json.parse(text)
+        if v == nil { with_path(empty(), path) } else { with_path(decode(v), path) }
+      }
+    }
+  }
+}
+
+// 与磁盘副本单调合并：step 取大；Score 在 ref step 比较，Count/LastUsed/LastShown 取大；条目取并集。
+fn merge_one(entries, incoming, ref) {
+  let name = entry_name(incoming)
+  match find_entry(entries, name) {
+    option.None -> cons(reanchor(incoming, ref), entries)
+    option.Some(ours) -> {
+      let a = reanchor(ours, ref)
+      let b = reanchor(incoming, ref)
+      let sa = match a { Entry(_, _, v, _, _, _) -> v }
+      let sb = match b { Entry(_, _, v, _, _, _) -> v }
+      let score = if sb > sa { sb } else { sa }
+      replace_entry(entries, name, Entry(name,
+        max_int(entry_count(a), entry_count(b)), score, ref,
+        max_int(entry_last_used(a), entry_last_used(b)),
+        max_int(entry_last_shown(a), entry_last_shown(b))))
+    }
+  }
+}
+
+fn merge_with_disk(st, disk) {
+  match st {
+    Stats(version, top, step, entries, path) -> match disk {
+      Stats(_, disk_top, disk_step, disk_entries, _) -> {
+        let ref = max_int(step, disk_step)
+        let merged = list.foldl(fn(acc, e) { merge_one(acc, e, ref) },
+          list.map(fn(e) { reanchor(e, ref) }, entries), disk_entries)
+        let top_n = if top > 0 { top } else if disk_top > 0 { disk_top } else { 10 }
+        Stats(version: version, topN: top_n, decayStep: ref, entries: merged, path: path)
+      }
+    }
+  }
+}
+
+pub fn save(st, deps) {
+  match deps {
+    StatsIo(read, write, rename) -> match st {
+      Stats(_, _, _, _, path) -> if str.length(path) == 0 {
+        st
+      } else {
+        let disk = match read(path) {
+          option.None -> empty()
+          option.Some(text) -> {
+            let v = json.parse(text)
+            if v == nil { empty() } else { decode(v) }
+          }
+        }
+        let merged = merge_with_disk(st, disk)
+        let tmp = str.concat(path, ".tmp")
+        let _ = write(tmp, encode(merged))
+        let _ = rename(tmp, path)
+        merged
+      }
+    }
+  }
+}
+
+pub fn decay_session(st, deps) {
+  match st {
+    Stats(_, _, step, entries, _) -> {
+      let next = Stats(..st, decayStep: step + 1)
+      if list.length(entries) > 0 { save(next, deps) } else { next }
+    }
+  }
+}
+
+// now 是调用方注入的逻辑时钟（例如 turn 序号），不用 time.Now。
+pub fn record_usage(st, name, now) {
+  match st {
+    Stats(_, _, step, entries, _) -> {
+      let fresh = match find_entry(entries, name) {
+        option.None -> Entry(name, 1, 1.0, step, now, 0)
+        option.Some(e) -> match e {
+          Entry(n, count, _, _, _, last_shown) ->
+            Entry(n, count + 1, effective_at(e, step) + 1.0, step, now, last_shown)
+        }
+      }
+      Stats(..st, entries: replace_entry(entries, name, fresh))
+    }
+  }
+}
+
+// 只更新内存状态；持久化由调用方随后 Save，与原版 RecordShown/Save 分工一致。
+pub fn record_shown(st, names, now) {
+  list.foldl(fn(cur, name) {
+    match cur {
+      Stats(_, _, step, entries, _) -> {
+        let fresh = match find_entry(entries, name) {
+          option.None -> Entry(name, 0, 0.0, step, 0, now)
+          option.Some(e) -> match e {
+            Entry(n, count, _, _, last_used, _) ->
+              Entry(n, count, effective_at(e, step), step, last_used, now)
+          }
+        }
+        Stats(..cur, entries: replace_entry(entries, name, fresh))
+      }
+    }
+  }, st, names)
+}
+
+// ---------- 候选集选择 ----------
+
+fn skill_name(s) { match s { config.Skill(n, _, _, _, _, _, _, _, _, _) -> n } }
+
+fn skill_visible(s) {
+  match s {
+    config.Skill(_, _, _, _, _, _, _, _, _, disabled) -> disabled == false
+  }
+}
+
+fn skill_always(s) {
+  match s {
+    config.Skill(_, _, _, _, _, _, _, pinned, source, _) ->
+      pinned || source == "project" || source == "path"
+  }
+}
+
+fn cmp_ranked(a, b, step) {
+  let sa = effective_at(a, step)
+  let sb = effective_at(b, step)
+  if sa > sb { -1 } else if sa < sb { 1 } else { str.cmp(entry_name(a), entry_name(b)) }
+}
+
+fn cmp_shown(a, b, st) {
+  let sa = last_shown_of(st, skill_name(a))
+  let sb = last_shown_of(st, skill_name(b))
+  if sa < sb { -1 } else if sa > sb { 1 } else { str.cmp(skill_name(a), skill_name(b)) }
+}
+
+fn cmp_score(a, b, st) {
+  let sa = score_of(st, skill_name(a))
+  let sb = score_of(st, skill_name(b))
+  if sa > sb { -1 } else if sa < sb { 1 } else { str.cmp(skill_name(a), skill_name(b)) }
+}
+
+pub fn select(skills, st) {
+  match st {
+    Stats(_, top_v, step, entries, _) -> {
+      let visible = list.filter(skill_visible, skills)
+      let visible_names = list.map(skill_name, visible)
+      let top = if top_v >= 10 { top_v } else { 10 }
+      let exploit_n = top - 2
+      let ranked = list.sort(fn(a, b) { cmp_ranked(a, b, step) },
+        list.filter(fn(e) { list.member(entry_name(e), visible_names) }, entries))
+      let used = list.take(exploit_n, list.map(entry_name, ranked))
+      let base = if list.length(used) > 0 {
+        let remaining = top - list.length(used)
+        let unselected = list.filter(fn(s) { bool.not(list.member(skill_name(s), used)) }, visible)
+        let explore = list.take(remaining,
+          list.map(skill_name, list.sort(fn(a, b) { cmp_shown(a, b, st) }, unselected)))
+        list.concat([used, explore])
+      } else {
+        list.take(top, visible_names)
+      }
+      let selected = list.foldl(fn(names, s) {
+        if skill_always(s) && bool.not(list.member(skill_name(s), names)) {
+          list.append(names, cons(skill_name(s), nil))
+        } else {
+          names
+        }
+      }, base, visible)
+      let omitted = list.take(10,
+        list.map(skill_name, list.sort(fn(a, b) { cmp_score(a, b, st) },
+          list.filter(fn(s) { bool.not(list.member(skill_name(s), selected)) }, visible))))
+      Selection(selected, omitted)
+    }
+  }
+}

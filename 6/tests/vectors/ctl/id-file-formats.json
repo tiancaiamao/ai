@@ -1,0 +1,26 @@
+{
+  "id": "ctl/id-file-formats",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/run/run.go:515-522（waitForRunMeta 对 id-file 取 TrimSpace 得纯 id）；用户验收场景：B1 Bug 3（读取侧同时兼容原版纯文本与 ai6 旧 JSON，不破坏已有脚本）。内部 run.json 路径由规格推导（与 id.json 拆开，避免纯文本覆盖控制面元数据）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-idfmt",
+    "plain_file": "/tmp/ai6-idfmt/plain.id",
+    "plain_text": "run-plain\n",
+    "legacy_file": "/tmp/ai6-idfmt/legacy.id",
+    "legacy_text": "{\"id\":\"run-legacy\",\"pid\":9102,\"socket\":\"127.0.0.1:47002\",\"role\":\"coder\",\"name\":\"legacy\",\"createdAt\":\"t0\"}",
+    "meta_files": {
+      "/tmp/ai6-idfmt/.ai/runs/run-plain/run.json": "{\"id\":\"run-plain\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"role\":\"coder\",\"name\":\"plain\",\"createdAt\":\"t0\"}"
+    }
+  },
+  "expect": {
+    "plain_target_id": "run-plain",
+    "plain_meta_file": "/tmp/ai6-idfmt/.ai/runs/run-plain/run.json",
+    "plain_socket": "127.0.0.1:47001",
+    "legacy_target_id": "run-legacy",
+    "legacy_meta_file": "/tmp/ai6-idfmt/legacy.id",
+    "legacy_socket": "127.0.0.1:47002"
+  }
+}

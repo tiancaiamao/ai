@@ -1,0 +1,19 @@
+{
+  "id": "session/format/entry-branch-summary",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/entries.go:18,68 FromID/Summary；规格推导 docs/design/session-and-resume.md §3.2（只读兼容）",
+  "normalize": [],
+  "input": {
+    "line": "{\"extra\":\"drop me\",\"fromId\":\"m-2\",\"id\":\"b-1\",\"parentId\":\"m-1\",\"summary\":\"branch context\",\"timestamp\":\"2026-11-27T00:00:03Z\",\"type\":\"branch_summary\"}"
+  },
+  "expect": {
+    "entry": {
+      "type": "branch_summary",
+      "id": "b-1",
+      "parentId": "m-1",
+      "timestamp": "2026-11-27T00:00:03Z",
+      "summary": "branch context",
+      "fromId": "m-2"
+    }
+  }
+}

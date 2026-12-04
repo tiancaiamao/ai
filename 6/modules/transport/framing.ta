@@ -1,0 +1,52 @@
+// modules/transport/framing.ta — W2-1：ai6 唯一一份 NDJSON 分帧实现。
+// 纯函数：不碰 fd/socket/actor，不做 poll；stdio 与 socket（含 L1 fake）都委托这里。
+// D1：帧形状不变——一行一条 JSON，写出恰好一个尾换行；不新增/改名 wire 字段。
+
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+// Scan 是一次读缓冲的结果：完整行列表 + 尚未成行的余量。
+pub type Scan {
+  Scan(lines : List(String), rest : String)
+}
+
+// scan: 把新 chunk 追加到 rest，按 '\n' 切出完整行；无换行的内容留在 rest。
+pub fn scan(rest, chunk) {
+  scan_lines(nil, str.concat(rest, chunk))
+}
+
+fn scan_lines(acc, buf) {
+  let i = str.index_of_char(buf, 0, 10)
+  if i < 0 { Scan(list.reverse(acc), buf) } else {
+    let line = str.substr(buf, 0, i)
+    let next = str.substr(buf, i + 1, str.length(buf) - i - 1)
+    scan_lines(cons(line, acc), next)
+  }
+}
+
+// flush: EOF 时把最后一段未以换行结束的内容作为一行交给上层（由上层决定是否合法）。
+pub fn flush(rest) {
+  if str.length(rest) > 0 { [rest] } else { nil }
+}
+
+// frame_text: protocol.frame 已带 '\n'；写出前只去掉一个尾部帧换行，避免双换行。
+pub fn frame_text(frame) {
+  let n = str.length(frame)
+  if n > 0 && str.char_at(frame, n - 1) == 10 {
+    if n > 1 && str.char_at(frame, n - 2) == 13 {
+      str.substr(frame, 0, n - 2)
+    } else {
+      str.substr(frame, 0, n - 1)
+    }
+  } else { frame }
+}
+
+// bytes: 行 → 字节流的唯一转换；所有写出端都经这里，保证帧尾字节一致。
+pub fn bytes(frame) {
+  str.concat(frame_text(frame), "\n")
+}
+
+// write_line: writer 返回 0=成功 / -1=失败；失败原样上抛，不静默改成成功。
+pub fn write_line(writer, frame) {
+  writer(bytes(frame))
+}

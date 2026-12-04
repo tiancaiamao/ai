@@ -1,0 +1,52 @@
+{
+  "id": "ctl/run-json-shape-w31",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/run/tui/meta.go:27-38（RunMeta 字段/tag）、:300-316（CreateRun 先写 run.json）、/Users/genius/project/ai/subcommand/run/run.go:248-262（CreateRun 顺序）；裁定 .pge/w3-decisions.md D20（保留 ai6 四个别名，同源同步写）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-w31-shape",
+    "id": "run-shape-w31",
+    "pid": 4321,
+    "port": 21001,
+    "now": "1763761200",
+    "cwd": "/tmp/ai6-cwd",
+    "name": "demo",
+    "role": "coder",
+    "id_file": "/tmp/ai6-w31-shape/serve.id",
+    "acp_socket": "/tmp/ai6-w31-shape/acp.sock",
+    "session": "session-run-shape-w31-1763761200",
+    "argv": [
+      "serve",
+      "--id-file",
+      "/tmp/ai6-w31-shape/serve.id",
+      "--id",
+      "run-shape-w31",
+      "--name",
+      "demo",
+      "--role",
+      "coder"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "meta_file": "/tmp/ai6-w31-shape/.ai/runs/run-shape-w31/run.json",
+    "values": {
+      "id": "run-shape-w31",
+      "pid": 4321,
+      "cwd": "/tmp/ai6-cwd",
+      "status": "running",
+      "started_at": 1763761200,
+      "finished_at": 0,
+      "name": "demo",
+      "pid_start_time": 1000,
+      "session": "session-run-shape-w31-1763761200",
+      "createdAt": "1763761200",
+      "role": "coder",
+      "socket": "127.0.0.1:21001",
+      "acpSocket": "/tmp/ai6-w31-shape/acp.sock"
+    }
+  }
+}

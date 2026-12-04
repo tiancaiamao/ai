@@ -1,0 +1,14 @@
+{
+  "id": "auth/codex-access",
+  "module": "auth",
+  "source": "R5 原版实测 + 原源码：/Users/genius/project/ai/pkg/config/auth.go:43-46 → pkg/config/auth_codex.go:11-16 → pkg/auth/codex_oauth.go:393-460（openai-codex 取 entry.Access 作 API key）",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "provider": "openai-codex",
+    "env": {"HOME": "/home/ai6", "AI6_NOW_MS": "1700000000000"},
+    "files": {
+      "/home/ai6/.ai/auth.json": "{\"openai-codex\":{\"type\":\"oauth\",\"access\":\"CODEX-ACCESS\",\"refresh\":\"CODEX-REFRESH\",\"expires\":1800000000000,\"accountId\":\"acct\"}}"
+    }
+  },
+  "expect": {"key": "CODEX-ACCESS"}
+}

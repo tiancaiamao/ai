@@ -1,0 +1,11 @@
+/build/
+/vendor/
+/tests/tmp/
+/tests/e2e/reports/
+*.tabc
+*.kl
+.DS_Store
+/agent-*/
+/23-uds-client.py
+/.pge/snap-*.tgz
+/*.log

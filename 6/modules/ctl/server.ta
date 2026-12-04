@@ -1,0 +1,389 @@
+// modules/ctl/server.ta — 控制服务端 actor（R7.4/R7.5/R7.6/R7.7）。
+// 独占事件环形缓存、订阅者、agent Pid 与 shutdown 标志；收发/agent/时间经 CtlDeps 注入。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/commands" as commands
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/types" as ctl
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type ServerLine {
+  ServerLine(socket : ctl.Socket, line : String, reply : Pid)
+}
+
+pub type ServerEvent {
+  ServerEvent(event : types.TurnEvent, reply : Pid)
+}
+
+pub type ServerFetchCache { ServerFetchCache(reply : Pid) }
+
+pub type ServerShutdown { ServerShutdown(socket : String) }
+
+pub type ServerSession { ServerSession(session_id : String) }
+
+pub type ServerAck { ServerAck(seq : Int) }
+
+pub type CacheReply { CacheReply(entries : List(protocol.Entry)) }
+
+type ServerState {
+  ServerState(entries : List(protocol.Entry), subscribers : List(ctl.Socket),
+  busy : Bool, pending : List(types.Prompt), pendingSteer : Bool, session_id : String,
+  write_failures : Int)
+}
+
+type CommandEvents {
+  CommandEvents(entries : List(protocol.Entry), write_failures : Int)
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn send_line(deps, socket, line) {
+  let send = ctl.deps_send_line(deps)
+  send(ctl.socket_id(socket), line)
+}
+
+fn reply_line(deps, socket, line) {
+  send_line(deps, socket, json.write(line))
+}
+
+// 投递失败必须可观测：stderr 只由注入的 ops.warn 写，stdout 永远只有 NDJSON。
+// 单个订阅者写失败不中断广播，其余订阅者照常收到同一行。
+fn warn_broadcast_failure(deps, session_id, failed_now, failed_total) {
+  ctl.ops_warn(ctl.deps_ops(deps), str.concat("WARN ctl broadcast write failed: session=",
+    str.concat(session_id, str.concat(" failed_now=",
+      str.concat(str.from_int(failed_now), str.concat(" failed_total=",
+        str.from_int(failed_total)))))))
+  0
+}
+
+// 返回本轮失败数，并累加进 state.write_failures；失败订阅者不阻断其他订阅者。
+fn broadcast(deps, session_id, subscribers, entry, failures) {
+  let line = protocol.update_json(protocol.entry_seq(entry), protocol.entry_event(entry))
+  let failed = list.foldl(fn(acc, socket) {
+    let n = reply_line(deps, socket, line)
+    if n < 0 { acc + 1 } else { acc }
+  }, 0, subscribers)
+  let total = failures + failed
+  if failed > 0 { warn_broadcast_failure(deps, session_id, failed, total) } else { 0 }
+  total
+}
+
+fn turn_end_reason(event) {
+  match event {
+    types.TurnEnd(reason) -> reason
+    _ -> ""
+  }
+}
+
+fn notify_turn_end(agent, deps, reason) {
+  match ctl.deps_ops(deps) {
+        ctl.CtlOps(_, turn_end, _, _, _, _, _, _) -> turn_end(agent, reason)
+  }
+}
+
+fn config_raw_get(deps, key) {
+  let get = ctl.ops_get_config(ctl.deps_ops(deps))
+  str.trim(get(key))
+}
+
+fn config_get(deps, key, default) {
+  let value = config_raw_get(deps, key)
+  if str.length(value) > 0 { value } else { default }
+}
+
+fn prompt_behavior(deps, raw) {
+  let given = str.trim(raw)
+  if str.length(given) > 0 {
+    given
+  } else {
+    // 未播种配置的旧 fake 保持 R3 的排队语义；真实 deps 播种 busy-mode=steer。
+    let mode = config_raw_get(deps, "busy-mode")
+    if str.length(mode) == 0 { "followUp"
+    } else if mode == "follow-up" { "followUp" } else { mode }
+  }
+}
+
+fn is_valid_behavior(b) {
+  b == "steer" || b == "followUp" || b == "follow_up" || b == "reject"
+}
+
+fn reject_prompt(deps, socket, id, msg) {
+  reply_line(deps, socket, protocol.error_json(id, "prompt_failed", msg))
+  0
+}
+
+fn enqueue_prompt(agent, deps, prompt) {
+  let enqueue = ctl.deps_enqueue(deps)
+  enqueue(agent, prompt)
+}
+
+fn command_reply_value(text) {
+  match json.try_parse(text) {
+    result.Ok(v) -> if json.is_object(v) { v } else { obj([dict.Entry("queued", json.JBool(true))]) }
+    result.Err(_) -> obj([dict.Entry("queued", json.JBool(true))])
+  }
+}
+
+fn is_slash(text) {
+  str.length(text) > 0 && str.char_at(text, 0) == 47
+}
+
+fn apply_prompt(agent, deps, entries, subscribers, busy, pending, pendingSteer,
+    socket, id, session_id, write_failures, prompt, behavior) {
+  if is_valid_behavior(behavior) == false {
+    reject_prompt(deps, socket, id, str.concat("invalid streamingBehavior: ", behavior))
+    ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+  } else if busy == false {
+    let _ = enqueue_prompt(agent, deps, prompt)
+    reply_line(deps, socket, protocol.result_json(id, obj([dict.Entry("queued", json.JBool(true))])))
+    ServerState(entries, subscribers, true, pending, false, session_id, write_failures)
+    } else if behavior == "steer" {
+    if config_get(deps, "steering-mode", "all") == "one-at-a-time" && pendingSteer {
+      reject_prompt(deps, socket, id, "steer already pending")
+      ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+    } else {
+      // source=steer 让 agent 外层走 steer 路径：取消 in-flight 工具并写合成 toolResult，
+      // 而不是普通取消 + 排队（原版 Steer 语义）。
+      let steer_prompt = match prompt {
+        types.Prompt(sid, text, role, ts, _) -> types.Prompt(sid, text, role, ts, "steer")
+      }
+      let _ = enqueue_prompt(agent, deps, steer_prompt)
+      reply_line(deps, socket, protocol.result_json(id, obj([dict.Entry("queued", json.JBool(true))])))
+      ServerState(entries, subscribers, true, nil, true, session_id, write_failures)
+    }
+
+  } else if behavior == "followUp" || behavior == "follow_up" {
+    if config_get(deps, "follow-up-mode", "all") == "one-at-a-time" && null?(pending) == false {
+      reject_prompt(deps, socket, id, "follow-up queue already has a pending message")
+      ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+    } else {
+      reply_line(deps, socket, protocol.result_json(id, obj([dict.Entry("queued", json.JBool(true))])))
+      ServerState(entries, subscribers, busy,
+        list.append(pending, cons(prompt, nil)), pendingSteer, session_id, write_failures)
+    }
+  } else {
+    reject_prompt(deps, socket, id, "agent is streaming; rejected by busy-mode policy")
+    ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+  }
+}
+
+fn handle_line(agent, deps, entries, subscribers, busy, pending, pendingSteer,
+    socket, line, session_id, write_failures) {
+  match protocol.parse_request(line) {
+    result.Err(msg) -> {
+      reply_line(deps, socket, protocol.error_json(0, "bad_request", msg))
+      ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+    }
+    result.Ok(req) -> {
+      let id = match req { protocol.Request(i, _, _) -> i }
+      let method = match req { protocol.Request(_, m, _) -> m }
+      let params = match req { protocol.Request(_, _, p) -> p }
+      if method == "prompt" {
+        let source = js(params, "source", "user")
+        let prompt = types.Prompt(session_id, js(params, "text", ""), "user", 0, source)
+        if is_slash(js(params, "text", "")) {
+          let cmd_run = ctl.ops_cmd_run(ctl.deps_ops(deps))
+          match cmd_run(js(params, "text", "")) {
+            commands.Prompt(text) -> apply_prompt(agent, deps, entries, subscribers,
+              busy, pending, pendingSteer, socket, id, session_id, write_failures,
+              types.Prompt(session_id, text, "user", 0, "user"), "steer")
+            commands.Reply(text) -> {
+              // S4：命令回复只回请求方连接，不进 entries ring、不广播订阅者
+              // （secret 明文不得落入可 fetch 缓存或旁落其他订阅者）。
+              reply_line(deps, socket, protocol.result_json(id, command_reply_value(text)))
+              ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+            }
+                        // W7-3 /env：结构化结果直接作为请求方 result（明文只回请求方，I7/I8）。
+                        commands.ReplyValue(_, value) -> {
+              reply_line(deps, socket, protocol.result_json(id, value))
+              ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+            }
+                        commands.Fail(reason) -> {
+              // S4：失败文本只出现在回给请求方的 error 对象里，不进 ring、不广播。
+              // 原版命令 handler 失败：先显示 /<name> failed: <err>，再回 JSON-RPC error；
+              // send 客户端据此以 exit 1 结束，而不是等 TurnEnd timeout。
+              reply_line(deps, socket, protocol.error_json(id, "command_failed", reason))
+              ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+            }
+            commands.Quit -> {
+              let value = obj([dict.Entry("queued", json.JBool(true))])
+              reply_line(deps, socket, protocol.result_json(id, value))
+              // /quit 关闭当前 run：先排关机消息，本轮事件发完即不再接受新 prompt。
+              let _ = send(self(), ServerShutdown(ctl.socket_id(socket)))
+              ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+            }
+          }
+        } else {
+          apply_prompt(agent, deps, entries, subscribers, busy, pending, pendingSteer,
+            socket, id, session_id, write_failures, prompt, prompt_behavior(deps,
+              js(params, "streamingBehavior", "")))
+        }
+      } else if method == "set_config" {
+        let key = js(params, "key", "")
+        let valid = json.object_get(params, "value")
+        if key == "auto_compaction" && json.is_bool(valid) {
+          match ctl.deps_ops(deps) {
+            ctl.CtlOps(set_config, _, _, _, _, _, _, _) ->
+            set_config(agent, key, json.bool_value(valid))
+          }
+          let value = obj([dict.Entry("applied", json.JBool(true))])
+          reply_line(deps, socket, protocol.result_json(id, value))
+          ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+        } else {
+          reply_line(deps, socket, protocol.error_json(id, "unknown_config_key",
+          str.concat("unknown config key: ", key)))
+          ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+        }
+      } else if method == "cancel" {
+        let cancel = ctl.deps_cancel(deps)
+        let _ = cancel(agent)
+        let value = obj([dict.Entry("cancelled", json.JBool(true))])
+        reply_line(deps, socket, protocol.result_json(id, value))
+        ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+      } else if method == "subscribe" {
+        let live = json.bool_value(json.object_get(params, "liveOnly"))
+        if live {
+          // send --wait 专用：只登记订阅者，不回放历史。历史事件属于上个 turn，
+          // 原版 PromptAsync 之后的 update 流里不会出现（subcommand/send/send.go:115-146）。
+          let value = obj([dict.Entry("replayDone", json.JBool(true))])
+          reply_line(deps, socket, protocol.result_json(id, value))
+          ServerState(entries, cons(socket, subscribers), busy, pending, pendingSteer, session_id, write_failures)
+        } else {
+          let from = ji(params, "fromSeq", 0)
+          match protocol.cache_from(entries, from) {
+            result.Err(_) -> {
+              reply_line(deps, socket, protocol.error_json(id, "gap",
+              str.concat("missing cached events from ", str.from_int(from))))
+              // 无回放也要登记订阅者：空缓存时仍需收到本次 prompt 的事件。
+              ServerState(entries, cons(socket, subscribers), busy, pending, pendingSteer, session_id, write_failures)
+            }
+            result.Ok(replay) -> {
+              let replay_failures = list.foldl(fn(acc, entry) {
+                broadcast(deps, session_id, cons(socket, nil), entry, acc)
+              }, write_failures, replay)
+              let value = obj([dict.Entry("replayDone", json.JBool(true))])
+              reply_line(deps, socket, protocol.result_json(id, value))
+              ServerState(entries, cons(socket, subscribers), busy, pending, pendingSteer, session_id, replay_failures)
+            }
+          }
+        }
+      } else if method == "shutdown" {
+        // R7.17：忙时先取消 agent，让本轮按取消收尾写 WAL/trace；
+        // close/stop 延到 TurnEnd(cancelled) 后，避免 VM 先退出丢账。
+        if busy {
+          let cancel = ctl.deps_cancel(deps)
+          let _ = cancel(agent)
+        } else { 0 }
+        let _ = send(self(), ServerShutdown(ctl.socket_id(socket)))
+        reply_line(deps, socket, protocol.result_json(id, obj([dict.Entry("stopped", json.JBool(true))])))
+        ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+      } else {
+        reply_line(deps, socket, protocol.error_json(id, "unknown_method",
+        str.concat("unknown method: ", method)))
+        // 未知 method 只回错，不 close、不丢订阅者，连接可继续使用。
+        ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
+      }
+    }
+  }
+}
+
+fn loop(agent, deps, entries, subscribers, busy, pending, pendingSteer,
+    shutdown, shutdown_socket, session_id, write_failures) {
+  receive {
+    ServerLine(socket, line, reply) -> {
+      if shutdown {
+        let _ = send(reply, ServerAck(-1))
+        loop(agent, deps, entries, subscribers, busy, pending, pendingSteer, shutdown,
+          shutdown_socket, session_id, write_failures)
+      } else {
+        let next = handle_line(agent, deps, entries, subscribers, busy, pending,
+          pendingSteer, socket, line, session_id, write_failures)
+        match next {
+          ServerState(new_entries, new_subscribers, new_busy, new_pending, new_steer, _,
+            new_failures) -> {
+            let _ = send(reply, ServerAck(list.length(new_entries)))
+            loop(agent, deps, new_entries, new_subscribers, new_busy, new_pending,
+              new_steer, shutdown, shutdown_socket, session_id, new_failures)
+          }
+        }
+      }
+    }
+    ServerEvent(event, reply) -> {
+      let next = protocol.append_event(entries, event)
+      let event_failures = broadcast(deps, session_id, subscribers,
+        protocol.last_entry(next), write_failures)
+      let _ = send(reply, ServerAck(list.length(next)))
+      match event {
+        types.TurnStart -> {
+          // busy 与 agent 真实运行态同源：外部入口（serve --input-file）起始 prompt
+          // 不经过本 server，但 agent 的 TurnStart 事件仍会送达这里。
+          loop(agent, deps, next, subscribers, true, pending, pendingSteer, shutdown,
+            shutdown_socket, session_id, event_failures)
+        }
+        types.TurnEnd(reason) -> {
+          // R7.17：忙时 shutdown 已取消本轮，等 TurnEnd 收尾后再 stop，WAL/trace 已落盘。
+          if shutdown && str.length(shutdown_socket) > 0 {
+            let closer = ctl.deps_close_line(deps)
+            let _ = closer(shutdown_socket)
+          } else { 0 }
+          let _ = notify_turn_end(agent, deps, reason)
+          // steer 取消旧 loop 时也会发 TurnEnd(cancelled)；紧接着同一 agent 立刻启动
+          // 新的 steer turn。此时仍是 busy，且 one-at-a-time 的 pendingSteer 不能被清掉，
+          // 否则第二个 steer 会被误当成空闲 prompt 放行（R5 真机剧本 D）。
+          if reason == "cancelled" && pendingSteer {
+            loop(agent, deps, next, subscribers, true, pending, true, shutdown,
+              shutdown_socket, session_id, event_failures)
+          } else {
+            match pending {
+              nil -> loop(agent, deps, next, subscribers, false, nil, false, shutdown,
+                shutdown_socket, session_id, event_failures)
+              rest -> {
+                list.each(fn(p) { enqueue_prompt(agent, deps, p); 0 }, rest)
+                loop(agent, deps, next, subscribers, true, nil, false, shutdown,
+                  shutdown_socket, session_id, event_failures)
+              }
+            }
+          }
+        }
+        _ -> loop(agent, deps, next, subscribers, busy, pending, pendingSteer, shutdown,
+          shutdown_socket, session_id, event_failures)
+      }
+    }
+    ServerFetchCache(reply) -> {
+      let _ = send(reply, CacheReply(entries))
+      loop(agent, deps, entries, subscribers, busy, pending, pendingSteer, shutdown,
+        shutdown_socket, session_id, write_failures)
+    }
+    ServerShutdown(sock) -> {
+      // /quit 走空 socket（沿用旧行为）；显式 shutdown 在空闲时立即 stop。
+      if str.length(sock) > 0 && busy == false {
+        let closer = ctl.deps_close_line(deps)
+        let _ = closer(sock)
+      } else { 0 }
+      loop(agent, deps, entries, subscribers, busy, pending, pendingSteer, true, sock,
+        session_id, write_failures)
+    }
+    ServerSession(sid) -> loop(agent, deps, entries, subscribers, busy, pending,
+      pendingSteer, shutdown, shutdown_socket, sid, write_failures)
+  }
+}
+
+pub fn start(agent, deps, seed, init_session_id) {
+    spawn(fn {
+      loop(agent, deps, seed, nil, false, nil, false, false, "", init_session_id, 0)
+    })
+}

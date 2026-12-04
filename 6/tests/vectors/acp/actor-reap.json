@@ -1,0 +1,31 @@
+{
+  "id": "acp/actor-reap",
+  "module": "acp",
+  "source": "规格推导 + 用户验收场景：.pge/tasks/task-W4-4-switch.md AC2「N 次 prompt 后活 actor 数不随 N 增长；reap 后停掉的 pid 不再出现」；docs/modules/10-acp.md §10 生命周期表；.pge/w4-decisions.md D7（W4-6 才删旧路径）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "sessionId": "sid-w44-reap-6c08",
+    "system": "sys-w44-reap",
+    "prompt_count": 10,
+    "prompts": ["W44-REAP-0", "W44-REAP-1", "W44-REAP-2", "W44-REAP-3", "W44-REAP-4", "W44-REAP-5", "W44-REAP-6", "W44-REAP-7", "W44-REAP-8", "W44-REAP-9"],
+    "llm_script": [
+      ["text_delta:W44-REAP-REPLY-0", "done:1:1"],
+      ["text_delta:W44-REAP-REPLY-1", "done:2:1"],
+      ["text_delta:W44-REAP-REPLY-2", "done:3:1"],
+      ["text_delta:W44-REAP-REPLY-3", "done:4:1"],
+      ["text_delta:W44-REAP-REPLY-4", "done:5:1"],
+      ["text_delta:W44-REAP-REPLY-5", "done:6:1"],
+      ["text_delta:W44-REAP-REPLY-6", "done:7:1"],
+      ["text_delta:W44-REAP-REPLY-7", "done:8:1"],
+      ["text_delta:W44-REAP-REPLY-8", "done:9:1"],
+      ["text_delta:W44-REAP-REPLY-9", "done:10:1"]
+    ]
+  },
+  "expect": {
+    "llm_requests": 10,
+    "turn_ends": 10,
+    "pid_count": 1,
+    "reaped": 1,
+    "pid_stopped": true
+  }
+}

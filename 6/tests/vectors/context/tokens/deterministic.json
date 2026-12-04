@@ -1,0 +1,14 @@
+{
+  "id": "context/tokens/deterministic",
+  "module": "context",
+  "source": "原项目 pkg/context/token_estimation.go:10-20 EstimateTokens；docs/modules/05-context.md §7 首个向量",
+  "normalize": ["sort:fields"],
+  "input": {
+    "system": "abcdefghij",
+    "messages": ["1234", "12345678", "123456789012", "1", "123456789"]
+  },
+  "expect": {
+        "estimate": 11,
+    "repeat_100_hash_same": true
+  }
+}

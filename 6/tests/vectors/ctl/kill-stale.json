@@ -1,0 +1,48 @@
+{
+  "id": "ctl/kill-stale",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.10（pid 已死的 registry 残留：ls 显示 stale；kill 只清理不报错；stale 路径不调用 tmux）、§4（kill 后文件保留）；锚点 /Users/genius/project/ai/subcommand/kill/kill.go:57-72（processAlive 决定是否走 SIGKILL）；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "target": "run-A",
+    "other": "run-B",
+    "registry": {
+      "run-A": "running",
+      "run-B": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-home/.ai/runs/run-A/run.json": "{\"id\":\"run-A\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"role\":\"coder\",\"name\":\"run-A\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-home/.ai/runs/run-B/run.json": "{\"id\":\"run-B\",\"pid\":9102,\"socket\":\"127.0.0.1:47002\",\"role\":\"coder\",\"name\":\"run-B\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}"
+    },
+    "pid_state": "dead",
+    "wait_result": "dead",
+    "alive_pids": [
+      "9102"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "stderr": "已清理 failed run run-A",
+    "shutdown_lines": 0,
+    "wait_calls": 0,
+    "kill_calls": 0,
+    "registry_after": {
+      "run-A": "killed",
+      "run-B": "running"
+    },
+    "registry_after_ls": {
+      "run-A": "failed",
+      "run-B": "running"
+    },
+    "ls_lines": [
+      "run-A failed -",
+      "run-B running -",
+      "已清理 failed run run-A"
+    ],
+    "id_file_kept": true
+  }
+}

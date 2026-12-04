@@ -1,0 +1,65 @@
+{
+  "id": "trace/round-trip",
+  "module": "trace",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/types.go:38-64（TraceEvent 字段、Phase B/E/X/I/C）；docs/modules/08-trace.md §3/§5 R8.1、§7",
+  "normalize": [],
+  "input": {
+    "events": [
+      {
+        "ts": "2026-11-21T00:00:00.000Z",
+        "name": "turn",
+        "phase": "B",
+        "traceId": "tr-1",
+        "spanId": "s-1",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {"id": "t1"}
+      },
+      {
+        "ts": "2026-11-21T00:00:00.010Z",
+        "name": "tool.exec",
+        "phase": "X",
+        "traceId": "tr-1",
+        "spanId": "s-2",
+        "parentSpanId": "s-1",
+        "category": "tool",
+        "fields": {"dur_ms": 12}
+      },
+      {
+        "ts": "2026-11-21T00:00:00.020Z",
+        "name": "llm.call",
+        "phase": "B",
+        "traceId": "tr-1",
+        "spanId": "s-3",
+        "parentSpanId": "s-1",
+        "category": "llm",
+        "fields": {"model": "m1"}
+      },
+      {
+        "ts": "2026-11-21T00:00:00.030Z",
+        "name": "TextDelta",
+        "phase": "C",
+        "traceId": "tr-1",
+        "spanId": "s-3",
+        "parentSpanId": "s-1",
+        "category": "event",
+        "fields": {"chars": 3, "text": "abc"}
+      },
+      {
+        "ts": "2026-11-21T00:00:00.040Z",
+        "name": "turn",
+        "phase": "E",
+        "traceId": "tr-1",
+        "spanId": "s-1",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {"duration_ms": 40}
+      }
+    ]
+  },
+  "expect": {
+    "line_count": 5,
+    "all_lines_parse_as_json": true,
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"turn\",\"phase\":\"B\",\"traceId\":\"tr-1\",\"spanId\":\"s-1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"id\":\"t1\"}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"tool.exec\",\"phase\":\"X\",\"traceId\":\"tr-1\",\"spanId\":\"s-2\",\"parentSpanId\":\"s-1\",\"category\":\"tool\",\"fields\":{\"dur_ms\":12}}\n{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"llm.call\",\"phase\":\"B\",\"traceId\":\"tr-1\",\"spanId\":\"s-3\",\"parentSpanId\":\"s-1\",\"category\":\"llm\",\"fields\":{\"model\":\"m1\"}}\n{\"ts\":\"2026-11-21T00:00:00.030Z\",\"name\":\"TextDelta\",\"phase\":\"C\",\"traceId\":\"tr-1\",\"spanId\":\"s-3\",\"parentSpanId\":\"s-1\",\"category\":\"event\",\"fields\":{\"chars\":3,\"text\":\"abc\"}}\n{\"ts\":\"2026-11-21T00:00:00.040Z\",\"name\":\"turn\",\"phase\":\"E\",\"traceId\":\"tr-1\",\"spanId\":\"s-1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"duration_ms\":40}}\n"
+  }
+}

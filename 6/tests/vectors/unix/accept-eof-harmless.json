@@ -1,0 +1,13 @@
+{
+  "id": "transport/unix-accept-eof-harmless",
+  "module": "transport",
+  "source": "T-UDS /tmp/T-UDS-report.md §活 socket 探测副作用（accept 队列立即 EOF）；task-W2-3-socket.md 目标 4",
+  "normalize": [],
+  "input": {
+    "probe": "connect 后立刻 close",
+    "client": "随后 connect 并写一行 NDJSON"
+  },
+  "expect": {
+    "line": "hello"
+  }
+}

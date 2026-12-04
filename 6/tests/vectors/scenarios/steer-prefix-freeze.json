@@ -1,0 +1,112 @@
+{
+ "id": "scenarios/steer-prefix-freeze",
+ "module": "scenarios",
+ "source": "规格推导（组合设计契约）：docs/modules/06-agent.md §5 R6.15（tools 数组集合与顺序固定，逐请求复用 Deps.tool_specs，wire 按 llm_request_json body 的 tools 逐字比较）× R6.12（外层恰好一次 TurnStart/TurnEnd）× R6.9（cancel 后外层发 TurnEnd(cancelled)）；steer 合成 toolResult 形状锚定 scenarios/steer-cancel（R5 原版实测 F-GS11-1，/Users/genius/project/ai/pkg/tools/bash.go:489-495、pkg/agent/agent.go:481-530）；前缀不被改向破坏由第二请求 request_messages 精确表（= 首请求前缀 + assistant/toolResult/steer user 追加）与 prefix_cache appended 判定共同断言",
+ "normalize": [
+  "drop:ts",
+  "sort:fields",
+  "loopback-port",
+  "fixed:apiKey",
+  "inline:sse"
+ ],
+ "input": {
+  "system": "sys-prefix",
+  "sessionId": "sc-prefix",
+  "prompt": "run the tool",
+  "tools": [
+   "bash",
+   "read"
+  ],
+  "tool_output": "",
+  "hold_tools": true,
+  "now": "2026-11-27T00:00:00Z",
+  "steer_after_events": 3,
+  "steer_prompt": "STEER: change direction",
+  "steer_source": "steer",
+  "sse_bodies": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"WORKING\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 25\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]",
+   "data: {\"choices\":[{\"delta\":{\"content\":\"STEERED\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]"
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "TextDelta",
+   "ToolStart",
+   "TurnEnd(cancelled)",
+   "TurnStart",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "turn_boundaries": [
+   "TurnStart",
+   "TurnEnd(cancelled)",
+   "TurnStart",
+   "TurnEnd(done)"
+  ],
+  "wal_details": [
+   "user|run the tool||",
+   "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+   "toolResult|Command canceled.\n\nOutput:\n|c1|",
+   "user|STEER: change direction||",
+   "assistant|STEERED||"
+  ],
+  "wal_tool_names": [
+   "",
+   "",
+   "bash",
+   "",
+   ""
+  ],
+  "tool_calls": [
+   "bash|{\"command\":\"sleep 25\"}"
+  ],
+  "cancel_records": [
+   "tool"
+  ],
+  "request_messages": [
+   [
+    "system|sys-prefix||",
+    "user|run the tool||"
+   ],
+   [
+    "system|sys-prefix||",
+    "user|run the tool||",
+    "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+    "tool|Command canceled.\n\nOutput:\n|c1|",
+    "user|STEER: change direction||"
+   ]
+  ],
+  "request_tools": [
+   "bash",
+   "read"
+  ],
+  "trace_labels": [
+   "turn|B|id-1||{}",
+   "turn_start|I|id-1||{}",
+   "llm_call|B|id-1-llm0|id-1|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-1|id-1|{\"body\":\"<request-body>\"}",
+   "llm_prefix_cache_check|I|id-1-llm0|id-1|{\"curr_messages\":1,\"diverge_index\":-1,\"hit\":false,\"model\":\"fake-model\",\"model_changed\":false,\"prev_messages\":0,\"reason\":\"cold_start\",\"system_changed\":false,\"tools_changed\":false}",
+   "text_delta|C|id-1|id-1|{\"chars\":7,\"delta\":\"WORKING\"}",
+   "tool_call_delta|C|id-1|id-1|{\"content_index\":-1,\"tool_call_id\":\"c1\",\"tool_name\":\"bash\"}",
+   "llm_call|E|id-1-llm0|id-1|{\"duration_ms\":0,\"input_tokens\":2,\"output_tokens\":1,\"prefix_cache_hit\":false,\"prefix_cache_reason\":\"cold_start\",\"total_tokens\":3}",
+   "tool_execution_start|I|c1|id-1|{\"tool_call_id\":\"c1\",\"tool_name\":\"bash\"}",
+   "tool.cancel|X|c1|id-1|{\"name\":\"bash\",\"tool_call_id\":\"c1\"}",
+   "turn_end|I|id-1||{\"reason\":\"cancelled\"}",
+   "turn|E|id-1||{\"reason\":\"cancelled\"}",
+   "turn|B|id-2||{}",
+   "turn_start|I|id-2||{}",
+   "llm_call|B|id-2-llm0|id-2|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-2|id-2|{\"body\":\"<request-body>\"}",
+   "text_delta|C|id-2|id-2|{\"chars\":7,\"delta\":\"STEERED\"}",
+   "llm_call|E|id-2-llm0|id-2|{\"duration_ms\":0,\"input_tokens\":3,\"output_tokens\":2,\"prefix_cache_hit\":true,\"prefix_cache_reason\":\"appended\",\"total_tokens\":5}",
+   "turn_end|I|id-2||{\"reason\":\"done\"}",
+   "turn|E|id-2||{\"reason\":\"done\"}"
+  ],
+  "llm_calls": 2,
+  "turn_start_count": 2,
+  "turn_end_count": 1,
+  "turn_end_cancelled_count": 1
+ }
+}

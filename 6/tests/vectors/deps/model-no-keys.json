@@ -1,0 +1,19 @@
+{
+  "id": "deps/model-no-keys",
+  "module": "deps",
+  "source": "原源码 `/Users/genius/project/ai/pkg/app/rpc_config_handlers.go:139-167`（filter 后为空即报错）；`pkg/config/model_helpers.go:76-84`；用户 R3 追加要求 6：三条文案逐字对齐",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "models": [
+      {"id": "gpt-test", "provider": "openai", "hasKey": false}
+    ]
+  },
+  "expect": {
+    "listed": [],
+    "arg_ok": [],
+    "arg_err": [
+      ["0", "no models available"],
+      ["openai/gpt-test", "no models available"]
+    ]
+  }
+}

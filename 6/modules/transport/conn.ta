@@ -1,0 +1,26 @@
+// modules/transport/conn.ta — W2-1：唯一窄 Conn 契约。
+// 协议层只看到 id / 读一行 / 写一行 / EOF / 关闭；不接触 fd、不 poll、不假设单客户端。
+// read_line(target) 异步把 conn.Line(line) 或 'eof 投递给 target；write_line 返回 0/-1。
+
+pub type Conn {
+  Conn(id : String, read_line, write_line, close)
+}
+
+// Line 是 Conn → actor 的入站消息；'eof 表示连接结束。
+pub type Line { Line(text : String) }
+
+pub fn id(c) {
+  match c { Conn(value, _, _, _) -> value }
+}
+
+pub fn read_line(c) {
+  match c { Conn(_, read, _, _) -> read }
+}
+
+pub fn write_line(c, frame) {
+  match c { Conn(_, _, write, _) -> write(frame) }
+}
+
+pub fn close(c) {
+  match c { Conn(_, _, _, close_fn) -> close_fn() }
+}

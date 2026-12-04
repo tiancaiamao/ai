@@ -1,0 +1,108 @@
+{
+  "id": "prompt/prefix-freeze",
+  "module": "prompt",
+  "source": "原源码 /Users/genius/project/ai/pkg/app/rpc_helpers.go:37-56、59-81、115-130；/Users/genius/project/ai/pkg/skill/formatter.go:125-127；契约 docs/design/prompt-injection.md:26-31,81-103（P2/P3/§3）、:176-184（C1）、:202-220（O2/O3）；.pge/w5-decisions.md W5-D7/D11；任务书 W5-8",
+  "normalize": [],
+  "input": {
+    "stats_path": "/home/.ai/skill-stats.json",
+    "skills_versions": [
+      "- alpha: first",
+      "- beta: second",
+      "- gamma: third"
+    ],
+    "instructions_versions": [
+      "RULE-A",
+      "RULE-B",
+      "RULE-C"
+    ],
+    "cases": [
+      {
+        "name": "session-cwd-lifecycle",
+        "steps": [
+          {
+            "name": "first-freeze",
+            "session": "session-A",
+            "cwd": "/w5/freeze/proj-a",
+            "model": "MODEL-A-MUST-NOT-APPEAR",
+            "expect_version": 0,
+            "expect_same_as": -1,
+            "expect_reads": 2,
+            "expect_paths": [
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-a/AGENTS.md"
+            ],
+            "forbid": []
+          },
+          {
+            "name": "same-key-reuse",
+            "session": "session-A",
+            "cwd": "/w5/freeze/proj-a",
+            "model": "MODEL-A-MUST-NOT-APPEAR",
+            "expect_version": 0,
+            "expect_same_as": 0,
+            "expect_reads": 2,
+            "expect_paths": [
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-a/AGENTS.md"
+            ],
+            "forbid": []
+          },
+          {
+            "name": "model-change-is-not-a-rebuild-trigger",
+            "session": "session-A",
+            "cwd": "/w5/freeze/proj-a",
+            "model": "MODEL-B-MUST-NOT-APPEAR",
+            "expect_version": 0,
+            "expect_same_as": 0,
+            "expect_reads": 2,
+            "expect_paths": [
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-a/AGENTS.md"
+            ],
+            "forbid": []
+          },
+          {
+            "name": "cwd-change-rebuilds",
+            "session": "session-A",
+            "cwd": "/w5/freeze/proj-b",
+            "model": "MODEL-B-MUST-NOT-APPEAR",
+            "expect_version": 1,
+            "expect_same_as": -1,
+            "expect_reads": 4,
+            "expect_paths": [
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-a/AGENTS.md",
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-b/AGENTS.md"
+            ],
+            "forbid": []
+          },
+          {
+            "name": "session-change-rebuilds-without-old-skills",
+            "session": "session-B",
+            "cwd": "/w5/freeze/proj-b",
+            "model": "MODEL-B-MUST-NOT-APPEAR",
+            "expect_version": 2,
+            "expect_same_as": -1,
+            "expect_reads": 6,
+            "expect_paths": [
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-a/AGENTS.md",
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-b/AGENTS.md",
+              "/home/.ai/skill-stats.json",
+              "/w5/freeze/proj-b/AGENTS.md"
+            ],
+            "forbid": [
+              "- alpha: first",
+              "- beta: second"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "note": "expect_version 是重建次数（也是 skills 探索 rotation 步号）；expect_reads 是 stats + AGENTS.md 的注入 read 累计次数。同 key 不增、换 key 增 2。"
+  }
+}

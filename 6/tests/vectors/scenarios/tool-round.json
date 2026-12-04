@@ -1,0 +1,109 @@
+{
+ "id": "scenarios/tool-round",
+ "module": "scenarios",
+ "source": "规格推导：docs/design.md §6.1/§6.3、docs/modules/06-agent.md §2-§7 R6.2/R6.3/R6.8/R6.12、docs/modules/09-test-harness.md §6/§7；期望序与字段组合自既有 L1 向量 agent/tool-loop.json + agent/trace-order.json + agent/injection-order.json，脚本 SSE 来自 tests/vectors/llm/responses/success.sse 的同构 data 帧",
+ "normalize": [
+  "drop:ts",
+  "sort:fields",
+  "loopback-port",
+  "fixed:apiKey",
+  "inline:sse"
+ ],
+ "input": {
+  "system": "sys-l2",
+  "sessionId": "sc-tool",
+  "prompt": "read a.txt",
+  "tools": [
+   "read"
+  ],
+  "tool_output": "FILE-A",
+  "release_order": [
+   0
+  ],
+  "decide_script": [
+   "none",
+   "none"
+  ],
+  "compact_summary": "SUMMARY-ONLY",
+  "now": "2026-11-22T00:00:00Z",
+  "sse_bodies": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"PREFIX\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: [DONE]",
+   "data: {\"choices\":[{\"delta\":{\"content\":\"READ-OK\"}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]"
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "TextDelta",
+   "ToolStart",
+   "ToolEnd",
+   "TokenUsage",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "event_details": [
+   "TurnStart",
+   "TextDelta:PREFIX",
+   "ToolStart:c1|read",
+   "ToolEnd:c1|true|FILE-A",
+   "TokenUsage:3|1",
+   "TextDelta:READ-OK",
+   "TokenUsage:2|3",
+   "TurnEnd:done"
+  ],
+  "turn_boundaries": [
+   "TurnStart",
+   "TurnEnd(done)"
+  ],
+  "wal_types": [
+   "msg",
+   "msg",
+   "msg",
+   "msg"
+  ],
+  "wal_details": [
+   "user|read a.txt||",
+   "assistant|||c1:read:{\"path\":\"a.txt\"}",
+   "toolResult|FILE-A|c1|",
+   "assistant|READ-OK||"
+  ],
+  "tool_calls": [
+   "read|{\"path\":\"a.txt\"}"
+  ],
+  "request_messages": [
+   [
+    "system|sys-l2||",
+    "user|read a.txt||"
+   ],
+   [
+    "system|sys-l2||",
+    "user|read a.txt||",
+    "assistant|||c1:read:{\"path\":\"a.txt\"}",
+    "tool|FILE-A|c1|"
+   ]
+  ],
+  "trace_labels": [
+   "turn|B|id-1||{}",
+   "turn_start|I|id-1||{}",
+   "llm_call|B|id-1-llm0|id-1|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-1|id-1|{\"body\":\"<request-body>\"}",
+   "llm_prefix_cache_check|I|id-1-llm0|id-1|{\"curr_messages\":1,\"diverge_index\":-1,\"hit\":false,\"model\":\"fake-model\",\"model_changed\":false,\"prev_messages\":0,\"reason\":\"cold_start\",\"system_changed\":false,\"tools_changed\":false}",
+   "text_delta|C|id-1|id-1|{\"chars\":6,\"delta\":\"PREFIX\"}",
+   "tool_call_delta|C|id-1|id-1|{\"content_index\":-1,\"tool_call_id\":\"c1\",\"tool_name\":\"read\"}",
+   "llm_call|E|id-1-llm0|id-1|{\"duration_ms\":0,\"input_tokens\":3,\"output_tokens\":1,\"prefix_cache_hit\":false,\"prefix_cache_reason\":\"cold_start\",\"total_tokens\":4}",
+   "tool_execution_start|I|c1|id-1|{\"tool_call_id\":\"c1\",\"tool_name\":\"read\"}",
+   "tool_execution_end|I|c1|id-1|{\"tool_call_id\":\"c1\"}",
+   "tool_execution|X|id-2|id-1|{\"duration_ms\":0,\"name\":\"read\",\"tool_call_id\":\"c1\"}",
+   "llm_call|B|id-1-llm1|id-1|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-1|id-1|{\"body\":\"<request-body>\"}",
+   "text_delta|C|id-1|id-1|{\"chars\":7,\"delta\":\"READ-OK\"}",
+   "llm_call|E|id-1-llm1|id-1|{\"duration_ms\":0,\"input_tokens\":2,\"output_tokens\":3,\"prefix_cache_hit\":true,\"prefix_cache_reason\":\"appended\",\"total_tokens\":5}",
+   "turn_end|I|id-1||{\"reason\":\"done\"}",
+   "turn|E|id-1||{\"reason\":\"done\"}"
+  ],
+  "llm_calls": 2,
+  "turn_start_count": 1,
+  "turn_end_count": 1
+ }
+}

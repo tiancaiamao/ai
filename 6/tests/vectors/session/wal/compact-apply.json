@@ -1,0 +1,37 @@
+{
+  "id": "session/wal/compact-apply",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §3/§5/§7；docs/design.md §4 D5、§5 P0 Feature 6、§6 边界条件；新格式不兼容旧 session R4.4；原版 pkg/session/entries.go compactionSummaryMessage/CompactionSummaryPrefix 的摘要消息形状；msg×5+compact+msg×2 后仅 summary+2 条可见",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/home/ai6-append\",\"id\":\"s-compact\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"m1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"m2\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e3\",\"message\":{\"content\":[{\"text\":\"m3\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e2\",\"seq\":3,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e4\",\"message\":{\"content\":[{\"text\":\"m4\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e3\",\"seq\":4,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e5\",\"message\":{\"content\":[{\"text\":\"m5\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e4\",\"seq\":5,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"c6\",\"parentId\":\"e5\",\"seq\":6,\"snapshotRef\":\"compactions/compaction_c6.jsonl\",\"summary\":\"S\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"tokensBefore\":80000,\"type\":\"compaction\"}\n",
+      "{\"id\":\"e7\",\"message\":{\"content\":[{\"text\":\"m7\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"c6\",\"seq\":7,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e8\",\"message\":{\"content\":[{\"text\":\"m8\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e7\",\"seq\":8,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n"
+    ],
+    "summary": "S"
+  },
+  "expect": {
+    "lastSeq": 8,
+    "lastCompaction": "c6",
+    "snapshotRef": "compactions/compaction_c6.jsonl",
+    "messages": [
+      "m1",
+      "m2",
+      "m3",
+      "m4",
+      "m5",
+      "m7",
+      "m8"
+    ],
+    "absent_texts": []
+  }
+}

@@ -1,0 +1,189 @@
+// modules/trace/actor.ta — 单 owner actor：唯一持有事件顺序、span 表与两个输出文件
+// 文本的地方。emit 只投递消息，不阻塞调用方；flush 同步等待两次写入完成。
+// 文件写、now、new_id、WARN 全部由 deps 注入；不 import 任何业务模块，不起真实 IO。
+
+import "ai6:modules/trace/perfetto" as perfetto
+import "ai6:modules/trace/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/str" as str
+
+// Fs 只需要 write(path, content) -> Int（0 成功）；目录由调用方在 start 前创建。
+pub type Fs { Fs(write) }
+
+pub type TraceDeps {
+  TraceDeps(now, newId, fs : Fs, warn)
+}
+
+pub type TraceActor {
+  TraceActor(owner : Pid)
+}
+
+type SpanInfo {
+  SpanInfo(name : String, category : String, parent : String, ended : Int)
+}
+
+type EmitMsg { EmitMsg(event : types.TraceEvent) }
+type BeginMsg { BeginMsg(name : String, category : String, parent : String, reply : Pid) }
+type EndMsg { EndMsg(spanId : String, fields : dict.Dict) }
+type FlushMsg { FlushMsg(reply : Pid) }
+type BeginReply { BeginReply(spanId : String) }
+
+fn deps_now(deps) {
+  match deps {
+    TraceDeps(now, _, _, _) -> now()
+  }
+}
+
+fn deps_new_id(deps) {
+  match deps {
+    TraceDeps(_, new_id, _, _) -> new_id()
+  }
+}
+
+fn deps_write(deps, file, text) {
+  match deps {
+    TraceDeps(_, _, Fs(write), _) -> write(file, text)
+  }
+}
+
+fn deps_warn(deps, text) {
+  match deps {
+    TraceDeps(_, _, _, warn) -> warn(text)
+  }
+}
+
+fn jsonl_path(dir) { path.join(dir, "trace.jsonl") }
+fn perfetto_path(dir) { path.join(dir, "trace.perfetto.json") }
+
+fn stamp(deps, traceId, e) {
+  types.event(deps_now(deps), types.name(e), types.phase(e), traceId,
+    types.span_id(e), types.parent_span_id(e), types.category(e), types.fields(e))
+}
+
+// R8.8: metrics 类别下线；收到时降级为 log 并通过注入的 WARN 输出告警。
+fn normalize_event(deps, traceId, e) {
+  if types.category(e) == "metrics" {
+    let _ = deps_warn(deps, str.concat("WARN trace metrics category degraded to log: ",
+      types.name(e)))
+    stamp(deps, traceId, types.event(types.ts(e), types.name(e), types.phase(e),
+      types.trace_id(e), types.span_id(e), types.parent_span_id(e), "log", types.fields(e)))
+  } else {
+    stamp(deps, traceId, e)
+  }
+}
+
+// 不存在的 parent 视为根：只有 span 表中确实存在的 spanId 才写入 parentSpanId。
+fn valid_parent(spans, parent) {
+  if parent == "" {
+    ""
+  } else {
+    match dict.get(spans, parent) {
+      option.Some(_) -> parent
+      option.None -> ""
+    }
+  }
+}
+
+fn flush_files(deps, dir, events, log_text, reply) {
+  let jpath = jsonl_path(dir)
+  let jcode = deps_write(deps, jpath, log_text)
+  let _ = if jcode == 0 { 0 } else {
+    deps_warn(deps, str.concat("WARN trace flush failed: ", jpath))
+  }
+  let ppath = perfetto_path(dir)
+  let pcode = deps_write(deps, ppath, perfetto.to_perfetto(events))
+  let _ = if pcode == 0 { 0 } else {
+    deps_warn(deps, str.concat("WARN trace flush failed: ", ppath))
+  }
+  send(reply, 'flushed)
+}
+
+fn owner(deps, dir, traceId, events, log_text, spans) {
+  receive {
+    EmitMsg(e) -> {
+      let next = normalize_event(deps, traceId, e)
+      let line = types.to_jsonl(next)
+      owner(deps, dir, traceId, list.append(events, cons(next, nil)),
+        str.concat(log_text, line), spans)
+    }
+    BeginMsg(name, category, parent, reply) -> {
+      let sid = deps_new_id(deps)
+      let real_parent = valid_parent(spans, parent)
+      let next_spans = dict.insert(spans, sid,
+        SpanInfo(name, category, real_parent, 0))
+      let e = stamp(deps, traceId,
+        types.event("", name, "B", traceId, sid, real_parent, category, dict.str_new()))
+      let _ = send(reply, BeginReply(sid))
+      owner(deps, dir, traceId, list.append(events, cons(e, nil)),
+        str.concat(log_text, types.to_jsonl(e)), next_spans)
+    }
+    EndMsg(sid, fields) -> {
+      match dict.get(spans, sid) {
+        option.Some(SpanInfo(name, category, parent, ended)) -> {
+          if ended != 0 {
+            owner(deps, dir, traceId, events, log_text, spans)
+          } else {
+            let e = stamp(deps, traceId,
+              types.event("", name, "E", traceId, sid, parent, category, fields))
+            let next_spans = dict.insert(spans, sid, SpanInfo(name, category, parent, 1))
+            owner(deps, dir, traceId, list.append(events, cons(e, nil)),
+              str.concat(log_text, types.to_jsonl(e)), next_spans)
+          }
+        }
+        _ -> owner(deps, dir, traceId, events, log_text, spans)
+      }
+    }
+    FlushMsg(reply) -> {
+      let _ = flush_files(deps, dir, events, log_text, reply)
+      owner(deps, dir, traceId, events, log_text, spans)
+    }
+  }
+}
+
+pub fn start(dir, deps) {
+  // traceId 在调用方生成，避免 actor 启动时与业务消息竞争 fake 的回复通道。
+  let trace_id = deps_new_id(deps)
+  let pid = spawn(fn { owner(deps, dir, trace_id, nil, "", dict.str_new()) })
+  TraceActor(pid)
+}
+
+pub fn emit(actor, e) {
+  match actor {
+    TraceActor(pid) -> {
+      let _ = send(pid, EmitMsg(e))
+    }
+  }
+}
+
+pub fn span_begin(actor, name, category, parent) {
+  match actor {
+    TraceActor(pid) -> {
+      let _ = send(pid, BeginMsg(name, category, parent, self()))
+      receive {
+        BeginReply(sid) -> sid
+      }
+    }
+  }
+}
+
+pub fn span_end(actor, sid, fields) {
+  match actor {
+    TraceActor(pid) -> {
+      let _ = send(pid, EndMsg(sid, fields))
+    }
+  }
+}
+
+pub fn flush(actor) {
+  match actor {
+    TraceActor(pid) -> {
+      let _ = send(pid, FlushMsg(self()))
+      receive {
+        'flushed -> 0
+      }
+    }
+  }
+}

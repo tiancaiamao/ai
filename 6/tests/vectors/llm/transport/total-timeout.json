@@ -1,0 +1,32 @@
+{
+  "id": "llm/transport/total-timeout",
+  "module": "llm",
+  "source": "原版 Go net/http 走 pkg/agent/loop.go:25 TotalTimeout=600s 的上下文 deadline；ai6 R2.11：流中（终端帧之前）总时限耗尽不重试（部分 delta 已发射，重试会重复发射），直接发 Error(\"timeout\") 终止",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "",
+    "mode": "head-then-silent",
+    "script_file": "tests/vectors/llm/responses/infinite.sse",
+    "chunkTimeoutMs": 60000,
+    "totalTimeoutMs": 300
+  },
+  "expect": {
+    "requests": 1,
+    "events": ["start", "text_delta:tick", "error:timeout"]
+  }
+}

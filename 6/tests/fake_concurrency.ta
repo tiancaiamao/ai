@@ -1,0 +1,123 @@
+// tests/fake_concurrency.ta — 并发门的记录 actor：观察 acquire/release/peak/queued/timeout。
+// 只发事件给注入的 observer；测试通过 wait_queued/counts 取得可观察证据，
+// 不读 modules/tools/concurrency 的内部状态，也不依赖真实时钟。
+
+import "ai6:modules/tools/concurrency" as concurrency
+import "tinyactor:lib/list" as list
+
+type QueryCounts { QueryCounts(reply : Pid) }
+type WaitCount { WaitCount(kind : Int, n : Int, reply : Pid) }
+type Pending { Pending(kind : Int, n : Int, reply : Pid) }
+type CountsReply { CountsReply(acquire : Int, release : Int, peak : Int, queued : Int, timeout : Int) }
+type WaitReply { WaitReply(ok : Bool) }
+// Ack 经记录 actor 自身转发：状态先写入递归参数，再回 ack 给门 owner。
+type Ack { Ack(owner : Pid) }
+
+pub type FakeConcurrency {
+  FakeConcurrency(recorder : Pid, gate : concurrency.Gate)
+}
+
+// kind: 0=acquire, 1=release, 2=queued, 3=timeout；peak 在事件流上累计，不用终值反推。
+fn value(kind, a, r, q, t) {
+  if kind == 0 { a }
+  else if kind == 1 { r }
+  else if kind == 2 { q }
+  else { t }
+}
+
+fn resolve(waits, a, r, q, t) {
+  if null?(waits) {
+    nil
+  } else {
+    let w = car(waits)
+    match w {
+      Pending(kind, n, reply) -> {
+        if value(kind, a, r, q, t) >= n {
+          let _ = send(reply, WaitReply(true))
+          resolve(cdr(waits), a, r, q, t)
+        } else {
+          cons(w, resolve(cdr(waits), a, r, q, t))
+        }
+      }
+    }
+  }
+}
+
+fn recorder(a, r, peak, q, t, waits) {
+  receive {
+    concurrency.Observe(event) -> {
+      match event {
+        concurrency.Acquired(owner) -> {
+          let current = a + 1
+          let next_peak = if current - r > peak { current - r } else { peak }
+          let _ = send(self(), Ack(owner))
+          recorder(current, r, next_peak, q, t, resolve(waits, current, r, q, t))
+        }
+        concurrency.Released(owner) -> {
+          let _ = send(self(), Ack(owner))
+          recorder(a, r + 1, peak, q, t, resolve(waits, a, r + 1, q, t))
+        }
+        concurrency.Queued(owner) -> {
+          let _ = send(self(), Ack(owner))
+          recorder(a, r, peak, q + 1, t, resolve(waits, a, r, q + 1, t))
+        }
+        concurrency.TimedOut(owner) -> {
+          let _ = send(self(), Ack(owner))
+          recorder(a, r, peak, q, t + 1, resolve(waits, a, r, q, t + 1))
+        }
+      }
+    }
+    Ack(owner) -> {
+      let _ = send(owner, 'observed)
+      recorder(a, r, peak, q, t, waits)
+    }
+    QueryCounts(reply) -> {
+      let _ = send(reply, CountsReply(acquire: a, release: r, peak: peak,
+        queued: q, timeout: t))
+      recorder(a, r, peak, q, t, waits)
+    }
+    WaitCount(kind, n, reply) -> {
+      if value(kind, a, r, q, t) >= n {
+        let _ = send(reply, WaitReply(true))
+        recorder(a, r, peak, q, t, waits)
+      } else {
+        recorder(a, r, peak, q, t, cons(Pending(kind, n, reply), waits))
+      }
+    }
+  }
+}
+
+pub fn new(limit, queue_timeout) {
+  let pid = spawn(fn { recorder(0, 0, 0, 0, 0, nil) })
+  FakeConcurrency(pid, concurrency.new(limit, queue_timeout, pid))
+}
+
+pub fn gate(fc) {
+  match fc {
+    FakeConcurrency(_, g) -> g
+  }
+}
+
+pub type Counts {
+  Counts(acquire : Int, release : Int, peak : Int, queued : Int, timeout : Int)
+}
+
+pub fn counts(fc) {
+  match fc {
+    FakeConcurrency(pid, _) -> {
+      let _ = send(pid, QueryCounts(self()))
+      receive {
+        CountsReply(a, r, p, q, t) -> Counts(a, r, p, q, t)
+      }
+    }
+  }
+}
+
+pub fn wait_queued(fc, n) {
+  match fc {
+    FakeConcurrency(pid, _) -> {
+      let _ = send(pid, WaitCount(2, n, self()))
+      receive { WaitReply(ok) -> ok }
+    }
+  }
+}

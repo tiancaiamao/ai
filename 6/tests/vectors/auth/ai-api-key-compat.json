@@ -1,0 +1,20 @@
+{
+  "id": "auth/ai-api-key-compat",
+  "module": "auth",
+  "source": "原版 /Users/genius/project/ai/pkg/config/auth.go ResolveAPIKeyWithProxy/resolveAPIKeyFromAuth（auth-first、provider 专属 env、大小写不敏感 provider 键）；P8 AC1；ai6 既有 AI_API_KEY 注入方式保留为 provider env 之后的回退",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "provider": "opencode",
+    "env": {
+      "HOME": "/home/ai6",
+      "AI_API_KEY": "legacy-ai-key"
+    },
+    "files": {}
+  },
+  "expect": {
+    "key": "legacy-ai-key"
+  }
+}

@@ -1,0 +1,172 @@
+{
+  "id": "agent/runtime-state-snapshot-edge",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/runtime_meta.go:83-124（runtimeYAMLString=TrimSpace+strconv.Quote）、/Users/genius/project/ai/pkg/agent/llm_stream.go:494-517（run_id/role 缺省行、cwd/startup_path 必填）；设计契约 docs/design/prompt-injection.md:160-166 §6；任务书 W5-11b 验收④⑤与空身份路径",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-runtime-edge",
+      "text": "q1",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys-edge",
+    "now": "t-edge",
+    "injection_wire": "real",
+    "injection_instructions": "RULE",
+    "runtime_identity_steps": [
+      {
+        "run_id": "",
+        "role": "",
+        "current_workdir": "a\"b\\c",
+        "startup_path": ""
+      },
+      {
+        "run_id": "",
+        "role": "",
+        "current_workdir": "",
+        "startup_path": "  "
+      },
+      {
+        "run_id": "run-edge",
+        "role": "",
+        "current_workdir": "",
+        "startup_path": "  "
+      }
+    ],
+    "llm_script": [
+      [
+        "start",
+        "gate",
+        "text_delta:a1",
+        "done:1:1"
+      ],
+      [
+        "start",
+        "text_delta:a2",
+        "done:2:2"
+      ],
+      [
+        "start",
+        "text_delta:a3",
+        "done:3:3"
+      ]
+    ],
+    "enqueue_after_events": 1,
+    "enqueue_prompts": [
+      {
+        "sessionId": "s-runtime-edge",
+        "text": "q2",
+        "role": "user",
+        "maxTurns": 0,
+        "source": "send"
+      },
+      {
+        "sessionId": "s-runtime-edge",
+        "text": "q3",
+        "role": "user",
+        "maxTurns": 0,
+        "source": "send"
+      }
+    ],
+    "release_after_enqueue": true
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "TextDelta:a1",
+      "TokenUsage:1|1",
+      "TurnEnd:done",
+      "TurnStart",
+      "TextDelta:a2",
+      "TokenUsage:2|2",
+      "TurnEnd:done",
+      "TurnStart",
+      "TextDelta:a3",
+      "TokenUsage:3|3",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+      "user",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|<agent:runtime_state/>\n  current_workdir: \"a\\\"b\\\\c\"\n  startup_path: \"unknown\"||",
+      "user|q1||",
+      "assistant|a1||",
+      "user|q2||",
+      "assistant|a2||",
+      "user|<agent:runtime_state/>\n  run_id: run-edge\n  current_workdir: \"unknown\"\n  startup_path: \"unknown\"||",
+      "user|q3||",
+      "assistant|a3||"
+    ],
+    "wal_kinds": [
+      "runtimeState",
+      "",
+      "",
+      "",
+      "",
+      "runtimeState",
+      "",
+      ""
+    ],
+    "llm_calls": 3,
+    "llm_requests": [
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  current_workdir: \"a\\\"b\\\\c\"\n  startup_path: \"unknown\"||",
+        "user|q1||"
+      ],
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  current_workdir: \"a\\\"b\\\\c\"\n  startup_path: \"unknown\"||",
+        "user|q1||",
+        "assistant|a1||",
+        "user|q2||"
+      ],
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  current_workdir: \"a\\\"b\\\\c\"\n  startup_path: \"unknown\"||",
+        "user|q1||",
+        "assistant|a1||",
+        "user|q2||",
+        "assistant|a2||",
+        "user|<agent:runtime_state/>\n  run_id: run-edge\n  current_workdir: \"unknown\"\n  startup_path: \"unknown\"||",
+        "user|q3||"
+      ]
+    ],
+    "turn_start_count": 3,
+    "turn_end_count": 3,
+    "turn_end_reasons": [
+      "done",
+      "done",
+      "done"
+    ],
+    "turns": 3,
+    "cancel_records": []
+  }
+}

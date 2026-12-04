@@ -1,0 +1,35 @@
+{
+  "id": "ctl/events-since-seq",
+  "module": "ctl",
+  "source": "原源码 /Users/genius/project/ai/subcommand/run/watch_model.go:495-555 machineWatch（stat+seek+ReadString 到 EOF 原样打印 + 末尾 __offset）；/Users/genius/project/ai/subcommand/run/run.go:380-419 mirror（agent_end 行四字段）；/Users/genius/project/ai/subcommand/run/acp.go:776-778 meta（success=Error==\"\")",
+  "normalize": ["sort:fields", "drop:ts"],
+  "input": {
+    "cases": [
+      {"name": "from-zero", "size": "ok", "content": "{\"a\":1}\n{\"a\":2}\n", "offset": 0,
+        "exit": 0, "stdout": "{\"a\":1}\n{\"a\":2}\n__offset:16\n", "warns": []},
+      {"name": "not-grown", "size": "ok", "content": "{\"a\":1}\n{\"a\":2}\n", "offset": 16,
+        "exit": 0, "stdout": "__offset:16\n", "warns": []},
+      {"name": "beyond-eof", "size": "ok", "content": "{\"a\":1}\n{\"a\":2}\n", "offset": 20,
+        "exit": 0, "stdout": "__offset:20\n", "warns": []},
+      {"name": "missing", "size": "missing", "content": "", "offset": 0,
+        "exit": 1, "stdout": "",
+        "warns": ["error: cannot open events file: /run/x/events.jsonl"]},
+      {"name": "trailing-partial", "size": "ok", "content": "{\"a\":1}\npartial", "offset": 0,
+        "exit": 0, "stdout": "{\"a\":1}\npartial__offset:15\n", "warns": []},
+      {"name": "empty-file", "size": "ok", "content": "", "offset": 0,
+        "exit": 0, "stdout": "__offset:0\n", "warns": []}
+    ],
+    "mirror_line_cases": [
+      {"success": true, "error": "", "ts": 1700000000,
+        "line": "{\"error\":\"\",\"success\":true,\"timestamp\":1700000000,\"type\":\"agent_end\"}\n"},
+      {"success": false, "error": "error", "ts": 1700000001,
+        "line": "{\"error\":\"error\",\"success\":false,\"timestamp\":1700000001,\"type\":\"agent_end\"}\n"}
+    ],
+    "mirror_reason_cases": [
+      {"reason": "done", "success": true, "error": ""},
+      {"reason": "error", "success": false, "error": "error"},
+      {"reason": "cancelled", "success": true, "error": ""},
+      {"reason": "max_turns", "success": true, "error": ""}
+    ]
+  }
+}

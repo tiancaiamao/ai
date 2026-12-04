@@ -1,0 +1,58 @@
+{
+  "id": "ctl/session-id",
+  "module": "ctl",
+  "source": "原版锚点：pkg/agent/llm_stream.go:95 llmCtxParams.SessionID = config.GetSessionID()、pkg/agent/loop.go:43 GetSessionID func() string、subcommand/run/run.go:348 sp.sessionID = sessionID（来自 connectACP，每 run 一个稳定 ID，初始与后续 prompt 共用）；P7-T3 真端点 E2E 暴露 ctl 传空 sessionId 导致 opencode MissingSessionID。设计推导：ai6 由 ctl/serve 用 run id + createdAt 生成，server 持有并复用于后续 prompt。",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "files": {
+      "/tmp/ai6-task-a.md": "first a",
+      "/tmp/ai6-task-b.md": "first b"
+    },
+    "runs": [
+      {
+        "id": "run-session-a",
+        "now": "2026-11-22T10:00:00Z",
+        "port": 47101,
+        "pid": 4201,
+        "id_file": "/tmp/ai6-home/.ai/runs/run-session-a/id.json",
+        "input_file": "/tmp/ai6-task-a.md",
+        "argv": [
+          "--id",
+          "run-session-a",
+          "--id-file",
+          "/tmp/ai6-home/.ai/runs/run-session-a/id.json",
+          "--input-file",
+          "/tmp/ai6-task-a.md"
+        ],
+        "follow_up_text": "follow a"
+      },
+      {
+        "id": "run-session-b",
+        "now": "2026-11-22T10:00:01Z",
+        "port": 47102,
+        "pid": 4202,
+        "id_file": "/tmp/ai6-home/.ai/runs/run-session-b/id.json",
+        "input_file": "/tmp/ai6-task-b.md",
+        "argv": [
+          "--id",
+          "run-session-b",
+          "--id-file",
+          "/tmp/ai6-home/.ai/runs/run-session-b/id.json",
+          "--input-file",
+          "/tmp/ai6-task-b.md"
+        ],
+        "follow_up_text": "follow b"
+      }
+    ]
+  },
+  "expect": {
+    "prompts_per_run": 2,
+    "nonempty": true,
+    "same_within_run": true,
+    "different_across_runs": true
+  }
+}

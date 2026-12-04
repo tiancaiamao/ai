@@ -1,0 +1,86 @@
+// tests/harness_test.ta — L1：验证基础设施自身。
+// 覆盖：向量加载与必填字段、断言失败检出、fake_llm 请求 JSONL 与脚本响应确定性。
+// expect: PASS
+
+import "ai6:tests/fake_llm"
+import "ai6:tests/harness"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/os"
+import "tinyactor:lib/str"
+
+// drive: 按调用序号喂请求，收集 fake_llm 的返回；index 从 0 开始。
+fn drive(script, requests, path, index, acc) {
+  if null?(requests) {
+    list.reverse(acc)
+  } else {
+    let response = fake_llm.handle(script, path, index, car(requests))
+    drive(script, cdr(requests), path, index + 1, cons(response, acc))
+  }
+}
+
+fn strings(v) {
+  list.map(json.string_value, json.array_items(v))
+}
+
+// late_worker: 故意让 worker 的回执晚于调用方超时；返回值用来区分
+// 「自己的回执」与「上一次调用的迟到回执」。
+fn late_worker(delay_ms, v) {
+  let _ = recv_after(delay_ms)
+  v
+}
+
+// vector_wait_call_late_done: 第一次 wait_call 超时后，worker 的
+// WaitDone 迟到；第二次 wait_call 必须等自己的回执，不能吃旧回执。
+fn vector_wait_call_late_done() {
+          let first = harness.wait_call_xfail("harness/wait-call late first", 10,
+    "late worker", "first timed out", 101,
+    fn { late_worker(80, 101) })
+  let second = harness.wait_call("harness/wait-call late second", 400,
+    "late worker", "second timed out", 202,
+    fn { late_worker(160, 202) })
+  let f1 = harness.check("wait-call first timeout counted", harness.failed(first) == 1)
+  let f2 = harness.check("wait-call second uses its own reply", harness.value(second) == 202)
+  let f3 = harness.check("wait-call second success not failed", harness.failed(second) == 0)
+  f1 + f2 + f3
+}
+
+fn main() {
+  let vec = harness.load_vector("tests/vectors/harness/fake-llm-deterministic.json")
+  let input = json.object_get(vec, "input")
+  let expected = json.object_get(vec, "expect")
+  let script = strings(json.object_get(input, "script"))
+  let requests = strings(json.object_get(input, "requests"))
+  let want_responses = strings(json.object_get(expected, "responses"))
+  let want_jsonl = json.string_value(json.object_get(expected, "requests_jsonl"))
+  let path = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+
+  fs.mkdir_p(harness.tmp_dir())
+  file.write(path, "")
+
+    let responses = drive(script, requests, path, 0, nil)
+  let jsonl = file.read(path)
+  file.write(path, "")
+  let responses_again = drive(script, requests, path, 0, nil)
+  let jsonl_again = file.read(path)
+
+
+  let f1 = harness.check("向量加载：id", harness.vector_id(vec) == "harness/fake-llm-deterministic")
+  let f2 = harness.check("向量加载：source 非空", str.length(harness.vector_source(vec)) > 0)
+  let f3 = harness.check("向量加载：normalize 非空", list.length(json.array_items(json.object_get(vec, "normalize"))) > 0)
+  let f4 = harness.check("断言失败检出", harness.expect_xfail_str("negative sanity (expected FAIL)", "a", "b") == 1)
+  let f5 = harness.expect_str("fake_llm 脚本响应", str.join(responses, "|"), str.join(want_responses, "|"))
+    let f6 = harness.expect_str("fake_llm 响应确定性", str.join(responses, "|"), str.join(responses_again, "|"))
+  let f7 = harness.expect_str("fake_llm 请求 JSONL", jsonl, want_jsonl)
+    let f8 = harness.expect_str("fake_llm 请求记录确定性", jsonl_again, jsonl)
+  let f9 = vector_wait_call_late_done()
+
+  let failures = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
+  if failures == 0 {
+    print("PASS")
+  } else {
+    print(str.concat("FAILURES: ", str.from_int(failures)))
+    harness.finish("harness", failures)
+  }
+}

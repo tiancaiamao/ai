@@ -1,0 +1,122 @@
+// modules/trace/perfetto.ta — Perfetto/Chrome Trace Event JSON 导出（P3-T3a）。
+// 纯函数：只依赖注入的 TraceEvent 与字符串时间；不读时钟、文件、网络，不打印。
+
+import "ai6:modules/trace/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+
+fn days_from_civil(y, m, d) {
+  let y2 = y - (if m <= 2 { 1 } else { 0 })
+  let era = y2 / 400
+  let yoe = y2 - era * 400
+  let mp = m + (if m > 2 { -3 } else { 9 })
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+}
+
+fn digits(s, pos, len) { str.to_int(str.substr(s, pos, len)) }
+
+// frac_micros: 固定读 6 位小数；不足补 0，超过截断（不经过浮点）。
+fn frac_micros(s, pos, n, acc) {
+  if n >= 6 { acc }
+  else {
+    let c = if pos < str.length(s) { str.char_at(s, pos) } else { '0' }
+    let digit = if c >= '0' && c <= '9' { c - '0' } else { 0 }
+    frac_micros(s, pos + 1, n + 1, acc * 10 + digit)
+  }
+}
+
+fn from_seconds(seconds, sub_micros) {
+  // TA 的 Int 只有 48 位（约 2.8e14），2026 年的微秒值装不下；按 1e9 分两位
+  // 做十进制拼接，输出仍是未加引号的整数 JSON 数字。
+  let hi = seconds / 1000
+  let lo = (seconds % 1000) * 1000000 + sub_micros
+  if hi == 0 {
+    str.from_int(lo)
+  } else {
+    str.concat(str.from_int(hi), str.pad_start(str.from_int(lo), 9, '0'))
+  }
+}
+
+fn all_digits(s, i) {
+  if i >= str.length(s) { true }
+  else {
+    let c = str.char_at(s, i)
+    c >= '0' && c <= '9' && all_digits(s, i + 1)
+  }
+}
+
+// ts_micros: 测试注入 ISO8601 `YYYY-MM-DDTHH:MM:SS[.fraction]Z`；真实 deps
+// 的时钟注入 epoch 毫秒字符串。两者都换算成 Unix 微秒整数文本。
+pub fn ts_micros(ts) {
+  if str.length(ts) > 0 && all_digits(ts, 0) {
+    let ms = str.to_int(ts)
+    from_seconds(ms / 1000, (ms % 1000) * 1000)
+  } else { iso_micros(ts) }
+}
+
+fn iso_micros(ts) {
+  let days = days_from_civil(digits(ts, 0, 4), digits(ts, 5, 2), digits(ts, 8, 2))
+  let frac = if str.length(ts) > 19 && str.char_at(ts, 19) == '.' {
+    frac_micros(ts, 20, 0, 0)
+  } else {
+    0
+  }
+  let seconds = days * 86400 + digits(ts, 11, 2) * 3600 +
+    digits(ts, 14, 2) * 60 + digits(ts, 17, 2)
+  from_seconds(seconds, frac)
+}
+
+fn pair(key, value) {
+  str.concat("\"", str.concat(key, str.concat("\":", value)))
+}
+
+// dur_micros：X 事件把 duration_ms（E7 改名后目录名，见 ORIGIN W11-3b）
+// 换算成微秒整数文本；无该字段或非整数时返回空串（不产出 dur）。
+fn micros_of(v) {
+  match v {
+    json.JInt(n) -> str.from_int(n * 1000)
+    _ -> ""
+  }
+}
+
+fn dur_micros(e) {
+  match dict.get(types.fields(e), "duration_ms") {
+    option.Some(v) -> micros_of(v)
+    option.None -> match dict.get(types.fields(e), "dur_ms") {
+      option.Some(v) -> micros_of(v)
+      option.None -> ""
+    }
+  }
+}
+
+fn event_json(e) {
+  // json.write(JStr) 包装函数会被 TA 推成 Symbol；在此直接内联（同 session/format.ta）。
+  // W11-3a T5：补 cat（原版 perfetto.go:66-75）；X 补 dur 微秒（:103-108）；
+  // I 补 s:"t"（:97-99）。pid/tid 恒 1 为已登记偏离（ORIGIN:396）。
+    let dur = if types.phase(e) == "X" { dur_micros(e) } else { "" }
+  let dur_part = if str.length(dur) > 0 { cons(pair("dur", dur), nil) } else { nil }
+  let scope_part = if types.phase(e) == "I" { cons(pair("s", "\"t\""), nil) } else { nil }
+  let args_part = cons(pair("args",
+    json.write(json.JObj(types.normalize_fields(types.fields(e))))), nil)
+  let parts = list.append([
+    pair("name", json.write(json.JStr(types.name(e)))),
+    pair("cat", json.write(json.JStr(types.category(e)))),
+    pair("ph", json.write(json.JStr(types.phase(e)))),
+    pair("ts", ts_micros(types.ts(e))),
+    pair("pid", "1"),
+    pair("tid", "1")
+  ], list.append(dur_part, list.append(scope_part, args_part)))
+  str.concat(str.concat("{", str.join(parts, ",")), "}")
+}
+
+// to_perfetto: 事件顺序即因果顺序，不排序；输出可被 json.parse 解析。
+pub fn to_perfetto(events) {
+  str.concat(str.concat("{\"traceEvents\":[", str.join(list.map(event_json, events), ",")),
+    "],\"displayTimeUnit\":\"ms\"}")
+}

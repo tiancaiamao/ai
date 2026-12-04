@@ -1,0 +1,32 @@
+{
+  "id": "tools/read/range",
+  "module": "tools",
+  "source": "原项目 pkg/tools/read.go:157-195（offset/limit 1-indexed、默认 4000、切行）；docs/modules/03-tools.md §5、§6 R3.3/R3.7",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace", "/home/tester"],
+    "homeDir": "/home/tester",
+    "files": {
+      "/workspace/ten.txt": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+      "/home/tester/home.txt": "from-home\n"
+    },
+    "steps": [
+      {"tool": "read", "args": {"path": "ten.txt", "offset": 3, "limit": 2}},
+      {"tool": "read", "args": {"path": "~/home.txt"}},
+      {"tool": "read", "args": {"path": "/workspace/ten.txt", "offset": 9, "limit": 5}}
+    ]
+  },
+  "expect": {
+    "results": [
+      {"ok": true, "output": "line3\nline4"},
+      {"ok": true, "output": "from-home"},
+      {"ok": true, "output": "line9\nline10"}
+    ],
+    "proc_calls": [],
+    "fs_calls": ["read:/workspace/ten.txt", "read:/home/tester/home.txt", "read:/workspace/ten.txt"]
+  }
+}

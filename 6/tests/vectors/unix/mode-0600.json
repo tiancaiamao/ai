@@ -1,0 +1,12 @@
+{
+  "id": "transport/unix-mode-0600",
+  "module": "transport",
+  "source": "原版 /Users/genius/project/ai/pkg/transport/unixsocket.go:25-41；T-UDS /tmp/T-UDS-report.md §实现要点 0600",
+  "normalize": [],
+  "input": {
+    "listen": "<tmp>/control.sock"
+  },
+  "expect": {
+    "mode": "600"
+  }
+}

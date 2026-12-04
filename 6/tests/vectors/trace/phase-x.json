@@ -1,0 +1,46 @@
+{
+  "id": "trace/phase-x",
+  "module": "trace",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/types.go:29-34,65-133（PhaseComplete=X；Span.End 的 duration_ms 字段）；规格推导：docs/modules/08-trace.md §5 R8.3/R8.6、§7（单次工具调用 X + dur_ms）",
+  "normalize": [
+    "replace:ts=quote (TA 48-bit Int: 解析 Perfetto 前把微秒整数 token 加引号，原始字节另由 output 断言)"
+  ],
+  "input": {
+    "dir": "/run/trace/phase-x",
+    "ids": [
+      "tr-2"
+    ],
+    "times": [
+      "2026-11-21T00:00:00.000Z"
+    ],
+    "ops": [
+      {
+        "op": "emit",
+        "name": "tool.exec",
+        "phase": "X",
+        "spanId": "span-tool",
+        "parentSpanId": "",
+        "category": "tool",
+        "fields": {
+          "dur_ms": 12,
+          "tool": "bash"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "names": [
+      "tool.exec"
+    ],
+    "phases": [
+      "X"
+    ],
+    "dur_ms": [
+      12
+    ],
+    "ts": [
+      "1795219200000000"
+    ],
+    "output": "{\"traceEvents\":[{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"tool\":\"bash\"}}],\"displayTimeUnit\":\"ms\"}"
+  }
+}

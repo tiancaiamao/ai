@@ -1,0 +1,44 @@
+{
+  "id": "ctl/kill-acp",
+  "module": "ctl",
+  "source": "task-W2-4-acp-client.md 目标 1/2：新 run 的 kill 发 session/cancel，跳过 legacy shutdown，但保留 wait/kill/release/stopped 收尾",
+  "normalize": [],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "target": "run-A",
+    "registry": {
+      "run-A": "running",
+      "run-B": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-home/.ai/runs/run-A/run.json": "{\"id\":\"run-A\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"acpSocket\":\"/tmp/ai6-home/.ai/runs/run-A/control.sock\",\"session\":\"session-run-A-t0\",\"role\":\"coder\",\"name\":\"run-A\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-home/.ai/runs/run-B/run.json": "{\"id\":\"run-B\",\"pid\":9102,\"status\":\"running\",\"finished_at\":0}"
+    },
+    "wait_result": "alive",
+    "alive_pids": [
+      "9101"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "cancel_mark": "acp-cancel|session-run-A-t0",
+    "shutdown_lines": 0,
+    "killed_pids": [
+      "9101",
+      "9101"
+    ],
+    "kill_signals": [
+      "TERM",
+      "KILL"
+    ],
+    "wait_calls": [
+      "9101|5000",
+      "9101|1000"
+    ],
+    "forbidden_call": "killtmux|",
+    "registry_after": {
+      "run-A": "killed",
+      "run-B": "running"
+    }
+  }
+}

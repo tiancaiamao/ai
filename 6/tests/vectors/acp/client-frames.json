@@ -1,0 +1,18 @@
+{
+  "id": "acp/client-frames",
+  "module": "acp",
+  "source": ".pge/tasks/task-W2-4-acp-client.md 目标 1；modules/acp/protocol.ta 既有 envelope/method 词表",
+  "normalize": [],
+  "input": {
+    "request_id": 7,
+    "session_id": "session-r1-t0",
+    "text": "please fix it"
+  },
+  "expect": {
+    "initialize": {"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {"protocolVersion": 1}},
+        "new": {"jsonrpc": "2.0", "id": 8, "method": "session/new", "params": {}},
+    "load": {"jsonrpc": "2.0", "id": 8, "method": "session/load", "params": {"sessionId": "session-r1-t0"}},
+    "prompt": {"jsonrpc": "2.0", "id": 9, "method": "session/prompt", "params": {"sessionId": "session-r1-t0", "prompt": [{"type": "text", "text": "please fix it"}]}},
+    "cancel": {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "session-r1-t0"}}
+  }
+}

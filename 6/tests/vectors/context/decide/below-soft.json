@@ -1,0 +1,25 @@
+{
+  "id": "context/decide/below-soft",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:649-680 shouldCompactLLMDecide（tokens < SoftThreshold 直接返回 false）、:70-98 DefaultLLMDecideConfig；docs/modules/05-context.md §5 R5.2/R5.3、§7",
+  "normalize": ["sort:fields"],
+  "input": {
+    "contextWindow": 1000000,
+    "cases": [
+      {"tokens": 79999, "toolCallsSinceCheck": 100}
+    ]
+  },
+  "expect": {
+    "soft": 80000,
+    "hard": 200000,
+    "tierMedium": 100000,
+    "tierHigh": 120000,
+    "intervalLow": 15,
+    "intervalMedium": 10,
+    "intervalHigh": 7,
+    "keepRecent": 5,
+    "decisions": ["None"],
+    "repeat_100_hash_same": true
+  },
+  "comment": "tokens 比 soft 少 1 且调用计数远超 interval，仍必须 None；decide 不询问 LLM、不产生事件，只返回决策值。"
+}

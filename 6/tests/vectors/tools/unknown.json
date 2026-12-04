@@ -1,0 +1,17 @@
+{
+  "id": "tools/unknown",
+  "module": "tools",
+  "source": "docs/modules/03-tools.md §6 R3.11、§7（规格推导：未知工具不启动子进程）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "nope",
+    "args": {"command": "printf hello"},
+    "proc": {"code": 0, "stdout": "should not appear", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": []}
+  },
+  "expect": {
+    "ok": false,
+    "output_prefix": "unknown tool: nope",
+    "proc_calls": []
+  }
+}

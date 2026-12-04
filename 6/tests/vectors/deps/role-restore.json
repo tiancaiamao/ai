@@ -1,0 +1,57 @@
+{
+  "id": "deps/role-restore",
+  "module": "deps",
+  "source": "docs/design/role-and-instructions.md I2/I6、§3.1 步 3-5、§3.2、O9/O13（:21,29,90-105,218-240）；/Users/genius/project/ai/pkg/app/rpc_setup.go:97-115,173-178；/tmp/w5-audit.md §1.5/§2 G5.11/§3.4；.pge/w5-decisions.md W5-D4/W5-D10；任务书 W5-5",
+  "normalize": [],
+  "input": {
+    "home": "/home/role-restore",
+    "gitRoot": "/work/role-restore",
+    "cases": [
+      {
+        "name": "recover-from-meta",
+        "argv": ["serve", "--session", "s-reviewer"],
+        "session": "s-reviewer",
+        "explicitRole": "",
+        "hasMeta": true,
+        "meta": {"id": "s-reviewer", "name": "default", "title": "Default Session", "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T00:00:00Z", "messageCount": 0, "role": "reviewer"},
+        "expect": {"role": "reviewer", "warn": "", "metaRole": "reviewer"}
+      },
+      {
+        "name": "explicit-role-wins-with-warning",
+        "argv": ["serve", "--session", "s-reviewer", "--role", "coder"],
+        "session": "s-reviewer",
+        "explicitRole": "coder",
+        "hasMeta": true,
+        "meta": {"id": "s-reviewer", "name": "default", "title": "Default Session", "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T00:00:00Z", "messageCount": 0, "role": "reviewer"},
+        "expect": {"role": "coder", "warn": "Role mismatch between session and current --role: session_role=reviewer current_role=coder", "metaRole": "coder"}
+      },
+      {
+        "name": "no-role-keeps-meta-empty",
+        "argv": ["serve", "--session", "s-empty"],
+        "session": "s-empty",
+        "explicitRole": "",
+        "hasMeta": true,
+        "meta": {"id": "s-empty", "name": "default", "title": "Default Session", "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T00:00:00Z", "messageCount": 0},
+        "expect": {"role": "", "warn": "", "metaRole": ""}
+      },
+      {
+        "name": "missing-meta-does-not-recover",
+        "argv": ["serve", "--session", "s-gone"],
+        "session": "s-gone",
+        "explicitRole": "",
+        "hasMeta": false,
+        "meta": {},
+        "expect": {"role": "", "warn": "", "metaRole": ""}
+      },
+      {
+        "name": "no-session-does-not-recover",
+        "argv": ["serve"],
+        "session": "",
+        "explicitRole": "",
+        "hasMeta": true,
+        "meta": {"id": "s-reviewer", "role": "reviewer"},
+        "expect": {"role": "", "warn": "", "metaRole": ""}
+      }
+    ]
+  }
+}

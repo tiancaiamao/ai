@@ -1,0 +1,112 @@
+{
+  "id": "hydrate/multi-call-interleave",
+  "module": "agent/hydrate",
+  "source": "原版 /Users/genius/project/ai/pkg/context/conversion.go:135-213（配对规则）；ai6 写侧 modules/agent/loop.ta:404-420；用户验收场景「多条工具调用+部分失败+交错顺序」",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "m1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "planning"
+            },
+            {
+              "type": "toolCall",
+              "id": "c1",
+              "name": "find",
+              "arguments": {
+                "q": "a"
+              }
+            },
+            {
+              "type": "toolCall",
+              "id": "c2",
+              "name": "read",
+              "arguments": {
+                "path": "b"
+              }
+            }
+          ],
+          "timestamp": 1,
+          "stopReason": "tool_calls"
+        }
+      },
+      {
+        "type": "message",
+        "id": "m2",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "toolResult",
+          "content": [
+            {
+              "type": "text",
+              "text": "missing"
+            }
+          ],
+          "timestamp": 1,
+          "toolCallId": "c2",
+          "toolName": "read",
+          "isError": true
+        }
+      },
+      {
+        "type": "message",
+        "id": "m3",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "toolResult",
+          "content": [
+            {
+              "type": "text",
+              "text": "found"
+            }
+          ],
+          "timestamp": 1,
+          "toolCallId": "c1",
+          "toolName": "find",
+          "isError": false
+        }
+      },
+      {
+        "type": "message",
+        "id": "m4",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "done"
+            }
+          ],
+          "timestamp": 1,
+          "stopReason": "stop"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "assistant|planning||c1:find:{\"q\":\"a\"},c2:read:{\"path\":\"b\"}||stop=tool_calls|tool=|err=false/false|kind=message|summary=|unknown=0",
+      "toolResult|missing|c2|||stop=|tool=read|err=true/true|kind=message|summary=|unknown=0",
+      "toolResult|found|c1|||stop=|tool=find|err=false/true|kind=message|summary=|unknown=0",
+      "assistant|done||||stop=stop|tool=|err=false/false|kind=message|summary=|unknown=0"
+    ],
+    "pairs": [
+      "c1",
+      "c2",
+      "c2:missing",
+      "c1:found"
+    ]
+  }
+}

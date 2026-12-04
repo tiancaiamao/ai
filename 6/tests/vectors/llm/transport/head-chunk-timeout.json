@@ -1,0 +1,31 @@
+{
+  "id": "llm/transport/head-chunk-timeout",
+  "module": "llm",
+  "source": "原版 Go net/http 有 Transport.ResponseHeaderTimeout（pkg/agent/loop.go:24 ChunkTimeout=120s）；ai6 R2.11：头阶段读超时（kind timeout）可整流重试一次，重试上限耗尽后发 Error(\"timeout\") 终止",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "",
+    "mode": "silent",
+    "chunkTimeoutMs": 300,
+    "totalTimeoutMs": 0
+  },
+  "expect": {
+    "requests": 2,
+    "events": ["start", "error:timeout"]
+  }
+}

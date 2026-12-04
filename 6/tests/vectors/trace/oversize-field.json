@@ -1,0 +1,30 @@
+{
+  "id": "trace/oversize-field",
+  "module": "trace",
+  "source": "规格推导：docs/modules/08-trace.md §6（>1MB 事件截断 fields 字符串到 10000 并加 truncated:true；不可 JSON 序列化值转字符串）；任务约束把触发边界固定为单字段字符串 >10000",
+  "normalize": [],
+  "input": {
+    "ts": "2026-11-21T00:00:00.000Z",
+    "name": "tool.write",
+    "phase": "X",
+    "traceId": "tr-4",
+    "spanId": "s-4",
+    "parentSpanId": "s-1",
+    "category": "tool",
+    "unit": "x",
+    "length": 20000,
+    "raw": "raw<&>\"value"
+  },
+  "expect": {
+    "limit": 10000,
+    "blob_length": 10000,
+    "blob_prefix": "xxxxxxxxxx",
+    "raw": "raw<&>\"value",
+    "truncated": true,
+    "line_count": 1,
+    "jsonl_hash": "3b524820a799ccd49c1886581613193baec37270cc4cac0ecfe36a4fc5cd2fad",
+    "perfetto_blob_length": 10000,
+    "perfetto_truncated": true,
+    "perfetto_ts": "1795219200000000"
+  }
+}

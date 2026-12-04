@@ -1,0 +1,21 @@
+{
+  "id": "llm/cancel",
+  "module": "llm",
+  "source": "规格推导：docs/modules/02-llm.md §5 R2.10、§4、§7；docs/design.md §4.3/§5 P0 Feature 4(5)。无限流帧取自 tests/vectors/llm/sse/simple-delta.json 的原版 text_delta 形状；取消后终端事件与 socket 关闭属于设计约束，不是原版实测",
+  "normalize": ["drop:error_message", "drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "apiKey": "sk-integration-secret",
+    "script_file": "tests/vectors/llm/responses/infinite.sse",
+    "mode": "infinite",
+    "cancel_after_deltas": 1,
+    "observe_ms": 250
+  },
+  "expect": {
+    "events": ["start", "text_delta:tick", "error:cancelled"],
+    "starts": 1,
+    "terminals": 1,
+    "deltas_after_cancel": 0,
+    "connection_closed": true
+  }
+}

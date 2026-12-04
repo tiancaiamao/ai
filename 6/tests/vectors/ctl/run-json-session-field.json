@@ -1,0 +1,31 @@
+{
+  "id": "ctl/run-json-session-field",
+  "module": "ctl",
+  "source": "task-W2-4-acp-client.md D15：run.json 只补 session 字段，完整 G3.1 字段对齐留 W3；原版 pkg/ctl/run.go 同名字段",
+  "normalize": [],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "id": "w24-1",
+    "created_at": "t0",
+    "session": "session-w24-1-t0",
+    "meta": {
+      "id": "w24-1",
+      "pid": 9101,
+      "socket": "127.0.0.1:47001",
+      "role": "coder",
+      "name": "w24-1",
+      "createdAt": "t0"
+    }
+  },
+  "expect": {
+    "session": "session-w24-1-t0",
+    "kept_fields": [
+      "id",
+      "pid",
+      "socket",
+      "role",
+      "name",
+      "createdAt"
+    ]
+  }
+}

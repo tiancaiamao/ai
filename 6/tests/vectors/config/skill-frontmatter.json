@@ -1,0 +1,26 @@
+{
+  "id": "config/skill-frontmatter",
+  "module": "config",
+  "source": "原项目 pkg/skill/parser.go parseFrontmatter、pkg/skill/loader.go loadFromDir；docs/modules/01-config.md §5 R1.7-R1.8、§6 重复 skill、§7",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6"},
+    "files": {
+            "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+      "/home/ai6/.ai/skills/alpha/SKILL.md": "---\nname: read\ndescription: Read files\naliases: r, cat\nkeywords: [file, inspect]\nuse_when: need to inspect\ncategories: files\n---\nbody\n",
+      "/home/ai6/.ai/skills/bad/SKILL.md": "---\nname: bad\ndescription: broken\n",
+      "/home/ai6/.ai/skills/zeta/SKILL.md": "---\nname: edit\ndescription: Edit files\n---\nbody\n",
+      "/home/ai6/.ai/skills/zeta-dup/SKILL.md": "---\nname: read\ndescription: Duplicate read\n---\nbody\n"
+    }
+  },
+  "expect": {
+    "skills.count": 2,
+    "skills.names": ["read", "edit"],
+    "skills.aliases": ["r", "cat"],
+    "warnings": [
+      "WARN skill bad: bad frontmatter, skipped",
+      "WARN skill zeta-dup: duplicate name read, skipped"
+    ]
+  }
+}

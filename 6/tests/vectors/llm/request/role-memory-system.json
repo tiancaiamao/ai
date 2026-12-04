@@ -1,0 +1,76 @@
+{
+  "id": "llm/request/role-memory-system",
+  "module": "llm",
+  "source": "原版 pkg/agentconfig/config.go:100-118（role 的 system_prompt 逐字 + memory 文件存在时以单个 \\n 追加到 system prompt 末尾、缺失静默跳过）+ pkg/app/rpc_helpers.go:21-25（system_prompt 文件缺失落回内嵌 prompt.md 并继续运行）；ai6 落点 modules/config.ta load_role（W11-2 修复）；审计 ai6/.pge/investigate-W11-systemprompt.md G1/G2/G3；任务书 W11-2",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "api": "openai-completions",
+    "model": {
+      "id": "gpt-4o",
+      "provider": "openai",
+      "baseUrl": "https://example.invalid/v1",
+      "api": "openai-completions",
+      "contextWindow": 128000,
+      "maxTokens": 4096,
+      "reasoning": true,
+      "input": [],
+      "name": "reasoning"
+    },
+    "thinking": "high",
+    "cases": [
+      {
+        "name": "role-sp-without-memory",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "coder"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000}}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+          "/home/ai6/.ai/roles/coder/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\nmemory: ./memory.md\n",
+          "/home/ai6/.ai/roles/coder/system_prompt.md": "You are coder.\nRespect the repo rules.\n"
+        },
+        "expect_system": "You are coder.\nRespect the repo rules.\n",
+        "expect_system_bytes": 39,
+        "expect_warnings": []
+      },
+      {
+        "name": "role-sp-plus-memory",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "coder"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000}}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+          "/home/ai6/.ai/roles/coder/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\nmemory: ./memory.md\n",
+          "/home/ai6/.ai/roles/coder/system_prompt.md": "You are coder.\nRespect the repo rules.\n",
+          "/home/ai6/.ai/roles/coder/memory.md": "# Coder Role Memory\nActive implementations and their status."
+        },
+        "expect_system": "You are coder.\nRespect the repo rules.\n\n# Coder Role Memory\nActive implementations and their status.",
+        "expect_system_bytes": 100,
+        "expect_warnings": []
+      },
+      {
+        "name": "role-sp-missing-falls-back-to-embedded",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "coder"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000}}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+          "/home/ai6/.ai/roles/coder/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\n"
+        },
+        "expect_system_prefix": "You are a pragmatic AI coding assistant.",
+        "expect_system_bytes": 9029,
+        "expect_warnings": [
+          "WARN role coder: system_prompt missing, using default"
+        ]
+      }
+    ]
+  },
+  "expect": {}
+}

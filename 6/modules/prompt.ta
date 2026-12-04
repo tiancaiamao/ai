@@ -1,0 +1,136 @@
+// modules/prompt.ta — AGENTS.md 两级加载纯规则（I11/I12、§5）。
+// 文件读取由调用方注入，本模块不访问文件系统；也不拼接 skills / prefix 消息。
+
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/str" as str
+import "ai6:modules/llm/types" as llm
+
+
+// 只查当前工作区两级；路径用纯字符串拼接，不查父目录 / git 根 / home。
+pub fn agents_md_path(cwd, project_local) {
+  if project_local {
+    path.join(path.join(cwd, ".ai"), "AGENTS.md")
+  } else {
+    path.join(cwd, "AGENTS.md")
+  }
+}
+
+// read_file(path) 返回字符串表示可读（空串也算命中），nil 表示不存在/不可读。
+// 命中即返回，不再读下一级；Some("") 供下游区分「空命中」与「没有文件」。
+pub fn load_agents_md(cwd, read_file) {
+  let local = read_file(agents_md_path(cwd, true))
+  if null?(local) {
+    let root = read_file(agents_md_path(cwd, false))
+    if null?(root) { option.None } else { option.Some(root) }
+  } else { option.Some(local) }
+}
+
+// 逐字包裹，不截断、不加路径头、不做转义；空内容返回空串（下游据此省略 block）。
+pub fn instructions_block(content) {
+  if str.length(content) == 0 { "" } else {
+    str.concat("<agent:instructions>\n",
+      str.concat(content, "\n</agent:instructions>"))
+  }
+}
+
+// W5-8：冻结快照只由 deps 装配层持有的小 actor 保存到 option 中；key = sessionID + "\x00" + cwd。
+pub type FrozenPrefix { FrozenPrefix(key : String, text : String) }
+
+// 编译器会把含 \x00 的字符串常量截断，分隔符必须在运行时用 str.chr(0) 生成。
+pub fn freeze_key(session_id, cwd) {
+  str.concat(session_id, str.concat(str.chr(0), cwd))
+}
+
+// build(sid, cwd) 只在 key 变化时调用；命中时连内容源都不重算。model 不参与 key。
+pub fn freeze_prefix(cached, session_id, cwd, build) {
+  let key = freeze_key(session_id, cwd)
+  match cached {
+    option.None -> option.Some(FrozenPrefix(key, build(session_id, cwd)))
+    option.Some(FrozenPrefix(prev, text)) -> if prev == key {
+      option.Some(FrozenPrefix(prev, text))
+    } else {
+      option.Some(FrozenPrefix(key, build(session_id, cwd)))
+    }
+  }
+}
+
+pub fn frozen_text(cached) {
+  match cached {
+    option.None -> ""
+    option.Some(FrozenPrefix(_, text)) -> text
+  }
+}
+
+// 每次 LLM 请求都重新注入同一段冻结字节；返回的是新请求消息列表，不改历史本身。
+pub fn ctx_build_frozen(messages, text) {
+  if str.length(text) == 0 { messages }
+  else { cons(llm.Message("user", text, "", nil, ""), messages) }
+}
+
+// W5-7：skills 块与 instructions 块拼成一条 user 消息；空块省略，两块皆空则整段省略。
+pub fn skills_block(content) {
+  if str.length(content) == 0 { "" } else {
+    str.concat("<agent:skills>\n",
+      str.concat(content, "\n</agent:skills>"))
+  }
+}
+
+pub fn prefix_text(skills_text, instructions_text) {
+  let s = skills_block(skills_text)
+  let i = instructions_block(instructions_text)
+  if str.length(s) == 0 { i }
+  else if str.length(i) == 0 { s }
+  else { str.concat(s, str.concat("\n\n", i)) }
+}
+
+// ctx_build 的唯一形状：prefix 恒为 messages[0] 的 user 消息；system 保持顶层字段。
+pub fn ctx_build(messages, skills_text, instructions_text) {
+  ctx_build_frozen(messages, prefix_text(skills_text, instructions_text))
+}
+
+// W5-11b：Go strconv.Quote 等价转义（ASCII 可打印原样；控制字符用具名/\xNN）。
+fn yaml_escape_char(c) {
+  if c == 34 { "\\\"" }
+  else if c == 92 { "\\\\" }
+  else if c == 7 { "\\a" }
+  else if c == 8 { "\\b" }
+  else if c == 12 { "\\f" }
+  else if c == 10 { "\\n" }
+  else if c == 13 { "\\r" }
+  else if c == 9 { "\\t" }
+  else if c == 11 { "\\v" }
+  else if c < 32 || c == 127 {
+    str.concat("\\x", str.pad_start(str.lower(str.to_base(c, 16)), 2, 48))
+  } else { str.chr(c) }
+}
+
+fn yaml_quote(raw) {
+  let s = str.trim(raw)
+  if str.length(s) == 0 { "\"unknown\"" } else {
+    let body = list.foldl(fn(out, i) {
+      str.concat(out, yaml_escape_char(str.char_at(s, i)))
+    }, "", list.range(0, str.length(s)))
+    str.concat(str.concat("\"", body), "\"")
+  }
+}
+
+
+// W5-11b：身份快照只含身份字段，顺序/缩进逐字对齐原版模板。
+pub fn runtime_state_snapshot(run_id, role, current_workdir, startup_path) {
+  let rid = run_id
+  let r = str.trim(role)
+  let c = str.trim(current_workdir)
+  let sp = str.trim(startup_path)
+  if str.length(str.trim(rid)) == 0 && str.length(r) == 0 &&
+    str.length(c) == 0 && str.length(sp) == 0 { "" } else {
+    let head = if str.length(rid) == 0 { "<agent:runtime_state/>" }
+      else { str.concat("<agent:runtime_state/>\n  run_id: ", rid) }
+    let with_role = if str.length(r) == 0 { head }
+      else { str.concat(head, str.concat("\n  role: ", yaml_quote(r))) }
+    let with_cwd = str.concat(with_role,
+      str.concat("\n  current_workdir: ", yaml_quote(c)))
+    str.concat(with_cwd,
+      str.concat("\n  startup_path: ", yaml_quote(sp)))
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "id": "context/decide/hard-force",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:649-668 shouldCompactLLMDecide（tokens >= HardLimit 直接返回 true，不调用 askFunc）；docs/modules/05-context.md §5 R5.2/R5.3、§7；I4 canary_failed → reason=canary_forced 覆盖为 Force",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "contextWindow": 1000000,
+    "cases": [
+      {
+        "tokens": 199999,
+        "toolCallsSinceCheck": 0
+      },
+      {
+        "tokens": 200000,
+        "toolCallsSinceCheck": 0
+      },
+      {
+        "tokens": 240000,
+        "toolCallsSinceCheck": 0
+      },
+      {
+        "tokens": 10,
+        "toolCallsSinceCheck": 0,
+        "canaryForced": true
+      }
+    ]
+  },
+  "expect": {
+    "soft": 80000,
+    "hard": 200000,
+    "tierMedium": 100000,
+    "tierHigh": 120000,
+    "intervalLow": 15,
+    "intervalMedium": 10,
+    "intervalHigh": 7,
+    "keepRecent": 5,
+    "decisions": [
+      "None",
+      "Force",
+      "Force",
+      "Force"
+    ],
+    "repeat_100_hash_same": true
+  },
+  "comment": "tokens == hard 按 >= 处理，直接 Force；199999 在软硬之间但计数为 0，故 None。Force 分支必须早于 tier/interval 判断，且不做 yes/no 询问。 新增 canaryForced 分支：即使 tokens 远低于软阈值也强制压缩一次。"
+}

@@ -1,0 +1,42 @@
+{
+  "id": "ctl/kill-cancel-converged",
+  "module": "ctl",
+  "source": "原源码 /Users/genius/project/ai/subcommand/kill/kill.go:47-52（waitForExit 后 alive 为 false 则不 killRun）+ 任务书 W3-3 目标 2、D23；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "target": "run-A",
+    "registry": {
+      "run-A": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-home/.ai/runs/run-A/run.json": "{\"id\":\"run-A\",\"pid\":9101,\"acpSocket\":\"/tmp/ai6-home/.ai/runs/run-A/control.sock\",\"session\":\"session-run-A-t0\",\"role\":\"coder\",\"name\":\"run-A\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}"
+    },
+    "wait_result": "dead",
+    "alive_pids": [
+      "9101"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "cancel_mark": "acp-cancel|session-run-A-t0",
+    "cancel_calls": 1,
+    "shutdown_lines": 0,
+    "kill_signals": [],
+    "wait_calls": [
+      "9101|5000"
+    ],
+    "ordered_steps": [
+      "session/cancel",
+      "9101|5000"
+    ],
+    "killed_pids": [],
+    "forbidden_call": "killtmux|",
+    "registry_after": {
+      "run-A": "killed"
+    },
+    "ls_lines": [
+      "run-A killed session-run-A-t0"
+    ]
+  }
+}

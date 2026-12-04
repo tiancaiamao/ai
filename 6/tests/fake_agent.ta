@@ -1,0 +1,931 @@
+// tests/fake_agent.ta — agent 单 turn 核心的注入式 fake：脚本 LLM、并发工具、WAL、trace、sink。
+// 所有副作用只落在 recorder actor 的内存状态；不读真实时钟/文件/网络、不 sleep。
+// 工具两道屏栅：先等 expected 个调用全部到达，再按 release_order 放行结果，
+// 让「工具完成顺序 ≠ 回喂顺序」成为可观察且不依赖调度的向量输入。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/config" as config
+import "ai6:modules/context/types" as context
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/prompt" as prompt
+import "ai6:modules/tools/types" as tools
+import "ai6:modules/trace/types" as trace
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+type SinkEventMsg { SinkEventMsg(event : types.TurnEvent) }
+type FetchEventsMsg { FetchEventsMsg(reply : Pid) }
+type WaitEventsMsg { WaitEventsMsg(n : Int, reply : Pid) }
+type EventsReply { EventsReply(events : List(types.TurnEvent)) }
+type BoolReply { BoolReply(ok : Bool) }
+type LlmStreamMsg { LlmStreamMsg(request : llm.LLMRequest, target : Pid, reply : Pid) }
+type StreamReply { StreamReply(pid : Pid) }
+type FetchLlmMsg { FetchLlmMsg(reply : Pid) }
+type LlmReply { LlmReply(requests : List(llm.LLMRequest)) }
+// W5-12：ctx_build 每次请求向 recorder 取当前请求序号，消息编辑只改 wire 副本。
+type BuildIndexMsg { BuildIndexMsg(reply : Pid) }
+type IntReply { IntReply(n : Int) }
+type WalMsg { WalMsg(payload : json.Json, reply : Pid) }
+type FetchWalMsg { FetchWalMsg(reply : Pid) }
+type WalReply { WalReply(entries : List(json.Json)) }
+type TraceMsg { TraceMsg(event : trace.TraceEvent) }
+type FetchTraceMsg { FetchTraceMsg(reply : Pid) }
+type TraceReply { TraceReply(events : List(trace.TraceEvent)) }
+type Ack { Ack }
+type NextIdMsg { NextIdMsg(reply : Pid) }
+type TextReply { TextReply(text : String) }
+type CancelRecordMsg { CancelRecordMsg(kind : String) }
+type FetchCancelMsg { FetchCancelMsg(reply : Pid) }
+type WaitCancelMsg { WaitCancelMsg(n : Int, reply : Pid) }
+type CancelReply { CancelReply(cancels : List(String)) }
+type StreamReleaseMsg { StreamReleaseMsg }
+type ReleaseStreamMsg { ReleaseStreamMsg(reply : Pid) }
+// release 可能早于 streamer 注册（注入决策增加了消息往返），用槽位记住待放行状态。
+type StreamSlot { NoStream; Stream(pid : Pid); ReleasePending }
+type ObserveMsg { ObserveMsg(kind : String, detail : String, reply : Pid) }
+type FetchObserveMsg { FetchObserveMsg(reply : Pid) }
+type ObserveReply { ObserveReply(items : List(String)) }
+type TokensMsg { TokensMsg(reply : Pid) }
+type TokenReply { TokenReply(n : Int) }
+type DecideMsg { DecideMsg(tokens : Int, since : Int, cfg : String, reply : Pid) }
+type DecideReply { DecideReply(decision : String) }
+type AskDecisionMsg { AskDecisionMsg(reply : Pid) }
+type CompactMsg { CompactMsg(count : Int, reply : Pid) }
+type CompactReply { CompactReply(result : compact.CompactResult) }
+// W5-11b：身份/去重 seam 的 fake 探针；身份按 turn 步号递增，去重写从 WAL 语义 payload。
+type IdentityAsk { IdentityAsk(reply : Pid) }
+type IdentityUsedAsk { IdentityUsedAsk(reply : Pid) }
+type RuntimeStateMsg { RuntimeStateMsg(payload : json.Json) }
+type RuntimeLookupAsk { RuntimeLookupAsk(reply : Pid) }
+type ToolBeginMsg { ToolBeginMsg(name : String, args : String, pid : Pid) }
+type ToolReleaseMsg { ToolReleaseMsg(index : Int, ok : Bool, output : String) }
+type ToolReadyMsg { ToolReadyMsg(index : Int, pid : Pid) }
+type ToolGo { ToolGo }
+type FetchToolMsg { FetchToolMsg(reply : Pid) }
+type ToolReply { ToolReply(calls : List(String), concurrent : Bool) }
+type Pending { Pending(index : Int, pid : Pid, ok : Bool, output : String) }
+type Ready { Ready(index : Int, pid : Pid) }
+type Waiter { Waiter(n : Int, reply : Pid) }
+type ToolSpecFake { ToolSpecFake(name : String, ok : Bool, output : String) }
+
+pub type Fake {
+  Fake(sink : Pid, recorder : Pid, observer : Pid)
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    json.array_items(v))
+}
+
+// W5-11b：向量里的 runtime_identity_steps 按外层 turn 顺序消费；缺失即全空身份。
+fn identity_steps_of(input) {
+  list.map(fn(step) {
+    types.RuntimeIdentity(js(step, "run_id", ""), js(step, "role", ""),
+      js(step, "current_workdir", ""), js(step, "startup_path", ""))
+  }, json.array_items(json.object_get(input, "runtime_identity_steps")))
+}
+
+fn runtime_state_text(payload) {
+  let meta = json.object_get(payload, "meta")
+  if js(meta, "kind", "") != "runtimeState" { "" } else {
+    list.foldl(fn(found, block) {
+      let t = js(block, "text", "")
+      if str.length(t) > 0 { t } else { found }
+    }, "", json.array_items(json.object_get(payload, "content")))
+  }
+}
+
+fn ints(v) {
+  list.map(fn(x) { if json.is_int(x) { json.int_value(x) } else { -1 } },
+    json.array_items(v))
+}
+
+fn after(prefix, s) {
+  let n = str.length(prefix)
+  if str.length(s) >= n && str.substr(s, 0, n) == prefix {
+    str.substr(s, n, str.length(s) - n)
+  } else { "" }
+}
+
+fn part(parts, i) {
+  let x = list.nth(parts, i)
+  if string?(x) { x } else { "" }
+}
+
+// 脚本字符串在 fake 内解析；agent 源码不接触 SSE/JSON 事件编码。
+fn parse_event(s) {
+  if s == "start" {
+    llm.Start
+    } else if s == "done" {
+    llm.Done(llm.Usage(0, 0, -1))
+  } else if str.substr(s, 0, 11) == "text_delta:" {
+    llm.TextDelta(after("text_delta:", s))
+  } else if str.substr(s, 0, 15) == "thinking_delta:" {
+    llm.ThinkingDelta(after("thinking_delta:", s))
+  } else if str.substr(s, 0, 16) == "tool_call_delta:" {
+    let f = str.split(after("tool_call_delta:", s), "|")
+    // 两种格式：旧 3 段 id|name|args（单片完整调用）；新 4 段 index|id|name|args
+    // （模拟 OpenAI 流式分片：首片带 id/name，后续片仅 index+args）。
+    let idx = str.to_int(part(f, 0))
+    if idx >= 0 && str.from_int(idx) == part(f, 0) {
+      llm.ToolCallDelta(idx, part(f, 1), part(f, 2), part(f, 3))
+    } else {
+      llm.ToolCallDelta(-1, part(f, 0), part(f, 1), part(f, 2))
+    }
+  } else if str.substr(s, 0, 5) == "done:" {
+    let f = str.split(s, ":")
+    let cached = if list.length(f) > 3 { str.to_int(part(f, 3)) } else { -1 }
+    llm.Done(llm.Usage(str.to_int(part(f, 1)), str.to_int(part(f, 2)), cached))
+  } else if str.substr(s, 0, 6) == "error:" {
+    let f = str.split(after("error:", s), "|")
+    llm.Error(part(f, 0), part(f, 1))
+  } else if s == "gate" {
+    llm.Error("__gate__", "")
+  } else {
+    llm.Error("bad_script", s)
+  }
+}
+
+fn scripts_of(input) {
+  let raw = json.array_items(json.object_get(input, "llm_script"))
+  let rounds = match raw {
+        nil -> nil
+    cons(first, _) -> if json.is_string(first) { cons(json.JArr(raw), nil) } else { raw }
+
+  }
+  list.map(fn(round) { list.map(parse_event, strings(round)) }, rounds)
+}
+
+fn tool_specs_of(input) {
+  list.map(fn(v) {
+    ToolSpecFake(js(v, "name", ""), jb(v, "ok", true), js(v, "output", ""))
+  }, json.array_items(json.object_get(input, "tools")))
+}
+
+// llm_tool_specs：喂给 agent Deps 的 LLM 侧工具定义（真实 deps 传 tools 注册表
+// 的 name/description/schema；此处用最小合法 schema 保持同构，供向量断言请求体）。
+fn llm_tool_specs(input) {
+  list.map(fn(v) {
+    llm.ToolSpec(js(v, "name", ""), "fake tool",
+      json.parse_or_fail("{\"type\":\"object\",\"properties\":{}}"))
+  }, json.array_items(json.object_get(input, "tools")))
+}
+
+fn output_for(specs, name) {
+  match specs {
+    nil -> ToolSpecFake("", false, str.concat("unknown tool: ", name))
+    cons(s, rest) -> {
+      match s {
+        ToolSpecFake(n, ok, output) -> if n == name { s } else { output_for(rest, name) }
+      }
+    }
+  }
+}
+
+fn spec_ok(s) {
+  match s { ToolSpecFake(_, ok, _) -> ok }
+}
+
+fn spec_output(s) {
+  match s { ToolSpecFake(_, _, output) -> output }
+}
+
+fn budget_of(input) {
+  let c = json.object_get(input, "budget")
+  context.BudgetCfg(ji(c, "soft", 80000), ji(c, "hard", 200000),
+    ji(c, "tierMedium", 100000), ji(c, "tierHigh", 120000),
+    ji(c, "intervalLow", 20), ji(c, "intervalMedium", 10),
+    ji(c, "intervalHigh", 7), ji(c, "keepRecent", 5))
+}
+
+fn budget_detail(cfg) {
+  match cfg {
+    context.BudgetCfg(soft, hard, _, _, _, _, _, _) ->
+      str.concat("soft=", str.concat(str.from_int(soft),
+        str.concat("|hard=", str.from_int(hard))))
+  }
+}
+
+fn compact_message(text) {
+  context.Message("user", cons(context.Text(text), nil), true)
+}
+
+fn compact_result_of(input) {
+  let summary = js(input, "compact_summary", "SUMMARY")
+  let items = strings(json.object_get(input, "compact_messages"))
+  let messages = if null?(items) { cons(compact_message(summary), nil) }
+    else { list.map(compact_message, items) }
+  compact.CompactResult(summary, ji(input, "compact_tokens_before", 90000),
+    ji(input, "compact_tokens_after", 100), 2, list.length(messages), "major", messages)
+}
+
+fn prefix_count(items, prefix) {
+  match items {
+    nil -> 0
+    cons(s, rest) -> if str.substr(s, 0, str.length(prefix)) == prefix {
+      1 + prefix_count(rest, prefix)
+    } else { prefix_count(rest, prefix) }
+  }
+}
+
+// observer 只记录注入决策的调用与参数；tokens/decision 脚本由向量给出，不读时钟或环境。
+fn observer(observations, tokens, decisions, askYes, result, identities, identityUsed, runtimeText) {
+  receive {
+    ObserveMsg(kind, detail, reply) -> {
+      let _ = send(reply, Ack)
+      observer(list.append(observations, cons(str.concat(kind, str.concat("|", detail)), nil)),
+        tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    FetchObserveMsg(reply) -> {
+      let _ = send(reply, ObserveReply(observations))
+      observer(observations, tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    TokensMsg(reply) -> {
+      let n = list.nth(tokens, prefix_count(observations, "decide|"))
+      let _ = send(reply, TokenReply(if null?(n) { 0 } else { n }))
+      observer(observations, tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    DecideMsg(tokens_used, since, cfg, reply) -> {
+            let obs = list.append(list.append(observations, cons(str.concat("decide|",
+        str.concat(str.from_int(tokens_used), str.concat("|", str.from_int(since)))), nil)),
+        cons(str.concat("cfg|", cfg), nil))
+      let i = prefix_count(observations, "decide|")
+      let word = list.nth(decisions, i)
+      let _ = send(reply, DecideReply(if null?(word) { "none" } else { word }))
+      observer(obs, tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    AskDecisionMsg(reply) -> {
+      let _ = send(reply, BoolReply(askYes))
+      observer(list.append(observations, cons("ask|called", nil)),
+        tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    CompactMsg(count, reply) -> {
+      let _ = send(reply, CompactReply(result))
+      observer(list.append(observations, cons(str.concat("compact|", str.from_int(count)), nil)),
+        tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    // W5-11b：身份按 turn 步号消费；runtimeState WAL 写入后更新去重视图。
+    IdentityAsk(reply) -> {
+      let step = list.nth(identities, identityUsed)
+      let id = if null?(step) {
+        if list.length(identities) > 0 {
+          list.nth(identities, list.length(identities) - 1)
+        } else { types.RuntimeIdentity("", "", "", "") }
+      } else { step }
+      let _ = send(reply, id)
+      observer(observations, tokens, decisions, askYes, result, identities,
+        identityUsed + 1, runtimeText)
+    }
+    IdentityUsedAsk(reply) -> {
+      let _ = send(reply, TokenReply(identityUsed))
+      observer(observations, tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+    RuntimeStateMsg(payload) -> {
+      let t = runtime_state_text(payload)
+      observer(observations, tokens, decisions, askYes, result, identities,
+        identityUsed, if str.length(t) > 0 { t } else { runtimeText })
+    }
+    RuntimeLookupAsk(reply) -> {
+      let _ = send(reply, TextReply(runtimeText))
+      observer(observations, tokens, decisions, askYes, result, identities, identityUsed, runtimeText)
+    }
+  }
+}
+
+// gate 让脚本停在指定位置：测试观察到前序事件后再放流或取消，避免墙钟/sleep。
+fn is_gate(e) {
+  match e {
+    llm.Error("__gate__", _) -> true
+    _ -> false
+  }
+}
+
+fn stream_events(rec, events, target) {
+  match events {
+    nil -> 0
+    cons(e, rest) -> {
+      if is_gate(e) {
+        receive {
+          types.CancelSignal -> {
+            let _ = send(rec, CancelRecordMsg("llm"))
+            0
+          }
+          StreamReleaseMsg -> stream_events(rec, rest, target)
+        }
+      } else {
+        let _ = send(target, e)
+        stream_events(rec, rest, target)
+      }
+    }
+  }
+}
+
+fn resolve_waits(waits, n) {
+  match waits {
+    nil -> nil
+    cons(Waiter(k, reply), rest) -> {
+      if n >= k {
+        let _ = send(reply, BoolReply(true))
+        resolve_waits(rest, n)
+      } else {
+        cons(Waiter(k, reply), resolve_waits(rest, n))
+      }
+    }
+  }
+}
+
+fn find_pending(pend, i) {
+  match pend {
+    nil -> Pending(-1, self(), false, "")
+    cons(p, rest) -> {
+      match p {
+        Pending(index, _, _, _) -> if index == i { p } else { find_pending(rest, i) }
+      }
+    }
+  }
+}
+
+fn release_one(pend, i) {
+  match find_pending(pend, i) {
+    Pending(index, pid, ok, output) -> send(pid, ToolReleaseMsg(index, ok, output))
+  }
+}
+
+fn release_rest(pend, order) {
+  match pend {
+    nil -> 0
+    cons(Pending(i, pid, ok, output), rest) -> {
+      if list.member(i, order) {
+        release_rest(rest, order)
+      } else {
+        let _ = send(pid, ToolReleaseMsg(i, ok, output))
+        release_rest(rest, order)
+      }
+    }
+  }
+}
+
+fn release_all(pend, order) {
+  match order {
+    nil -> 0
+    cons(i, rest) -> {
+      let _ = release_one(pend, i)
+      release_all(pend, rest)
+    }
+  }
+  release_rest(pend, order)
+}
+
+fn find_ready(ready, i) {
+  match ready {
+    nil -> option.None
+    cons(r, rest) -> {
+      match r {
+        Ready(index, pid) -> if index == i { option.Some(pid) } else { find_ready(rest, i) }
+      }
+    }
+  }
+}
+
+fn finish_ready(ready, order) {
+  match order {
+    nil -> 0
+    cons(i, rest) -> {
+      match find_ready(ready, i) {
+        option.Some(pid) -> { let _ = send(pid, ToolGo) }
+        option.None -> 0
+      }
+      finish_ready(ready, rest)
+    }
+  }
+}
+
+fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
+    toolCalls, pending, released, ready, outputs, releaseOrder, expected,
+        concurrent, nextId, cancels, cancelWaits, hold, lastStream) {
+  receive {
+    SinkEventMsg(event) -> {
+      let n = list.length(events) + 1
+      recorder(list.append(events, cons(event, nil)), resolve_waits(waits, n),
+        requests, scripts, nextScript, wal, traces, toolCalls, pending, released,
+        ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    FetchEventsMsg(reply) -> {
+      let _ = send(reply, EventsReply(events))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    WaitEventsMsg(n, reply) -> {
+      if list.length(events) >= n {
+        let _ = send(reply, BoolReply(true))
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+      } else {
+        recorder(events, cons(Waiter(n, reply), waits), requests, scripts, nextScript,
+          wal, traces, toolCalls, pending, released, ready, outputs, releaseOrder,
+          expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+      }
+    }
+    LlmStreamMsg(request, target, reply) -> {
+      let sc = list.nth(scripts, nextScript)
+      let evs = if null?(sc) { nil } else { sc }
+      let rec = self()
+      let streamer = spawn(fn { stream_events(rec, evs, target) })
+      let _ = send(reply, StreamReply(streamer))
+      let slot = match lastStream {
+        ReleasePending -> { let _ = send(streamer, StreamReleaseMsg); Stream(streamer) }
+        _ -> Stream(streamer)
+      }
+      recorder(events, waits, list.append(requests, cons(request, nil)), scripts,
+        nextScript + 1, wal, traces, toolCalls, pending, released, ready, outputs,
+        releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, slot)
+    }
+    FetchLlmMsg(reply) -> {
+      let _ = send(reply, LlmReply(requests))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    BuildIndexMsg(reply) -> {
+      let _ = send(reply, IntReply(list.length(requests)))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    WalMsg(payload, reply) -> {
+      let _ = send(reply, Ack)
+      recorder(events, waits, requests, scripts, nextScript,
+        list.append(wal, cons(payload, nil)), traces, toolCalls, pending, released,
+        ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    FetchWalMsg(reply) -> {
+      let _ = send(reply, WalReply(wal))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    TraceMsg(event) -> {
+      recorder(events, waits, requests, scripts, nextScript, wal,
+        list.append(traces, cons(event, nil)), toolCalls, pending, released, ready,
+        outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    FetchTraceMsg(reply) -> {
+      let _ = send(reply, TraceReply(traces))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    NextIdMsg(reply) -> {
+      let _ = send(reply, TextReply(str.concat("id-", str.from_int(nextId))))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId + 1, cancels, cancelWaits, hold, lastStream)
+    }
+    ToolBeginMsg(name, args, pid) -> {
+      let spec = output_for(outputs, name)
+            // 屏栅索引按当前批次（pending）计：release_order 是「本轮第几个调用」，跨轮复用。
+      let i = list.length(pending)
+      let call = str.concat(name, str.concat("|", args))
+      let nextCalls = list.append(toolCalls, cons(call, nil))
+      let nextPending = list.append(pending,
+        cons(Pending(i, pid, spec_ok(spec), spec_output(spec)), nil))
+      if hold == false && (expected <= 0 || list.length(nextPending) >= expected) {
+        release_all(nextPending, releaseOrder)
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, nextCalls,
+          nil, nextPending, ready, outputs, releaseOrder, expected, true, nextId, cancels, cancelWaits, hold, lastStream)
+      } else {
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, nextCalls,
+          nextPending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+      }
+    }
+    ToolReadyMsg(i, pid) -> {
+      let nextReady = list.append(ready, cons(Ready(i, pid), nil))
+      if list.length(released) > 0 && list.length(nextReady) >= list.length(released) {
+        finish_ready(nextReady, releaseOrder)
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+          pending, released, nil, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+      } else {
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+          pending, released, nextReady, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+      }
+    }
+    FetchToolMsg(reply) -> {
+      let _ = send(reply, ToolReply(toolCalls, concurrent))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    CancelRecordMsg(kind) -> {
+      let n = list.length(cancels) + 1
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId,
+        list.append(cancels, cons(kind, nil)), resolve_waits(cancelWaits, n), hold, lastStream)
+    }
+    FetchCancelMsg(reply) -> {
+      let _ = send(reply, CancelReply(cancels))
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+    }
+    WaitCancelMsg(n, reply) -> {
+      if list.length(cancels) >= n {
+        let _ = send(reply, BoolReply(true))
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+      } else {
+        recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId,
+          cancels, cons(Waiter(n, reply), cancelWaits), hold, lastStream)
+      }
+    }
+    ReleaseStreamMsg(reply) -> {
+      match lastStream {
+        Stream(pid) -> { let _ = send(pid, StreamReleaseMsg) }
+        NoStream -> 0
+        ReleasePending -> 0
+      }
+      let _ = send(reply, Ack)
+      let slot = match lastStream {
+        NoStream -> ReleasePending
+        other -> other
+      }
+      recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, slot)
+    }
+  }
+}
+
+// new: 从向量 input 构造 fake；expected_concurrency 决定工具屏栅宽度。
+pub fn new(input) {
+  let ep = json.object_get(input, "expected_concurrency")
+  let expected = if json.is_int(ep) { json.int_value(ep) } else { 0 }
+  let now = js(input, "now", "t-fake")
+  let ord = ints(json.object_get(input, "release_order"))
+  let specs = tool_specs_of(input)
+  let hold = jb(input, "hold_tools", false)
+  let pid = spawn(fn {
+    recorder(nil, nil, nil, scripts_of(input), 0, nil, nil, nil, nil, nil, nil,
+      specs, ord, expected, false, 1, nil, nil, hold, NoStream)
+  })
+  let obs = spawn(fn {
+    observer(nil, ints(json.object_get(input, "tokens_by_call")),
+      strings(json.object_get(input, "decide_script")),
+      if js(input, "ask_answer", "no") == "yes" { true } else { false },
+            compact_result_of(input), identity_steps_of(input), 0, "")
+  })
+  let sink = spawn(fn { sink_loop(nil, nil) })
+  Fake(sink, pid, obs)
+}
+
+fn sink_loop(events, waits) {
+  receive {
+    types.TurnEventValue(event) -> {
+      let n = list.length(events) + 1
+      sink_loop(list.append(events, cons(event, nil)), resolve_waits(waits, n))
+    }
+    WaitEventsMsg(n, reply) -> {
+      if list.length(events) >= n {
+        let _ = send(reply, BoolReply(true))
+        sink_loop(events, waits)
+      } else {
+        sink_loop(events, cons(Waiter(n, reply), waits))
+      }
+    }
+    FetchEventsMsg(reply) -> {
+      let _ = send(reply, EventsReply(events))
+      sink_loop(events, waits)
+    }
+  }
+}
+
+fn llm_stream(rec, req, target) {
+  let _ = send(rec, LlmStreamMsg(req, target, self()))
+  match recv() {
+    StreamReply(pid) -> pid
+  }
+}
+
+fn await_tool_go(rec) {
+  receive {
+    types.CancelSignal -> {
+      let _ = send(rec, CancelRecordMsg("tool"))
+      0
+    }
+    ToolGo -> 0
+  }
+}
+
+fn tool_execute(rec, name, args, ctx) {
+  let me = self()
+  let _ = send(rec, ToolBeginMsg(name, args, me))
+  receive {
+    types.CancelSignal -> {
+      let _ = send(rec, CancelRecordMsg("tool"))
+      tools.ToolResult("", false, "cancelled")
+    }
+    ToolReleaseMsg(index, ok, output) -> {
+      let _ = send(rec, ToolReadyMsg(index, me))
+      let _ = await_tool_go(rec)
+      tools.ToolResult("", ok, output)
+    }
+  }
+}
+
+fn model() {
+  config.Model("fake-model", "fake", "", "openai-completions", 10000, 100, false, nil, "")
+}
+
+fn nonempty_message(role, text) {
+  if str.length(text) == 0 { nil } else { cons(llm.Message(role, text, "", nil, ""), nil) }
+}
+
+// W5-12：message_edits[n] 只作用于第 n 个请求发出的 wire 副本，agent 历史不变。
+// drop_tail:k 保留前 k-1 条 agent 消息（k 为向量给出的截断位置）；
+// set_at_index 是 0 基下标，改一条消息的 content。
+fn set_message_content(messages, i, content) {
+  match messages {
+    nil -> nil
+    cons(m, rest) -> if i == 0 {
+      match m {
+        llm.Message(role, _, callId, calls, reasoning) ->
+          cons(llm.Message(role, content, callId, calls, reasoning), rest)
+      }
+    } else if i < 0 { cons(m, rest) }
+    else { cons(m, set_message_content(rest, i - 1, content)) }
+  }
+}
+
+fn apply_message_edits(input, messages, idx) {
+  let edits = json.array_items(json.object_get(input, "message_edits"))
+  let edit = list.nth(edits, idx)
+  if json.is_object(edit) {
+    let n = ji(edit, "drop_tail", 0)
+    let trimmed = if n > 0 { list.take(n - 1, messages) } else { messages }
+    let at = json.object_get(edit, "set_at_index")
+    if json.is_int(at) {
+      set_message_content(trimmed, json.int_value(at), js(edit, "set_content", ""))
+    } else { trimmed }
+  } else { messages }
+}
+
+// per-turn 注入由 Deps 的 ctx_build 构造；agent 源码不接触文件，也不硬编码注入内容。
+// 与真实 deps 共用 prompt.ctx_build：prefix 是一条 user 消息，skills 先于 instructions。
+// 旧 agent 向量把顶层 system 也记成一条 message（legacy）；injection-order 用 real 形状断言 prefix 在 index 0。
+fn injection_messages(input, system) {
+  let skills = list.take(7, strings(json.object_get(input, "injection_skills")))
+  let skillText = str.join(list.map(fn(s) { str.concat("- ", s) }, skills), "\n")
+  let base = if js(input, "injection_wire", "legacy") == "real" { nil } else {
+    nonempty_message("system", system)
+  }
+  prompt.ctx_build(base, skillText, js(input, "injection_instructions", ""))
+}
+
+fn observe(obs, kind, detail) {
+  let _ = send(obs, ObserveMsg(kind, detail, self()))
+  match recv() { Ack -> 0 }
+}
+
+fn ctx_tokens(obs) {
+  let _ = send(obs, TokensMsg(self()))
+  match recv() { TokenReply(n) -> n }
+}
+
+fn ctx_decide(obs, tokens, since, cfg) {
+  let _ = send(obs, DecideMsg(tokens, since, cfg, self()))
+    let word = match recv() { DecideReply(w) -> w }
+  if word == "force" { context.Force }
+  else if word == "ask" { context.Ask }
+  else { context.None }
+}
+
+fn ctx_ask(obs) {
+  let _ = send(obs, AskDecisionMsg(self()))
+  match recv() { BoolReply(ok) -> ok }
+}
+
+fn ctx_compact(obs, messages) {
+  let _ = send(obs, CompactMsg(list.length(messages), self()))
+  match recv() { CompactReply(result) -> result }
+}
+
+fn exec_ctx(names) {
+  let fs = tools.Fs(fn(_) { nil }, fn(_, _) { 0 }, fn(_) { 0 })
+  // W7-2 机械修正：ExecCtx 增 env 字段（fake agent 不触发 bash env 注入，恒为空表）。
+  tools.ExecCtx("/tmp", 1, 10000, names, ["/tmp"], "/tmp", fs, nil,
+    tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil)
+}
+
+pub fn deps(ff, input) {
+  match ff {
+        Fake(_, rec, obs) -> {
+      let names = strings(json.object_get(input, "known_tools"))
+      let now = js(input, "now", "t-fake")
+      let budget = budget_of(input)
+      let llm_stream_fn = fn(req, target) { llm_stream(rec, req, target) }
+      let tool_execute_fn = fn(name, args, ctx) { tool_execute(rec, name, args, ctx) }
+      let ctx_build_fn = fn(system, messages) {
+        let _ = send(rec, BuildIndexMsg(self()))
+        let idx = receive {
+          IntReply(n) -> n
+        }
+        list.append(injection_messages(input, system),
+          apply_message_edits(input, messages, idx))
+      }
+      let ctx_compact_ctx = compact.ContextDeps(js(input, "system", ""), nil, budget,
+        fn(_, _, _) { 0 }, fn(_) { 0 }, fn(_) { 0 }, fn(_) { 0 }, 0)
+      let wal_append_fn = fn(payload) {
+        let _ = send(rec, WalMsg(payload, self()))
+        let _ = send(obs, RuntimeStateMsg(payload))
+        match recv() {
+          Ack -> 0
+        }
+      }
+      let trace_emit_fn = fn(event) { send(rec, TraceMsg(event)) }
+      // W3-2：events.jsonl 镜像观察面（"success:error" 形制进 obs 收集）。
+      let events_mirror_fn = fn(success, error) {
+        observe(obs, "mirror", str.concat(if success { "true" } else { "false"},
+          str.concat(":", error)))
+      }
+      let now_fn = fn() { now }
+      let new_id_fn = fn() {
+        let _ = send(rec, NextIdMsg(self()))
+        match recv() {
+          TextReply(text) -> text
+        }
+      }
+      let tokens_fn = fn(_messages) { ctx_tokens(obs) }
+      let decide_fn = fn(tokens, since, cfg) {
+        ctx_decide(obs, tokens, since, budget_detail(cfg))
+      }
+      let compact_fn = fn(messages, _ctx) { ctx_compact(obs, messages) }
+      let ask_fn = fn() { ctx_ask(obs) }
+      let identity_fn = fn() {
+        let _ = send(obs, IdentityAsk(self()))
+        match recv() {
+          id -> id
+        }
+      }
+      let lookup_fn = fn() {
+        let _ = send(obs, RuntimeLookupAsk(self()))
+        match recv() {
+          TextReply(text) -> text
+        }
+      }
+      types.Deps(llm_stream_fn, tool_execute_fn, ctx_build_fn,
+        compact_fn, decide_fn, wal_append_fn,
+        trace_emit_fn, now_fn, new_id_fn, model(),
+        js(input, "system", ""), names, exec_ctx(names), budget,
+                tokens_fn, ctx_compact_ctx, ask_fn, events_mirror_fn,
+        llm_tool_specs(input), identity_fn, lookup_fn)
+
+    }
+  }
+}
+
+pub fn sink(ff) {
+  match ff { Fake(s, _, _) -> s }
+}
+
+pub fn wait_events(ff, n, ms) {
+  match ff {
+    Fake(s, _, _) -> {
+      let _ = send(s, WaitEventsMsg(n, self()))
+      match recv_after(ms) {
+        BoolReply(ok) -> ok
+        nil -> false
+      }
+    }
+  }
+}
+
+pub fn events(ff) {
+  match ff {
+    Fake(s, _, _) -> {
+      let _ = send(s, FetchEventsMsg(self()))
+      match recv() {
+        EventsReply(xs) -> xs
+      }
+    }
+  }
+}
+
+pub fn llm_requests(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, FetchLlmMsg(self()))
+      match recv() {
+        LlmReply(xs) -> xs
+      }
+    }
+  }
+}
+
+pub fn wal_entries(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, FetchWalMsg(self()))
+      match recv() {
+        WalReply(xs) -> xs
+      }
+    }
+  }
+}
+
+pub fn trace_events(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, FetchTraceMsg(self()))
+      match recv() {
+        TraceReply(xs) -> xs
+      }
+    }
+  }
+}
+
+pub fn tool_calls(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, FetchToolMsg(self()))
+      match recv() {
+        ToolReply(calls, _) -> calls
+      }
+    }
+  }
+}
+
+pub fn tool_concurrent(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, FetchToolMsg(self()))
+      match recv() {
+        ToolReply(_, ok) -> ok
+      }
+    }
+  }
+}
+pub fn cancel_records(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, FetchCancelMsg(self()))
+      match recv() {
+        CancelReply(xs) -> xs
+      }
+    }
+  }
+}
+
+pub fn wait_cancels(ff, n, ms) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, WaitCancelMsg(n, self()))
+      match recv_after(ms) {
+        BoolReply(ok) -> ok
+        nil -> false
+      }
+    }
+  }
+}
+
+pub fn release_stream(ff) {
+  match ff {
+    Fake(_, rec, _) -> {
+      let _ = send(rec, ReleaseStreamMsg(self()))
+      match recv() {
+        Ack -> 0
+      }
+    }
+  }
+}
+
+pub fn observations(ff) {
+  match ff {
+    Fake(_, _, obs) -> {
+      let _ = send(obs, FetchObserveMsg(self()))
+      match recv() {
+        ObserveReply(items) -> items
+      }
+    }
+  }
+}
+
+pub fn identity_steps_used(ff) {
+  match ff {
+    Fake(_, _, obs) -> {
+      let _ = send(obs, IdentityUsedAsk(self()))
+      match recv() {
+        TokenReply(n) -> n
+      }
+    }
+  }
+}

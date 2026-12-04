@@ -1,0 +1,22 @@
+{
+  "id": "acp/probe-outcomes",
+  "module": "acp",
+  "source": "规格推导 + 用户验收场景：docs/modules/10-acp.md:218-232（probe 生命周期表与 1000ms 由来）、.pge/tasks/task-W4-4-switch.md §11（忙时语义不变）：忙时/超时/异型消息必须显式识别为拒绝；1000ms 探测窗口超时后由调用方记日志并排队到同一 actor（不是隐藏重试）",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "sessionId": "sid-w44-probe-1f0a",
+    "prompts": [
+      "W44-PROBE-FIRST-1f0a",
+      "W44-PROBE-SECOND-1f0a"
+    ]
+  },
+  "expect": {
+    "busy": "ProbeBusy",
+    "timeout": "ProbeTimeout",
+    "stale": "ProbeStale",
+    "stale_bool": "false"
+  }
+}

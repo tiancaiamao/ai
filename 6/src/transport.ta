@@ -1,0 +1,534 @@
+// src/transport.ta — P5-T2a：ctl 协议的真实 TCP loopback 适配器。
+// 唯一的 tcp.listen/connect/read/write/close 与 bufio 行帧装配处；ctl 业务模块只经注入函数使用。
+// socket id 用 "tcp-<fd>"：ctl.Socket 只承载字符串，send_line/close_line 在此解析回连接。
+
+import "ai6:modules/ctl/client" as client
+import "ai6:modules/common" as common
+import "ai6:modules/ctl/server" as server
+import "ai6:modules/ctl/types" as ctl
+import "tinyactor:lib/bufio"
+import "tinyactor:lib/cmp"
+import "tinyactor:lib/dict"
+import "tinyactor:lib/list"
+import "tinyactor:lib/net"
+import "tinyactor:lib/option"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/tcp"
+import "tinyactor:lib/time"
+import "tinyactor:lib/down" as down
+
+// 对外句柄：listener 控制器 + 连接注册表。
+pub type Transport { Transport(ctl : Pid, conns : Pid) }
+
+type TReserve { TReserve(reply : Pid) }
+type TBind { TBind(addr : String, server : Pid, reply : Pid) }
+type TStop { TStop(reply : Pid) }
+type TAccept { TAccept }
+type TAcceptStop { TAcceptStop }
+type TListenerClosed { TListenerClosed }
+
+type TPending { TPending(port : Int, conn : tcp.TcpConn) }
+type TListener { TListener(port : Int, conn : tcp.TcpConn, accept : Pid) }
+
+type TTrack { TTrack(id : String, conn : tcp.TcpConn, dest : TDest) }
+type TConnect { TConnect(id : String, conn : tcp.TcpConn, dest : TDest, reply : Pid) }
+type TConnectAck { TConnectAck() }
+type TUntrack { TUntrack(id : String) }
+type TClientDisconnect { TClientDisconnect(tag : String) }
+type TRoute { TRoute(tag : String, line : String) }
+type TRegister { TRegister(tag : String, pid : Pid) }
+type TCloseConn { TCloseConn(id : String) }
+type TWriteLine { TWriteLine(id : String, line : String, reply : Pid) }
+type TWriterLine { TWriterLine(line : String) }
+type TWriterStop { TWriterStop() }
+type TWriteAck { TWriteAck(n : Int) }
+type TWriteFailed { TWriteFailed(id : String) }
+type TWriteFailures { TWriteFailures(reply : Pid) }
+type TWriteFailuresReply { TWriteFailuresReply(n : Int) }
+type TCloseAll { TCloseAll(reply : Pid) }
+type TCount { TCount(reply : Pid) }
+type TCountReply { TCountReply(n : Int) }
+
+type TDest { TServerDest(pid : Pid); TClientDest(tag : String) }
+type TTarget { TTarget(pid : Pid, pending : List(String)) }
+
+const PORT_START = 36000
+const PORT_END = 46000
+const CONNECT_TIMEOUT_MS = 3000
+
+fn conn_fd(conn) {
+  match conn { tcp.Conn(fd) -> fd }
+}
+
+fn conn_id(conn) {
+  str.concat("tcp-", str.from_int(conn_fd(conn)))
+}
+
+fn port_of(addr) {
+  let i = str.index_of(addr, ":")
+  if i < 0 { -1 } else {
+    str.to_int(str.substr(addr, i + 1, str.length(addr) - i - 1))
+  }
+}
+
+fn close_option_conn(opt) {
+  match opt {
+    option.Some(TPending(_, conn)) -> { let _ = tcp.close(conn); 0 }
+    option.None -> 0
+  }
+}
+
+// reserve：在 serve 计算 addr 之前先绑定端口，避免 port() 与 listen() 之间被别的进程抢占。
+fn reserve_port(next) {
+  if next >= PORT_END {
+    option.None
+  } else {
+    match tcp.listen(next) {
+      result.Ok(conn) -> option.Some(TPending(next, conn))
+      result.Err(_) -> reserve_port(next + 1)
+    }
+  }
+}
+
+// accept worker：只做 accept + 注册连接；listener 由 controller 持有并在 stop 时关闭。
+fn accept_loop(listener, conns, ctl_pid, server_pid) {
+  receive {
+    TAcceptStop -> {
+      let _ = tcp.close(listener)
+      0
+    }
+    TAccept -> {
+      match tcp.accept(listener) {
+        result.Ok(conn) -> {
+          let _ = send(conns, TTrack(conn_id(conn), conn, TServerDest(server_pid)))
+          let _ = send(self(), TAccept)
+          accept_loop(listener, conns, ctl_pid, server_pid)
+        }
+        result.Err(_) -> {
+          // 可能是 stop 关闭 listener 唤醒；先查看待处理 stop，再决定是否继续。
+          match recv_after(0) {
+            TAcceptStop -> {
+              let _ = tcp.close(listener)
+              0
+            }
+            _ -> {
+              let _ = time.sleep(5)
+              let _ = send(self(), TAccept)
+              accept_loop(listener, conns, ctl_pid, server_pid)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn bind_addr(addr, server_pid, conns, ctl_pid, pending, listener) {
+  let port = port_of(addr)
+  let chosen = match pending {
+    option.Some(TPending(p, conn)) -> if p == port { option.Some(conn) } else { option.None }
+    option.None -> option.None
+  }
+  match chosen {
+    option.Some(conn) -> {
+      match pending {
+        option.Some(TPending(_, other)) ->
+        if conn_fd(other) != conn_fd(conn) { let _ = tcp.close(other); 0 } else { 0 }
+        option.None -> 0
+      }
+      option.Some(conn)
+    }
+    option.None -> {
+      // 未预占端口（如测试直接 listen）时也允许绑定。
+      match tcp.listen(port) {
+        result.Ok(conn) -> option.Some(conn)
+        result.Err(_) -> option.None
+      }
+    }
+  }
+}
+
+fn ctl_loop(conns, pending, listener, next) {
+  receive {
+    TReserve(reply) -> {
+      let _ = close_option_conn(pending)
+      match reserve_port(next) {
+        option.Some(p) -> {
+          let port = match p { TPending(n, _) -> n }
+          let _ = send(reply, port)
+          ctl_loop(conns, option.Some(p), listener, port + 1)
+        }
+        option.None -> {
+          let _ = send(reply, -1)
+          ctl_loop(conns, option.None, listener, next)
+        }
+      }
+    }
+    TBind(addr, srv, reply) -> {
+      let bound = bind_addr(addr, srv, conns, self(), pending, listener)
+      match bound {
+        option.None -> {
+          let _ = send(reply, 2)
+          ctl_loop(conns, option.None, listener, next)
+        }
+        option.Some(conn) -> {
+          let self_pid = self()
+          let accept = spawn(fn { accept_loop(conn, conns, self_pid, srv) })
+          let _ = send(accept, TAccept)
+          let _ = send(reply, 0)
+          ctl_loop(conns, option.None, option.Some(TListener(port_of(addr), conn, accept)), next)
+        }
+      }
+    }
+    TListenerClosed -> ctl_loop(conns, pending, option.None, next)
+    TStop(reply) -> {
+      match listener {
+        option.Some(TListener(_, conn, accept)) -> {
+          let _ = tcp.close(conn)
+          let _ = send(accept, TAcceptStop)
+        }
+        option.None -> 0
+      }
+      let _ = close_option_conn(pending)
+      let _ = send(conns, TCloseAll(self()))
+      match recv() {
+        TCloseAll(_) -> 0
+      }
+      let _ = send(reply, 0)
+      ctl_loop(conns, option.None, option.None, next)
+    }
+  }
+}
+
+// client 连接 EOF 时通知 observer：watch --follow 据此从 lastSeq+1 续订阅。
+fn reader_stop(conns, id, dest) {
+  let _ = send(conns, TUntrack(id))
+  match dest {
+    TClientDest(tag) -> { let _ = send(conns, TClientDisconnect(tag)); 0 }
+    TServerDest(_) -> 0
+  }
+}
+
+// reader：把 TCP 字节流按 '\n' 切成 ctl 协议行；server 连接等 ack，client 连接投递给注册的 observer。
+fn reader_loop(id, conn, dest, conns, reader) {
+  match bufio.read_until(reader, "\n") {
+    result.Err(_) -> {
+      let _ = reader_stop(conns, id, dest)
+      0
+    }
+    result.Ok(bufio.Step(line_opt, rest)) -> {
+      match line_opt {
+        option.None -> {
+          let _ = reader_stop(conns, id, dest)
+          0
+        }
+        option.Some(line) -> {
+          if str.length(line) == 0 {
+            let _ = reader_stop(conns, id, dest)
+            0
+          } else {
+            match dest {
+              TServerDest(srv) -> {
+                let _ = send(srv, server.ServerLine(ctl.Socket(id), line, self()))
+                let _ = recv_after(1000)
+                0
+              }
+              TClientDest(tag) -> {
+                let _ = send(conns, TRoute(tag, line))
+                0
+              }
+            }
+            reader_loop(id, conn, dest, conns, rest)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn target_send(t, line) {
+  match t {
+    TTarget(pid, pending) -> {
+      match pending {
+        nil -> {
+          let _ = send(pid, line)
+          TTarget(pid, nil)
+        }
+        _ -> TTarget(pid, list.append(pending, cons(line, nil)))
+      }
+    }
+  }
+}
+
+fn flush_target(t) {
+  match t {
+    TTarget(pid, pending) -> {
+      list.each(fn(line) { let _ = send(pid, line); 0 }, pending)
+      TTarget(pid, nil)
+    }
+  }
+}
+
+fn target_of(targets, tag) {
+  match dict.get(targets, tag) {
+    option.Some(t) -> t
+    option.None -> TTarget(nil, nil)
+  }
+}
+
+// 每条连接的写 actor：背压只挂住这一条连接，不会阻塞服务端广播方；
+// mailbox 天然保持同一连接的行序（subscribe reply → prompt result → update/TurnEnd）。
+// 写失败时主动上报 conns_loop，不再静默丢弃这一行。
+fn writer_loop(conn, conns, id) {
+  receive {
+    TWriterLine(line) -> {
+      let n = write_once(conn_fd(conn), line)
+      if n < 0 {
+        let _ = send(conns, TWriteFailed(id))
+        0
+      } else {
+        writer_loop(conn, conns, id)
+      }
+    }
+    TWriterStop -> 0
+  }
+}
+
+fn stop_writer(writers, id) {
+  match dict.get(writers, id) {
+    option.Some(writer) -> { let _ = send(writer, TWriterStop); 0 }
+    option.None -> 0
+  }
+  dict.remove(writers, id)
+}
+
+fn conns_loop(conns, targets, writers, watched, failures) {
+  receive {
+    TTrack(id, conn, dest) -> {
+      let conns_pid = self()
+      let _ = spawn(fn { reader_loop(id, conn, dest, conns_pid, bufio.reader_new_fd(conn_fd(conn))) })
+      let writer = spawn(fn { writer_loop(conn, conns_pid, id) })
+      // writer 异常退出也要变成可观测的失败，不能让后续 send_line 入队到死 actor。
+      let ref = monitor(writer)
+      conns_loop(dict.insert(conns, id, conn), targets,
+        dict.insert(writers, id, writer), dict.insert(watched, str.from_int(ref), id), failures)
+    }
+    TConnect(id, conn, dest, reply) -> {
+      let conns_pid = self()
+      let _ = spawn(fn { reader_loop(id, conn, dest, conns_pid, bufio.reader_new_fd(conn_fd(conn))) })
+      let writer = spawn(fn { writer_loop(conn, conns_pid, id) })
+      let ref = monitor(writer)
+      let _ = send(reply, TConnectAck())
+      conns_loop(dict.insert(conns, id, conn), targets,
+        dict.insert(writers, id, writer), dict.insert(watched, str.from_int(ref), id), failures)
+    }
+    TUntrack(id) -> conns_loop(dict.remove(conns, id), targets,
+      stop_writer(writers, id), watched, failures)
+    down.Down(ref, _, _) -> {
+      let key = str.from_int(ref)
+      match dict.get(watched, key) {
+        option.Some(id) -> {
+          match dict.get(writers, id) {
+            option.Some(_) -> conns_loop(conns, targets, dict.remove(writers, id),
+              dict.remove(watched, key), failures + 1)
+            option.None -> conns_loop(conns, targets, writers, dict.remove(watched, key), failures)
+          }
+        }
+        option.None -> conns_loop(conns, targets, writers, watched, failures)
+      }
+    }
+    TWriteFailed(id) -> conns_loop(conns, targets, stop_writer(writers, id), watched, failures + 1)
+    TClientDisconnect(tag) -> {
+      match target_of(targets, tag) {
+        TTarget(pid, pending) -> if pid == nil {
+          conns_loop(conns, dict.insert(targets, tag, TTarget(nil, pending)), writers,
+            watched, failures)
+        } else {
+          let _ = send(pid, client.ClientDisconnect)
+          conns_loop(conns, targets, writers, watched, failures)
+        }
+      }
+    }
+    TRoute(tag, line) -> {
+      let msg = client_line(line)
+      let t = target_of(targets, tag)
+      let next = match t {
+        TTarget(pid, pending) -> if pid == nil {
+          TTarget(nil, list.append(pending, cons(msg, nil)))
+        } else {
+          let _ = send(pid, msg)
+          TTarget(pid, pending)
+        }
+      }
+      conns_loop(conns, dict.insert(targets, tag, next), writers, watched, failures)
+    }
+    TRegister(tag, pid) -> {
+      let t = match dict.get(targets, tag) {
+        option.Some(TTarget(_, pending)) -> TTarget(pid, pending)
+        option.None -> TTarget(pid, nil)
+      }
+      conns_loop(conns, dict.insert(targets, tag, flush_target(t)), writers, watched, failures)
+    }
+    TCloseConn(id) -> {
+      match dict.get(conns, id) {
+        option.Some(conn) -> { let _ = tcp.close(conn); 0 }
+        option.None -> 0
+      }
+      conns_loop(dict.remove(conns, id), targets, stop_writer(writers, id), watched, failures)
+    }
+        TWriteLine(id, line, reply) -> {
+      let next_failures = match dict.get(writers, id) {
+        option.Some(writer) -> {
+          // 只确认入队：conns_loop 不做 socket 写，不会把广播方拖进背压。
+          let _ = send(writer, TWriterLine(line))
+          let _ = send(reply, TWriteAck(str.length(line)))
+          failures
+        }
+        option.None -> {
+          // writer 已停/已死：显式回负，不能让广播方以为这行送到了。
+          let _ = send(reply, TWriteAck(-1))
+          failures + 1
+        }
+      }
+      conns_loop(conns, targets, writers, watched, next_failures)
+    }
+    TCloseAll(reply) -> {
+      list.each(fn(key) {
+        match dict.get(conns, key) {
+          option.Some(conn) -> { let _ = tcp.close(conn); 0 }
+          option.None -> 0
+        }
+      }, dict.keys(conns))
+      list.each(fn(id) { let _ = stop_writer(writers, id); 0 }, dict.keys(writers))
+      let _ = send(reply, TCloseAll(reply))
+      conns_loop(dict.str_new(), targets, dict.str_new(), dict.str_new(), failures)
+    }
+    TWriteFailures(reply) -> {
+      let _ = send(reply, TWriteFailuresReply(failures))
+      conns_loop(conns, targets, writers, watched, failures)
+    }
+    TCount(reply) -> {
+      let _ = send(reply, TCountReply(dict.size(conns)))
+      conns_loop(conns, targets, writers, watched, failures)
+    }
+  }
+}
+
+// client_line 用独立函数包一层：ADT 构造器在闭包里直接引用会被当作函数引用。
+fn client_line(line) { client.ClientLine(line) }
+
+// ---------- 对外 API ----------
+
+pub fn new() {
+  let conns = spawn(fn {
+    conns_loop(dict.str_new(), dict.str_new(), dict.str_new(), dict.str_new(), 0)
+  })
+  let ctl_pid = spawn(fn { ctl_loop(conns, option.None, option.None, PORT_START) })
+  Transport(ctl_pid, conns)
+}
+
+fn pid_of(t) {
+  match t { Transport(p, _) -> p }
+}
+
+fn conns_of(t) {
+  match t { Transport(_, p) -> p }
+}
+
+pub fn reserve(t) {
+  let reply = self()
+  let _ = send(pid_of(t), TReserve(reply))
+  match recv() { port -> port }
+}
+
+pub fn listen(t, addr, srv) {
+  let reply = self()
+  let _ = send(pid_of(t), TBind(addr, srv, reply))
+  match recv() { code -> code }
+}
+
+pub fn stop(t) {
+  let reply = self()
+  let _ = send(pid_of(t), TStop(reply))
+  match recv() { code -> code }
+}
+
+pub fn connect(t, addr, tag) {
+  let port = port_of(addr)
+  match tcp.connect("127.0.0.1", port, CONNECT_TIMEOUT_MS) {
+    result.Err(_) -> ctl.Socket("")
+    result.Ok(conn) -> {
+      let id = conn_id(conn)
+      let reply = self()
+      // 先等 writer 登记完成：send_line 必须能在第一条请求到达时看到它。
+      let _ = send(conns_of(t), TConnect(id, conn, TClientDest(tag), reply))
+      receive { TConnectAck() -> ctl.Socket(id) }
+    }
+  }
+}
+
+pub fn register(t, tag, pid) {
+  let _ = send(conns_of(t), TRegister(tag, pid))
+  0
+}
+
+// write_once: 短写续写；EAGAIN 时 VM 会重放整条 net.write CALL，nil 分支仅作兜底。
+// 该函数只由按连接 writer actor 调用，背压不会传到广播方。
+
+fn write_once(fd, text) {
+  match net.write(fd, text) {
+    // 正常路径下 EAGAIN 由 VM 重放整条 CALL，不会返回 nil；真返回即视为失败。
+    nil -> -1
+    -1 -> -1
+    n -> if n >= str.length(text) { n } else {
+      let rest = write_once(fd, str.substr(text, n, str.length(text) - n))
+      if rest < 0 { -1 } else { n + rest }
+    }
+  }
+}
+
+pub fn send_line(t, id, line) {
+  if common.starts_with(id, "tcp-") {
+    // 排队到该连接的 writer actor：慢订阅者的背压不会阻塞广播方。
+    // 返回 >=0 表示已入队，<0 表示目标 writer 不存在/已停，广播方必须能看见。
+    let reply = self()
+    let _ = send(conns_of(t), TWriteLine(id, str.concat(line, "\n"), reply))
+    // receive 是选择性收：同连接其他消息留在邮箱，不会被当成写回执吞掉。
+    receive { TWriteAck(n) -> n }
+  } else {
+    // kill/shutdown 只有 id-file 里的地址，没有当前连接的 socket id。
+    match tcp.connect("127.0.0.1", port_of(id), CONNECT_TIMEOUT_MS) {
+      result.Err(_) -> -1
+      result.Ok(conn) -> {
+        let n = write_once(conn_fd(conn), str.concat(line, "\n"))
+        let _ = tcp.close(conn)
+        n
+      }
+    }
+  }
+}
+
+// 写失败 / writer 死亡 / 目标不存在都会累计在这里，供调用方轮询或打日志。
+pub fn write_failures(t) {
+  let reply = self()
+  let _ = send(conns_of(t), TWriteFailures(reply))
+  receive { TWriteFailuresReply(n) -> n }
+}
+
+pub fn close_line(t, id) {
+  let _ = send(conns_of(t), TCloseConn(id))
+  0
+}
+
+pub fn close_all(t) {
+  let reply = self()
+  let _ = send(conns_of(t), TCloseAll(reply))
+  match recv() { _ -> 0 }
+}
+
+pub fn conn_count(t) {
+  let reply = self()
+  let _ = send(conns_of(t), TCount(reply))
+  match recv() { TCountReply(n) -> n }
+}

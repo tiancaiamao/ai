@@ -1,0 +1,42 @@
+{
+  "id": "session/wal/replay-deterministic",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §3/§5/§7；docs/design.md §4 D5、§5 P0 Feature 6、§6 边界条件；新格式不兼容旧 session R4.10；20 条 entry 重复 replay 100 次，规范化状态文本逐次相等",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/home/ai6-append\",\"id\":\"s-deterministic\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"m1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"m2\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e3\",\"message\":{\"content\":[{\"text\":\"m3\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e2\",\"seq\":3,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e4\",\"message\":{\"content\":[{\"text\":\"m4\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e3\",\"seq\":4,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e5\",\"message\":{\"content\":[{\"text\":\"m5\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e4\",\"seq\":5,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e6\",\"message\":{\"content\":[{\"text\":\"m6\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e5\",\"seq\":6,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e7\",\"message\":{\"content\":[{\"text\":\"m7\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e6\",\"seq\":7,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e8\",\"message\":{\"content\":[{\"text\":\"m8\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e7\",\"seq\":8,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e9\",\"message\":{\"content\":[{\"text\":\"m9\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e8\",\"seq\":9,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e10\",\"message\":{\"content\":[{\"text\":\"m10\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e9\",\"seq\":10,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e11\",\"message\":{\"content\":[{\"text\":\"m11\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e10\",\"seq\":11,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e12\",\"message\":{\"content\":[{\"text\":\"m12\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e11\",\"seq\":12,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e13\",\"message\":{\"content\":[{\"text\":\"m13\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e12\",\"seq\":13,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e14\",\"message\":{\"content\":[{\"text\":\"m14\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e13\",\"seq\":14,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e15\",\"message\":{\"content\":[{\"text\":\"m15\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e14\",\"seq\":15,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e16\",\"message\":{\"content\":[{\"text\":\"m16\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e15\",\"seq\":16,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e17\",\"message\":{\"content\":[{\"text\":\"m17\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e16\",\"seq\":17,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e18\",\"message\":{\"content\":[{\"text\":\"m18\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e17\",\"seq\":18,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e19\",\"message\":{\"content\":[{\"text\":\"m19\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e18\",\"seq\":19,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"e20\",\"message\":{\"content\":[{\"text\":\"m20\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e19\",\"seq\":20,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n"
+    ],
+    "count": 20,
+    "rounds": 100
+  },
+  "expect": {
+    "lastSeq": 20,
+    "message_count": 20,
+    "first_text": "m1",
+    "last_text": "m20",
+    "equal": true
+  }
+}

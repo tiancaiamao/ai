@@ -1,0 +1,15 @@
+{
+  "id": "transport/framing-tail-eof",
+  "module": "transport",
+  "source": "规格推导 + 实测：.pge/tasks/task-W2-1-conn.md 行为 4(b)；原 src/acp_io.ta:53-55 EOF flush；/tmp/W2-1-baseline-tail.txt 真 stdio 半帧 EOF 原始输出",
+  "normalize": [],
+  "input": {
+    "conn_ids": ["fake-stdio-tail", "fake-socket-tail"],
+    "tail": "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"pa"
+  },
+  "expect": {
+        "writes": 1,
+    "frame": "{\"error\":{\"code\":-32600,\"message\":\"failed to parse message: invalid JSON\"},\"jsonrpc\":\"2.0\"}\n",
+    "has_result": false
+  }
+}

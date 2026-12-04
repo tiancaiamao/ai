@@ -1,0 +1,23 @@
+{
+  "id": "tools/change-workspace",
+  "module": "tools",
+  "source": "设计推导：docs/modules/03-tools.md §5（只返回新 cwd，由 ctl 层持有 workspace 状态）；原项目 pkg/tools/change_workspace.go 仅参数名与相对路径解析作为锚点",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {},
+    "tool": "change_workspace",
+    "args": {"path": "subdir"}
+  },
+  "expect": {
+    "ok": true,
+    "output_contains": ["/workspace/subdir", "workspace"],
+    "proc_calls": [],
+    "fs_calls": []
+  }
+}

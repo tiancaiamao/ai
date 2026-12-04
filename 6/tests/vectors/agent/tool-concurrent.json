@@ -1,0 +1,134 @@
+{
+  "id": "agent/tool-concurrent",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/executor.go:20-57 与 /Users/genius/project/ai/pkg/agent/tool_exec.go:80-150；规格推导 docs/modules/06-agent.md §5 R6.3、§7，docs/design.md §5 P0 Feature 4(3)",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-concurrent",
+      "text": "read 3",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read",
+      "grep",
+      "find"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "out1"
+      },
+      {
+        "name": "grep",
+        "ok": true,
+        "output": "out2"
+      },
+      {
+        "name": "find",
+        "ok": true,
+        "output": "out3"
+      }
+    ],
+    "expected_concurrency": 3,
+    "release_order": [
+      2,
+      0,
+      1
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"p\":\"1\"}",
+        "tool_call_delta:c2|grep|{\"p\":\"2\"}",
+        "tool_call_delta:c3|find|{\"p\":\"3\"}",
+        "done:5:6"
+      ],
+      [
+        "start",
+        "text_delta:all done",
+        "done:7:8"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolStart",
+      "ToolStart",
+      "ToolEnd",
+      "ToolEnd",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolStart:c2|grep",
+      "ToolStart:c3|find",
+      "ToolEnd:c1|true|out1",
+      "ToolEnd:c2|true|out2",
+      "ToolEnd:c3|true|out3",
+      "TokenUsage:5|6",
+      "TextDelta:all done",
+      "TokenUsage:7|8",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "toolResult",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|read 3||",
+      "assistant|||c1:read:{\"p\":\"1\"},c2:grep:{\"p\":\"2\"},c3:find:{\"p\":\"3\"}",
+      "toolResult|out1|c1|",
+      "toolResult|out2|c2|",
+      "toolResult|out3|c3|",
+      "assistant|all done||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|read 3||"
+      ],
+      [
+        "system|sys||",
+        "user|read 3||",
+        "assistant|||c1:read:{\"p\":\"1\"},c2:grep:{\"p\":\"2\"},c3:find:{\"p\":\"3\"}",
+        "toolResult|out1|c1|",
+        "toolResult|out2|c2|",
+        "toolResult|out3|c3|"
+      ]
+    ],
+    "tool_calls": [
+      "read|{\"p\":\"1\"}",
+      "grep|{\"p\":\"2\"}",
+      "find|{\"p\":\"3\"}"
+    ],
+    "tool_concurrency_reached": true,
+    "result_release_order": [
+      2,
+      0,
+      1
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

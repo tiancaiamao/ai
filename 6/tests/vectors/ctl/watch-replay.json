@@ -1,0 +1,99 @@
+{
+  "id": "ctl/watch-replay",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.7（从 fromSeq 回放、不丢不重、缺段回 error{gap}）与 §3 update 推送形状；锚点 /Users/genius/project/ai/subcommand/run/watch_model.go:851（--since 回放已完成事件）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "watch-replay-cli",
+    "gap_client": "watch-gap-cli",
+    "from_seq": 3,
+    "request_id": 11,
+    "events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "one"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "ToolStart",
+          "id": "c1",
+          "name": "read"
+        }
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "ToolEnd",
+          "id": "c1",
+          "ok": true,
+          "output": "file-body"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "TextDelta",
+          "text": "five"
+        }
+      }
+    ],
+    "gap_events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "one"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "ToolStart",
+          "id": "c1",
+          "name": "read"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "TextDelta",
+          "text": "five"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "update_seqs": [
+      3,
+      4,
+      5
+    ],
+    "event_types": [
+      "ToolStart",
+      "ToolEnd",
+      "TextDelta"
+    ],
+    "no_duplicates": true,
+    "gap_code": "gap",
+    "gap_request_id": 11
+  }
+}

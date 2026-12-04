@@ -1,0 +1,22 @@
+{
+  "id": "deps/resume-refresh-w82",
+  "module": "deps",
+  "source": "设计：docs/design/history-cli.md H3「run → session 映射在调用时解析，/resume 成功后刷新」；原版锚点 /Users/genius/project/ai/subcommand/run/tui/meta.go session 字段 json:\"session,omitempty\" 与 SetRunSession 就地覆盖；.pge/w8-decisions.md D8（不改 commands/tools env 接线）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "home": "/tmp/ai6-w82-refresh",
+    "run_id": "w82run",
+    "sid": "session-w82-new",
+    "run_json": "{\"id\":\"w82run\",\"status\":\"done\",\"role\":\"coder\",\"other\":\"keep\",\"session\":\"session-w82-old\"}"
+  },
+  "expect": {
+    "session": "session-w82-new",
+    "preserve": {
+      "status": "done",
+      "role": "coder",
+      "other": "keep",
+      "id": "w82run"
+    },
+    "missing_run_id_unchanged": true
+  }
+}

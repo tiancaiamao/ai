@@ -1,0 +1,160 @@
+{
+  "id": "context/ask/yes",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:649-741 ask 后 yes 压缩、:815-950 askLLM 固定 prompt 与首行 confirm 解析、:426-530 Compact；/Users/genius/project/ai/pkg/session/entries.go:28-31,91-103 summary user 消息；docs/modules/05-context.md §5 R5.4/R5.6/R5.8、§7",
+  "normalize": [
+    "sort:fields",
+    "script:llm=no-network",
+    "render:llm-message=role|text"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 100,
+      "tierMedium": 50,
+      "tierHigh": 80,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "messages": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "ask": [
+      "confirm"
+    ],
+    "summary": [
+      "SUMMARY-YES"
+    ],
+    "checks": [
+      {
+        "tokens": 95,
+        "toolCalls": 15
+      }
+    ]
+  },
+  "expect": {
+    "decisions": [
+      "Ask"
+    ],
+    "lastAskCounts": [
+      "15"
+    ],
+    "askPrompts": [
+      "<agent:compact-check> You are at 95% (95 / 100 tokens). Compaction keeps your recent messages fully intact and summarizes only older messages into a brief recap — the context for your current task is never lost.\n\nReply \"confirm\" to compact now, or \"reject\" to continue.\n\nChoose \"reject\" only if you need specific details from earlier messages for your very next action.\n\nIf you reject, you may add a second line with a brief reason.\nIf you have been using planning-related tools or skills (like todo-writer), this is a good time to review and update progress before rejecting.\nEven after compaction, full message history remains queryable via the session-history skill (ai history), so compacting does not destroy the details.\n\nReply with a single word on the first line: confirm or reject. Do not use any tools. Do not reply in any other language.\n"
+    ],
+    "summaryCallCount": 1,
+    "summaryIncludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "summaryExcludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "events": [
+      "CompactionAsk",
+      "CompactionStart",
+      "CompactionEnd"
+    ],
+    "entries": [
+      "Compact|SUMMARY-YES|snapshot-34.json|34|41"
+    ],
+    "compactKinds": [
+      "success"
+    ],
+    "summaryMessages": [
+      "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nSUMMARY-YES\n</summary>"
+    ],
+    "finalIncludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05",
+      "SUMMARY-YES"
+    ],
+    "finalExcludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "builtIncludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05",
+      "SUMMARY-YES"
+    ],
+    "builtExcludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "sessionLogIncludes": [],
+    "errorLeakFree": []
+  },
+  "comment": "回答 confirm → 一次 summary LLM；事件 Ask/Start/End；一条 Compact entry；下一次请求含 summary 且无 OLD-xx。"
+}

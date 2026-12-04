@@ -1,0 +1,14 @@
+{
+  "id": "deps/run-id-unique",
+  "module": "deps",
+  "source": "实测（orchestrator 并发 serve 复现）：两个 serve 同毫秒启动时原 id 都是 a<now_ms>-0，run id 撞车。加入进程号后缀后同毫秒不同 pid 必须生成不同 id。",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "now_ms": 1795716636974,
+    "pids": [4201, 4202, 4203]
+  },
+  "expect": {
+    "prefix": "a1795716636974-",
+    "all_distinct": true
+  }
+}

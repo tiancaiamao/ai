@@ -1,0 +1,42 @@
+{
+  "id": "tools/bash/timeout",
+  "module": "tools",
+  "source": "原项目 pkg/tools/bash.go:136-163（timeout 单位为秒、0=无限、上限 14400、超时 kill 进程组）；docs/modules/03-tools.md §6 R3.1、§7 ok 语义修正（E2E 实跑发现）：原版 bash 非零退出/超时返回 (content, nil)（bash.go:498/483），tool_exec.go:258 仅 outcome.err != nil 才 IsError——故 ACP status=completed；ai6 原先 ok:false 为偏离。",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "tool": "bash",
+    "args": {
+      "command": "sleep 10",
+      "timeout": 1
+    },
+    "proc": {
+      "code": -1,
+      "stdout": "partial output",
+      "stderr": "",
+      "timedOut": true
+    },
+    "ctx": {
+      "cwd": "/workspace",
+      "timeoutSec": 120,
+      "maxChars": 10000,
+      "roleTools": []
+    }
+  },
+  "expect": {
+    "ok": true,
+    "output_contains": [
+      "timeout",
+      "partial output"
+    ],
+    "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "sleep 10"
+      ]
+    ],
+    "call_timeout_sec": 1
+  }
+}

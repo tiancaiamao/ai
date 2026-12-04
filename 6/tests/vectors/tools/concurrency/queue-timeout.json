@@ -1,0 +1,127 @@
+{
+  "id": "tools/concurrency/queue-timeout",
+  "module": "tools",
+  "source": "原项目 pkg/agent/executor.go:51-53（tool queue full, timeout after ...）；docs/modules/03-tools.md §4/§6 R3.6、§7",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 1,
+    "maxChars": 10000,
+    "concurrency": {
+      "maxConcurrentTools": 5,
+      "queueTimeout": 2
+    },
+    "commands": [
+      "printf q0",
+      "printf q1",
+      "printf q2",
+      "printf q3",
+      "printf q4",
+      "printf q5"
+    ],
+    "proc": [
+      {
+        "code": 0,
+        "stdout": "q0",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "q1",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "q2",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "q3",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "q4",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "q5",
+        "stderr": "",
+        "timedOut": false
+      }
+    ]
+  },
+  "expect": {
+    "limit": 5,
+    "acquire": 5,
+    "release": 5,
+    "peak": 5,
+    "queued": 1,
+    "timeouts": 1,
+    "results": [
+      {
+        "ok": true,
+        "output": "q0"
+      },
+      {
+        "ok": true,
+        "output": "q1"
+      },
+      {
+        "ok": true,
+        "output": "q2"
+      },
+      {
+        "ok": true,
+        "output": "q3"
+      },
+      {
+        "ok": true,
+        "output": "q4"
+      },
+      {
+        "ok": false,
+        "output_contains": [
+          "tool queue full"
+        ]
+      }
+    ],
+    "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "printf q0"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf q1"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf q2"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf q3"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf q4"
+      ]
+    ]
+  }
+}

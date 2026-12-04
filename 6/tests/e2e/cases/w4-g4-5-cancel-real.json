@@ -1,0 +1,23 @@
+{
+  "id": "w4-g4-5-cancel-real",
+  "mode": "acp",
+  "kind": "cancel",
+  "trace_sentinels": [
+    "sleep 60"
+  ],
+  "origin": "用户验收场景：.pge/tasks/task-W4-6-real-vectors.md G4.5（工具执行中 cancel：stopReason=cancelled、一次 _turn_end、WAL 合成 toolResult；D3 不新增 turn 级 cancel entry）",
+  "timeout_sec": 300,
+  "cancel_on_tool_call": true,
+  "expect": {
+    "turn_end": 1
+  },
+  "fixture": {},
+  "cleanup_files": [],
+  "prompts": [
+    "只做一件事：精确调用 bash(command=\"sleep 60\")，不要读取任何文件、不要查询 skills、不要解释。命令开始执行后等待它结束，然后回复 DONE。"
+  ],
+  "answer": {
+    "must_contain": [],
+    "must_not_contain": []
+  }
+}

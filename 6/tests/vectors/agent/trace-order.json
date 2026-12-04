@@ -1,0 +1,106 @@
+{
+ "id": "agent/trace-order",
+ "module": "agent",
+ "source": "规格推导 docs/modules/06-agent.md §5 R6.11、§7；docs/modules/08-trace.md §3/§5 R8.2-R8.4（turn B/E、工具 X、text_delta C；时间戳与 span id 由 Deps 注入）；原锚点 /Users/genius/project/ai/pkg/agent/loop_state.go:109-114（compaction span）；W11-3b：TextDelta→text_delta（C/llm，补 delta 字段）、tool.exec→tool_execution（X/tool，dur_ms→duration_ms），新增事件镜像（turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end，I/event）与诊断事件（tool_call_invalid_args/tool_call_unresolved/llm_response_json）；见 tests/ORIGIN.md W11-3b",
+ "normalize": [
+  "drop:ts",
+  "sort:fields"
+ ],
+ "input": {
+  "prompt": {
+   "sessionId": "s-trace-order",
+   "text": "trace me",
+   "role": "user",
+   "maxTurns": 0,
+   "source": "user"
+  },
+  "system": "sys",
+  "now": "2026-11-21T00:00:00Z",
+  "known_tools": [
+   "read"
+  ],
+  "tools": [
+   {
+    "name": "read",
+    "ok": true,
+    "output": "FILE"
+   }
+  ],
+  "expected_concurrency": 1,
+  "release_order": [
+   0
+  ],
+  "llm_script": [
+   [
+    "start",
+    "tool_call_delta:t1|read|{}",
+    "done:1:1"
+   ],
+   [
+    "start",
+    "text_delta:done",
+    "done:2:2"
+   ]
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "ToolStart",
+   "ToolEnd",
+   "TokenUsage",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "event_details": [
+   "TurnStart",
+   "ToolStart:t1|read",
+   "ToolEnd:t1|true|FILE",
+   "TokenUsage:1|1",
+   "TextDelta:done",
+   "TokenUsage:2|2",
+   "TurnEnd:done"
+  ],
+  "trace_events": [
+   "turn|B|id-1||",
+   "turn_start|I|id-1||",
+   "llm_request_json|I|id-1|id-1|",
+   "tool_call_delta|C|id-1|id-1|",
+   "tool_execution_start|I|t1|id-1|",
+   "tool_execution_end|I|t1|id-1|",
+   "tool_execution|X|id-2|id-1|",
+   "llm_request_json|I|id-1|id-1|",
+   "text_delta|C|id-1|id-1|chars=4",
+   "turn_end|I|id-1||",
+   "turn|E|id-1||"
+  ],
+  "llm_calls": 2,
+  "tool_calls": [
+   "read|{}"
+  ],
+  "turn_start_count": 1,
+  "turn_end_count": 1,
+  "turn_end_reasons": [
+   "done"
+  ],
+  "text_delta_fields": [
+   "text_delta|C|{\"chars\":4,\"delta\":\"done\"}"
+  ],
+  "tool_call_delta_fields": [
+   "tool_call_delta|C|{\"content_index\":-1,\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}"
+  ],
+  "tool_execution_start_fields": [
+   "tool_execution_start|I|{\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}"
+  ],
+  "tool_execution_end_fields": [
+   "tool_execution_end|I|{\"tool_call_id\":\"t1\"}"
+  ],
+  "turn_start_mirror_fields": [
+   "turn_start|I|{}"
+  ],
+  "turn_end_mirror_fields": [
+   "turn_end|I|{\"reason\":\"done\"}"
+  ]
+ }
+}

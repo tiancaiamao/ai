@@ -1,0 +1,34 @@
+{
+  "id": "agent/queue",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/agent.go:190-215（当前 prompt 完成后 FIFO 消费 followUpQueue）、/Users/genius/project/ai/pkg/agent/agent.go:547-553（FollowUp 入队）；规格推导 docs/modules/06-agent.md §4 状态归属、§5 R6.10、§7",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-queue", "text": "first question", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "llm_script": [
+      ["start", "gate", "text_delta:first-answer", "done:1:1"],
+      ["start", "text_delta:second-answer", "done:2:2"]
+    ],
+    "enqueue_after_events": 1,
+    "enqueue_prompt": {"sessionId": "s-queue", "text": "second question", "role": "user", "maxTurns": 0, "source": "send"},
+    "release_after_enqueue": true
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)", "TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "event_details": ["TurnStart", "TextDelta:first-answer", "TokenUsage:1|1", "TurnEnd:done", "TurnStart", "TextDelta:second-answer", "TokenUsage:2|2", "TurnEnd:done"],
+    "wal_messages": ["user", "assistant", "user", "assistant"],
+    "wal_details": ["user|first question||", "assistant|first-answer||", "user|second question||", "assistant|second-answer||"],
+    "llm_calls": 2,
+    "llm_requests": [
+      ["system|sys||", "user|first question||"],
+      ["system|sys||", "user|first question||", "assistant|first-answer||", "user|second question||"]
+    ],
+    "turn_start_count": 2,
+    "turn_end_count": 2,
+    "turn_end_reasons": ["done", "done"],
+    "turns": 2,
+    "cancel_records": []
+  }
+}

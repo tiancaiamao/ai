@@ -1,0 +1,41 @@
+{
+  "id": "ctl/serve-model",
+  "module": "ctl",
+  "source": "原版 cmd/ai/usage.go:33/46 --model（provider/id 语法，'ai serve --model opencode/deepseek-v4-flash'）；pkg/app/rpc_app.go:516 ResolveModelOption（provider/id 精确匹配，失败 'unknown model: %s'，空值 'empty model value'）；ai6 R7.15：serve --model 在首个 prompt 入队前切换活跃模型",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "models": [
+      {
+        "id": "m1",
+        "provider": "p1",
+        "baseUrl": "url1",
+        "api": "api",
+        "contextWindow": 100,
+        "maxTokens": 10,
+        "reasoning": false,
+        "input": []
+      },
+      {
+        "id": "m2",
+        "provider": "p2",
+        "baseUrl": "url2",
+        "api": "api",
+        "contextWindow": 200,
+        "maxTokens": 20,
+        "reasoning": false,
+        "input": []
+      }
+    ],
+    "resolve": "p2/m2",
+    "unknown": "nope/m3",
+    "empty": "  "
+  },
+  "expect": {
+    "resolved_id": "m2",
+    "resolved_provider": "p2",
+    "unknown_error": "unknown model: nope/m3",
+    "empty_error": "empty model value"
+  }
+}

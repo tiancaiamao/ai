@@ -1,0 +1,13 @@
+{
+  "id": "acp/client-bounded-wait",
+  "module": "acp",
+  "source": ".pge/tasks/task-W2-4-acp-client.md 目标 5；B3.2 tests/harness.ta wait_* 有界等待纪律",
+  "normalize": [],
+  "input": {
+    "timeout_ms": 200,
+    "wait_budget_ms": 3000
+  },
+  "expect": {
+    "error_contains": "timeout"
+  }
+}

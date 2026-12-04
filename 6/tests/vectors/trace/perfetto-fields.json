@@ -1,0 +1,20 @@
+{
+  "id": "trace/perfetto-fields",
+  "module": "trace",
+  "source": "原版锚点 /Users/genius/project/ai/pkg/traceevent/perfetto.go:66-108（每事件 cat=category；X 事件 duration_ms→dur 微秒；I 事件 s:\"t\"）；R8.6；ai6 X 事件的毫秒字段名是 dur_ms（R8.10 自有契约，perfetto 同时识别 duration_ms/dur_ms，见 tests/ORIGIN.md W11-3a）",
+  "normalize": [],
+  "input": {
+    "events": [
+      {"ts": "2026-11-21T00:00:00Z", "name": "turn", "phase": "B", "traceId": "tr-9", "spanId": "s-1", "parentSpanId": "", "category": "event", "fields": {}},
+      {"ts": "2026-11-21T00:00:00.100Z", "name": "tool.exec", "phase": "X", "traceId": "tr-9", "spanId": "s-2", "parentSpanId": "s-1", "category": "tool", "fields": {"dur_ms": 12, "name": "read"}},
+      {"ts": "2026-11-21T00:00:00.200Z", "name": "llm_request_json", "phase": "I", "traceId": "tr-9", "spanId": "s-1", "parentSpanId": "", "category": "llm", "fields": {"body": "{}"}},
+      {"ts": "2026-11-21T00:00:00.300Z", "name": "log:warn", "phase": "I", "traceId": "tr-9", "spanId": "", "parentSpanId": "", "category": "log", "fields": {"level": "warn", "message": "m", "source": "warn_sink"}}
+    ]
+  },
+  "expect": {
+    "ts": ["1795219200000000", "1795219200100000", "1795219200200000", "1795219200300000"],
+    "cats": ["event", "tool", "llm", "log"],
+    "durs": ["", "12000", "", ""],
+    "scopes": ["", "", "t", "t"]
+  }
+}

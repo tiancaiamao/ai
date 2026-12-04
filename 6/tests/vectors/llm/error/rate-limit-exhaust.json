@@ -1,0 +1,85 @@
+{
+  "id": "llm/error/rate-limit-exhaust",
+  "module": "llm",
+  "source": "原源码 /Users/genius/project/ai/pkg/llm/errors.go:104-119,129-174,197-214,277-323；/Users/genius/project/ai/pkg/agent/llm_retry.go:15-20,40-63,155-190；docs/modules/02-llm.md §5 R2.7-R2.8、§7",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "base_delay_ms": 1000,
+    "attempts": [
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      }
+    ]
+  },
+  "expect": {
+    "kind": "rate_limit",
+    "retry_count": 8,
+    "requests": 9,
+    "events": [
+      "request:429:rate_limit",
+      "retry:1:1000",
+      "request:429:rate_limit",
+      "retry:2:2000",
+      "request:429:rate_limit",
+      "retry:3:4000",
+      "request:429:rate_limit",
+      "retry:4:8000",
+      "request:429:rate_limit",
+      "retry:5:16000",
+      "request:429:rate_limit",
+      "retry:6:32000",
+      "request:429:rate_limit",
+      "retry:7:64000",
+      "request:429:rate_limit",
+      "retry:8:128000",
+      "request:429:rate_limit",
+      "error:rate_limit"
+    ],
+    "delays": [
+      1000,
+      2000,
+      4000,
+      8000,
+      16000,
+      32000,
+      64000,
+      128000
+    ]
+  }
+}

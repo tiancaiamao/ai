@@ -1,0 +1,25 @@
+{
+  "id": "tools/grep/literal",
+  "module": "tools",
+  "source": "原项目 pkg/tools/grep.go:71-124（-F / -m / --no-heading / --line-number）、142-165（limitMatches）；docs/modules/03-tools.md §5、§6 R3.9",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {},
+    "tool": "grep",
+    "args": {"pattern": "a.b", "path": "src", "literal": true, "limit": 2},
+    "proc": {"code": 0, "stdout": "src/a.go:2:has a.b here\nsrc/a.go:5:another a.b\nsrc/b.go:9:third a.b\n", "stderr": "", "timedOut": false}
+  },
+  "expect": {
+    "ok": true,
+    "output": "src/a.go:2:has a.b here\nsrc/a.go:5:another a.b",
+    "proc_calls": [["/usr/bin/env", "rg", "--no-heading", "--line-number", "--color=never", "-F", "-m", "2", "a.b", "/workspace/src"]],
+    "call_timeout_sec": 120,
+    "fs_calls": []
+  }
+}

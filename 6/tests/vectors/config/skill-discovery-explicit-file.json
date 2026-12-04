@@ -1,0 +1,30 @@
+{
+  "id": "config/skill-discovery-explicit-file",
+  "module": "config",
+  "source": "原项目 pkg/skill/loader.go:115-134（SkillPaths 指向 .md 文件时直接加载）；用户 R4 任务 1 显式路径规则",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "env": {
+      "HOME": "/home/ai6",
+      "AI_SKILL_PATHS": "/extra/standalone.md"
+    },
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+      "/extra/standalone.md": "---\nname: standalone\ndescription: Desc standalone\n---\nbody\n"
+    }
+  },
+  "expect": {
+    "skills.count": 1,
+    "skills.names": [
+      "standalone"
+    ],
+    "skills.paths": [
+      "/extra/standalone.md"
+    ],
+    "warnings": []
+  }
+}

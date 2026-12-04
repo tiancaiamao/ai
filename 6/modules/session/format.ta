@@ -1,0 +1,762 @@
+// modules/session/format.ta — 原版兼容会话磁盘格式的纯函数层（A1）。
+// 只处理字符串/Json：header、entry、meta.json 的编解码与状态重放、目录 sanitize。
+// 不读文件、不写文件、不起 actor、不碰 Deps；所有错误用 JSON 文本 kind/detail 返回。
+// 字段名与 omitempty 以 /Users/genius/project/ai/pkg/session/{entries,manager,session}.go
+// 与 docs/design/session-and-resume.md §2/§3 为准；ai6 只追加 seq。
+
+import "tinyactor:lib/bool" as bool
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/strconv" as strconv
+
+const VERSION = 1
+
+fn entry(key, value) {
+  dict.Entry(key, value)
+}
+
+fn obj(fields) {
+  json.JObj(dict.str_from_list(fields))
+}
+
+fn jstr(s) {
+  json.JStr(s)
+}
+
+fn error(kind, detail) {
+  json.write(obj([entry("detail", jstr(detail)), entry("kind", jstr(kind))]))
+}
+
+pub fn error_kind(err) {
+  match json.try_parse(err) {
+    result.Ok(v) -> {
+      let k = json.object_get(v, "kind")
+      if json.is_string(k) { json.string_value(k) } else { "" }
+    }
+    result.Err(_) -> ""
+  }
+}
+
+pub fn error_string(err, key) {
+  match json.try_parse(err) {
+    result.Ok(v) -> {
+      let x = json.object_get(v, key)
+      if json.is_string(x) { json.string_value(x) } else { "" }
+    }
+    result.Err(_) -> ""
+  }
+}
+
+pub fn error_int(err, key) {
+  match json.try_parse(err) {
+    result.Ok(v) -> {
+      let x = json.object_get(v, key)
+      if json.is_int(x) { json.int_value(x) } else { 0 }
+    }
+    result.Err(_) -> 0
+  }
+}
+
+
+fn absent(v) {
+  null?(v) || json.is_null(v)
+}
+
+fn parse_line(text, kind) {
+  match json.try_parse(text) {
+    result.Err(msg) -> result.Err(error(kind, msg))
+    result.Ok(v) -> if json.is_object(v) {
+      result.Ok(v)
+    } else {
+      result.Err(error(kind, "not a JSON object"))
+    }
+  }
+}
+
+fn text_field(o, key, kind) {
+  let v = json.object_get(o, key)
+  if json.is_string(v) {
+    result.Ok(json.string_value(v))
+  } else {
+    result.Err(error(kind, str.concat("missing/invalid string: ", key)))
+  }
+}
+
+fn int_field(o, key, kind) {
+  let v = json.object_get(o, key)
+  if json.is_int(v) {
+    result.Ok(json.int_value(v))
+  } else {
+    result.Err(error(kind, str.concat("missing/invalid int: ", key)))
+  }
+}
+
+fn opt_text(o, key, kind, default) {
+  let v = json.object_get(o, key)
+  if absent(v) {
+    result.Ok(default)
+  } else if json.is_string(v) {
+    result.Ok(json.string_value(v))
+  } else {
+    result.Err(error(kind, str.concat("invalid string: ", key)))
+  }
+}
+
+fn opt_int(o, key, kind, default) {
+  let v = json.object_get(o, key)
+  if absent(v) {
+    result.Ok(default)
+  } else if json.is_int(v) {
+    result.Ok(json.int_value(v))
+  } else {
+    result.Err(error(kind, str.concat("invalid int: ", key)))
+  }
+}
+
+// pick_into: 只复制已知字段；对象内未知字段一律忽略。
+fn pick_into(fields, o, keys) {
+  list.foldl(fn(acc, key) {
+    let v = json.object_get(o, key)
+    if null?(v) { acc } else { list.append(acc, cons(entry(key, v), nil)) }
+  }, fields, keys)
+}
+
+fn pick(o, keys) {
+  pick_into(nil, o, keys)
+}
+
+fn append_text(fields, o, key, kind) {
+  match opt_text(o, key, kind, "") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(s) -> if s == "" {
+      result.Ok(fields)
+    } else {
+      result.Ok(list.append(fields, cons(entry(key, jstr(s)), nil)))
+    }
+  }
+}
+
+fn append_int(fields, o, key, kind) {
+  let v = json.object_get(o, key)
+  if absent(v) {
+    result.Ok(fields)
+  } else {
+    match int_field(o, key, kind) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(n) -> result.Ok(list.append(fields, cons(entry(key, json.JInt(n)), nil)))
+    }
+  }
+}
+
+// ---------- header ----------
+
+fn header_from(v) {
+  match text_field(v, "type", "bad-header") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(t) -> if t != "session" {
+      result.Err(error("bad-header", "type is not session"))
+    } else {
+      let ver = json.object_get(v, "version")
+      if bool.not(json.is_int(ver)) || json.int_value(ver) != VERSION {
+        result.Err(error("bad-header", "unsupported session version"))
+      } else {
+        match text_field(v, "id", "bad-header") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(id) -> match text_field(v, "timestamp", "bad-header") {
+            result.Err(err) -> result.Err(err)
+            result.Ok(ts) -> match text_field(v, "cwd", "bad-header") {
+              result.Err(err) -> result.Err(err)
+              result.Ok(cwd) -> {
+                let fields = [
+                  entry("cwd", jstr(cwd)), entry("id", jstr(id)),
+                  entry("timestamp", jstr(ts)), entry("type", jstr("session")),
+                  entry("version", json.JInt(VERSION))
+                ]
+                // parentSession/lastCompactionId 原版可读但 ai6 不写（契约 §3.1、§9 A4）。
+                match append_text(fields, v, "gitCommit", "bad-header") {
+                  result.Err(err) -> result.Err(err)
+                  result.Ok(f1) -> match append_text(f1, v, "gitVersion", "bad-header") {
+                    result.Err(err) -> result.Err(err)
+                    result.Ok(f2) -> result.Ok(obj(f2))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn decode_header(line) {
+  match parse_line(line, "bad-header") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(v) -> header_from(v)
+  }
+}
+
+pub fn encode_header(header) {
+  match decode_header(json.write(header)) {
+    result.Err(err) -> result.Err(err)
+    result.Ok(v) -> result.Ok(str.concat(json.write(v), "\n"))
+  }
+}
+
+// ---------- message / content blocks ----------
+
+fn decode_block(b) {
+  if bool.not(json.is_object(b)) {
+    result.Err(error("bad-entry", "content block is not an object"))
+  } else {
+    match text_field(b, "type", "bad-entry") {
+      result.Err(err) -> result.Err(err)
+      result.Ok(t) -> if t == "text" {
+        match text_field(b, "text", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(s) -> result.Ok(obj([entry("text", jstr(s)), entry("type", jstr("text"))]))
+        }
+      } else if t == "thinking" {
+        match text_field(b, "thinking", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(s) -> result.Ok(obj([entry("thinking", jstr(s)), entry("type", jstr("thinking"))]))
+        }
+      } else if t == "image" {
+        match text_field(b, "data", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(data) -> match text_field(b, "mimeType", "bad-entry") {
+            result.Err(err) -> result.Err(err)
+            result.Ok(mime) -> result.Ok(obj([
+              entry("data", jstr(data)), entry("mimeType", jstr(mime)), entry("type", jstr("image"))
+            ]))
+          }
+        }
+      } else if t == "toolCall" {
+        match text_field(b, "id", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(id) -> match text_field(b, "name", "bad-entry") {
+            result.Err(err) -> result.Err(err)
+            result.Ok(name) -> {
+              let args = json.object_get(b, "arguments")
+              if bool.not(json.is_object(args)) {
+                result.Err(error("bad-entry", "toolCall arguments must be a map"))
+              } else {
+                result.Ok(obj([
+                  entry("arguments", args), entry("id", jstr(id)), entry("name", jstr(name)),
+                  entry("type", jstr(t))
+                ]))
+              }
+            }
+          }
+        }
+      } else {
+        // 未知 block 类型按「未知字段忽略」处理，不让历史文件加载失败。
+        result.Ok(json.JNull)
+      }
+    }
+  }
+}
+
+fn decode_blocks(items) {
+  match items {
+    nil -> result.Ok(nil)
+    cons(b, rest) -> match decode_block(b) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(block) -> match decode_blocks(rest) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(tail) -> if json.is_null(block) {
+          result.Ok(tail)
+        } else {
+          result.Ok(cons(block, tail))
+        }
+      }
+    }
+  }
+}
+
+fn content_from(m) {
+  let c = json.object_get(m, "content")
+  if json.is_array(c) {
+    decode_blocks(json.array_items(c))
+  } else if json.is_string(c) {
+    result.Ok(cons(obj([
+      entry("text", jstr(json.string_value(c))), entry("type", jstr("text"))
+    ]), nil))
+  } else {
+    result.Err(error("bad-entry", "message content must be an array or string"))
+  }
+}
+
+// decode_message: 消息对象（也用于 compaction 快照行）的规范化；entryId 由 replay 注入。
+pub fn decode_message(m) {
+  if bool.not(json.is_object(m)) {
+    result.Err(error("bad-entry", "message is not an object"))
+  } else {
+    match text_field(m, "role", "bad-entry") {
+      result.Err(err) -> result.Err(err)
+      result.Ok(role) -> if role != "user" && role != "assistant" && role != "toolResult" {
+        result.Err(error("bad-entry", "unsupported message role"))
+      } else {
+        match content_from(m) {
+          result.Err(err) -> result.Err(err)
+          result.Ok(blocks) -> match opt_int(m, "timestamp", "bad-entry", 0) {
+            result.Err(err) -> result.Err(err)
+            result.Ok(ts) -> {
+              let fields = [
+                entry("content", json.JArr(blocks)), entry("role", jstr(role)),
+                entry("timestamp", json.JInt(ts))
+              ]
+              let optional = ["api", "provider", "model", "stopReason", "toolCallId",
+                "toolName", "isError", "truncated", "truncated_at", "original_size", "entryId"]
+              let f1 = pick_into(fields, m, optional)
+              let usage = json.object_get(m, "usage")
+              if absent(usage) {
+                finish_message(f1, m)
+                            } else if json.is_object(usage) {
+                let uf = pick(usage, ["input", "output", "cacheRead", "cacheWrite",
+                  "totalTokens", "cost"])
+                let cost = json.object_get(usage, "cost")
+                let final_usage = if json.is_object(cost) {
+                  list.append(uf, cons(entry("cost", obj(pick(cost, ["input", "output",
+                    "cacheRead", "cacheWrite", "total"]))), nil))
+                } else {
+                  uf
+                }
+                let f2 = list.append(f1, cons(entry("usage", obj(final_usage)), nil))
+                finish_message(f2, m)
+              } else {
+                result.Err(error("bad-entry", "usage must be an object"))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn finish_message(fields, m) {
+  let metadata = json.object_get(m, "metadata")
+  if absent(metadata) {
+    result.Ok(obj(fields))
+  } else if json.is_object(metadata) {
+    let known = pick(metadata, ["agentVisible", "userVisible", "priority", "kind"])
+    if list.length(known) == 0 {
+      result.Ok(obj(fields))
+    } else {
+      result.Ok(obj(list.append(fields, cons(entry("metadata", obj(known)), nil))))
+    }
+  } else {
+    result.Err(error("bad-entry", "metadata must be an object"))
+  }
+}
+
+// ---------- entry ----------
+
+fn parent_from(v) {
+  let p = json.object_get(v, "parentId")
+  if absent(p) || json.is_null(p) {
+    result.Ok(json.JNull)
+  } else if json.is_string(p) {
+    result.Ok(p)
+  } else {
+    result.Err(error("bad-entry", "invalid parentId"))
+  }
+}
+
+fn append_seq(fields, v) {
+  let s = json.object_get(v, "seq")
+  if absent(s) {
+    result.Ok(fields)
+  } else {
+    match int_field(v, "seq", "bad-entry") {
+      result.Err(err) -> result.Err(err)
+      result.Ok(n) -> if n < 0 {
+        result.Err(error("bad-entry", "seq must not be negative"))
+      } else {
+        result.Ok(list.append(fields, cons(entry("seq", json.JInt(n)), nil)))
+      }
+    }
+  }
+}
+
+fn entry_fields(v, t, id, parent, ts) {
+  let base = [
+    entry("id", jstr(id)), entry("parentId", parent), entry("timestamp", jstr(ts)),
+    entry("type", jstr(t))
+  ]
+  match append_seq(base, v) {
+    result.Err(err) -> result.Err(err)
+    result.Ok(fields) -> if t == "message" {
+      match decode_message(json.object_get(v, "message")) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(m) -> result.Ok(list.append(fields, cons(entry("message", m), nil)))
+      }
+    } else if t == "compaction" {
+      match append_text(fields, v, "snapshotRef", "bad-entry") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(f1) -> match append_text(f1, v, "summary", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(f2) -> match append_int(f2, v, "tokensBefore", "bad-entry") {
+            result.Err(err) -> result.Err(err)
+            result.Ok(f3) -> match append_text(f3, v, "firstKeptEntryId", "bad-entry") {
+              result.Err(err) -> result.Err(err)
+              result.Ok(f4) -> result.Ok(f4)
+            }
+          }
+        }
+      }
+    } else if t == "session_info" {
+      match append_text(fields, v, "name", "bad-entry") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(f1) -> match append_text(f1, v, "title", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(f2) -> result.Ok(f2)
+        }
+      }
+    } else if t == "branch_summary" {
+      match append_text(fields, v, "summary", "bad-entry") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(f1) -> match append_text(f1, v, "fromId", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(f2) -> result.Ok(f2)
+        }
+      }
+    } else {
+      result.Err(error("bad-entry", "unsupported entry type"))
+    }
+  }
+}
+
+fn entry_from(v) {
+  match text_field(v, "type", "bad-entry") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(t) -> match text_field(v, "id", "bad-entry") {
+      result.Err(err) -> result.Err(err)
+      result.Ok(id) -> match text_field(v, "timestamp", "bad-entry") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(ts) -> match parent_from(v) {
+          result.Err(err) -> result.Err(err)
+          result.Ok(parent) -> match entry_fields(v, t, id, parent, ts) {
+            result.Err(err) -> result.Err(err)
+            result.Ok(fields) -> result.Ok(obj(fields))
+          }
+        }
+      }
+    }
+  }
+}
+
+// RFC3339Nano 校验：原版只用该格式解析 timestamp；非该格式（如 epoch-ms 数字串）
+// 会让原版 timestampToMillis 回退 now，属于异常输入。这里只诊断，不改变解码结果。
+fn dec_ok(s) {
+  match strconv.str_to_int(s, 10) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+}
+
+fn ts_ok(s, at, len, lo, hi) {
+  match strconv.str_to_int(str.substr(s, at, len), 10) {
+    result.Ok(v) -> v >= lo && v <= hi
+    result.Err(_) -> false
+  }
+}
+
+pub fn timestamp_is_rfc3339(s) {
+  let n = str.length(s)
+  let tail = if n >= 20 && str.substr(s, 19, 1) == "Z" {
+    n == 20
+  } else {
+    n >= 22 && n <= 30 && str.substr(s, 19, 1) == "." &&
+      str.substr(s, n - 1, 1) == "Z" && dec_ok(str.substr(s, 20, n - 21))
+  }
+  tail && str.substr(s, 4, 1) == "-" && str.substr(s, 7, 1) == "-" &&
+    str.substr(s, 10, 1) == "T" && str.substr(s, 13, 1) == ":" &&
+    str.substr(s, 16, 1) == ":" && ts_ok(s, 0, 4, 1, 9999) &&
+    ts_ok(s, 5, 2, 1, 12) && ts_ok(s, 8, 2, 1, 31) &&
+    ts_ok(s, 11, 2, 0, 23) && ts_ok(s, 14, 2, 0, 59) &&
+    ts_ok(s, 17, 2, 0, 59)
+}
+
+pub fn decode_entry(line) {
+  match parse_line(line, "bad-entry") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(v) -> entry_from(v)
+  }
+}
+
+// encode_entry: 只写原版 schema + seq；branch_summary 只读兼容，不产出（§9 A1/A3）。
+pub fn encode_entry(e) {
+  match decode_entry(json.write(e)) {
+    result.Err(err) -> result.Err(err)
+    result.Ok(v) -> {
+      let t = json.string_value(json.object_get(v, "type"))
+      if t == "branch_summary" {
+        result.Err(error("bad-entry", "branch_summary is read-only"))
+      } else {
+        result.Ok(str.concat(json.write(v), "\n"))
+      }
+    }
+  }
+}
+
+// ---------- meta.json ----------
+
+// meta_from: 缺字段等价于 Go 结构体的零值；非 omitempty 字段编码时仍写出。
+fn meta_from(v) {
+  match opt_text(v, "id", "bad-meta", "") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(id) -> match opt_text(v, "name", "bad-meta", "") {
+      result.Err(err) -> result.Err(err)
+      result.Ok(name) -> match opt_text(v, "title", "bad-meta", "") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(title) -> match opt_text(v, "createdAt", "bad-meta", "") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(created) -> match opt_text(v, "updatedAt", "bad-meta", "") {
+            result.Err(err) -> result.Err(err)
+            result.Ok(updated) -> match opt_int(v, "messageCount", "bad-meta", 0) {
+              result.Err(err) -> result.Err(err)
+              result.Ok(count) -> {
+                let fields = [
+                  entry("createdAt", jstr(created)), entry("id", jstr(id)),
+                  entry("messageCount", json.JInt(count)), entry("name", jstr(name)),
+                  entry("title", jstr(title)), entry("updatedAt", jstr(updated))
+                ]
+                match append_text(fields, v, "workspace", "bad-meta") {
+                  result.Err(err) -> result.Err(err)
+                  result.Ok(f1) -> match append_text(f1, v, "currentWorkdir", "bad-meta") {
+                    result.Err(err) -> result.Err(err)
+                    result.Ok(f2) -> match append_text(f2, v, "role", "bad-meta") {
+                      result.Err(err) -> result.Err(err)
+                      result.Ok(f3) -> result.Ok(obj(f3))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn decode_meta(text) {
+  match parse_line(text, "bad-meta") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(v) -> meta_from(v)
+  }
+}
+
+pub fn encode_meta(meta) {
+  match decode_meta(json.write(meta)) {
+    result.Err(err) -> result.Err(err)
+    result.Ok(v) -> result.Ok(str.concat(json.write(v), "\n"))
+  }
+}
+
+// ---------- 状态重放 ----------
+
+fn state(header, messages, lastCompaction, name, title, lastSeq, lastEntryId) {
+  obj([
+    entry("header", header), entry("lastCompaction", lastCompaction),
+    entry("lastEntryId", lastEntryId), entry("lastSeq", json.JInt(lastSeq)),
+    entry("messages", json.JArr(messages)), entry("name", jstr(name)),
+    entry("title", jstr(title))
+  ])
+}
+
+fn seq_of(e) {
+  let s = json.object_get(e, "seq")
+  if json.is_int(s) { json.int_value(s) } else { 0 }
+}
+
+fn compaction_state(e) {
+  let id = json.string_value(json.object_get(e, "id"))
+  let parent = json.object_get(e, "parentId")
+  let ts = json.string_value(json.object_get(e, "timestamp"))
+  let fields = [
+    entry("entryId", jstr(id)), entry("parentId", parent), entry("timestamp", jstr(ts))
+  ]
+  match append_text(fields, e, "snapshotRef", "bad-entry") {
+    result.Err(err) -> result.Err(err)
+    result.Ok(f1) -> match append_text(f1, e, "summary", "bad-entry") {
+      result.Err(err) -> result.Err(err)
+      result.Ok(f2) -> match append_int(f2, e, "tokensBefore", "bad-entry") {
+        result.Err(err) -> result.Err(err)
+        result.Ok(f3) -> match append_text(f3, e, "firstKeptEntryId", "bad-entry") {
+          result.Err(err) -> result.Err(err)
+          result.Ok(f4) -> result.Ok(obj(f4))
+        }
+      }
+    }
+  }
+}
+
+// apply: 压缩不改写历史：旧 message 留在 messages，compaction 只更新指针。
+pub fn apply(s, e) {
+  let t = json.string_value(json.object_get(e, "type"))
+  let id = json.string_value(json.object_get(e, "id"))
+  let messages = json.array_items(json.object_get(s, "messages"))
+  let old_seq = json.int_value(json.object_get(s, "lastSeq"))
+  let new_seq = seq_of(e)
+  let last_seq = if new_seq > old_seq { new_seq } else { old_seq }
+  let header = json.object_get(s, "header")
+  let ptr = json.object_get(s, "lastCompaction")
+  let name = json.string_value(json.object_get(s, "name"))
+  let title = json.string_value(json.object_get(s, "title"))
+  if t == "message" {
+    let msg = json.object_get(e, "message")
+    let hydrated = json.JObj(dict.insert(json.object_dict(msg), "entryId", jstr(id)))
+    result.Ok(state(header, list.append(messages, cons(hydrated, nil)), ptr,
+      name, title, last_seq, jstr(id)))
+  } else if t == "compaction" {
+    match compaction_state(e) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(c) -> result.Ok(state(header, messages, c, name, title, last_seq, jstr(id)))
+    }
+  } else if t == "session_info" {
+    match opt_text(e, "name", "bad-entry", name) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(n) -> match opt_text(e, "title", "bad-entry", title) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(tt) -> result.Ok(state(header, messages, ptr, n, tt, last_seq, jstr(id)))
+      }
+    }
+  } else if t == "branch_summary" {
+    result.Ok(state(header, messages, ptr, name, title, last_seq, jstr(id)))
+  } else {
+    result.Err(error("bad-entry", "unsupported entry type"))
+  }
+}
+
+// unknown_block_count: decode_block 会静默丢弃未知 content block；
+// 重放调用方用它至少 warn 一次，不让内容无声消失（A3 风险 4）。
+pub fn unknown_block_count(line) {
+  match parse_line(line, "bad-entry") {
+    result.Err(_) -> 0
+    result.Ok(entry) -> {
+      let m = json.object_get(entry, "message")
+      let blocks = json.array_items(json.object_get(m, "content"))
+      list.foldl(fn(n, b) {
+        if bool.not(json.is_object(b)) { n } else {
+          let t = json.object_get(b, "type")
+          if json.is_string(t) && list.member(json.string_value(t),
+            ["text", "thinking", "image", "toolCall"]) { n } else { n + 1 }
+        }
+      }, 0, blocks)
+    }
+  }
+}
+
+// snapshot_text: 快照每行是一条完整 message JSON（不含 entryId），末尾有换行。
+pub fn snapshot_text(messages) {
+  list.foldl(fn(acc, m) {
+    if json.is_object(m) {
+      match acc {
+        result.Err(err) -> result.Err(err)
+        result.Ok(text) -> result.Ok(str.concat(text, str.concat(json.write(m), "\n")))
+      }
+    } else {
+      result.Err(error("bad-snapshot", "snapshot message is not an object"))
+    }
+  }, result.Ok(""), messages)
+}
+
+// index 是已见 entry 条数；显式 seq 必须等于出现次序，兼容没有 seq 的原版历史行。
+fn fold_entries(lines, s, index) {
+  match lines {
+    nil -> result.Ok(s)
+    cons(line, rest) -> if str.trim(line) == "" {
+      fold_entries(rest, s, index)
+    } else {
+      match decode_entry(line) {
+        result.Err(err) -> result.Err(err)
+        result.Ok(e) -> {
+          let next_index = index + 1
+          let seq = json.object_get(e, "seq")
+          if json.is_int(seq) {
+            let got = json.int_value(seq)
+            if got != next_index {
+              result.Err(error_with("seq-gap", "non-contiguous seq", next_index, got))
+            } else {
+              match apply(s, e) {
+                result.Err(err) -> result.Err(err)
+                result.Ok(next) -> fold_entries(rest, next, next_index)
+              }
+            }
+          } else {
+            match apply(s, e) {
+              result.Err(err) -> result.Err(err)
+              result.Ok(next) -> fold_entries(rest, next, next_index)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn error_with(kind, detail, want, got) {
+  json.write(obj([
+    entry("detail", jstr(detail)), entry("got", json.JInt(got)),
+    entry("kind", jstr(kind)), entry("seq", json.JInt(got)),
+    entry("want", json.JInt(want))
+  ]))
+}
+
+
+// replay: 输入整个 messages.jsonl 的行序列（首行必须是 header）。
+pub fn replay(lines) {
+  match lines {
+    nil -> result.Err(error("bad-header", "missing session header"))
+    cons(first, rest) -> match decode_header(first) {
+      result.Err(err) -> result.Err(err)
+      result.Ok(h) -> fold_entries(rest, state(h, nil, json.JNull, "", "", 0, json.JNull), 0)
+    }
+  }
+}
+
+// ---------- 目录 sanitize ----------
+
+// clean_path: 复刻 filepath.Clean 的词法规则（POSIX 分隔符）；不解析 git 根。
+fn clean_path(path) {
+  let absolute = str.substr(path, 0, 1) == "/"
+  let parts = str.split(path, "/")
+  let stack = list.foldl(fn(acc, p) {
+    if p == "" || p == "." {
+      acc
+    } else if p == ".." {
+      match acc {
+        nil -> if absolute { nil } else { cons("..", nil) }
+        cons(_, rest) -> rest
+      }
+    } else {
+      cons(p, acc)
+    }
+  }, nil, parts)
+  let body = str.join(list.reverse(stack), "/")
+  if absolute {
+    if body == "" { "/" } else { str.concat("/", body) }
+  } else {
+    if body == "" { "." } else { body }
+  }
+}
+
+// sanitize: 输入已确定的根路径字符串 → --<sanitized>--（契约 §2）。
+pub fn sanitize(root) {
+  let clean = clean_path(root)
+  let trimmed = if str.substr(clean, 0, 1) == "/" {
+    str.substr(clean, 1, str.length(clean) - 1)
+  } else {
+    clean
+  }
+  let slash = str.replace(trimmed, "/", "-")
+  let backslash = str.replace(slash, "\\", "-")
+  let colon = str.replace(backslash, ":", "-")
+  str.concat("--", str.concat(colon, "--"))
+}

@@ -1,0 +1,21 @@
+{
+  "id": "ctl/send-prompt-error",
+  "module": "ctl",
+  "source": "R5 原版实测：/tmp/r5-task.txt 任务1.3/1.4（busy reject / steer already pending 须逐字可见且 client exit 1）；原版 pkg/app/rpc_app.go:350-432 的 error 帧",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "prompt-error-cli",
+    "send_text": "STEER-TWO",
+    "request_id": 2,
+    "from_seq": 1,
+    "error": "steer already pending"
+  },
+  "expect": {
+    "error": "steer already pending",
+    "exit_code": 1,
+    "done": true,
+    "print_count": 0
+  }
+}
