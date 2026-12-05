@@ -141,17 +141,40 @@ pub fn session_stamp(ms_text) {
   session_timestamp_from_ms(str.to_int(ms_text))
 }
 
+// connect 失败原因映射：vendor tcp.ta NetErr 携带可区分失败符号
+//（ConnErr('dns_error/'refused/'timeout/'error)/IoErr(errno)）。
+// 对齐原版 client.go:197-201 对 DNS/连接错误的可诊断文案，
+// 不再把具体原因压扁成 "connect failed"。
+fn connect_reason(kind, host, port, ms, e) {
+  let target = str.concat(str.concat(host, ":"), str.from_int(port))
+  match e {
+    tcp.ConnErr('dns_error) ->
+      str.concat(kind, str.concat(" connect failed: dns lookup failed: ", host))
+    tcp.ConnErr('refused) ->
+      str.concat(kind, str.concat(" connect failed: connection refused: ", target))
+    tcp.ConnErr('timeout) ->
+      str.concat(kind, str.concat(" connect failed: timeout after ",
+        str.concat(str.from_int(ms), str.concat("ms: ", target))))
+    tcp.ConnErr(_) ->
+      str.concat(kind, str.concat(" connect failed: ", target))
+    tcp.IoErr(n) ->
+      str.concat(kind, str.concat(" connect failed (errno ",
+        str.concat(str.from_int(n), str.concat("): ", target))))
+    _ -> str.concat(kind, str.concat(" connect failed: ", target))
+  }
+}
+
 fn llm_connect(scheme, host, port, timeout_ms) {
   let ms = if timeout_ms > 0 { timeout_ms } else { 3000 }
   if scheme == "https" {
     match tls.connect(host, port, ms) {
       result.Ok(c) -> result.Ok(llm.Secure(c))
-      result.Err(_) -> result.Err("tls connect failed")
+      result.Err(e) -> result.Err(connect_reason("tls", host, port, ms, e))
     }
   } else {
     match tcp.connect(host, port, ms) {
       result.Ok(c) -> result.Ok(llm.Plain(c))
-      result.Err(_) -> result.Err("tcp connect failed")
+      result.Err(e) -> result.Err(connect_reason("tcp", host, port, ms, e))
     }
   }
 }
@@ -3267,11 +3290,18 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let events_mirror_path = if str.length(run_id) > 0 {
             paths.events_path(paths.run_dir(home, run_id))
           } else { "" }
-          let _ = file_mkdir(trace_dir)
+                    let _ = file_mkdir(trace_dir)
+          // review #458：非 serve（ai acp stdio）的 trace_dir 是全局 ~/.ai/traces、
+          // 无 run id 隔离。旧 flush 语义是整体覆盖写，文件只含最近进程；改为
+          // 逐条 append 后会跨进程无界追加，故启动时截断一次，保持旧的
+          // 「只保留当前进程内容」语义（serve 路径按 run 目录隔离，不受影响）。
+          let _ = if str.length(run_id) == 0 {
+            file_write(path.join(trace_dir, "trace.jsonl"), "")
+          } else { 0 }
           let trace_deps = trace_actor.TraceDeps(
           fn() { str.from_int(time.now_ms()) },
           fn() { new_id(ids) },
-          trace_actor.Fs(file_write), warn_sink)
+                    trace_actor.Fs(file_write, file_append), warn_sink)
           let trace = trace_actor.start(trace_dir, trace_deps)
           // W11-3a T1：开关 box 初始为默认启用集；/set 更新后由 command_deps 同步。
           let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })

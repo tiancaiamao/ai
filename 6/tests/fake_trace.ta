@@ -8,6 +8,7 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/str" as str
 
 type FsWriteMsg { FsWriteMsg(path : String, content : String, reply : Pid) }
+type FsAppendMsg { FsAppendMsg(path : String, content : String, reply : Pid) }
 type NextIdMsg { NextIdMsg(reply : Pid) }
 type NextTsMsg { NextTsMsg(reply : Pid) }
 type WarnMsg { WarnMsg(text : String, reply : Pid) }
@@ -50,6 +51,16 @@ fn recorder(files, calls, warns, ids, times, failing) {
       let _ = send(reply, IntReply(if fail { -1 } else { 0 }))
       recorder(stored, record(calls, "write", path), warns, ids, times, next_failing)
     }
+    FsAppendMsg(path, content, reply) -> {
+      // append 语义：命中 failing 时丢弃且不再消费一次性失败标记（与 write 同源），
+      // 否则拼接在已有内容之后 —— 与真实 fs append 同构。
+      let fail = list.member(path, failing)
+      let next_failing = if fail { list.filter(fn(p) { p != path }, failing) } else { failing }
+      let prev = option.unwrap_or("", dict.get(files, path))
+      let stored = if fail { files } else { dict.insert(files, path, str.concat(prev, content)) }
+      let _ = send(reply, IntReply(if fail { -1 } else { 0 }))
+      recorder(stored, record(calls, "append", path), warns, ids, times, next_failing)
+    }
     NextIdMsg(reply) -> {
       let _ = send(reply, TextReply(head_or(ids, "")))
       recorder(files, calls, warns, tail(ids), times, failing)
@@ -88,7 +99,13 @@ pub fn new(ids, times, failing) {
       IntReply(code) -> code
     }
   }
-  FakeTrace(actor.Fs(writer), pid)
+  let appender = fn(path, content) {
+    let _ = send(pid, FsAppendMsg(path, content, self()))
+    receive {
+      IntReply(code) -> code
+    }
+  }
+  FakeTrace(actor.Fs(writer, appender), pid)
 }
 
 pub fn fs(ff) {

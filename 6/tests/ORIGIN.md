@@ -2084,3 +2084,59 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
   改为双层 relevance rank + index 惰性读语义）、R3.10 向量映射行；
   `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
   降级）与规则→向量覆盖表行。
+
+## FIX-OBSERVED — connect 重试与 trace 落盘时机（运行事故 run a1796471943638 驱动）
+
+事故证据：session `session-a1796458346137…`（run `a1796471943638-73652-1`，trace.jsonl +
+events.jsonl 在 `~/.ai/runs/a1796471943638-73652-1/`）。两处故障：① 12:09:51Z 已成功
+22 次 LLM 调用 + 24 次工具执行的 turn 在第 23 次 `connect()` 失败（3s 连接上限内未完成）
+即整 turn 终态 `Error("transport","connect failed")`，无任何重试，UI 层收到
+`ai: error: connect failed` + `ai: turn failed: connect failed`；② trace actor 只在
+`turn E` flush 且全量覆盖写（`src/deps.ta prod_emit_step`），进程 12:38 中途死亡时
+末 turn 的 24 次 llm_call span 全部丢失（trace.jsonl 止于上一 turn），死因无从取证。
+
+### 修复 1：connect 失败整流重试 + 错误文案带原因（R2.9b）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `llm/transport/connect-retry` | 运行事故 + 原源码 | 运行事故 run a1796471943638（12:09:51Z 单次 connect 抖动杀死 4m19s turn）；原版 agent 层 auto-retry `/Users/genius/project/ai/pkg/agent/agent.go` SetAutoRetry + `pkg/agent/llm_retry.go`（瞬态 LLM 错误自动重试，ta 版此前缺失该容错路径）；错误文案锚原版 `pkg/llm/client.go:197-201`（DNS/连接错误可诊断文案）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | 首次 connect 注入失败（refused 原因文案）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰好 2 次、HTTP 请求只落 1 条（重试发生在请求体写出之前，对端只见 1 次请求） | `tests/vectors/llm/transport/connect-retry.json` |
+
+实现锚点：`modules/llm/client.ta` attempt_request 的 connect 臂改走 `retry("transport",…)`
+（connect 失败时尚无任何 delta 发射，与头阶段超时同属可整流范畴）；`modules/llm/providers.ta`
+is_retryable 增加 `transport` 类（上限走默认 1 次）；`src/deps.ta connect_reason` 把
+`tcp.NetErr`（`ConnErr('dns_error/'refused/'timeout/'error)` / `IoErr(errno)`，vendor
+tcp.ta 三段式非阻塞 connect 的可区分失败符号）映射为带 host:port/errno 的具体文案，
+替换原先压扁原因的 `"connect failed"`。读/写中途的 transport 错误不变（已有 delta，
+不可整流，仍按 R2.9 终态）。UI 双重播报（`_error` + `_turn_end` 带 error）经核对原版
+`pkg/protocol/acp.go:732-781` 同构，**不改**（等价行为）；本修复使其尽量不触达用户。
+
+### 修复 2：trace jsonl 逐条 append 持久（R8.5 修订）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `trace/flush-order` | 规格推导（R8.5 修订）+ 运行事故 | `docs/modules/08-trace.md` §5 R8.5（修订后：jsonl 逐条 append、flush 只整体导出 perfetto）；运行事故 run a1796471943638（turn 边界 flush 下进程中途崩溃丢失整个 turn 的 trace） | `replace:ts=quote` | emit 即 `append:trace.jsonl`；flush 只 `write:trace.perfetto.json`；jsonl 最终内容与旧语义逐字节一致；两次 flush 后两文件可解析 | `tests/vectors/trace/flush-order.json` |
+| `trace/write-fail` | 原源码 + 规格推导（失败点移位） | 原 `pkg/traceevent/buffer.go:188-219`（写失败可观察、actor 继续接收）；R8.5 修订后失败点在逐条 append：失败行丢弃、无 buffer 重试语义（trace 尽力而为 §6），**偏离原版「buffer 不清空可重试」**——ai6 无 buffer，append 一次失败该行即失；后续 append 不受影响 | `replace:ts=quote` | 首次 append 失败 → `WARN trace append failed` 恰好 1 条；第二次 append 正常；jsonl 只含成功行；两次 flush 照常导出 perfetto | `tests/vectors/trace/write-fail.json` |
+| `trace/per-run-isolation` | 规格推导 + 实测（R8.5 修订重录期望） | 同上既有条目（多 run 各自写自己的 trace.jsonl）；调用序列按新语义重录：emit→append、flush→perfetto 整体写 | — | run 隔离不变；`a_calls`/`b_calls` 为 append×emit + write×flush | `tests/vectors/trace/per-run-isolation.json` |
+| `trace/cancel-turn-pair` | 用户验收场景 + 规格推导（R8.5 修订重录期望） | 同上既有条目（取消 turn B/E 配平）；调用序列按新语义重录 | — | B/E 配平、reason=cancelled、jsonl 逐字节不变；calls 为 3 append + 1 perfetto write | `tests/vectors/trace/cancel-turn-pair.json` |
+
+机制变更：`modules/trace/actor.ta` 的 `Fs(write)` 扩为 `Fs(write, append)`；Emit/Begin/End
+处理时即 append jsonl（失败 WARN 不中断）；`log_text` O(n²) 累积与 flush 全量覆盖写 jsonl
+一并移除；flush 只重导出 perfetto（可由 jsonl 重建，崩溃丢失可接受）。flush 触发点
+（`src/deps.ta prod_emit_step`，turn E）不变，R8.17 的 flush 时序契约不受影响。
+
+### FIX-OBSERVED 补充（review #458 记录）
+
+1. **compact summary 请求复用 transport 重试**：`modules/context/compact.ta` 的
+   `is_retryable` 转发 `providers.is_retryable`，因此 `transport` 类加入后，摘要
+   请求遇到流中 EOF/TLS 错误也会重试（attempt < 3，每次新 stream actor、丢弃已
+   收到的部分文本）。这是本次改动的**伴生行为变化**而非原版等价推导，登记于此；
+   行为安全（无状态破坏）且方向与原版 auto-retry 一致，暂不加测试向量。
+2. **trace 逐条 append 的 fsync 代价（已知，未修）**：vendor `lib/file.c file_append`
+   为 `O_APPEND + write + fsync + close`，trace 逐事件 append 意味着每个 delta 一次
+   fsync（agent loop 在 span_end/flush 回执处同步等待排空）。本次修复只要求
+   **进程级**持久（写缓存即够，机器崩溃丢 trace 可接受），fsync 属超供；根因是
+   TinyActor 缺非 fsync 的 append 原语，已记 `tinyactor/docs/ux-log.md`，待补
+   原语后切换。
+3. **connect-retry 向量的盲区（后续项）**：重试耗尽路径（两次 connect 均败 →
+   `Error("transport", <原因>)`、无 `done`）与 `connect_reason` 的 dns/timeout/
+   errno 分支无向量覆盖；当前文案分支仅 refused 被测。
