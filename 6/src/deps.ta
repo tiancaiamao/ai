@@ -3290,7 +3290,14 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let events_mirror_path = if str.length(run_id) > 0 {
             paths.events_path(paths.run_dir(home, run_id))
           } else { "" }
-          let _ = file_mkdir(trace_dir)
+                    let _ = file_mkdir(trace_dir)
+          // review #458：非 serve（ai acp stdio）的 trace_dir 是全局 ~/.ai/traces、
+          // 无 run id 隔离。旧 flush 语义是整体覆盖写，文件只含最近进程；改为
+          // 逐条 append 后会跨进程无界追加，故启动时截断一次，保持旧的
+          // 「只保留当前进程内容」语义（serve 路径按 run 目录隔离，不受影响）。
+          let _ = if str.length(run_id) == 0 {
+            file_write(path.join(trace_dir, "trace.jsonl"), "")
+          } else { 0 }
           let trace_deps = trace_actor.TraceDeps(
           fn() { str.from_int(time.now_ms()) },
           fn() { new_id(ids) },

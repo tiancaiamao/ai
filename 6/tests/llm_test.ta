@@ -1162,11 +1162,18 @@ fn run_connect_retry_vector(path) {
       let b = harness.expect_int(str.concat(label, " http requests"),
         list.length(records_from_log(log)), jint(expect, "requests"))
       let want = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
+      // review #458 P3：connects 计数不再硬编码，由向量 expect.connects 驱动。
+      let n = jint(expect, "connects")
       let c = harness.expect_list_str(str.concat(label, " connect call"), calls,
-        cons(want, cons(want, nil)))
+        rep_str(want, n))
       a + b + c + check_invariants(label, expect, run)
     }
   }
+}
+
+// 构造 n 个相同元素的期望列表（向量 connects 驱动，见 run_connect_retry_vector）。
+fn rep_str(x, n) {
+  if n <= 0 { nil } else { cons(x, rep_str(x, n - 1)) }
 }
 
 fn connect_count(n) {
@@ -1296,6 +1303,8 @@ fn main() {
     // f14 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
         print(str.concat("FAILURES: ", str.from_int(f14)))
-    harness.finish("llm", f13)
+    // P1 修复（review #458）：必须传最后一个累加器 f13→f14，否则只有 f14
+    // 那一项失败时进程仍退出 0，CI 不会变红。
+    harness.finish("llm", f14)
   }
 }

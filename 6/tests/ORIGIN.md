@@ -2123,3 +2123,20 @@ tcp.ta 三段式非阻塞 connect 的可区分失败符号）映射为带 host:p
 处理时即 append jsonl（失败 WARN 不中断）；`log_text` O(n²) 累积与 flush 全量覆盖写 jsonl
 一并移除；flush 只重导出 perfetto（可由 jsonl 重建，崩溃丢失可接受）。flush 触发点
 （`src/deps.ta prod_emit_step`，turn E）不变，R8.17 的 flush 时序契约不受影响。
+
+### FIX-OBSERVED 补充（review #458 记录）
+
+1. **compact summary 请求复用 transport 重试**：`modules/context/compact.ta` 的
+   `is_retryable` 转发 `providers.is_retryable`，因此 `transport` 类加入后，摘要
+   请求遇到流中 EOF/TLS 错误也会重试（attempt < 3，每次新 stream actor、丢弃已
+   收到的部分文本）。这是本次改动的**伴生行为变化**而非原版等价推导，登记于此；
+   行为安全（无状态破坏）且方向与原版 auto-retry 一致，暂不加测试向量。
+2. **trace 逐条 append 的 fsync 代价（已知，未修）**：vendor `lib/file.c file_append`
+   为 `O_APPEND + write + fsync + close`，trace 逐事件 append 意味着每个 delta 一次
+   fsync（agent loop 在 span_end/flush 回执处同步等待排空）。本次修复只要求
+   **进程级**持久（写缓存即够，机器崩溃丢 trace 可接受），fsync 属超供；根因是
+   TinyActor 缺非 fsync 的 append 原语，已记 `tinyactor/docs/ux-log.md`，待补
+   原语后切换。
+3. **connect-retry 向量的盲区（后续项）**：重试耗尽路径（两次 connect 均败 →
+   `Error("transport", <原因>)`、无 `done`）与 `connect_reason` 的 dns/timeout/
+   errno 分支无向量覆盖；当前文案分支仅 refused 被测。
