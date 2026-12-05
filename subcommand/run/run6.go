@@ -102,7 +102,7 @@ func Run6Subcommand(_ string) {
 		fmt.Fprintf(os.Stderr, "error: failed to start ai6 serve process: %v\n", err)
 		os.Exit(1)
 	}
-	sp.meta, err = waitForRunMeta(idFile.Name(), sp, 60*time.Second)
+	sp.meta, err = waitForRunMeta(sp.stderrFile.Name(), idFile.Name(), sp, 60*time.Second)
 	if err != nil {
 		sp.stop()
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -175,16 +175,34 @@ func startRun6ServeProcess(binPath string, cfg ServeConfig, idFile, id string) (
 		args = append(args, "--model", cfg.Model)
 	}
 
+	// Capture the serve process's stderr (ta actor crash reports, ta VM
+	// diagnostics) to a file instead of letting it inherit /dev/null —
+	// without this, a hung or crashed ai6 leaves zero forensic evidence.
+	// 0600 to match the id file: captured stderr can embed paths and
+	// prompt/tool fragments and must not be world-readable on shared /tmp.
+	errFile, err := os.OpenFile(idFile+".stderr", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create serve stderr log: %w", err)
+	}
+
 	cmd := exec.Command(binPath, args...)
 	cmd.Stdout = nil
-	cmd.Stderr = nil
+	cmd.Stderr = errFile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		errFile.Close()
+		os.Remove(idFile + ".stderr")
 		return nil, err
 	}
-	sp := &serveProcess{cmd: cmd, exited: make(chan struct{})}
+	sp := &serveProcess{cmd: cmd, exited: make(chan struct{}), stderrFile: errFile}
 	go func() {
 		_ = cmd.Wait()
+		// Keep the log when the serve wrote anything to stderr (crash
+		// evidence); drop the empty file left behind by clean runs.
+		if info, statErr := errFile.Stat(); statErr == nil && info.Size() == 0 {
+			os.Remove(errFile.Name())
+		}
+		errFile.Close()
 		close(sp.exited)
 	}()
 	return sp, nil
@@ -195,7 +213,7 @@ func waitForRun6Socket(path string, sp *serveProcess, timeout time.Duration) err
 	for time.Now().Before(deadline) {
 		select {
 		case <-sp.exited:
-			return fmt.Errorf("ai6 serve process exited during startup (see %s)", serveErrorLogHint)
+			return fmt.Errorf("ai6 serve process exited during startup (see serve stderr log %s)", sp.stderrFile.Name())
 		default:
 		}
 		if _, err := os.Stat(path); err == nil {
