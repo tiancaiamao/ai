@@ -2153,3 +2153,24 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
   改为双层 relevance rank + index 惰性读语义）、R3.10 向量映射行；
   `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
   降级）与规则→向量覆盖表行。
+
+## W15-fix4：ACP watch live 事件推送缺口（smoke 侧规避登记）
+
+- **现象**（CI run 47527215229 + 本地 `TMPDIR=/tmp/s6` 短路径复现）：ACP 路由下
+  `ai watch --follow` 对**非本连接发起**的 turn 收不到任何 live `session/update`：
+  `session/load` 的 replay 是连接时刻已落盘消息的快照（无 TurnEnd），此后 turn 的
+  tool_call / agent_message / turn_end 事件只回给发起该 prompt 的连接
+  （`acp_server.start_prompt` 的 sink 是 server actor 自身，`emit_events` 只写回
+  发起连接），serve 进程内由 legacy ctl 侧发起的 turn（`--input-file` 首轮、
+  legacy `send`）完全不进任何 ACP 连接。watch follow 因此只能干等到 `--timeout`。
+- **影响面**：外部 ACP 客户端 attach 到运行中 session 时同理收不到 live 事件。
+  legacy ctl 路由不受影响（ctl broker 广播）。
+- **smoke 侧规避**（tests/daily_smoke.sh，W15-fix4）：STEP 3 watch 前轮询等待首轮
+  turn 的 `agent_end` 落 WAL 再连接，被测语义与 legacy 路由对齐（断言的帧来自
+  replay）。断言本身零改动。
+- **实现侧后续任务**（未做，非本轮范围）：ACP server 需要连接级订阅/广播机制——
+  load 过某 session 的连接注册为订阅者，agent 事件（无论 turn 由 ACP prompt 还是
+  legacy ctl 发起）广播给订阅者；TurnEnd 后保持订阅（follow 语义）。涉及
+  `modules/acp/server.ta`（State 增加订阅集 + 事件 fan-out）与 serve 进程内
+  legacy turn 事件源汇入（`rt_start_turn` sink 之外的事件通路），改动面中等，
+  需独立任务书。

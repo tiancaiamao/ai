@@ -55,7 +55,34 @@ cleanup() {
   return "$code"
 }
 
+# W15-fix4：SMOKE-FAIL 时自动倾倒现场。CI 的 /tmp 现场随 runner 焚毁
+# （run 47527215229 的 /tmp/ai6-smoke.KavVKo 已不可考），失败必须自带证据。
+# 覆盖任务书 C 清单：serve.log / llm.log 全文、llm_requests 前 20 行、
+# WAL 目录列表 + 各 WAL 尾 50 行、ai ls、watch.log（watch 失败路径已另行 echo，此处兜底）。
+dump_scene() {
+  if [ -d "${WORK:-}" ]; then
+    {
+      echo "===== SMOKE SCENE DUMP ($WORK) ====="
+      echo "--- serve.log ---"; cat "$WORK/serve.log" 2>/dev/null
+      echo "--- llm.log ---"; cat "$WORK/llm.log" 2>/dev/null
+      echo "--- llm_requests.jsonl (head 20) ---"; head -20 "$WORK/llm_requests.jsonl" 2>/dev/null
+      echo "--- WAL files (tail 50 each) ---"
+      for w in "$WORK"/home/.ai/runs/*/events.jsonl; do
+        [ -f "$w" ] || continue
+        echo "  == $w =="; tail -50 "$w"
+      done
+      echo "--- runs listing ---"; ls -la "$WORK"/home/.ai/runs/ 2>/dev/null
+      echo "--- ai ls ---"
+      HOME="$WORK/home" AI_CONFIG_PATH="$WORK/config.json" TMUX_TMPDIR="$WORK/tmux" \
+        "$AI" ls 2>&1
+      echo "--- watch.log ---"; cat "$WORK/watch.log" 2>/dev/null
+      echo "===== END DUMP ====="
+    } >&2
+  fi
+}
+
 die() {
+  dump_scene
   echo "SMOKE-FAIL: $*" >&2
   exit 1
 }
@@ -64,6 +91,7 @@ die() {
 assert_contains() {
   if ! grep -Fq -- "$2" "$1"; then
     echo "ASSERT-CONTAINS FAIL $3: want=[$2] got=[$(tr '\n' ' ' < "$1" | cut -c1-600)]" >&2
+    dump_scene
     exit 1
   fi
   echo "  ok $3: $2"
@@ -690,6 +718,23 @@ if not isinstance(started, int) or str(started) != meta.get('createdAt'):
     sys.exit(1)
 print('  ok createdAt==started_at: %d' % started)
 PY
+
+  # W15-fix4：等首轮 turn（serve --input-file）收口再连 watch。
+  # 根因（run 47527215229，本地短路径复现）：ACP 路由下 watch 的 session/load 只回放
+  # 连接时刻已落盘的消息快照；serve 首轮 turn 由 legacy ctl 侧发起，其 live 事件只回给
+  # 发起 prompt 的连接，不推送 ACP watch。watch 在 turn 进行中连接 → replay 无 TurnEnd、
+  # live 收不到 → 只能干等到 --timeout（CI 160s 亦然）。legacy 路由的 watch 从 ctl WAL
+  # replay 完整历史，所以只在 ACP 路由（Linux 短 socket 路径）暴露。等 agent_end 落 WAL
+  # 再 watch，被测语义与 legacy 路由一致：断言的帧同样来自 replay。live 推送缺口在
+  # tests/ORIGIN.md 登记（ai6 实现，非测试问题）。
+  local FIRST_WAL="$HOME_DIR/.ai/runs/$RUN_ID/events.jsonl"
+  for _i in $(seq 1 "$(smoke_tmo 100)"); do
+    grep -q '"type":"agent_end"' "$FIRST_WAL" 2>/dev/null && break
+    sleep 0.2
+  done
+  grep -q '"type":"agent_end"' "$FIRST_WAL" \
+    || die "first turn did not finish: no agent_end in $FIRST_WAL"
+  echo "  ok first turn settled (agent_end in WAL)"
 
   # ---------- 3. watch 第一轮 ----------
   echo "STEP 3/8: watch --follow 断言工具名与 TurnEnd"

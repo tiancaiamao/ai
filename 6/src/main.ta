@@ -17,6 +17,7 @@ import "ai6:modules/ctl/kill" as killctl
 import "ai6:modules/ctl/list" as listctl
 import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/resolve" as resolve
+import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/ctl/send" as sendctl
 import "ai6:modules/ctl/serve" as servectl
 import "ai6:modules/ctl/types" as ctl
@@ -1916,6 +1917,23 @@ pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
   }
 }
 
+// W15-fix4：ACP 发起 turn 的事件镜像。agent loop 只向单一 sink 投递 TurnEventValue；
+// sink 直连 acp_server 时，legacy ctl 事件总线（ServerEvent → broadcast，cache-second
+// 探针与 legacy watch 的数据源）看不到该 turn 的任何事件——serve --input-file 与
+// legacy send 的 turn 都经 holder_loop.deliver_event 汇入同一总线，唯 ACP 路径缺失。
+// 镜像 actor 把每条事件双写：原样转发 acp_server（ACP 连接侧语义不变），并作为
+// ServerEvent 汇入 ctl server（与 legacy turn 同一汇入点）。ServerAck 由本 actor 吞掉。
+fn acp_event_mirror_loop(sink, ctl_srv) {
+  receive {
+    agent_types.TurnEventValue(event) -> {
+      let _ = send(sink, agent_types.TurnEventValue(event))
+      let _ = send(ctl_srv, ctl_server.ServerEvent(event, self()))
+      acp_event_mirror_loop(sink, ctl_srv)
+    }
+    ctl_server.ServerAck(_) -> acp_event_mirror_loop(sink, ctl_srv)
+  }
+}
+
 pub fn acp_real_cancel(agent) { agent_loop.cancel(agent) }
 
 pub fn acp_real_enqueue(agent, sid, text) {
@@ -2259,8 +2277,11 @@ pub fn acp_runtime(rd, owner) {
   let cmd_deps = deps.command_deps_of(rd)
   let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
+    // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
+    // acp_event_mirror_loop。
+    let mirror = spawn(fn { acp_event_mirror_loop(sink, deps.ctl_server_pid_of(rd)) })
     acp_real_start_turn_reuse_broker(acp_broker, acp_current_model_deps(depref),
-      prompt_sid, expanded, sink)
+      prompt_sid, expanded, mirror)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {
