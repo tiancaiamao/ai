@@ -1,0 +1,2702 @@
+// tests/ctl_test.ta — P5 L1：ctl 的 18 个 golden 向量。
+// 所有 fs/proc/time/ids/port/listen/进程探测副作用经 CtlDeps 注入到单一 fake recorder，
+// 测试不真实监听端口、不起进程、不 sleep；失败 label 含 id/path/got/want。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/commands" as commands
+import "ai6:modules/ctl/client" as client
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/kill" as killctl
+import "ai6:modules/ctl/list" as listctl
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/registry" as registry
+import "ai6:modules/ctl/resolve" as resolve
+import "ai6:modules/ctl/send" as sendctl
+import "ai6:modules/ctl/server" as server
+import "ai6:modules/ctl/serve" as serve
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/context/idle" as idle
+import "ai6:modules/context/types" as ctx
+import "ai6:src/deps" as real_deps
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// ---------- 单一 fake recorder：按顺序记录全部被注入的副作用 ----------
+
+type RecordOp {
+  RecordOp(kind : String, path : String, detail : String, reply : Pid)
+}
+type FetchSnap { FetchSnap(reply : Pid) }
+type FetchLinesMsg { FetchLinesMsg(target : String, since : Int, reply : Pid) }
+type LineRec { LineRec(target : String, text : String) }
+type TextReply { TextReply(text : String) }
+type IntReply { IntReply(code : Int) }
+type BoolReply { BoolReply(value : Bool) }
+type ProcReply { ProcReply(outcome : ctl.ProcOutcome) }
+type ConfigTick { ConfigTick }
+type ConfigFetchMsg { ConfigFetchMsg(reply : Pid) }
+type ConfigReply { ConfigReply }
+type ConfigValueFetch { ConfigValueFetch(key : String, reply : Pid) }
+type ConfigValueReply { ConfigValueReply(value : String) }
+type SnapReply { SnapReply(calls : List(String), files : dict.Dict) }
+type LinesReply { LinesReply(lines : List(String)) }
+type FetchAgentCalls { FetchAgentCalls(reply : Pid) }
+type AgentCallsReply { AgentCallsReply(calls : List(String)) }
+
+pub type Snap { Snap(calls : List(String), files : dict.Dict) }
+
+fn call_text(kind, path, detail) {
+  let k = if kind == "wait_alive" || kind == "wait_dead" { "wait" }
+    else if kind == "alive_hit" || kind == "alive_miss" { "alive" }
+    else { kind }
+  str.concat(k, str.concat("|", str.concat(path, str.concat("|", detail))))
+}
+
+fn lines_from(lines, target, since, n, acc) {
+  match lines {
+    nil -> list.reverse(acc)
+    cons(LineRec(t, text), rest) -> {
+      if t == target && n >= since {
+        lines_from(rest, target, since, n + 1, cons(text, acc))
+      } else {
+        lines_from(rest, target, since, n + 1, acc)
+      }
+    }
+  }
+}
+
+fn recorder(files, calls, ids, ports, pid, ts, id_index, port_index, lines) {
+  receive {
+    RecordOp(kind, path, detail, reply) -> {
+      let next = cons(call_text(kind, path, detail), calls)
+      if kind == "send" {
+        let _ = send(reply, IntReply(0))
+                recorder(files, next, ids, ports, pid, ts, id_index, port_index,
+          list.append(lines, cons(LineRec(path, detail), nil)))
+      } else if kind == "connect" {
+        let _ = send(reply, TextReply(detail))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "read" {
+        let _ = send(reply, TextReply(option.unwrap_or(nil, dict.get(files, path))))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "write" {
+        let _ = send(reply, IntReply(0))
+        recorder(dict.insert(files, path, detail), next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "rename" {
+        let content = option.unwrap_or(nil, dict.get(files, path))
+        let moved = if null?(content) { files } else {
+          dict.remove(dict.insert(files, detail, content), path)
+        }
+        let _ = send(reply, IntReply(0))
+        recorder(moved, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "list" {
+        let names = dirs_in(files, str.concat(path, "/"))
+        let _ = send(reply, TextReply(str.join(names, "\n")))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "alive_hit" || kind == "alive_miss" {
+        let _ = send(reply, BoolReply(kind == "alive_hit"))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "wait_alive" || kind == "wait_dead" {
+        let _ = send(reply, BoolReply(kind == "wait_alive"))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "proc" {
+        let _ = send(reply, ProcReply(ctl.ProcOutcome(code: 0, stdout: "", stderr: "", timedOut: false)))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "id" {
+        let _ = send(reply, TextReply(list.nth(ids, id_index)))
+        recorder(files, next, ids, ports, pid, ts, id_index + 1, port_index, lines)
+      } else if kind == "port" {
+        let _ = send(reply, IntReply(list.nth(ports, port_index)))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index + 1, lines)
+      } else if kind == "pid" {
+        let _ = send(reply, IntReply(pid))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else if kind == "now" {
+        let _ = send(reply, TextReply(ts))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      } else {
+        let _ = send(reply, IntReply(0))
+        recorder(files, next, ids, ports, pid, ts, id_index, port_index, lines)
+      }
+    }
+    FetchLinesMsg(target, since, reply) -> {
+      let _ = send(reply, LinesReply(lines_from(lines, target, since, 0, nil)))
+      recorder(files, calls, ids, ports, pid, ts, id_index, port_index, lines)
+    }
+    FetchSnap(reply) -> {
+      let _ = send(reply, SnapReply(list.reverse(calls), files))
+      recorder(files, calls, ids, ports, pid, ts, id_index, port_index, lines)
+    }
+  }
+}
+
+fn fetch_lines(rec, target, since) {
+  let _ = send(rec, FetchLinesMsg(target, since, self()))
+  match recv() { LinesReply(lines) -> lines }
+}
+
+fn sync_text(pid, kind, path, detail) {
+  let _ = send(pid, RecordOp(kind, path, detail, self()))
+  receive { TextReply(text) -> text }
+}
+
+fn sync_int(pid, kind, path, detail) {
+  let _ = send(pid, RecordOp(kind, path, detail, self()))
+  receive { IntReply(code) -> code }
+}
+
+fn sync_bool(pid, kind, path, detail) {
+  let _ = send(pid, RecordOp(kind, path, detail, self()))
+  receive { BoolReply(value) -> value }
+}
+
+fn proc_tail(argv) {
+  match argv {
+    nil -> ""
+    cons(_, rest) -> str.join(rest, "|")
+  }
+}
+
+fn entry_component(prefix, path) {
+  if str.index_of(path, prefix) != 0 { "" } else {
+    let rest = str.substr(path, str.length(prefix), str.length(path) - str.length(prefix))
+    let slash = str.index_of(rest, "/")
+    if slash > 0 { str.substr(rest, 0, slash) } else { "" }
+  }
+}
+
+fn dirs_in(files, prefix) {
+  list.foldl(fn(acc, p) {
+    let d = entry_component(prefix, p)
+    if str.length(d) > 0 && list.member(d, acc) == false { cons(d, acc) } else { acc }
+  }, nil, dict.keys(files))
+}
+
+fn sync_proc(pid, call) {
+  let argv = ctl.proc_call_argv(call)
+  let path = list.nth(argv, 0)
+  let _ = send(pid, RecordOp("proc", path, proc_tail(argv), self()))
+  receive { ProcReply(outcome) -> outcome }
+}
+
+pub fn new_deps_with_ops(rec, home, alive_pids, wait_state) {
+  let set_config_op = fn(agent, key, value) { let _ = send(agent, ctl.AgentConfigMsg(key, value)); 0 }
+  let turn_end_op = fn(agent, reason) { let _ = send(agent, ctl.AgentTurnMsg(reason)); 0 }
+    let alive_op = fn(pid) {
+    let hit = str.index_of(alive_pids, str.from_int(pid)) >= 0
+    let kind = if hit { "alive_hit" } else { "alive_miss" }
+    sync_bool(rec, kind, str.from_int(pid), "")
+  }
+  let wait_op = fn(pid, ms) {
+    let kind = if wait_state == "alive" { "wait_alive" } else { "wait_dead" }
+    sync_bool(rec, kind, "", str.concat(str.from_int(pid), str.concat("|", str.from_int(ms))))
+  }
+  // W3-3：detail 记信号名（TERM/KILL），path 仍是 pid，兼容既有 killed_pids 断言。
+  let kill_pid_op = fn(pid, signal) { sync_int(rec, "killpid", str.from_int(pid), signal) }
+
+  let read = fn(path) { sync_text(rec, "read", path, "") }
+  let write = fn(path, content) { sync_int(rec, "write", path, content) }
+  let mkdir_p = fn(path) { sync_int(rec, "mkdir", path, "") }
+  let rename = fn(old, new) { sync_int(rec, "rename", old, new) }
+  let list_dir = fn(path) {
+    let text = sync_text(rec, "list", path, "")
+    str.split(text, "\n")
+  }
+  let run_proc = fn(call) { sync_proc(rec, call) }
+  let now = fn { sync_text(rec, "now", "", "") }
+  let new_id = fn { sync_text(rec, "id", "", "") }
+  let new_pid = fn { sync_int(rec, "pid", "", "") }
+  let port = fn { sync_int(rec, "port", "", "") }
+  let listen = fn(addr) { sync_int(rec, "listen", addr, "") }
+  let enqueue = fn(agent, prompt) { let _ = send(agent, prompt); 0 }
+  let cancel = fn(agent) { let _ = send(agent, types.CancelAgent); 0 }
+  let output = fn(line) { sync_int(rec, "print", "", line) }
+  let arm = fn(ms, _) { sync_int(rec, "timer", str.from_int(ms), "") }
+  let cancel_timer = fn(_) { sync_int(rec, "timer_cancel", "", "") }
+  let connect = fn(addr, tag) { ctl.Socket(sync_text(rec, "connect", addr, tag)) }
+  let send_line = fn(target, line) { sync_int(rec, "send", target, line) }
+  let close_line = fn(target) { sync_int(rec, "close", target, "") }
+    let now_sec = fn { 1763761200 }
+  let cwd_fn = fn { "/tmp/ai6-cwd" }
+  let pid_start = fn(_) { if wait_state == "dead" { 0 } else { 1000 } }
+    let ops = ctl.CtlOps(set_config_op, turn_end_op, alive_op, wait_op, kill_pid_op,
+      fn(_) { commands.Fail("unused") }, fn(_) { "" }, fn(_) { 0 })
+  ctl.CtlDeps(home, ctl.Fs(read, write, mkdir_p, rename, list_dir), ctl.Proc(run_proc),
+    now, now_sec, cwd_fn, pid_start, new_id, new_pid, port, listen,
+    enqueue, cancel, output, arm, cancel_timer, connect, send_line, close_line, ops)
+}
+
+pub fn new_deps(rec, home) { new_deps_with_ops(rec, home, "", "alive") }
+
+fn config_values(v) {
+  dict.str_from_list(list.map(fn(pair) {
+    dict.Entry(json.string_value(json.field_key(pair)),
+      json.string_value(json.field_value(pair)))
+  }, json.object_fields(v)))
+}
+
+fn config_holder(values) {
+  receive {
+    ConfigValueFetch(key, reply) -> {
+      let _ = send(reply, ConfigValueReply(option.unwrap_or("", dict.get(values, key))))
+      config_holder(values)
+    }
+  }
+}
+
+fn config_of(holder, key) {
+  let _ = send(holder, ConfigValueFetch(key, self()))
+  match recv() { ConfigValueReply(value) -> value }
+}
+
+fn new_deps_with_config(rec, home, values) {
+  let holder = spawn(fn { config_holder(values) })
+  let get_config = fn(key) { config_of(holder, key) }
+  let base = new_deps_with_ops(rec, home, "", "alive")
+  match base {
+    ctl.CtlDeps(h, fs, proc, now, now_sec, cwd_fn, pid_start, new_id, new_pid,
+      port, listen, enqueue, cancel, output, arm, cancel_timer, connect, send_line,
+      close_line, ops) ->
+      match ops {
+                ctl.CtlOps(set_config, turn_end, alive, wait, kill_pid, cmd_run, _, _) ->
+          ctl.CtlDeps(h, fs, proc, now, now_sec, cwd_fn, pid_start, new_id, new_pid,
+            port, listen, enqueue, cancel, output, arm, cancel_timer, connect, send_line,
+            close_line,
+            ctl.CtlOps(set_config, turn_end, alive, wait, kill_pid, cmd_run, get_config,
+              fn(_) { 0 }))
+      }
+  }
+}
+
+fn snap(rec) {
+  let _ = send(rec, FetchSnap(self()))
+  receive { SnapReply(calls, files) -> Snap(calls, files) }
+}
+
+fn snap_calls(s) {
+  match s { Snap(calls, _) -> calls }
+}
+
+fn snap_file(s, path) {
+  match s {
+    Snap(_, files) -> option.unwrap_or(nil, dict.get(files, path))
+  }
+}
+
+fn snap_files(s) {
+  match s { Snap(_, files) -> files }
+}
+
+// ---------- 向量读取与带 id/path/got/want 的断言 ----------
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+}
+
+fn ints(v) {
+  list.map(fn(x) { if json.is_int(x) { json.int_value(x) } else { -1 } }, json.array_items(v))
+}
+
+fn files_from(v) {
+  dict.str_from_list(list.map(fn(f) {
+    dict.Entry(json.string_value(json.field_key(f)), json.string_value(json.field_value(f)))
+  }, json.object_fields(v)))
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_list_str(label(v, path, what), got, want)
+}
+
+fn field_text(obj, key) {
+  json.write(json.object_get(obj, key))
+}
+
+fn field_int(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_int(v) { json.int_value(v) } else { default }
+}
+
+fn no_forbidden_word(lines, word) {
+  list.foldl(fn(ok, line) { ok && str.index_of(line, word) < 0 }, true, lines)
+}
+
+fn starts_with(s, prefix) {
+  str.length(prefix) <= str.length(s) && str.substr(s, 0, str.length(prefix)) == prefix
+}
+
+// pos_prefix：调用序的可观察证据，找不到返回 -1。
+fn pos_prefix_from(calls, prefix, from, i) {
+  match calls {
+    nil -> -1
+    cons(c, rest) -> {
+      if i >= from && starts_with(c, prefix) { i } else { pos_prefix_from(rest, prefix, from, i + 1) }
+    }
+  }
+}
+
+fn pos_prefix(calls, prefix) { pos_prefix_from(calls, prefix, 0, 0) }
+
+fn has_call(calls, needle) {
+  list.foldl(fn(found, c) { found || str.index_of(c, needle) >= 0 }, false, calls)
+}
+
+fn flag_code(r) {
+  match r { result.Ok(_) -> 0, result.Err(_) -> 2 }
+}
+
+fn flag_flags(r) {
+  match r {
+    result.Ok(f) -> f
+    result.Err(_) -> json.JObj(dict.str_new())
+  }
+}
+
+fn flag_error(r) {
+  match r {
+    result.Ok(_) -> ""
+    result.Err(msg) -> msg
+  }
+}
+
+fn serve_code(r) {
+  match r { ctl.ServeResult(code, _, _, _, _, _, _) -> code }
+}
+
+fn serve_stderr(r) {
+  match r { ctl.ServeResult(_, stderr, _, _, _, _, _) -> stderr }
+}
+
+fn serve_id(r) {
+  match r { ctl.ServeResult(_, _, id, _, _, _, _) -> id }
+}
+
+fn serve_content(r) {
+  match r { ctl.ServeResult(_, _, _, content, _, _, _) -> content }
+}
+
+fn serve_socket(r) {
+  match r { ctl.ServeResult(_, _, _, _, socket, _, _) -> socket }
+}
+
+fn serve_run_dir(r) {
+  match r { ctl.ServeResult(_, _, _, _, _, run_dir, _) -> run_dir }
+}
+
+fn parse_result(text) {
+  match json.try_parse(text) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JObj(dict.str_new())
+  }
+}
+
+fn vector_header(v, path) {
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+}
+
+// ---------- ctl/flags ----------
+
+fn run_flags(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let parsed = flags.parse(strings(json.object_get(input, "argv")))
+  let unknown = flags.parse(strings(json.object_get(input, "unknown_argv")))
+  let f = flag_flags(parsed)
+  let known = json.object_get(expect, "known_flags")
+  vec_int(v, path, "known argv exit code", flag_code(parsed), ji(expect, "exit_code", 0)) +
+  vec_str(v, path, "flags.id", flags.string(f, "id", ""), js(known, "id", "")) +
+  vec_bool(v, path, "flags.follow", flags.bool(f, "follow"), jb(known, "follow", false)) +
+  vec_bool(v, path, "flags.pretty", flags.bool(f, "pretty"), jb(known, "pretty", false)) +
+  vec_str(v, path, "flags.timeout", flags.string(f, "timeout", ""), js(known, "timeout", "")) +
+  vec_str(v, path, "unknown flag error", flag_error(unknown), js(expect, "unknown_flag_error", ""))
+}
+
+// ---------- W3-1：run.json 原版字段 + 四别名 ----------
+
+fn run_run_json_shape_w31(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let r = serve.start(strings(json.object_get(input, "argv")), deps)
+  let id = js(input, "id", "")
+    let _ = serve.record_acp_socket(deps, id, js(input, "acp_socket", ""))
+  let _ = serve.record_session(deps, id, js(input, "session", ""))
+  let meta = parse_result(snap_file(snap(rec), js(expect, "meta_file", "")))
+  let want = json.object_get(expect, "values")
+  vec_int(v, path, "serve code", serve_code(r), ji(expect, "code", 0)) +
+    list.foldl(fn(n, f) {
+      let key = json.string_value(json.field_key(f))
+      n + vec_str(v, path, str.concat("run.json field ", key),
+        field_text(meta, key), json.write(json.field_value(f)))
+    }, 0, json.object_fields(want)) +
+    vec_bool(v, path, "started_at and createdAt share one instant",
+      str.from_int(field_int(meta, "started_at", 0)) == js(meta, "createdAt", ""), true)
+}
+
+// ---------- W3-1：ls 扫目录列全，不依赖 registry.json ----------
+
+fn run_ls_scan_w31(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    nil, nil, 0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","), "alive")
+  let _ = listctl.run(deps)
+  let lines = details_with_prefix(snap_calls(snap(rec)), "print|")
+  vec_list(v, path, "all runs listed from run.json", lines,
+    strings(json.object_get(expect, "ls_lines"))) +
+    vec_bool(v, path, "no stale status in ls", no_forbidden_word(lines, "stale"), true) +
+    vec_bool(v, path, "no stopped status in ls", no_forbidden_word(lines, "stopped"), true)
+}
+
+// ---------- W3-1：PID 死/复用写穿 failed（不写 stale） ----------
+
+fn run_ls_reconcile_w31(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let target = js(input, "target", "")
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    nil, nil, 0, js(input, "now", ""), 0, 0, nil) })
+  let mode = if str.index_of(target, "reuse") >= 0 { "reuse" } else { "dead" }
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","), mode)
+  let _ = listctl.run(deps)
+  let sn = snap(rec)
+  let meta = parse_result(snap_file(sn, str.concat(paths.run_dir(home, target), "/run.json")))
+  let lines = details_with_prefix(snap_calls(sn), "print|")
+  vec_str(v, path, "persisted status", js(meta, "status", ""), js(expect, "status", "")) +
+    vec_int(v, path, "persisted finished_at", field_int(meta, "finished_at", -1),
+      ji(expect, "finished_at", -1)) +
+    vec_list(v, path, "ls shows failed", lines, strings(json.object_get(expect, "ls_lines")))
+}
+
+// ---------- ctl/serve-idfile ----------
+
+fn run_serve_idfile(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let home = js(input, "home", "")
+  let deps = new_deps(rec, home)
+  let r = serve.start(strings(json.object_get(input, "argv")), deps)
+    let obj = parse_result(snap_file(snap(rec), js(expect, "meta_file", "")))
+  let want = json.object_get(expect, "internal_meta")
+  let keys = ["id", "pid", "socket", "role", "name", "createdAt", "cwd", "status",
+    "started_at", "finished_at", "pid_start_time", "session", "acpSocket"]
+  let calls = snap_calls(snap(rec))
+  let reg = js(expect, "registry_file", "")
+  let idfile = js(input, "id_file", "")
+  let p_read = pos_prefix(calls, str.concat("list|", paths.runs_root(home)))
+  let p_listen = pos_prefix(calls, js(expect, "listen_call", "~"))
+  let p_write = pos_prefix(calls, str.concat("write|", str.concat(idfile, "|")))
+  vec_int(v, path, "serve exit code", serve_code(r), ji(expect, "code", 0)) +
+    list.foldl(fn(n, key) {
+    n + vec_str(v, path, str.concat("internal meta field ", key), field_text(obj, key), field_text(want, key))
+  }, 0, keys) +
+  vec_str(v, path, "id-file bytes are id plus newline", snap_file(snap(rec), idfile),
+    js(expect, "id_file_bytes", "")) +
+  vec_bool(v, path, "id-file has exactly one newline",
+    str.index_of(str.substr(snap_file(snap(rec), idfile), 0,
+      str.length(snap_file(snap(rec), idfile)) - 1), "\n") < 0,
+    jb(expect, "single_line", true)) +
+    vec_bool(v, path, "run.json scan before listen", p_read >= 0 && p_read < p_listen, true) +
+  vec_bool(v, path, "no tmux proc call",
+    has_call(calls, js(expect, "forbidden_call", "tmux")) == false, true) +
+  vec_bool(v, path, "internal meta write recorded",
+    pos_prefix(calls, js(expect, "meta_file_write", "~")) >= 0, true) +
+  vec_bool(v, path, "listen before id-file write", p_write > p_listen, true) +
+  vec_int(v, path, "id-file write recorded", p_write,
+    pos_prefix(calls, js(expect, "id_file_write", "~"))) +
+  {
+    let _ = registry.mark_stopped(deps, serve_id(r))
+    let after = snap(rec)
+    vec_str(v, path, "id-file unchanged after registry stop",
+      snap_file(after, idfile), js(expect, "id_file_bytes", ""))
+  }
+}
+
+// ---------- ctl/serve-port-exhausted：端口耗尽时必须在 listen 前失败 ----------
+
+fn run_serve_port_exhausted(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let r = serve.start(strings(json.object_get(input, "argv")), deps)
+  let calls = snap_calls(snap(rec))
+  vec_int(v, path, "serve exit code", serve_code(r), ji(expect, "code", 0)) +
+    vec_str(v, path, "stderr is fixed listen failure", serve_stderr(r), js(expect, "stderr", "")) +
+    vec_bool(v, path, "no listen call on exhausted port",
+      pos_prefix(calls, "listen|") < 0, true) +
+    vec_bool(v, path, "no id-file write",
+      pos_prefix(calls, str.concat("write|", str.concat(js(expect, "id_file", ""), "|"))) < 0, true) +
+    vec_bool(v, path, "no run.json write",
+      pos_prefix(calls, str.concat("write|", str.concat(js(expect, "meta_file", ""), "|"))) < 0, true)
+}
+
+// ---------- ctl/no-run-limit：registry 历史 running 不是准入闸门 ----------
+
+
+fn run_serves(ids, ports, prefix, suffix, template, deps, acc) {
+  match ids {
+    nil -> list.reverse(acc)
+    cons(id, rest_ids) -> {
+      match ports {
+        nil -> list.reverse(acc)
+        cons(_, rest_ports) -> {
+          let idfile = str.concat(prefix, str.concat(id, suffix))
+          let argv = list.map(fn(a) { if a == "@IDFILE@" { idfile } else { a } }, template)
+          let r = serve.start(argv, deps)
+          run_serves(rest_ids, rest_ports, prefix, suffix, template, deps, cons(r, acc))
+        }
+      }
+    }
+  }
+}
+
+fn codes_of(results) {
+  list.map(fn(r) { str.from_int(serve_code(r)) }, results)
+}
+
+fn write_count(calls, prefix) {
+  list.foldl(fn(n, c) { if starts_with(c, prefix) { n + 1 } else { n } }, 0, calls)
+}
+
+fn count_limit_stderr(results, bad) {
+  list.foldl(fn(n, r) {
+    if serve_stderr(r) == bad { n + 1 } else { n }
+  }, 0, results)
+}
+
+fn run_no_run_limit(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+    let files = dict.insert(files_from(json.object_get(input, "id_files")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn { recorder(files, nil, strings(json.object_get(input, "ids")),
+    ints(json.object_get(input, "ports")), ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.from_int(ji(input, "alive_pid", 0)), "alive")
+  let results = run_serves(strings(json.object_get(input, "ids")), ints(json.object_get(input, "ports")),
+    js(input, "id_file_prefix", ""), js(input, "id_file_suffix", ""),
+    strings(json.object_get(input, "argv_template")), deps, nil)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  let reg_file = js(expect, "registry_file", "")
+  let cache = parse_result(option.unwrap_or("", dict.get(snap_files(sn), reg_file)))
+  vec_list(v, path, "all serve codes", codes_of(results),
+    list.map(str.from_int, ints(json.object_get(expect, "codes")))) +
+  vec_int(v, path, "id-file writes", write_count(calls,
+    str.concat("write|", js(input, "id_file_prefix", ""))),
+    ji(expect, "id_file_writes", 0)) +
+  vec_int(v, path, "no limit rejection message",
+    count_limit_stderr(results, js(expect, "forbidden_stderr", "")), 0) +
+  vec_str(v, path, "historical cache status preserved",
+    js(cache, "hist-1", ""), js(expect, "historical_status", ""))
+}
+
+// ---------- ctl/serve-stale-view：read-only stale 过滤 ----------
+
+fn view_status_checks(v, path, view, want) {
+  list.foldl(fn(n, f) {
+    let key = json.string_value(json.field_key(f))
+    n + vec_str(v, path, str.concat("view status ", key),
+      js(view, key, ""), js(want, key, ""))
+  }, 0, json.object_fields(want))
+}
+
+fn no_prefix_writes(v, path, calls, prefixes) {
+  list.foldl(fn(n, p) {
+    n + vec_int(v, path, str.concat("no write to ", p),
+      count_prefix(calls, str.concat("write|", p)), 0)
+  }, 0, strings(prefixes))
+}
+
+// D21：PID 死的 running 必须写穿 run.json，不是只读视图。
+fn write_through_checks(v, path, calls, prefixes) {
+  list.foldl(fn(n, p) {
+    n + vec_int(v, path, str.concat("failed written to ", p),
+      count_prefix(calls, str.concat("write|", p)), 1)
+  }, 0, prefixes)
+}
+
+fn run_serve_stale(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let files = dict.insert(files_from(json.object_get(input, "id_files")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn { recorder(files, nil,
+    cons(js(input, "new_id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","), "alive")
+  let argv = cons("serve", cons("--id", cons(js(input, "new_id", ""),
+    cons("--id-file", cons(js(input, "id_file", ""), nil)))))
+  let code = serve_code(serve.start(argv, deps))
+  let view = registry.load(deps)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  vec_int(v, path, "serve code with stale registry", code, ji(expect, "code", 0)) +
+    vec_str(v, path, "cache preserves historical running",
+      option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
+      registry_text(json.object_get(expect, "registry_after"))) +
+    view_status_checks(v, path, view, json.object_get(expect, "view_after")) +
+    write_through_checks(v, path, calls,
+      strings(json.object_get(expect, "failed_write_paths"))) +
+    vec_int(v, path, "new id-file written",
+      count_prefix(calls, str.concat("write|", js(input, "id_file", ""))), 1) +
+    vec_int(v, path, "listen called once", count_prefix(calls, "listen|"),
+      ji(expect, "listen_count", 0))
+}
+
+// ---------- ctl/serve-unknown-pid-view ----------
+
+fn run_unknown_pid_slot(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let files = dict.insert(files_from(json.object_get(input, "id_files")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn { recorder(files, nil,
+    cons(js(input, "new_id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","), "alive")
+  let argv = cons("serve", cons("--id", cons(js(input, "new_id", ""),
+    cons("--id-file", cons(js(input, "id_file", ""), nil)))))
+  let result = serve.start(argv, deps)
+  let view = registry.load(deps)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  vec_int(v, path, "serve code with unknown pid registry", serve_code(result),
+    ji(expect, "code", 0)) +
+    vec_str(v, path, "cache keeps unknown pid entries running",
+      option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
+      registry_text(json.object_get(expect, "registry_after"))) +
+    view_status_checks(v, path, view, json.object_get(expect, "view_after")) +
+    write_through_checks(v, path, calls,
+      strings(json.object_get(expect, "failed_write_paths"))) +
+    vec_int(v, path, "new id-file writes",
+      count_prefix(calls, str.concat("write|", js(input, "id_file", ""))),
+      ji(expect, "new_id_file_writes", 0)) +
+    vec_int(v, path, "listen calls", count_prefix(calls, "listen|"),
+      ji(expect, "listen_count", 0))
+}
+
+// ---------- C12 并发闸门辅助：从调用序证明「第 6 个在写 id-file / 注册前拒绝」 ----------
+
+fn last_prefix_at(calls, prefix, i, found) {
+  match calls {
+    nil -> found
+    cons(c, rest) -> last_prefix_at(rest, prefix, i + 1,
+      if starts_with(c, prefix) { i } else { found })
+  }
+}
+
+fn last_prefix(calls, prefix) { last_prefix_at(calls, prefix, 0, -1) }
+
+fn after_prefix(calls, prefixes, since, i, acc) {
+  match calls {
+    nil -> list.reverse(acc)
+    cons(c, rest) -> {
+      let bad = i >= since && list.foldl(fn(found, p) {
+        found || starts_with(c, p)
+      }, false, prefixes)
+      after_prefix(rest, prefixes, since, i + 1, if bad { cons(c, acc) } else { acc })
+    }
+  }
+}
+
+fn no_forbidden_stderr(v, path, got, forbidden) {
+  if str.length(forbidden) == 0 { 0 } else {
+    vec_bool(v, path, "stderr has no forbidden message",
+      str.index_of(got, forbidden) < 0, true)
+  }
+}
+
+fn marker_read_checks(v, path, calls, prefixes) {
+  list.foldl(fn(n, p) {
+    n + vec_bool(v, path, str.concat("marker read ", p),
+      count_prefix(calls, str.concat("read|", p)) >= 1, true)
+  }, 0, strings(prefixes))
+}
+
+// 恢复 ctl/limit-6：5 个 stopped 的 subagent run 依次启动后变 live，第 6 个拒绝。
+fn run_limit6(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let files = dict.insert(files_from(json.object_get(input, "id_files")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn { recorder(files, nil, strings(json.object_get(input, "ids")),
+    ints(json.object_get(input, "ports")), ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.from_int(ji(input, "alive_pid", 0)), "alive")
+  let results = run_serves(strings(json.object_get(input, "ids")), ints(json.object_get(input, "ports")),
+    js(input, "id_file_prefix", ""), js(input, "id_file_suffix", ""),
+    strings(json.object_get(input, "argv_template")), deps, nil)
+  let calls = snap_calls(snap(rec))
+  let reject_at = last_prefix(calls, str.concat("list|", paths.runs_root(home)))
+  let bad = after_prefix(calls, strings(json.object_get(expect, "forbidden_after_reject")),
+    reject_at, 0, nil)
+  let last = list.nth(results, 5)
+  vec_list(v, path, "first five serve codes", list.take(5, codes_of(results)),
+    list.map(str.from_int, ints(json.object_get(expect, "success_codes")))) +
+    vec_int(v, path, "sixth serve code", serve_code(last), ji(expect, "limit_code", 0)) +
+    vec_str(v, path, "sixth serve stderr", serve_stderr(last), js(expect, "limit_stderr", "")) +
+    vec_bool(v, path, "rejection scans run.json", reject_at >= 0, true) +
+    vec_list(v, path, "no side effect after rejection", bad, nil) +
+    vec_int(v, path, "five accepted id-file writes",
+      write_count(calls, str.concat("write|", js(input, "id_file_prefix", ""))), 5) +
+    marker_read_checks(v, path, calls, json.object_get(expect, "required_marker_reads"))
+}
+
+// C12 单步向量：live+subagent 口径、stale、缓存缺失/截断、撤掉标记后的放行。
+fn run_limit_gate(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let reg_file = paths.registry_path(home)
+  let mode = js(input, "registry_mode", "present")
+  let all_files = files_from(json.object_get(input, "id_files"))
+  let files = if mode == "absent" { all_files } else if mode == "truncated" {
+    dict.insert(all_files, reg_file, "{")
+  } else {
+    dict.insert(all_files, reg_file, registry_text(json.object_get(input, "registry")))
+  }
+  let rec = spawn(fn { recorder(files, nil,
+    cons(js(input, "new_id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","), "alive")
+  let r = serve.start(strings(json.object_get(input, "argv")), deps)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  let view = registry.load(deps)
+  let reject_at = last_prefix(calls, str.concat("read|", reg_file))
+  let bad = after_prefix(calls, strings(json.object_get(expect, "forbidden_after_reject")),
+    reject_at, 0, nil)
+  vec_int(v, path, "serve code", serve_code(r), ji(expect, "code", 0)) +
+    vec_str(v, path, "serve stderr", serve_stderr(r), js(expect, "stderr", "")) +
+    no_forbidden_stderr(v, path, serve_stderr(r), js(expect, "forbidden_stderr", "")) +
+    vec_int(v, path, "id-file writes", count_prefix(calls,
+      str.concat("write|", js(input, "id_file", ""))),
+      ji(expect, "id_file_writes", 0)) +
+    vec_int(v, path, "listen calls", count_prefix(calls, "listen|"),
+      ji(expect, "listen_count", 0)) +
+    vec_int(v, path, "registry writes", count_prefix(calls, str.concat("write|", reg_file)),
+      ji(expect, "registry_writes", 0)) +
+    view_status_checks(v, path, view, json.object_get(expect, "view_after")) +
+    vec_list(v, path, "no side effect after rejection", bad, nil) +
+    marker_read_checks(v, path, calls, json.object_get(expect, "required_marker_reads"))
+}
+
+// ---------- ctl/registry-isolation ----------
+
+fn contains_call(calls, needle) {
+  list.foldl(fn(found, c) { found || str.index_of(c, needle) >= 0 }, false, calls)
+}
+
+fn run_registry_isolation(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let home = js(input, "home", "")
+  let deps = new_deps(rec, home)
+  let r = serve.start(strings(json.object_get(input, "argv")), deps)
+  let s = snap(rec)
+  let calls = snap_calls(s)
+  let old = js(expect, "forbidden_prefix", "~")
+  let reg = js(expect, "registry_file", "")
+  let old_file = js(expect, "old_file_unchanged", "")
+  vec_int(v, path, "isolated serve code", serve_code(r), ji(expect, "code", 0)) +
+  vec_bool(v, path, "old registry never accessed", contains_call(calls, old) == false, true) +
+  vec_bool(v, path, "new run.json scan", contains_call(calls,
+    str.concat("list|", paths.runs_root(home))), true) +
+  vec_bool(v, path, "new registry write", contains_call(calls, str.concat("write|", reg)), true) +
+  vec_bool(v, path, "run dir under new root",
+    str.index_of(serve_run_dir(r), js(expect, "run_dir_prefix", "~")) == 0, true) +
+  vec_str(v, path, "old file unchanged", snap_file(s, old_file),
+    js(json.object_get(input, "files"), old_file, ""))
+}
+
+// ---------- ctl/socket-long-path ----------
+
+fn run_socket_long_path(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons(js(input, "id", ""), nil),
+    cons(ji(input, "port", 0), nil), ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let id = js(input, "id", "")
+  let short = paths.run_dir_name(id)
+  let again = paths.run_dir_name(id)
+    let r = serve.start(strings(json.object_get(input, "argv")), deps)
+  let dir = serve_run_dir(r)
+  vec_str(v, path, "short hash dir", short, js(expect, "short_dir", "")) +
+  vec_bool(v, path, "short hash stable", short == again, jb(expect, "stable", true)) +
+  vec_bool(v, path, "full id excluded from dir", str.index_of(dir, id) < 0, true) +
+  vec_bool(v, path, "run dir length bounded",
+    str.length(dir) <= ji(expect, "max_run_dir_len", 0), true) +
+  vec_str(v, path, "loopback socket", serve_socket(r), js(expect, "socket", "")) +
+  vec_bool(v, path, "socket address length bounded",
+    str.length(serve_socket(r)) <= ji(expect, "max_socket_addr_len", 0), true) +
+    vec_str(v, path, "id-file keeps full id", str.trim(serve_content(r)),
+    js(input, "id", ""))
+}
+
+// ---------- P5-T1b：fake socket / fake tick / fake agent 的协议与 watch 证据 ----------
+
+fn call_detail(call) {
+  let a = str.index_of(call, "|")
+  let rest = str.substr(call, a + 1, str.length(call) - a - 1)
+  let b = str.index_of(rest, "|")
+  str.substr(rest, b + 1, str.length(rest) - b - 1)
+}
+
+fn details_with_prefix(calls, prefix) {
+  list.map(call_detail, list.filter(fn(c) { starts_with(c, prefix) }, calls))
+}
+
+fn call_path(call) {
+  let a = str.index_of(call, "|")
+  let rest = str.substr(call, a + 1, str.length(call) - a - 1)
+  let b = str.index_of(rest, "|")
+  str.substr(rest, 0, b)
+}
+
+fn paths_with_prefix(calls, prefix) {
+  list.map(call_path, list.filter(fn(c) { starts_with(c, prefix) }, calls))
+}
+
+fn count_prefix(calls, prefix) {
+  list.length(list.filter(fn(c) { starts_with(c, prefix) }, calls))
+}
+
+fn agent_fake(calls) {
+  receive {
+    types.Prompt(_, text, _, _, source) -> {
+      let call = str.concat("prompt|", str.concat(text, str.concat("|", source)))
+      agent_fake(cons(call, calls))
+    }
+    types.CancelAgent -> agent_fake(cons("cancel", calls))
+    ctl.AgentTurnMsg(_) -> agent_fake(cons("turn", calls))
+    ctl.AgentConfigMsg(_, _) -> agent_fake(cons("config", calls))
+    FetchAgentCalls(reply) -> {
+      let _ = send(reply, AgentCallsReply(list.reverse(calls)))
+      agent_fake(calls)
+    }
+  }
+}
+
+fn new_agent() { spawn(fn { agent_fake(nil) }) }
+
+// sessionId 专用 fake：记录每次 Prompt 的 sessionId 与 text，顺序即入队顺序。
+fn sid_agent(calls) {
+  receive {
+        types.Prompt(sid, text, _, _, _) -> {
+      sid_agent(cons(str.concat(sid, str.concat("|", text)), calls))
+    }
+    FetchAgentCalls(reply) -> {
+      let _ = send(reply, AgentCallsReply(list.reverse(calls)))
+      sid_agent(calls)
+    }
+    _ -> sid_agent(calls)
+
+  }
+}
+
+fn new_sid_agent() { spawn(fn { sid_agent(nil) }) }
+
+fn sid_agent_calls(agent) {
+  let _ = send(agent, FetchAgentCalls(self()))
+  match recv() { AgentCallsReply(calls) -> calls }
+}
+
+fn session_of(call) {
+  if null?(call) { "" } else {
+    str.substr(call, 0, str.index_of(call, "|"))
+  }
+}
+
+
+fn agent_calls(agent) {
+  let _ = send(agent, FetchAgentCalls(self()))
+  match recv() { AgentCallsReply(calls) -> calls }
+}
+
+fn new_server(agent, deps, events) {
+  server.start(agent, deps, entries_of(events), "")
+}
+
+fn event_of(v) {
+  match protocol.event_from_json(v) {
+    result.Ok(e) -> e
+    result.Err(_) -> types.Error("bad_vector", "")
+  }
+}
+
+fn entries_of(v) {
+  list.map(fn(x) { protocol.Entry(ji(x, "seq", 0), event_of(json.object_get(x, "event"))) },
+    json.array_items(v))
+}
+
+fn post_line(srv, target, line) {
+  let reply = self()
+  let _ = send(srv, server.ServerLine(ctl.Socket(target), line, reply))
+  match recv() { server.ServerAck(_) -> 0 }
+}
+
+fn post_event(srv, event) {
+  let reply = self()
+  let _ = send(srv, server.ServerEvent(event, reply))
+  match recv() { server.ServerAck(seq) -> seq }
+}
+
+fn cached(srv) {
+  let reply = self()
+  let _ = send(srv, server.ServerFetchCache(reply))
+  match recv() { server.CacheReply(entries) -> entries }
+}
+
+fn client_result(observer) {
+  let reply = self()
+  let _ = send(observer, client.FetchClient(reply))
+  match recv() { client.ClientReply(r) -> r }
+}
+
+fn watch_code(r) {
+  match r { client.WatchResult(code, _) -> code }
+}
+
+fn watch_printed(r) {
+  match r { client.WatchResult(_, printed) -> printed }
+}
+
+fn parse_line(line) {
+  match json.try_parse(line) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JObj(dict.str_new())
+  }
+}
+
+fn error_code(line) { js(json.object_get(parse_line(line), "error"), "code", "") }
+
+fn error_message(line) { js(json.object_get(parse_line(line), "error"), "message", "") }
+
+fn response_id(line) { ji(parse_line(line), "id", -1) }
+
+fn has_result(line) { null?(json.object_get(parse_line(line), "result")) == false }
+
+fn event_name(e) {
+  match e {
+    types.TurnStart -> "TurnStart"
+    types.TurnEnd(_) -> "TurnEnd"
+    types.TextDelta(_) -> "TextDelta"
+    types.ThinkingDelta(_) -> "ThinkingDelta"
+    types.ToolStart(_, _) -> "ToolStart"
+    types.ToolEnd(_, _, _) -> "ToolEnd"
+        types.TokenUsage(_, _) -> "TokenUsage"
+    types.ContextUsage(_, _) -> "ContextUsage"
+    types.CompactionAsk -> "CompactionAsk"
+    types.CompactionStart -> "CompactionStart"
+    types.CompactionEnd(_) -> "CompactionEnd"
+    types.Error(_, _) -> "Error"
+  }
+}
+
+fn entry_seqs(entries) {
+  list.map(fn(e) { str.from_int(protocol.entry_seq(e)) }, entries)
+}
+
+fn entry_types(entries) {
+  list.map(fn(e) { event_name(protocol.entry_event(e)) }, entries)
+}
+
+fn tool_start_names(entries) {
+  match entries {
+    nil -> nil
+    cons(e, rest) -> {
+      match protocol.entry_event(e) {
+        types.ToolStart(_, name) -> cons(name, tool_start_names(rest))
+        _ -> tool_start_names(rest)
+      }
+    }
+  }
+}
+
+fn decode_entry(line) {
+  match protocol.decode_update(line) {
+    result.Ok(e) -> e
+    result.Err(_) -> protocol.Entry(-1, types.Error("bad_update", ""))
+  }
+}
+
+fn line_entries(lines) { list.map(decode_entry, lines) }
+
+fn update_count(lines) {
+  list.foldl(fn(n, line) { if js(parse_line(line), "method", "") == "update" { n + 1 } else { n } },
+    0, lines)
+}
+
+fn no_dup(xs) {
+  match xs {
+    nil -> true
+    cons(x, rest) -> list.member(x, rest) == false && no_dup(rest)
+  }
+}
+
+fn last_reason(lines) {
+  list.foldl(fn(found, line) {
+    match protocol.entry_event(decode_entry(line)) {
+      types.TurnEnd(reason) -> reason
+      _ -> found
+    }
+  }, "", lines)
+}
+
+fn feed_client(observer, rec, target, since) {
+  list.each(fn(line) { let _ = send(observer, client.ClientLine(line)); 0 },
+    fetch_lines(rec, target, since))
+}
+
+// 把 fake socket 上客户端发出的请求逐行喂给 server，返回行数为后续 fetch 的偏移。
+fn publish_subscribe(srv, rec, target, since) {
+  let lines = fetch_lines(rec, target, since)
+  list.each(fn(line) { post_line(srv, target, line); 0 }, lines)
+  list.length(lines)
+}
+
+// ---------- ctl/protocol-prompt ----------
+
+fn run_protocol_prompt(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let agent = new_agent()
+  let srv = new_server(agent, deps, json.object_get(input, "events"))
+  let line = protocol.request_line(ji(input, "request_id", 0), js(input, "method", ""),
+    json.object_get(input, "params"))
+  let request_check = vec_str(v, path, "prompt request JSONL", line,
+    json.write(json.object_get(expect, "request")))
+  post_line(srv, target, line)
+  let sent = fetch_lines(rec, target, 0)
+  let calls = snap_calls(snap(rec))
+  request_check + vec_int(v, path, "response line count", list.length(sent), 1) +
+  vec_str(v, path, "prompt response JSONL", list.nth(sent, 0),
+    json.write(json.object_get(expect, "response"))) +
+  vec_bool(v, path, "response echoes request id", response_id(list.nth(sent, 0)) == ji(input, "request_id", 0), true) +
+  vec_bool(v, path, "success has result", has_result(list.nth(sent, 0)), true) +
+  vec_list(v, path, "agent received prompt", agent_calls(agent), strings(json.object_get(expect, "agent_calls"))) +
+  vec_int(v, path, "connection not closed", count_prefix(calls, "close|"), ji(expect, "close_calls", 0))
+}
+
+// ---------- ctl/protocol-unknown ----------
+
+fn run_protocol_unknown(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let agent = new_agent()
+  let srv = new_server(agent, deps, json.object_get(input, "events"))
+  list.each(fn(m) {
+    post_line(srv, target, protocol.request_line(ji(m, "id", 0), js(m, "method", ""),
+      json.object_get(m, "params")))
+    0
+  }, json.array_items(json.object_get(input, "messages")))
+  let sent = fetch_lines(rec, target, 0)
+  let calls = snap_calls(snap(rec))
+  let first = list.nth(sent, 0)
+  vec_int(v, path, "response line count", list.length(sent), 2) +
+  vec_str(v, path, "unknown error code", error_code(first), js(expect, "error_code", "")) +
+  vec_bool(v, path, "unknown error message names method",
+    str.index_of(error_message(first), js(expect, "error_message_contains", "~")) >= 0, true) +
+  vec_int(v, path, "error echoes request id", response_id(first), ji(expect, "error_response_id", -1)) +
+  vec_str(v, path, "connection kept: follow-up response", list.nth(sent, 1),
+    json.write(json.object_get(expect, "followup"))) +
+  vec_list(v, path, "follow-up prompt reached agent", agent_calls(agent),
+    strings(json.object_get(expect, "agent_calls"))) +
+  vec_int(v, path, "connection never closed", count_prefix(calls, "close|"), ji(expect, "close_calls", 0))
+}
+
+// ---------- ctl/protocol-cancel ----------
+
+fn run_protocol_cancel(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let agent = new_agent()
+  let srv = new_server(agent, deps, json.object_get(input, "events"))
+  post_line(srv, target, protocol.request_line(ji(input, "request_id", 0),
+    js(input, "method", ""), json.object_get(input, "params")))
+  let sent = fetch_lines(rec, target, 0)
+  let calls = snap_calls(snap(rec))
+  vec_str(v, path, "cancel response JSONL", list.nth(sent, 0),
+    json.write(json.object_get(expect, "response"))) +
+  vec_list(v, path, "agent received cancel", agent_calls(agent),
+    strings(json.object_get(expect, "agent_calls"))) +
+  vec_list(v, path, "cache seqs kept after cancel", entry_seqs(cached(srv)),
+    list.map(str.from_int, ints(json.object_get(expect, "cache_seqs")))) +
+  vec_list(v, path, "cache events kept after cancel", entry_types(cached(srv)),
+    strings(json.object_get(expect, "cache_types"))) +
+  vec_int(v, path, "connection not closed", count_prefix(calls, "close|"), ji(expect, "close_calls", 0))
+}
+
+// ---------- ctl/watch-replay ----------
+
+fn run_watch_replay(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let srv = new_server(new_agent(), deps, json.object_get(input, "events"))
+    let observer = client.watch(target, ji(input, "from_seq", 0), false, "", deps)
+  let n = publish_subscribe(srv, rec, target, 0)
+    let replay = fetch_lines(rec, target, n)
+  feed_client(observer, rec, target, n)
+  let result = client_result(observer)
+  let updates = line_entries(watch_printed(result))
+  let seqs = entry_seqs(updates)
+  vec_int(v, path, "subscribe request count", n, 1) +
+  vec_list(v, path, "replayed update seqs", seqs,
+    list.map(str.from_int, ints(json.object_get(expect, "update_seqs")))) +
+  vec_list(v, path, "replayed event types in order", entry_types(updates),
+    strings(json.object_get(expect, "event_types"))) +
+  vec_bool(v, path, "no duplicate or missing replay", no_dup(seqs), jb(expect, "no_duplicates", true)) +
+  vec_int(v, path, "replay watch exit code", watch_code(result), 0) +
+  {
+    let gap_target = js(input, "gap_client", "")
+        let gap_srv = new_server(new_agent(), deps, json.object_get(input, "gap_events"))
+    let gap_params = json.JObj(dict.str_from_list([dict.Entry("fromSeq", json.JInt(ji(input, "from_seq", 0)))]))
+    post_line(gap_srv, gap_target,
+      protocol.request_line(ji(input, "request_id", 1), "subscribe", gap_params))
+    let gap_lines = fetch_lines(rec, gap_target, 0)
+    vec_str(v, path, "gap error code", error_code(list.nth(gap_lines, 0)), js(expect, "gap_code", "")) +
+    vec_int(v, path, "gap error echoes request id", response_id(list.nth(gap_lines, 0)),
+      ji(expect, "gap_request_id", -1)) +
+    vec_bool(v, path, "gap is error, not success", has_result(list.nth(gap_lines, 0)) == false, true)
+  }
+}
+
+// ---------- ctl/watch-cold-start：冷启动空缓存订阅（L4 实测 P0） ----------
+
+fn run_watch_cold_start(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let send_target = js(input, "send_client", "")
+  let gap_target = js(input, "gap_client", "")
+  let evicted_target = js(input, "evicted_client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let srv = new_server(new_agent(), deps, json.object_get(input, "events"))
+  let observer = client.watch(target, ji(input, "from_seq", 1), true,
+    js(input, "timeout", ""), deps)
+  let n = publish_subscribe(srv, rec, target, 0)
+  let sub_lines = fetch_lines(rec, target, n)
+  let f1 = vec_int(v, path, "subscribe request count", n, 1) +
+    vec_int(v, path, "empty cache replays nothing", update_count(sub_lines),
+      ji(expect, "replay_update_count", 0)) +
+    vec_bool(v, path, "empty cache subscribe is not an error",
+      list.foldl(fn(ok, line) { ok && error_code(line) == "" }, true, sub_lines), true) +
+    vec_bool(v, path, "empty cache subscribe returns result",
+      list.foldl(fn(ok, line) { ok || has_result(line) }, false, sub_lines), true) +
+    vec_int(v, path, "subscribe result echoes request id", response_id(list.nth(sub_lines, 0)),
+      ji(input, "request_id", 1))
+    feed_client(observer, rec, target, n)
+  let f2 = f1 + vec_bool(v, path, "follow stays subscribed after empty replay",
+    client.is_done(observer) == false, jb(expect, "stay_subscribed", true))
+  list.each(fn(ev) { let _ = post_event(srv, event_of(json.object_get(ev, "event"))); 0 },
+    json.array_items(json.object_get(input, "live_events")))
+  feed_client(observer, rec, target, n + list.length(sub_lines))
+  let result = client_result(observer)
+    let updates = line_entries(watch_printed(result))
+  let f3 = f2 + vec_int(v, path, "follow watch exit code", watch_code(result),
+    ji(expect, "exit_code", 0)) +
+    vec_list(v, path, "live update seqs", entry_seqs(updates),
+      strings(json.object_get(expect, "live_seqs"))) +
+    vec_list(v, path, "live event types", entry_types(updates),
+      strings(json.object_get(expect, "live_types"))) +
+    vec_list(v, path, "live tool names read/edit", tool_start_names(updates),
+      strings(json.object_get(expect, "live_tool_names")))
+  // send --wait 也走 subscribe：空缓存下必须等本次 prompt 的 TurnEnd，不能被回放结束判定抢跑。
+  let send_srv = new_server(new_agent(), deps, json.object_get(input, "events"))
+  let sid = ji(input, "send_request_id", 1)
+  let waiter = sendctl.start(send_target, js(input, "send_text", ""), true, false, "", sid,
+    ji(input, "from_seq", 1), deps)
+  let m = publish_client_lines(send_srv, rec, send_target, 0)
+  let f4 = f3 + vec_bool(v, path, "cold send --wait pending before TurnEnd",
+    sendctl.is_done(waiter) == false, true) +
+    vec_int(v, path, "cold send subscribe reply count", m, 2)
+  let _ = post_event(send_srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("TurnEnd")),
+    dict.Entry("reason", json.JStr("done"))]))))
+  let _ = feed_waiter(waiter, rec, send_target, m)
+  let sr = sendctl.result(waiter)
+  let f5 = f4 + vec_bool(v, path, "cold send --wait done after TurnEnd",
+    sendctl.result_done(sr), true) +
+    vec_int(v, path, "cold send --wait exit code", sendctl.result_code(sr),
+      ji(expect, "send_exit_code", 0))
+  // 真缺段仍须 gap：区间有洞与 from 小于最早 seq 两种形态。
+  let gap_params = json.JObj(dict.str_from_list([dict.Entry("fromSeq",
+    json.JInt(ji(input, "from_seq", 1)))]))
+  let gap_srv = new_server(new_agent(), deps, json.object_get(input, "gap_events"))
+  post_line(gap_srv, gap_target, protocol.request_line(ji(input, "gap_request_id", 1),
+    "subscribe", gap_params))
+  let gap_lines = fetch_lines(rec, gap_target, 0)
+  let evicted_srv = new_server(new_agent(), deps, json.object_get(input, "evicted_events"))
+  post_line(evicted_srv, evicted_target,
+    protocol.request_line(ji(input, "evicted_request_id", 1), "subscribe", gap_params))
+  let evicted_lines = fetch_lines(rec, evicted_target, 0)
+  f5 + vec_str(v, path, "hole in cached range is gap", error_code(list.nth(gap_lines, 0)),
+    js(expect, "gap_code", "gap")) +
+  vec_int(v, path, "gap echoes request id", response_id(list.nth(gap_lines, 0)),
+    ji(expect, "gap_request_id", 1)) +
+  vec_str(v, path, "gap message preserved", error_message(list.nth(gap_lines, 0)),
+    js(expect, "gap_message", "")) +
+  vec_bool(v, path, "gap is error not result", has_result(list.nth(gap_lines, 0)) == false, true) +
+  vec_str(v, path, "from before earliest cached seq is gap",
+    error_code(list.nth(evicted_lines, 0)), js(expect, "evicted_code", "gap")) +
+  vec_int(v, path, "evicted gap echoes request id", response_id(list.nth(evicted_lines, 0)),
+    ji(expect, "evicted_request_id", 1))
+}
+
+// ---------- ctl/watch-follow-exit ----------
+
+fn run_watch_follow_exit(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let srv = new_server(new_agent(), deps, json.object_get(input, "events"))
+  let observer = client.watch(target, ji(input, "from_seq", 0), jb(input, "follow", true),
+    js(input, "timeout", ""), deps)
+  let n = publish_subscribe(srv, rec, target, 0)
+  let seq = post_event(srv, event_of(json.object_get(input, "live_event")))
+  feed_client(observer, rec, target, n)
+  let result = client_result(observer)
+  let updates = line_entries(watch_printed(result))
+  vec_int(v, path, "follow watch exit code", watch_code(result), ji(expect, "exit_code", 0)) +
+  vec_list(v, path, "printed seqs before exit", entry_seqs(updates),
+    list.map(str.from_int, ints(json.object_get(expect, "printed_seqs")))) +
+  vec_list(v, path, "printed event types", entry_types(updates),
+    strings(json.object_get(expect, "printed_types"))) +
+  vec_str(v, path, "last TurnEnd reason", last_reason(watch_printed(result)),
+    js(expect, "last_reason", "")) +
+  vec_int(v, path, "live event got cached seq", seq, 3)
+}
+
+// ---------- ctl/watch-timeout ----------
+
+fn run_watch_timeout(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let srv = new_server(new_agent(), deps, json.object_get(input, "events"))
+  let observer = client.watch(target, ji(input, "from_seq", 0), jb(input, "follow", true),
+    js(input, "timeout", ""), deps)
+  let n = publish_subscribe(srv, rec, target, 0)
+  feed_client(observer, rec, target, n)
+  let calls = snap_calls(snap(rec))
+  let _ = send(observer, client.ClientTick)
+  let result = client_result(observer)
+  let updates = line_entries(watch_printed(result))
+  vec_int(v, path, "timeout exit code", watch_code(result), ji(expect, "exit_code", 2)) +
+  vec_bool(v, path, "timeout exit is nonzero", watch_code(result) != 0, jb(expect, "nonzero", true)) +
+  vec_list(v, path, "events printed before timeout", entry_seqs(updates),
+    list.map(str.from_int, ints(json.object_get(expect, "printed_seqs")))) +
+  vec_list(v, path, "printed types before timeout", entry_types(updates),
+    strings(json.object_get(expect, "printed_types"))) +
+  vec_bool(v, path, "fake timer armed from 1s",
+    list.member("timer|1000|", calls), true) +
+  vec_int(v, path, "timer_ms in vector", 1000, ji(expect, "timer_ms", 0))
+}// ---------- P5-T1c: 5 个新向量 ----------
+
+fn registry_text(v) { json.write(v) }
+
+fn pos_of(calls, prefix, i) {
+  match calls {
+    nil -> -1
+    cons(c, rest) -> if starts_with(c, prefix) { i } else { pos_of(rest, prefix, i + 1) }
+  }
+}
+
+fn ordered(calls, first, second) {
+  let a = pos_of(calls, first, 0)
+  a >= 0 && pos_of(calls, second, 0) > a
+}
+
+// W3-3：把 kill 相关的注入调用投影成语义步骤，便于断言完整顺序（含两次 wait）。
+fn kill_step(call) {
+  if starts_with(call, "print||acp-cancel") { "session/cancel" }
+  else if starts_with(call, "wait|") { call_detail(call) }
+  else if starts_with(call, "killpid|") {
+    str.concat(call_path(call), str.concat("|", call_detail(call)))
+  } else { "" }
+}
+
+fn kill_steps(calls) {
+  list.map(kill_step, list.filter(fn(c) {
+    starts_with(c, "print||acp-cancel") || starts_with(c, "wait|") ||
+      starts_with(c, "killpid|")
+  }, calls))
+}
+
+// ---------- ctl/serve-input-file ----------
+
+fn run_serve_input_file(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let input_file = js(input, "input_file", "")
+  let id_file = js(input, "id_file", "")
+  let file_text = js(json.object_get(input, "files"), input_file, "")
+  let rec = spawn(fn {
+    recorder(dict.str_from_list([dict.Entry(input_file, file_text), dict.Entry(id_file, "")]),
+      nil, cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
+      ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil)
+  })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let agent = new_agent()
+  let r = serve.start_with_agent(agent, strings(json.object_get(input, "argv")), deps)
+  let calls = snap_calls(snap(rec))
+  vec_int(v, path, "serve exit code", serve_code(r), ji(expect, "code", 0)) +
+  vec_list(v, path, "agent prompt from input-file", agent_calls(agent),
+    strings(json.object_get(expect, "agent_calls"))) +
+  vec_bool(v, path, "input-file was read",
+    count_prefix(calls, str.concat("read|", input_file)) > 0, true) +
+  vec_bool(v, path, "id-file was written", count_prefix(calls, str.concat("write|", id_file)) > 0,
+    jb(expect, "id_written", true))
+}
+
+// ---------- ctl/send-wait ----------
+
+fn publish_client_lines(srv, rec, target, since) {
+  let lines = fetch_lines(rec, target, since)
+  list.each(fn(line) { post_line(srv, target, line); 0 }, lines)
+  list.length(lines)
+}
+
+fn feed_waiter(waiter, rec, target, since) {
+  let lines = fetch_lines(rec, target, since)
+  list.each(fn(line) { let _ = send(waiter, client.ClientLine(line)); 0 }, lines)
+  list.length(lines)
+}
+
+fn run_send_wait(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let gone_target = js(input, "disconnect_client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let agent = new_agent()
+  let srv = new_server(agent, deps, json.object_get(input, "seed_events"))
+  let first_text = js(input, "first_text", "")
+  let second_text = js(input, "second_text", "")
+  let first_params = json.JObj(dict.str_from_list([dict.Entry("text", json.JStr(first_text))]))
+  let n0 = post_line(srv, target, protocol.request_line(1, "prompt", first_params))
+  let waiter = sendctl.start(target, second_text, true, false, "", ji(input, "request_id", 1),
+    ji(input, "from_seq", 1), deps)
+  let n1 = publish_client_lines(srv, rec, target, 0)
+  let f1 = vec_list(v, path, "first prompt enqueued immediately", agent_calls(agent),
+    strings(json.object_get(expect, "agent_before_turn_end"))) +
+    vec_bool(v, path, "waiter not done before TurnEnd", sendctl.is_done(waiter) == false,
+      jb(expect, "pending_before_turn_end", true))
+  let n2 = n1 + feed_waiter(waiter, rec, target, n1)
+  let _ = post_event(srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("TextDelta")),
+    dict.Entry("text", json.JStr("still-working"))]))))
+  let n3 = n2 + feed_waiter(waiter, rec, target, n2)
+  let _ = post_event(srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("ToolStart")),
+    dict.Entry("id", json.JStr("t1")),
+    dict.Entry("name", json.JStr("read"))]))))
+  let n4 = n3 + feed_waiter(waiter, rec, target, n3)
+  let intermediate = agent_calls(agent)
+  let f2 = f1 + vec_list(v, path, "other events do not enqueue second prompt", intermediate,
+    strings(json.object_get(expect, "agent_before_turn_end")))
+  let _ = post_event(srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("TurnEnd")),
+    dict.Entry("reason", json.JStr(js(expect, "turn_end_reason", "done")))]))))
+  let _ = feed_waiter(waiter, rec, target, n4)
+  let result = sendctl.result(waiter)
+  let after = agent_calls(agent)
+  let f3 = f2 + vec_bool(v, path, "second prompt enqueued after TurnEnd",
+    list.member(js(expect, "second_prompt", ""), after), true) +
+    vec_bool(v, path, "send --wait finished", sendctl.result_done(result), true) +
+    vec_int(v, path, "send exit code", sendctl.result_code(result),
+      ji(expect, "send_exit_code", 0)) +
+    vec_str(v, path, "TurnEnd reason observed", sendctl.result_reason(result),
+      js(expect, "turn_end_reason", "done"))
+  let _ = post_event(srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("TurnStart"))]))))
+  let gone = sendctl.start(gone_target, "third", true, false, "", ji(input, "request_id", 1) + 2,
+    ji(input, "from_seq", 1), deps)
+  let before_gone = agent_calls(agent)
+  let _ = send(gone, sendctl.SendDisconnect)
+  let gone_result = sendctl.result(gone)
+  let after_gone = agent_calls(agent)
+  f3 + vec_int(v, path, "disconnected send exit code", sendctl.result_code(gone_result),
+    ji(expect, "disconnect_exit_code", 1)) +
+  vec_bool(v, path, "disconnected send is nonzero", sendctl.result_code(gone_result) != 0, true) +
+  vec_bool(v, path, "no prompt after disconnect",
+    str.join(after_gone, "|") == str.join(before_gone, "|"),
+    jb(expect, "no_prompt_after_disconnect", true))
+}
+
+// ---------- ctl/send-wait-output ----------
+
+fn feed_wait_output(waiter, deltas, reason, sub_id) {
+  let reply_line = json.write(protocol.result_json(sub_id, json.JBool(true)))
+  let _ = send(waiter, client.ClientLine(reply_line))
+  let _ = list.each(fn(d) {
+    let _ = send(waiter, client.ClientLine(json.write(protocol.update_json(1, types.TextDelta(d)))))
+    0
+  }, deltas)
+  let _ = send(waiter, client.ClientLine(json.write(protocol.update_json(2, types.TurnEnd(reason)))))
+  0
+}
+
+fn print_calls(rec) {
+  list.filter(fn(c) { str.index_of(c, "print|") == 0 }, snap_calls(snap(rec)))
+}
+
+fn run_send_wait_output(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let deltas = strings(json.object_get(input, "deltas"))
+  let reason = js(input, "reason", "done")
+  let rid = ji(input, "request_id", 1)
+  // summary 模式：事件不打印，TurnEnd 后只打累计 assistant 文本
+  let rec1 = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let d1 = new_deps(rec1, js(input, "home", ""))
+  let s_waiter = sendctl.start(js(input, "client", ""), js(input, "send_text", ""),
+    true, true, "", rid, ji(input, "from_seq", 1), d1)
+  let _ = feed_wait_output(s_waiter, deltas, reason, rid + 1)
+  let s_result = sendctl.result(s_waiter)
+  let s_prints = print_calls(rec1)
+  // 默认模式：事件逐行 NDJSON emit
+  let rec2 = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let d2 = new_deps(rec2, js(input, "home", ""))
+  let n_waiter = sendctl.start(js(input, "client", ""), js(input, "send_text", ""),
+    true, false, "", rid, ji(input, "from_seq", 1), d2)
+  let _ = feed_wait_output(n_waiter, deltas, reason, rid + 1)
+  let n_result = sendctl.result(n_waiter)
+  let n_prints = print_calls(rec2)
+  vec_bool(v, path, "summary prints accumulated text only",
+    list.length(s_prints) == 1 &&
+      list.member(str.concat("print||", js(expect, "summary_print", "")), s_prints), true) +
+  vec_int(v, path, "summary suppresses event prints", list.length(s_prints),
+    ji(expect, "summary_event_print_count", 0) + 1) +
+  vec_int(v, path, "default streams every event line", list.length(n_prints),
+    ji(expect, "stream_print_count", 3)) +
+  vec_int(v, path, "send exit code", sendctl.result_code(s_result), ji(expect, "exit_code", 0)) +
+  vec_int(v, path, "default send exit code", sendctl.result_code(n_result),
+    ji(expect, "exit_code", 0))
+}
+
+// ---------- ctl/send-command-replay ----------
+
+// 同步命令的 TextDelta 在 subscribe result 之前到达；send --wait 必须打印它，
+// 且因没有 TurnEnd 继续等待（原版实测到 timeout 才退出）。
+fn run_send_command_replay(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, "")
+  let rid = ji(input, "request_id", 1)
+  let waiter = sendctl.start(js(input, "client", ""), js(input, "send_text", ""),
+    true, false, "", rid, ji(input, "from_seq", 1), deps)
+  let update = json.write(protocol.update_json(1,
+    types.TextDelta(js(input, "delta", ""))))
+  let _ = send(waiter, client.ClientLine(update))
+    let _ = send(waiter, client.ClientLine(
+    json.write(protocol.result_json(rid + 1, json.JBool(true)))))
+  // probe 会排在两条 ClientLine 之后，返回时说明回放行已被 send actor 处理。
+  let _ = sendctl.result(waiter)
+  let prints = print_calls(rec)
+  vec_int(v, path, "replayed command delta printed", list.length(prints),
+    ji(expect, "print_count", 1)) +
+  vec_bool(v, path, "replay text printed verbatim",
+        list.member(str.concat("print||", update), prints), true) +
+  vec_bool(v, path, "no TurnEnd keeps waiter pending", sendctl.is_done(waiter),
+    jb(expect, "pending", true) == false)
+}
+
+// ---------- ctl/send-replayed-turnend ----------
+
+// 会话已有历史时，send 的 subscribe 不得回放历史：历史事件既不打印，也不能结束 wait。
+// 只有本次 prompt 引起的新 TurnEnd 才置 done；从 server 订阅端走完整条链路。
+fn run_send_replayed_turnend(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, "")
+  let agent = new_agent()
+  let srv = new_server(agent, deps, json.object_get(input, "seed_events"))
+  let rid = ji(input, "request_id", 1)
+  let waiter = sendctl.start(target, js(input, "send_text", ""),
+    true, false, "", rid, ji(input, "from_seq", 1), deps)
+  let n0 = publish_client_lines(srv, rec, target, 0)
+  let n1 = feed_waiter(waiter, rec, target, 0)
+  let printed = print_calls(rec)
+  let f1 = vec_bool(v, path, "history delta not printed",
+    contains_call(printed, "OLD-TURN-DONE"),
+    jb(expect, "history_not_printed", true) == false) +
+    vec_bool(v, path, "history TurnEnd reason not printed",
+      contains_call(printed, "OLD-REASON"),
+      jb(expect, "history_not_printed", true) == false)
+  let pending = sendctl.result(waiter)
+  let f2 = f1 + vec_bool(v, path, "history TurnEnd does not finish wait",
+    sendctl.result_done(pending), jb(expect, "pending_after_subscribe", true) == false)
+  let _ = post_event(srv, types.TextDelta(js(input, "new_delta", "")))
+  let _ = post_event(srv, types.TurnEnd(js(input, "new_reason", "")))
+  let _ = feed_waiter(waiter, rec, target, n1)
+  let final = sendctl.result(waiter)
+  let f3 = f2 + vec_bool(v, path, "new turn text printed",
+    contains_call(print_calls(rec), js(input, "new_delta", "")), true)
+  f3 + vec_bool(v, path, "new TurnEnd finishes wait",
+    sendctl.result_done(final), jb(expect, "done_after_new_turnend", true)) +
+    vec_str(v, path, "final TurnEnd reason", sendctl.result_reason(final),
+      js(expect, "final_reason", "done")) +
+    vec_int(v, path, "final exit code", sendctl.result_code(final),
+      ji(expect, "exit_code", 0))
+}
+
+// ---------- ctl/send-command-error ----------
+
+fn run_send_command_error(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, "")
+  let rid = ji(input, "request_id", 1)
+  let waiter = sendctl.start(js(input, "client", ""), js(input, "send_text", ""),
+    true, false, "", rid, ji(input, "from_seq", 1), deps)
+  let update = json.write(protocol.update_json(1,
+    types.TextDelta(js(input, "delta", ""))))
+  let _ = send(waiter, client.ClientLine(update))
+  let _ = send(waiter, client.ClientLine(json.write(
+    protocol.error_json(rid, "command_failed", js(input, "delta", "")))))
+  let result = sendctl.result(waiter)
+  let prints = print_calls(rec)
+  vec_int(v, path, "failure text printed", list.length(prints),
+    ji(expect, "print_count", 1)) +
+  vec_int(v, path, "failure exit code", sendctl.result_code(result),
+    ji(expect, "exit_code", 1)) +
+  vec_bool(v, path, "failure ends waiter", sendctl.result_done(result),
+    jb(expect, "done", true))
+}
+
+// ---------- ctl/send-prompt-error ----------
+
+// prompt 的 JSON-RPC error 帧要被 client 记住，CLI 才能把原版逐字文案
+// 写到 stderr 并以 exit 1 退出（原版 pkg/app/rpc_app.go:350-432）。
+fn run_send_prompt_error(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, "")
+  let rid = ji(input, "request_id", 1)
+  let waiter = sendctl.start(js(input, "client", ""), js(input, "send_text", ""),
+    false, false, "", rid, ji(input, "from_seq", 1), deps)
+  let _ = send(waiter, client.ClientLine(json.write(
+    protocol.error_json(rid, "prompt_failed", js(input, "error", "")))))
+  let result = sendctl.result(waiter)
+  vec_str(v, path, "prompt error text", sendctl.result_error(result),
+    js(expect, "error", "")) +
+  vec_int(v, path, "prompt error exit code", sendctl.result_code(result),
+    ji(expect, "exit_code", 1)) +
+  vec_bool(v, path, "prompt error ends waiter", sendctl.result_done(result),
+    jb(expect, "done", true)) +
+  vec_int(v, path, "prompt error stdout prints", list.length(print_calls(rec)),
+    ji(expect, "print_count", 0))
+}
+
+// ---------- ctl/send-fire-and-forget ----------
+
+// 非 --wait 模式：prompt 请求成功后立刻打印 `message sent to run <id>`；
+// 不把后续事件当成本次 CLI 输出（原版 subcommand/send/send.go:88）。
+fn run_send_fire_and_forget(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, "")
+  let rid = ji(input, "request_id", 1)
+  let waiter = sendctl.start(js(input, "client", ""), js(input, "send_text", ""),
+    false, false, js(input, "run_id", ""), rid, ji(input, "from_seq", 1), deps)
+  let before = sendctl.is_done(waiter)
+  let _ = send(waiter, client.ClientLine(json.write(
+    protocol.result_json(rid + 1, json.JBool(true)))))
+  let _ = send(waiter, client.ClientLine(json.write(
+    protocol.result_json(rid, json.JBool(true)))))
+  let result = sendctl.result(waiter)
+  let prints = list.map(fn(s) {
+    if str.index_of(s, "print|") == 0 {
+                  str.substr(s, 7, str.length(s) - 7)
+
+
+    } else { s }
+  }, print_calls(rec))
+  vec_bool(v, path, "not done before prompt ack", before,
+    jb(expect, "done_before_result", false)) +
+  vec_list(v, path, "fire-and-forget prints", prints,
+    strings(json.object_get(expect, "prints"))) +
+  vec_int(v, path, "fire-and-forget exit code", sendctl.result_code(result),
+    ji(expect, "exit_code", 0)) +
+  vec_bool(v, path, "fire-and-forget done", sendctl.result_done(result),
+    jb(expect, "done", true))
+}
+
+// ---------- ctl/kill-target / ctl/kill-stale ----------
+
+fn kill_setup(input) {
+  let reg = json.object_get(input, "registry")
+  let files = dict.insert(files_from(json.object_get(input, "id_files")),
+    paths.registry_path(js(input, "home", "")), registry_text(reg))
+  let rec = spawn(fn { recorder(files, nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  rec
+}
+
+fn run_kill_target(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = kill_setup(input)
+  let alive_pids = str.join(strings(json.object_get(input, "alive_pids")), ",")
+  let deps = new_deps_with_ops(rec, js(input, "home", ""), alive_pids,
+    js(input, "wait_result", "alive"))
+  let target = js(input, "target", "")
+  let other_file = str.concat(js(input, "home", ""),
+    str.concat("/.ai/runs/", str.concat(js(input, "other", ""), "/run.json")))
+  let before_other = sync_text(rec, "read", other_file, "")
+  let code = killctl.run(deps, target)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  let shutdown_lines = details_with_prefix(calls, "send|")
+  let shutdown_socket = js(expect, "shutdown_socket", "")
+  let released_detail = registry_text(json.object_get(expect, "registry_released"))
+  vec_int(v, path, "kill exit code", code, ji(expect, "code", 0)) +
+  vec_int(v, path, "exactly one shutdown line", list.length(shutdown_lines), 1) +
+  vec_str(v, path, "shutdown request json", list.nth(shutdown_lines, 0),
+    json.write(json.object_get(expect, "shutdown_line"))) +
+  vec_bool(v, path, "shutdown sent to target socket",
+    list.member(shutdown_socket, paths_with_prefix(calls, "send|")), true) +
+  vec_list(v, path, "killed pids", paths_with_prefix(calls, "killpid|"),
+    strings(json.object_get(expect, "killed_pids"))) +
+  vec_int(v, path, "no tmux kill call", count_prefix(calls, js(expect, "forbidden_call", "killtmux|")), 0) +
+  vec_list(v, path, "wait_exit calls", details_with_prefix(calls, "wait|"),
+    strings(json.object_get(expect, "wait_calls"))) +
+  vec_str(v, path, "registry after kill",
+    option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(js(input, "home", "")))),
+    registry_text(json.object_get(expect, "registry_after"))) +
+  vec_bool(v, path, "slot released before stopped write",
+    list.member(released_detail, details_with_prefix(calls, "write|")), true) +
+  vec_bool(v, path, "other run id-file untouched",
+    sync_text(rec, "read", other_file, "") == before_other,
+    jb(expect, "other_id_file_unchanged", true)) +
+  vec_bool(v, path, "shutdown before wait", ordered(calls, "send|", "wait|"), true) +
+  vec_bool(v, path, "wait before kill", ordered(calls, "wait|", "killpid|"), true) +
+  vec_bool(v, path, "kill before release", ordered(calls, "killpid|",
+    str.concat("write|", str.concat(js(input, "home", ""),
+      str.concat("/.ai/runs/registry.json.tmp|", released_detail)))), true)
+}
+
+fn run_kill_stale(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = kill_setup(input)
+  let alive_pids = str.join(strings(json.object_get(input, "alive_pids")), ",")
+  let deps = new_deps_with_ops(rec, js(input, "home", ""), alive_pids,
+    js(input, "wait_result", "dead"))
+  let _ = listctl.run(deps)
+  let after_ls = snap(rec)
+  let ls_reg_fail = vec_str(v, path, "registry unchanged by ls",
+    option.unwrap_or("", dict.get(snap_files(after_ls),
+      paths.registry_path(js(input, "home", "")))),
+    registry_text(json.object_get(expect, "registry_after_ls")))
+  let code = killctl.run(deps, js(input, "target", ""))
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  let printed = details_with_prefix(calls, "print|")
+  ls_reg_fail +
+  vec_int(v, path, "stale kill exit code", code, ji(expect, "code", 0)) +
+  vec_int(v, path, "no shutdown for dead pid", count_prefix(calls, "send|"),
+    ji(expect, "shutdown_lines", 0)) +
+  vec_int(v, path, "no wait for dead pid", count_prefix(calls, "wait|"),
+    ji(expect, "wait_calls", 0)) +
+  vec_int(v, path, "no kill for dead pid", count_prefix(calls, "killpid|"),
+    ji(expect, "kill_calls", 0)) +
+  vec_str(v, path, "registry after stale cleanup",
+    option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(js(input, "home", "")))),
+    registry_text(json.object_get(expect, "registry_after"))) +
+  vec_list(v, path, "ls stale/run lines", printed,
+    strings(json.object_get(expect, "ls_lines"))) +
+  vec_bool(v, path, "id-file kept",
+    dict.get(snap_files(sn), str.concat(js(input, "home", ""),
+      str.concat("/.ai/runs/", str.concat(js(input, "target", ""), "/run.json")))) != nil,
+    jb(expect, "id_file_kept", true))
+}
+
+// ---------- ctl/no-tmux-dependency：serve 不建 session，kill 忽略旧 id-file 的 tmux 字段 ----------
+
+fn run_no_tmux(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let id = js(input, "id", "")
+  let files = dict.insert(files_from(json.object_get(input, "id_files")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn { recorder(files, nil, cons(id, nil), cons(ji(input, "port", 0), nil),
+    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","),
+    js(input, "wait_result", "alive"))
+      let served = serve.start(strings(json.object_get(input, "argv")), deps)
+  let meta = parse_result(snap_file(snap(rec), js(expect, "meta_file", "")))
+  let keys = strings(json.object_get(expect, "meta_keys"))
+  let serve_calls = snap_calls(snap(rec))
+  let forbidden = strings(json.object_get(expect, "forbidden_calls"))
+  let killed = killctl.run(deps, id)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  vec_int(v, path, "serve exit code", serve_code(served), ji(expect, "code", 0)) +
+    vec_str(v, path, "id-file bytes", snap_file(snap(rec), js(input, "id_file", "")),
+    js(expect, "id_file_bytes", "")) +
+  vec_int(v, path, "internal meta field count", list.length(json.object_fields(meta)),
+    list.length(keys)) +
+  list.foldl(fn(n, key) {
+    n + vec_bool(v, path, str.concat("internal meta key ", key),
+      json.object_get(meta, key) != nil, true)
+  }, 0, keys) +
+  list.foldl(fn(n, prefix) {
+    n + vec_int(v, path, str.concat("no call ", prefix), count_prefix(serve_calls, prefix), 0) +
+      vec_int(v, path, str.concat("no call after kill ", prefix), count_prefix(calls, prefix), 0)
+  }, 0, forbidden) +
+  vec_int(v, path, "kill exit code", killed, ji(expect, "kill_code", 0)) +
+  vec_bool(v, path, "shutdown to target socket",
+    list.member(js(expect, "shutdown_socket", ""), paths_with_prefix(calls, "send|")), true) +
+  vec_list(v, path, "killed pids", paths_with_prefix(calls, "killpid|"),
+    strings(json.object_get(expect, "killed_pids"))) +
+  vec_list(v, path, "wait calls", details_with_prefix(calls, "wait|"),
+    strings(json.object_get(expect, "wait_calls"))) +
+  vec_str(v, path, "registry after kill",
+    option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
+    registry_text(json.object_get(expect, "registry_after")))
+}
+
+// ---------- ctl/set-config-auto-compaction ----------
+
+
+fn cfg_agent(rec, state, delay, tokens, ctxdeps, idle_deps) {
+  receive {
+    ctl.AgentConfigMsg(key, value) -> {
+      let flag = if value { "true" } else { "false" }
+      let _ = sync_int(rec, "agent", str.concat("config|", str.concat(key, str.concat("|", flag))), "")
+      cfg_agent(rec, idle.set_config(state, value, idle_deps), delay, tokens, ctxdeps, idle_deps)
+    }
+    ctl.AgentTurnMsg(reason) -> {
+      let _ = sync_int(rec, "agent", str.concat("turn|", reason), "")
+      cfg_agent(rec, idle.turn_end(state, delay, idle_deps), delay, tokens, ctxdeps, idle_deps)
+    }
+    ConfigTick -> {
+      let now_epoch = idle.epoch_of(state)
+      let next = idle.fire(state, now_epoch, tokens, false, ctxdeps, idle_deps)
+      cfg_agent(rec, next, delay, tokens, ctxdeps, idle_deps)
+    }
+    ConfigFetchMsg(reply) -> {
+      let _ = send(reply, ConfigReply)
+      cfg_agent(rec, state, delay, tokens, ctxdeps, idle_deps)
+    }
+  }
+}
+
+fn config_sync(agent) {
+  let _ = send(agent, ConfigFetchMsg(self()))
+  match recv() { ConfigReply -> 0 }
+}
+
+fn wait_for_count(rec, prefix, want, tries) {
+  let got = list.length(details_with_prefix(snap_calls(snap(rec)), prefix))
+  if got >= want { true }
+  else if tries <= 0 { false }
+  else { wait_for_count(rec, prefix, want, tries - 1) }
+}
+
+fn wait_for_detail(rec, prefix, detail, tries) {
+  if list.member(detail, details_with_prefix(snap_calls(snap(rec)), prefix)) { true }
+  else if tries <= 0 { false }
+  else { wait_for_detail(rec, prefix, detail, tries - 1) }
+}
+
+fn trim_tail(s) {
+  if str.length(s) > 0 && str.substr(s, str.length(s) - 1, 1) == "|" {
+    str.substr(s, 0, str.length(s) - 1)
+  } else { s }
+}
+
+fn run_set_config(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let delay = idle.idle_delay_ms(js(input, "provider", ""))
+  let soft = ji(input, "soft_threshold", 100)
+  let budget = ctx.BudgetCfg(soft, 1000000, 0, 0, 0, 0, 0, 5)
+  let ctxdeps = compact.ContextDeps("", nil, budget,
+    fn(_, _, _) { 0 }, fn(_) { "summary" }, fn(_) { 0 }, fn(_) { 0 }, 0)
+  let idle_deps = idle.IdleDeps(
+    fn(epoch, ms) { sync_int(rec, "idle_arm", str.from_int(epoch), str.from_int(ms)) },
+    fn() { sync_int(rec, "idle_cancel", "", "") },
+    fn(note) { sync_int(rec, "idle_note", "", note) },
+    fn(text) { sync_int(rec, "idle_prompt", "", text) },
+    fn() {
+      let _ = sync_int(rec, "compact", "", "idle-compact")
+      compact.CompactResult("summary", 0, 0, 0, 0, "success", nil)
+    })
+  let agent = spawn(fn {
+    cfg_agent(rec, idle.new_state(true), delay, ji(input, "fire_tokens", 0), ctxdeps, idle_deps)
+  })
+  let srv = new_server(agent, deps, nil)
+  let messages = json.array_items(json.object_get(input, "messages"))
+  let responses = json.array_items(json.object_get(expect, "responses"))
+  let n0 = 0
+  let _ = post_line(srv, target, json.write(list.nth(messages, 0)))
+  let _ = wait_for_detail(rec, "agent|config|", "auto_compaction|false|", 1000)
+  let first = fetch_lines(rec, target, n0)
+  let n1 = list.length(first)
+  let _ = post_event(srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("TurnEnd")),
+    dict.Entry("reason", json.JStr(js(expect, "turn_end_reason", "done")))]))))
+  let _ = wait_for_count(rec, "agent|turn|", 1, 1000)
+  let _ = config_sync(agent)
+  let _ = send(agent, ConfigTick)
+  let _ = wait_for_count(rec, "idle_note|", 1, 1000)
+  let before_re_enable = snap_calls(snap(rec))
+  let _ = post_line(srv, target, json.write(list.nth(messages, 1)))
+  let second = fetch_lines(rec, target, n1)
+  let n2 = n1 + list.length(second)
+  let _ = post_line(srv, target, json.write(list.nth(messages, 2)))
+  let _ = wait_for_detail(rec, "agent|config|", "auto_compaction|true|", 1000)
+  let third = fetch_lines(rec, target, n2)
+  let _ = post_event(srv, event_of(json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("TurnEnd")),
+    dict.Entry("reason", json.JStr(js(expect, "turn_end_reason", "done")))]))))
+  let _ = wait_for_count(rec, "agent|turn|", 2, 1000)
+  let _ = config_sync(agent)
+  let _ = send(agent, ConfigTick)
+  let _ = wait_for_count(rec, "idle_arm|", 1, 1000)
+  let _ = wait_for_count(rec, "compact|", 1, 1000)
+  let final_calls = snap_calls(snap(rec))
+  let expected_responses = list.map(json.write, [
+    list.nth(responses, 0), list.nth(responses, 1), list.nth(responses, 2)])
+  vec_list(v, path, "set_config responses", list.append(list.append(first, second), third),
+    expected_responses) +
+  vec_int(v, path, "unknown key does not close connection", count_prefix(final_calls, "close|"),
+    ji(expect, "close_calls", 0)) +
+  vec_list(v, path, "agent config forwarding",
+    list.map(fn(d) { str.concat("config|", trim_tail(d)) }, details_with_prefix(final_calls, "agent|config|")),
+    strings(json.object_get(expect, "agent_config_calls"))) +
+  vec_list(v, path, "agent TurnEnd forwarding",
+    list.map(fn(d) { str.concat("turn|", trim_tail(d)) }, details_with_prefix(final_calls, "agent|turn|")),
+    strings(json.object_get(expect, "agent_turn_calls"))) +
+  vec_list(v, path, "idle notes while auto off",
+    details_with_prefix(before_re_enable, "idle_note|"),
+    strings(json.object_get(expect, "idle_off_notes"))) +
+  vec_list(v, path, "no compaction before re-enable",
+    details_with_prefix(before_re_enable, "compact|"),
+    strings(json.object_get(expect, "compact_entries_before_re_enable"))) +
+  vec_int(v, path, "no arm before re-enable", count_prefix(before_re_enable, "idle_arm|"),
+    ji(expect, "arm_before_re_enable", 0)) +
+  vec_int(v, path, "one arm after re-enable", count_prefix(final_calls, "idle_arm|") -
+    count_prefix(before_re_enable, "idle_arm|"), ji(expect, "arm_after_re_enable", 1)) +
+  vec_list(v, path, "compaction after re-enable",
+    details_with_prefix(final_calls, "compact|"),
+    strings(json.object_get(expect, "compact_entries_after_re_enable")))
+}
+// ---------- ctl/session-id：同一 run 初始 prompt 与后续 prompt 共用非空 sessionId ----------
+
+fn session_run(input, files, home) {
+  let rec = spawn(fn {
+    recorder(files, nil, cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
+      ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil)
+  })
+  let deps = new_deps(rec, home)
+  let agent = new_sid_agent()
+  let r = serve.start_with_agent(agent, strings(json.object_get(input, "argv")), deps)
+  let srv = server.start(agent, deps, nil, ctl.result_session_id(r))
+  let params = json.JObj(dict.str_from_list([
+    dict.Entry("text", json.JStr(js(input, "follow_up_text", "")))
+  ]))
+  let _ = post_line(srv, "session-cli", protocol.request_line(1, "prompt", params))
+  sid_agent_calls(agent)
+}
+
+fn run_session_id(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let files = files_from(json.object_get(input, "files"))
+  let runs = json.array_items(json.object_get(input, "runs"))
+  let calls_a = session_run(list.nth(runs, 0), files, home)
+  let calls_b = session_run(list.nth(runs, 1), files, home)
+  let sid_a = session_of(list.nth(calls_a, 0))
+  let sid_follow_a = session_of(list.nth(calls_a, 1))
+  let sid_b = session_of(list.nth(calls_b, 0))
+  vec_int(v, path, "run A prompt count", list.length(calls_a),
+    ji(expect, "prompts_per_run", 2)) +
+  vec_int(v, path, "run B prompt count", list.length(calls_b),
+    ji(expect, "prompts_per_run", 2)) +
+  vec_bool(v, path, "sessionId nonempty",
+    str.length(sid_a) > 0 && str.length(sid_b) > 0, jb(expect, "nonempty", true)) +
+  vec_str(v, path, "initial and follow-up share sessionId", sid_follow_a, sid_a) +
+  vec_bool(v, path, "different runs use different sessionId", sid_a != sid_b,
+    jb(expect, "different_across_runs", true))
+}
+
+// ---------- fix-r1 项 3：显式 id-file 注册副本 + registry 解析 + kill --force ----------
+
+fn res_code(r) {
+  match r {
+    resolve.Resolved(_, _) -> 0
+    resolve.Failed(code, _) -> code
+  }
+}
+
+fn res_id(r) {
+  match r { resolve.Resolved(id, _) -> id, resolve.Failed(_, _) -> "" }
+}
+
+fn res_file(r) {
+  match r { resolve.Resolved(_, file) -> file, resolve.Failed(_, _) -> "" }
+}
+
+fn res_msg(r) {
+  match r { resolve.Resolved(_, _) -> "", resolve.Failed(_, msg) -> msg }
+}
+
+fn run_id_resolution(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let explicit = js(input, "explicit_file", "")
+  let files = dict.insert(
+    dict.insert(files_from(json.object_get(input, "id_files")), explicit, js(input, "explicit_json", "")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn {
+    recorder(files, nil, cons("", nil), cons(0, nil), 9101, "t-fake", 0, 0, nil)
+  })
+  let deps = new_deps_with_ops(rec, home, "9101", "alive")
+  let cases = json.array_items(json.object_get(input, "cases"))
+  let r_explicit = resolve.resolve(deps, js(list.nth(cases, 0), "id", ""), js(list.nth(cases, 0), "id_file", ""))
+  let r_exact = resolve.resolve(deps, js(list.nth(cases, 1), "id", ""), js(list.nth(cases, 1), "id_file", ""))
+  let r_amb = resolve.resolve(deps, js(list.nth(cases, 2), "id", ""), js(list.nth(cases, 2), "id_file", ""))
+  let r_prefix = resolve.resolve(deps, js(list.nth(cases, 3), "id", ""), js(list.nth(cases, 3), "id_file", ""))
+  let r_missing = resolve.resolve(deps, js(list.nth(cases, 4), "id", ""), js(list.nth(cases, 4), "id_file", ""))
+  let r_both = resolve.resolve(deps, js(list.nth(cases, 5), "id", ""), js(list.nth(cases, 5), "id_file", ""))
+  let force_code = killctl.run_file(deps, "run-X", explicit, true)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  vec_str(v, path, "explicit id-file target id", res_id(r_explicit), js(expect, "explicit_target_id", "")) +
+  vec_bool(v, path, "explicit id-file readable", null?(ctl.fs_read(ctl.deps_fs(deps), res_file(r_explicit))) == false,
+    jb(expect, "explicit_file_readable", true)) +
+  vec_str(v, path, "exact registry target", res_id(r_exact), js(expect, "exact_target_id", "")) +
+  vec_str(v, path, "unique prefix target", res_id(r_prefix), js(expect, "prefix_unique_target_id", "")) +
+  vec_int(v, path, "ambiguous prefix exit code", res_code(r_amb), ji(expect, "ambiguous_code", 1)) +
+  list.foldl(fn(failed, needle) {
+    failed + vec_bool(v, path, str.concat("ambiguous lists ", needle),
+      str.index_of(res_msg(r_amb), needle) >= 0, true)
+  }, 0, strings(json.object_get(expect, "ambiguous_needles"))) +
+  vec_int(v, path, "zero match exit code", res_code(r_missing), ji(expect, "no_match_code", 1)) +
+  vec_str(v, path, "zero match message", res_msg(r_missing), js(expect, "no_match_message", "")) +
+  vec_int(v, path, "both flags exit code", res_code(r_both), ji(expect, "both_code", 2)) +
+  vec_int(v, path, "force kill exit code", force_code, ji(expect, "force_kill_code", 0)) +
+  vec_int(v, path, "force kill pid calls", count_prefix(calls, "killpid|"),
+    ji(expect, "force_killpid_calls", 1)) +
+  vec_int(v, path, "force skips shutdown", count_prefix(calls, "send|"),
+    ji(expect, "force_shutdown_calls", 0)) +
+    vec_int(v, path, "force skips wait", count_prefix(calls, "wait|"),
+    ji(expect, "force_wait_calls", 0))
+}
+
+// ---------- ctl/id-file-formats：纯 id + 换行 / 旧 JSON 双格式读取 ----------
+
+fn id_file_socket(text) {
+  match json.try_parse(text) {
+    result.Err(_) -> ""
+    result.Ok(v) -> js(v, "socket", "")
+  }
+}
+
+fn run_id_file_formats(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let plain_file = js(input, "plain_file", "")
+  let legacy_file = js(input, "legacy_file", "")
+  let files = dict.insert(dict.insert(files_from(json.object_get(input, "meta_files")),
+    plain_file, js(input, "plain_text", "")), legacy_file, js(input, "legacy_text", ""))
+  let rec = spawn(fn { recorder(files, nil, cons("9101", nil), cons(47001, nil),
+    9101, "t0", 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home, "9101", "alive")
+  let plain = resolve.resolve(deps, "", plain_file)
+  let legacy = resolve.resolve(deps, "", legacy_file)
+  vec_str(v, path, "plain id-file target id", res_id(plain), js(expect, "plain_target_id", "")) +
+  vec_str(v, path, "plain id-file resolves to internal meta",
+    res_file(plain), js(expect, "plain_meta_file", "")) +
+  vec_str(v, path, "plain id-file socket reachable",
+    id_file_socket(ctl.fs_read(ctl.deps_fs(deps), res_file(plain))),
+    js(expect, "plain_socket", "")) +
+  vec_str(v, path, "legacy JSON id-file target id", res_id(legacy), js(expect, "legacy_target_id", "")) +
+  vec_str(v, path, "legacy JSON id-file kept as-is",
+    res_file(legacy), js(expect, "legacy_meta_file", "")) +
+  vec_str(v, path, "legacy JSON id-file socket reachable",
+    id_file_socket(ctl.fs_read(ctl.deps_fs(deps), res_file(legacy))),
+    js(expect, "legacy_socket", ""))
+}
+
+fn count_subscribe_from(calls, seq) {
+  let needle = str.concat("\"fromSeq\":", str.from_int(seq))
+  list.foldl(fn(n, call) {
+    if starts_with(call, "send|") && str.index_of(call, needle) >= 0 { n + 1 } else { n }
+  }, 0, calls)
+}
+
+// 原版超时语义 + 断线续传：重连订阅必须从最后一条 update 的 seq+1 开始。
+fn run_timeout_semantics(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-fake", 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  let srv = new_server(new_agent(), deps, json.JArr(nil))
+  let observer = client.watch(target, ji(input, "from_seq", 1), true,
+    js(input, "timeout", ""), deps)
+  let n = publish_subscribe(srv, rec, target, 0)
+  let _ = post_event(srv, types.TextDelta("a"))
+  let _ = post_event(srv, types.TextDelta("b"))
+  feed_client(observer, rec, target, n)
+      let _ = send(observer, client.ClientDisconnect)
+  // 同步等 observer 处理断线（其回信排在重订阅之后），再取 fake send_line 记录的重订阅请求。
+  let _ = client.is_done(observer)
+  // 重订阅请求已被 fake send_line 记录；直接把它交给 server，避免把回放的旧行二次投递给 observer。
+  let before = fetch_lines(rec, target, 0)
+  let n2 = list.length(before) - 1
+  let resub = list.nth(before, n2)
+  let _ = post_line(srv, target, resub)
+  let _ = post_event(srv, types.TurnEnd("done"))
+  feed_client(observer, rec, target, n2)
+        let result = client_result(observer)
+    let calls = snap_calls(snap(rec))
+  let msg = flags.timeout_message("send", js(input, "message_text", ""))
+  vec_int(v, path, "send default timeout", flags.default_timeout_ms("send"),
+    ji(expect, "send_default_ms", 0)) +
+  vec_int(v, path, "watch default timeout", flags.default_timeout_ms("watch"),
+    ji(expect, "watch_default_ms", 0)) +
+  vec_int(v, path, "empty timeout uses default",
+    flags.duration_ms("", flags.default_timeout_ms("send")), ji(expect, "duration_empty", 0)) +
+  vec_int(v, path, "2s duration", flags.duration_ms("2s", 0), ji(expect, "duration_2s", 0)) +
+  vec_int(v, path, "1m duration", flags.duration_ms("1m", 0), ji(expect, "duration_1m", 0)) +
+  vec_int(v, path, "bare number is seconds", flags.duration_ms("2", 0), ji(expect, "duration_2", 0)) +
+  vec_int(v, path, "0 means unlimited",
+    flags.duration_ms("0", flags.default_timeout_ms("send")), ji(expect, "duration_zero", -1)) +
+  list.foldl(fn(failed, needle) {
+    failed + vec_bool(v, path, str.concat("timeout message contains ", needle),
+      str.index_of(msg, needle) >= 0, true)
+  }, 0, strings(json.object_get(expect, "message_needles"))) +
+  vec_int(v, path, "resubscribe from lastSeq+1",
+    count_subscribe_from(calls, ji(expect, "resubscribe_from_seq", -1)),
+    ji(expect, "resubscribe_count", 0)) +
+  vec_int(v, path, "reconnect exit code", watch_code(result),
+    ji(expect, "reconnect_exit_code", -1))
+}
+
+fn status_values(reg) {
+  list.map(fn(f) { json.string_value(json.field_value(f)) }, json.object_fields(reg))
+}
+
+fn id_values(reg) {
+  list.map(fn(f) { json.string_value(json.field_key(f)) }, json.object_fields(reg))
+}
+
+fn all_distinct(l) {
+  match l {
+    nil -> true
+    cons(x, rest) -> list.member(x, rest) == false && all_distinct(rest)
+  }
+}
+
+fn run_registry_concurrent(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let files = files_from(json.object_get(input, "files"))
+  let id_a = js(input, "id_a", "")
+  let id_b = js(input, "id_b", "")
+  let now = js(input, "now", "")
+  let rec_a = spawn(fn { recorder(files, nil, cons(id_a, nil), cons(ji(input, "port_a", 0), nil),
+    ji(input, "pid_a", 0), now, 0, 0, nil) })
+  let rec_b = spawn(fn { recorder(files, nil, cons(id_b, nil), cons(ji(input, "port_b", 0), nil),
+    ji(input, "pid_b", 0), now, 0, 0, nil) })
+  let deps_a = new_deps_with_ops(rec_a, home, str.from_int(ji(input, "pid_a", 0)), "alive")
+  let deps_b = new_deps_with_ops(rec_b, home, str.from_int(ji(input, "pid_b", 0)), "alive")
+  let argv_a = cons("serve", cons("--id", cons(id_a,
+    cons("--id-file", cons(js(input, "id_file_a", ""), nil)))))
+  let argv_b = cons("serve", cons("--id", cons(id_b,
+    cons("--id-file", cons(js(input, "id_file_b", ""), nil)))))
+  let code_a = serve_code(serve.start(argv_a, deps_a))
+  let code_b = serve_code(serve.start(argv_b, deps_b))
+  let merged = dict.merge(snap_files(snap(rec_a)), snap_files(snap(rec_b)))
+  let rec_merged = spawn(fn { recorder(merged, nil, cons("", nil), cons(0, nil),
+    0, now, 0, 0, nil) })
+  let alive = str.concat(str.from_int(ji(input, "pid_a", 0)),
+    str.concat(",", str.from_int(ji(input, "pid_b", 0))))
+  let deps_merged = new_deps_with_ops(rec_merged, home, alive, "alive")
+  let reg = registry.load(deps_merged)
+  vec_int(v, path, "serve A code", code_a, ji(expect, "code_a", 0)) +
+    vec_int(v, path, "serve B code", code_b, ji(expect, "code_b", 0)) +
+        vec_bool(v, path, "ids unique", all_distinct(id_values(reg)), true) +
+    vec_list(v, path, "merged ids", id_values(reg), strings(json.object_get(expect, "ids"))) +
+    vec_list(v, path, "merged statuses", status_values(reg),
+      strings(json.object_get(expect, "statuses")))
+}
+
+fn run_registry_lost_entry(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let target = js(input, "target", "")
+  let files = dict.insert(files_from(json.object_get(input, "files")),
+    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
+  let rec = spawn(fn { recorder(files, nil, cons(target, nil), cons(0, nil),
+    ji(input, "pid", 0), "t-r2", 0, 0, nil) })
+  let deps = new_deps_with_ops(rec, home,
+    str.join(strings(json.object_get(input, "alive_pids")), ","), "dead")
+    let _ = listctl.run(deps)
+  let sn0 = snap(rec)
+  let calls0 = snap_calls(sn0)
+  let printed = details_with_prefix(calls0, "print|")
+  let resolved = resolve.resolve(deps, target, "")
+  let found = match resolved {
+    resolve.Resolved(id, _) -> id
+    resolve.Failed(_, msg) -> msg
+  }
+    let code = killctl.run(deps, target)
+  let sn = snap(rec)
+  vec_list(v, path, "ls lines", printed, strings(json.object_get(expect, "ls_lines"))) +
+    vec_str(v, path, "resolve after registry loss", found, js(expect, "resolve_id", "")) +
+    vec_int(v, path, "kill reachable run", code, ji(expect, "kill_code", 0)) +
+    vec_str(v, path, "registry after kill",
+      option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
+      registry_text(json.object_get(expect, "registry_after")))
+}
+
+fn deps_with_cmd_run(deps, cmd_run) {
+  match deps {
+    ctl.CtlDeps(h, fs, proc, now, now_sec, cwd_fn, pid_start, new_id, new_pid,
+      port, listen, enqueue, cancel, output, arm, cancel_timer, connect, send_line,
+      close_line, ops) ->
+      match ops {
+        ctl.CtlOps(set_config, turn_end, alive, wait, kill_pid, _, get_config, _) ->
+          ctl.CtlDeps(h, fs, proc, now, now_sec, cwd_fn, pid_start, new_id, new_pid,
+            port, listen, enqueue, cancel, output, arm, cancel_timer, connect, send_line,
+            close_line,
+            ctl.CtlOps(set_config, turn_end, alive, wait, kill_pid, cmd_run, get_config,
+              fn(_) { 0 }))
+      }
+  }
+}
+
+fn r5_busy_from_calls(calls) {
+  if null?(calls) { false } else {
+    str.index_of(list.nth(calls, list.length(calls) - 1), "prompt|") == 0
+  }
+}
+
+// R5 斜杠向量只测 server 状态机；命令效果用与真实 deps 同形的 fake。
+fn r5_cmd_run(deps, agent, sid, cfg) {
+  let enqueue = ctl.deps_enqueue(deps)
+  let cancel = ctl.deps_cancel(deps)
+  fn(line) {
+    let parts = str.split(str.trim(line), " ")
+    let first = list.nth(parts, 0)
+    let name = str.substr(first, 1, str.length(first) - 1)
+    let args = str.trim(str.substr(str.trim(line), str.length(first),
+      str.length(str.trim(line)) - str.length(first)))
+    let busy = r5_busy_from_calls(agent_calls(agent))
+    if name == "steer" {
+      if str.length(args) == 0 { commands.Fail("usage: /steer <message>") } else {
+        let _ = enqueue(agent, types.Prompt(sid, args, "user", 0, "user"))
+        commands.Reply("{\n  \"status\": \"steered\"\n}")
+      }
+    } else if name == "follow-up" {
+      if busy == false { commands.Fail("agent is not busy") } else {
+        let mode = js(cfg, "follow-up-mode", "all")
+        if mode != "one-at-a-time" && mode != "queue" {
+          commands.Fail(str.concat("follow-up mode is '",
+            str.concat(mode, "', not enabled")))
+        } else { commands.Reply("{\n  \"status\": \"followed-up\"\n}") }
+      }
+    } else if name == "abort" {
+      if busy == false { commands.Fail("agent is not streaming") } else {
+        let _ = cancel(agent)
+        commands.Reply("{\n  \"status\": \"aborting\"\n}")
+      }
+    } else if name == "compact" {
+      // F3c：三态回包形状由命令层原样交给 ctl，服务器只需解析 JSON 回包。
+      if args == "busy" { commands.Reply("{\n  \"status\": \"queued\"\n}")
+      } else if args == "ok" { commands.Reply("{\n  \"tokensBefore\": 123, \"tokensAfter\": 45\n}")
+      } else if args == "fail" { commands.Fail("compact failed")
+      } else { commands.Prompt(line) }
+    } else { commands.Prompt(line) }
+  }
+}
+
+fn r5_steps(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let id = harness.vector_id(v)
+  vector_header(v, path)
+  let target = js(input, "client", "")
+  let rec = spawn(fn { recorder(dict.str_new(), nil, cons("", nil), cons(0, nil),
+    0, "t-r5", 0, 0, nil) })
+  let base = new_deps_with_config(rec, js(input, "home", ""),
+    config_values(json.object_get(input, "config")))
+    let sid = js(input, "session", "")
+  let agent = new_agent()
+  let cmd_run = r5_cmd_run(base, agent, sid, json.object_get(input, "config"))
+  let deps = deps_with_cmd_run(base, cmd_run)
+  let srv = new_server(agent, deps, nil)
+  list.each(fn(step) {
+    if null?(json.object_get(step, "request")) == false {
+      post_line(srv, target, json.write(json.object_get(step, "request")))
+        } else if js(step, "event", "") == "TurnEnd" {
+      let _ = post_event(srv, types.TurnEnd(js(step, "reason", "done")))
+      0
+    } else if js(step, "event", "") == "TurnStart" {
+      // 外部入口（如 serve --input-file）的起始 prompt 不发 prompt 请求，
+      // agent 的 TurnStart 事件是 server 观察 busy 的同源依据。
+      let _ = post_event(srv, types.TurnStart)
+      0
+    } else { 0 }
+  }, json.array_items(json.object_get(input, "steps")))
+  let sent = fetch_lines(rec, target, 0)
+  let wants = json.array_items(json.object_get(expect, "responses"))
+  let response_checks = list.foldl(fn(acc, pair) {
+    match pair {
+      list.Zip(i, want_json) -> {
+        let want = json.write(want_json)
+        let got = if i < list.length(sent) { list.nth(sent, i) } else { "<missing>" }
+        acc + vec_str(v, path, str.concat(str.concat("response ", str.from_int(i)), " JSONL"),
+          got, want)
+      }
+    }
+  }, 0, list.zip(list.range(0, list.length(wants)), wants))
+  response_checks +
+  vec_int(v, path, "response count", list.length(sent), list.length(wants)) +
+  vec_list(v, path, "agent calls", agent_calls(agent),
+    strings(json.object_get(expect, "agent_calls"))) +
+  vec_int(v, path, "close calls", count_prefix(snap_calls(snap(rec)), "close|"),
+    ji(expect, "close_calls", 0))
+}
+
+// A2：meta.json.currentWorkdir 的更新源；真实 change_workspace 成功输出必须解析出路径。
+fn a2_meta_cwd() {
+  harness.expect_str("a2 meta cwd: change_workspace output",
+    real_deps.workspace_from_output(
+      "Workspace changed to: /repo/sub\nAll subsequent file operations will be relative to this directory."),
+    "/repo/sub") +
+  harness.expect_str("a2 meta cwd: failure output",
+    real_deps.workspace_from_output("invalid path argument"), "")
+}
+
+// ---------- W2-4：run.json session 字段与 ACP kill 收尾 ----------
+
+fn case_session_field(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let id = js(input, "id", "")
+  let meta = json.object_get(input, "meta")
+  let run_file = str.concat(paths.run_dir(home, id), "/run.json")
+  let files = dict.str_from_list([dict.Entry(run_file, json.write(meta))])
+  let rec = spawn(fn { recorder(files, nil, cons(id, nil), cons(0, nil), 0,
+    js(input, "created_at", ""), 0, 0, nil) })
+  let deps = new_deps(rec, home)
+  let code = serve.record_session(deps, id, js(input, "session", ""))
+  let sn = snap(rec)
+  let written = parse_result(snap_file(sn, run_file))
+  let kept = strings(json.object_get(expect, "kept_fields"))
+  vec_int(v, path, "record session exit code", code, 0) +
+  vec_str(v, path, "run.json session", js(written, "session", ""), js(expect, "session", "")) +
+  list.foldl(fn(n, key) {
+    n + vec_bool(v, path, str.concat("kept field ", key),
+      json.object_get(written, key) != nil, true)
+  }, 0, kept) +
+  vec_int(v, path, "only session added", list.length(json.object_fields(written)),
+    list.length(kept) + 1)
+}
+
+fn run_kill_acp(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = kill_setup(input)
+  let deps = new_deps_with_ops(rec, js(input, "home", ""),
+    str.join(strings(json.object_get(input, "alive_pids")), ","),
+    js(input, "wait_result", "alive"))
+  let force = jb(expect, "force", false)
+  let mark = js(expect, "cancel_mark", "")
+  let cancel_code = ji(input, "cancel_code", 0)
+  let cancel = fn() {
+    let _ = sync_int(rec, "print", "", mark)
+    cancel_code
+  }
+  let target = js(input, "target", "")
+  let file = str.concat(paths.run_dir(js(input, "home", ""), target), "/run.json")
+  let code = killctl.run_file_acp(deps, target, file, force, cancel)
+  let sn = snap(rec)
+  let calls = snap_calls(sn)
+  let signal_expect = json.object_get(expect, "kill_signals")
+  let step_expect = json.object_get(expect, "ordered_steps")
+  let ls_expect = json.object_get(expect, "ls_lines")
+  let extra = if null?(signal_expect) { 0 } else {
+    vec_list(v, path, "kill signals", details_with_prefix(calls, "killpid|"),
+      strings(signal_expect))
+  } + if null?(step_expect) { 0 } else {
+    vec_list(v, path, "kill layer order", kill_steps(calls), strings(step_expect))
+  }
+  let ls_after = if null?(ls_expect) { 0 } else {
+    let _ = listctl.run(deps)
+    let printed = details_with_prefix(snap_calls(snap(rec)), "print|")
+    vec_str(v, path, "ls status after kill",
+      if list.length(printed) > 0 { list.nth(list.reverse(printed), 0) } else { "" },
+      if list.length(strings(ls_expect)) > 0 { list.nth(strings(ls_expect), 0) } else { "" })
+  }
+  vec_int(v, path, "acp kill exit code", code, ji(expect, "code", 0)) +
+  vec_int(v, path, "no legacy shutdown", count_prefix(calls, "send|"),
+    ji(expect, "shutdown_lines", 0)) +
+  vec_int(v, path, "cancel callback count", count_prefix(calls, "print|"),
+    ji(expect, "cancel_calls", if force { 0 } else { 1 })) +
+  vec_bool(v, path, "cancel before wait",
+    if force { true } else { ordered(calls, "print|", "wait|") }, true) +
+  vec_list(v, path, "session/cancel callback",
+    if force { [] } else { details_with_prefix(calls, "print|") }, [mark]) +
+  vec_list(v, path, "killed pids", paths_with_prefix(calls, "killpid|"),
+    strings(json.object_get(expect, "killed_pids"))) +
+  vec_list(v, path, "wait_exit calls", details_with_prefix(calls, "wait|"),
+    strings(json.object_get(expect, "wait_calls"))) +
+  vec_int(v, path, "no tmux kill call", count_prefix(calls, js(expect, "forbidden_call", "killtmux|")), 0) +
+  vec_str(v, path, "registry after acp kill",
+    option.unwrap_or("", dict.get(snap_files(sn),
+      paths.registry_path(js(input, "home", "")))),
+    registry_text(json.object_get(expect, "registry_after"))) +
+  extra + ls_after
+}
+
+// ---------- W3-2：--since 机器模式解析（原版 resolveRunForMachineWatch，不看 status） ----------
+
+fn machine_runs_files(input) {
+  list.foldl(fn(acc, r) {
+    let id = js(r, "id", "")
+    dict.insert(acc, str.concat(paths.run_dir(js(input, "home", ""), id), "/run.json"),
+      json.write(r))
+  }, dict.str_new(), json.array_items(json.object_get(input, "runs")))
+}
+
+fn run_machine_resolution(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let home = js(input, "home", "")
+  let rec = spawn(fn {
+    recorder(machine_runs_files(input), nil, cons("", nil), cons(0, nil), 4242, "t-fake", 0, 0, nil)
+  })
+  let deps = new_deps_with_ops(rec, home, "4242", "alive")
+  let cases = json.array_items(json.object_get(input, "cases"))
+  let done = resolve.machine(deps, js(list.nth(cases, 0), "id", ""), "")
+  let prefix = resolve.machine(deps, js(list.nth(cases, 1), "id", ""), "")
+  let amb = resolve.machine(deps, js(list.nth(cases, 2), "id", ""), "")
+  let miss = resolve.machine(deps, js(list.nth(cases, 3), "id", ""), "")
+  let noid = resolve.machine(deps, js(list.nth(cases, 4), "id", ""), "")
+  vec_int(v, path, "completed run exact code", res_code(done), 0) +
+  vec_str(v, path, "completed run exact id", res_id(done), js(expect, "done_exact_id", "")) +
+  vec_str(v, path, "unique prefix across statuses", res_id(prefix),
+    js(expect, "unique_prefix_id", "")) +
+  vec_int(v, path, "ambiguous prefix code", res_code(amb), ji(expect, "ambiguous_code", 2)) +
+  vec_str(v, path, "ambiguous prefix message", res_msg(amb),
+    js(expect, "ambiguous_message", "")) +
+  vec_int(v, path, "no match code", res_code(miss), ji(expect, "no_match_code", 1)) +
+  vec_str(v, path, "no match message", res_msg(miss), js(expect, "no_match_message", "")) +
+  vec_int(v, path, "missing id code", res_code(noid), ji(expect, "missing_id_code", 1))
+}
+
+// D19：ContextUsage 独立语义与 ACP usage_update 编解码；旧 TokenUsage 字面行不动。
+fn run_context_usage(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let used = ji(input, "used", 0)
+  let size = ji(input, "size", 0)
+  let wire = protocol.context_usage_update(used, size)
+  let f1 = vec_str(v, path, "ACP usage_update wire bytes", json.write(wire),
+    js(expect, "wire", ""))
+  let f2 = match protocol.context_usage_from_update(wire) {
+    result.Ok(types.ContextUsage(dec_used, dec_size)) ->
+      vec_int(v, path, "decoded used", dec_used, used) +
+      vec_int(v, path, "decoded size", dec_size, size)
+    _ -> vec_bool(v, path, "decoded ContextUsage", false, true)
+  }
+  let f3 = vec_str(v, path, "legacy TokenUsage wire unchanged",
+    json.write(protocol.event_to_json(types.TokenUsage(12, 34))),
+    js(expect, "legacy_wire", ""))
+  match protocol.event_from_json(protocol.event_to_json(types.ContextUsage(used, size))) {
+    result.Ok(types.ContextUsage(round_used, round_size)) ->
+      f1 + f2 + f3 + vec_int(v, path, "round-trip used", round_used, used) +
+        vec_int(v, path, "round-trip size", round_size, size)
+    _ -> f1 + f2 + f3 + vec_bool(v, path, "round-trip ContextUsage", false, true)
+  }
+}
+
+fn main() {
+  let failures =
+
+
+
+
+
+    run_flags("tests/vectors/ctl/flags.json") +
+        run_serve_idfile("tests/vectors/ctl/serve-idfile.json") +
+    run_run_json_shape_w31("tests/vectors/ctl/run-json-shape-w31.json") +
+    run_ls_scan_w31("tests/vectors/ctl/ls-scan-six-w31.json") +
+    run_ls_reconcile_w31("tests/vectors/ctl/ls-pid-failed-w31.json") +
+    run_ls_reconcile_w31("tests/vectors/ctl/ls-pid-reuse-w31.json") +
+    run_serve_port_exhausted("tests/vectors/ctl/serve-port-exhausted.json") +
+    run_no_run_limit("tests/vectors/ctl/no-run-limit.json") +
+
+    run_limit6("tests/vectors/ctl/limit-6.json") +
+    run_limit_gate("tests/vectors/ctl/limit-6-live-subagent.json") +
+    run_limit_gate("tests/vectors/ctl/limit-6-live-no-subagent.json") +
+    run_limit_gate("tests/vectors/ctl/limit-6-stale-plus-live.json") +
+    run_limit_gate("tests/vectors/ctl/limit-6-cache-rebuild-missing.json") +
+    run_limit_gate("tests/vectors/ctl/limit-6-cache-rebuild-truncated.json") +
+    run_limit_gate("tests/vectors/ctl/limit-6-after-release.json") +
+    run_serve_stale("tests/vectors/ctl/serve-stale-view.json") +
+
+    run_unknown_pid_slot("tests/vectors/ctl/serve-unknown-pid-view.json") +
+    run_registry_isolation("tests/vectors/ctl/registry-isolation.json") +
+    run_socket_long_path("tests/vectors/ctl/socket-long-path.json") +
+    run_protocol_prompt("tests/vectors/ctl/protocol-prompt.json") +
+    run_protocol_unknown("tests/vectors/ctl/protocol-unknown.json") +
+        run_protocol_cancel("tests/vectors/ctl/protocol-cancel.json") +
+    run_context_usage("tests/vectors/ctl/context-usage.json") +
+    run_watch_replay("tests/vectors/ctl/watch-replay.json") +
+    run_watch_cold_start("tests/vectors/ctl/watch-cold-start.json") +
+    run_watch_follow_exit("tests/vectors/ctl/watch-follow-exit.json") +
+    run_watch_timeout("tests/vectors/ctl/watch-timeout.json") +
+    run_serve_input_file("tests/vectors/ctl/serve-input-file.json") +
+        run_session_id("tests/vectors/ctl/session-id.json") +
+    run_send_wait("tests/vectors/ctl/send-wait.json") +
+    run_send_wait_output("tests/vectors/ctl/send-wait-output.json") +
+    run_send_command_replay("tests/vectors/ctl/send-command-replay.json") +
+    run_send_replayed_turnend("tests/vectors/ctl/send-replayed-turnend.json") +
+    run_send_command_error("tests/vectors/ctl/send-command-error.json") +
+    run_send_fire_and_forget("tests/vectors/ctl/send-fire-and-forget.json") +
+    run_send_prompt_error("tests/vectors/ctl/send-prompt-error.json") +
+        run_kill_target("tests/vectors/ctl/kill-target.json") +
+    run_kill_acp("tests/vectors/ctl/kill-acp.json") +
+    run_kill_acp("tests/vectors/ctl/kill-acp-write-failure.json") +
+        run_kill_acp("tests/vectors/ctl/kill-layers.json") +
+    run_kill_acp("tests/vectors/ctl/kill-cancel-converged.json") +
+    run_kill_acp("tests/vectors/ctl/kill-force.json") +
+    case_session_field("tests/vectors/ctl/run-json-session-field.json") +
+    run_kill_stale("tests/vectors/ctl/kill-stale.json") +
+        run_no_tmux("tests/vectors/ctl/no-tmux-dependency.json") +
+    run_set_config("tests/vectors/ctl/set-config-auto-compaction.json") +
+        run_id_resolution("tests/vectors/ctl/id-resolution.json") +
+    run_machine_resolution("tests/vectors/ctl/resolve-machine.json") +
+    run_id_file_formats("tests/vectors/ctl/id-file-formats.json") +
+    run_registry_concurrent("tests/vectors/ctl/registry-concurrent-merge.json") +
+    run_registry_lost_entry("tests/vectors/ctl/registry-lost-entry-reachable.json") +
+    run_timeout_semantics("tests/vectors/ctl/timeout-semantics.json") +
+    r5_steps("tests/vectors/ctl/r5-busy-steer.json") +
+        r5_steps("tests/vectors/ctl/r5-busy-one-at-a-time.json") +
+    r5_steps("tests/vectors/ctl/r5-steer-cancel-keeps-pending.json") +
+    r5_steps("tests/vectors/ctl/r5-busy-follow-up.json") +
+    r5_steps("tests/vectors/ctl/r5-follow-up-queue-guard.json") +
+        r5_steps("tests/vectors/ctl/r5-busy-reject-invalid.json") +
+    r5_steps("tests/vectors/ctl/r5-slash-guards.json") +
+    r5_steps("tests/vectors/ctl/r5b-busy-source.json") +
+    r5_steps("tests/vectors/ctl/r5c-shutdown-cancel.json") +
+    a2_meta_cwd()
+  if failures == 0 {
+        print("ctl: PASS (38 vectors)")
+    0
+  } else {
+    print(str.concat("ctl: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("ctl", failures)
+  }
+}

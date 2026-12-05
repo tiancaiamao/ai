@@ -1,0 +1,557 @@
+// modules/acp/client.ta — W2-4：ACP 客户端 seam。
+// 只做「连 UDS → 握手 → session/load|prompt|cancel → session/update 兼容映射」；
+// 不实现 W3 的 --since / __seq / 完整事件词表，也不改 ACP wire 帧语义。
+
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/client" as ctlclient
+import "ai6:modules/ctl/protocol" as ctlprotocol
+import "ai6:modules/ctl/send" as ctlsend
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/unix" as unix
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/timer" as timer
+
+pub type Route {
+  Acp(conn : conn.Conn, sid : String, path : String)
+  Legacy(addr : String)
+  Unusable(msg : String)
+}
+
+pub type Mapped {
+  Mapped(lines : List(String), turn_end : Bool)
+}
+
+type AcpStart { AcpStart(sid : String) }
+type AcpWriteFailed { AcpWriteFailed(reason : String) }
+
+const JSONRPC_VERSION = "2.0"
+const LOAD_REQUEST_ID = 2
+const NEW_REQUEST_ID = 2
+const PROMPT_REQUEST_ID = 1
+const HANDSHAKE_REQUEST_ID = 1
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jint(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn present(v) { null?(v) == false && json.is_null(v) == false }
+
+// ---- 纯路由判定：真值表见 .pge/w2-4-investigation.md §4 ----
+
+fn legacy_route(addr, reason) {
+  if str.length(addr) > 0 { Legacy(addr) }
+  else { Unusable(reason) }
+}
+
+pub fn route_of(meta_text, alive, sock_exists, probe) {
+  let meta = match json.try_parse(meta_text) {
+    result.Err(_) -> json.JObj(dict.str_new())
+    result.Ok(v) -> v
+  }
+  let acp_path = js(meta, "acpSocket", "")
+  let addr = js(meta, "socket", "")
+  let sid = js(meta, "session", "")
+  if str.length(acp_path) == 0 || str.length(sid) == 0 {
+    legacy_route(addr, "bad id file")
+  } else if alive == false {
+    // pid 已死时 socket 文件可能是 stale，不做握手。
+    Unusable("pid not alive")
+  } else if sock_exists == false {
+    legacy_route(addr, "bad id file")
+  } else {
+    match probe() {
+      result.Ok(c) -> Acp(c, sid, acp_path)
+      result.Err(_) -> legacy_route(addr, "acp handshake failed")
+    }
+  }
+}
+
+// ls 只追加一个标记；没有 status.json 的 fake 向量保持原有两列。
+pub fn mark_of(meta_text, has_status) {
+  if has_status == false { "" } else {
+    let meta = match json.try_parse(meta_text) {
+      result.Err(_) -> json.JObj(dict.str_new())
+      result.Ok(v) -> v
+    }
+    if str.length(js(meta, "acpSocket", "")) > 0 { " acp" } else { " legacy" }
+  }
+}
+
+// ---- 请求帧（不改 acp/protocol 的服务端构造语义）----
+
+fn request_json(id, method, params) {
+  obj([
+    dict.Entry("jsonrpc", json.JStr(JSONRPC_VERSION)),
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ])
+}
+
+fn jsonrpc_frame(v) { str.concat(json.write(v), "\n") }
+
+pub fn request_line(id, method, params) {
+  jsonrpc_frame(request_json(id, method, params))
+}
+
+pub fn initialize_line(id) {
+  request_line(id, "initialize", obj([dict.Entry("protocolVersion", json.JInt(1))]))
+}
+
+pub fn new_line(id) { request_line(id, "session/new", obj([])) }
+
+pub fn load_line(id, sid) {
+  request_line(id, "session/load", obj([dict.Entry("sessionId", json.JStr(sid))]))
+}
+
+pub fn prompt_line(id, sid, text) {
+  request_line(id, "session/prompt", obj([
+    dict.Entry("sessionId", json.JStr(sid)),
+        dict.Entry("prompt", json.JArr(cons(
+      obj([dict.Entry("type", json.JStr("text")), dict.Entry("text", json.JStr(text))]), nil)))
+  ]))
+}
+
+pub fn cancel_line(sid) {
+  jsonrpc_frame(obj([
+    dict.Entry("jsonrpc", json.JStr(JSONRPC_VERSION)),
+    dict.Entry("method", json.JStr("session/cancel")),
+    dict.Entry("params", obj([dict.Entry("sessionId", json.JStr(sid))]))
+  ]))
+}
+
+// ---- 握手：连接与首帧都有界；错误可读，不静默挂起 ----
+
+fn is_result_for(line, id) {
+  match json.try_parse(str.trim(line)) {
+    result.Err(_) -> false
+    result.Ok(v) -> {
+      jint(v, "id", -1) == id && present(json.object_get(v, "result"))
+    }
+  }
+}
+
+fn is_error_for(line, id) {
+  match json.try_parse(str.trim(line)) {
+    result.Err(_) -> false
+    result.Ok(v) -> {
+      jint(v, "id", -1) == id && present(json.object_get(v, "error"))
+    }
+  }
+}
+
+fn error_message(line) {
+  match json.try_parse(str.trim(line)) {
+    result.Err(_) -> "acp handshake failed"
+    result.Ok(v) -> js(json.object_get(v, "error"), "message", "acp handshake failed")
+  }
+}
+
+fn handshake_wait(c) {
+  receive {
+    conn.Line(line) -> {
+      if is_result_for(line, HANDSHAKE_REQUEST_ID) {
+        result.Ok(c)
+      } else if is_error_for(line, HANDSHAKE_REQUEST_ID) {
+        let _ = conn.close(c)
+        result.Err(str.concat("acp handshake failed: ", error_message(line)))
+      } else {
+        // 非握手帧不消耗握手状态，继续等对应的 result。
+        let read = conn.read_line(c)
+        let _ = read(self())
+        handshake_wait(c)
+      }
+    }
+    'eof -> {
+      let _ = conn.close(c)
+      result.Err("acp handshake eof")
+    }
+    'acp_handshake_timeout -> {
+      let _ = conn.close(c)
+      result.Err("timeout: acp handshake")
+    }
+  }
+}
+
+pub fn open(path, ms) {
+  match unix.connect(path, ms) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(c) -> {
+      let write = fn(frame) { conn.write_line(c, frame) }
+      let _ = write(initialize_line(HANDSHAKE_REQUEST_ID))
+      let _ = timer.send_after(self(), ms, 'acp_handshake_timeout)
+      let read = conn.read_line(c)
+      let _ = read(self())
+      handshake_wait(c)
+    }
+  }
+}
+
+pub fn cancel(c, sid, deps) {
+  let write = fn(frame) { conn.write_line(c, frame) }
+  let rc = write(cancel_line(sid))
+  let _ = conn.close(c)
+  if rc != 0 {
+    let _ = ctl.ops_warn(ctl.deps_ops(deps), write_error_text("session/cancel"))
+    1
+    } else { 0 }
+}
+
+// ---- session/update → 既有 ctl 事件行（受限兼容映射，G3.6 留 W3）----
+
+fn event_line(seq, event) { json.write(ctlprotocol.update_json(seq, event)) }
+
+fn content_text(update) {
+  let content = json.object_get(update, "content")
+  js(content, "text", "")
+}
+
+fn tool_output(update) {
+  let content = json.object_get(update, "content")
+  if json.is_array(content) {
+    match json.array_items(content) {
+      cons(first, _) -> js(json.object_get(first, "content"), "text", "")
+      nil -> ""
+    }
+  } else { "" }
+}
+
+fn map_update_value(update, seq, replay) {
+  let kind = js(update, "sessionUpdate", "")
+  if kind == "user_message_chunk" {
+    // 回放里的用户历史不能伪装成本次 TurnStart；live prompt echo 才合成它。
+    if replay { Mapped(nil, false) }
+    else { Mapped([event_line(seq, types.TurnStart)], false) }
+  } else if kind == "agent_message_chunk" {
+    Mapped([event_line(seq, types.TextDelta(content_text(update)))], false)
+  } else if kind == "agent_thought_chunk" {
+    Mapped([event_line(seq, types.ThinkingDelta(content_text(update)))], false)
+  } else if kind == "tool_call" {
+    Mapped([event_line(seq, types.ToolStart(js(update, "toolCallId", ""),
+      js(update, "title", "")))], false)
+  } else if kind == "tool_call_update" {
+    let status = js(update, "status", "")
+    let ok = status != "failed" && status != "error" && status != "cancelled"
+    Mapped([event_line(seq, types.ToolEnd(js(update, "toolCallId", ""), ok,
+      tool_output(update)))], false)
+    } else if kind == "usage_update" {
+    // D19/W3-4b：usage_update(used, size) 的 stdout 字面行改用独立 ContextUsage；
+    // 不再伪装成 TokenUsage(input, output)，后者的 ADT 与编解码保持原样。
+    Mapped([event_line(seq, types.ContextUsage(jint(update, "used", 0),
+      jint(update, "size", 0)))], false)
+  } else if kind == "_turn_end" {
+
+    let meta = json.object_get(update, "_meta")
+    let success = json.object_get(meta, "success")
+    let failed = json.is_bool(success) && json.bool_value(success) == false
+    let reason = if failed {
+      str.concat("error: ", js(meta, "error", ""))
+    } else { "done" }
+    Mapped([event_line(seq, types.TurnEnd(reason))], true)
+  } else { Mapped(nil, false) }
+}
+
+pub fn map_update(line, seq, replay) {
+  match json.try_parse(str.trim(line)) {
+    result.Err(_) -> Mapped(nil, false)
+    result.Ok(v) -> {
+      if js(v, "method", "") != "session/update" { Mapped(nil, false) }
+      else { map_update_value(json.object_get(json.object_get(v, "params"), "update"),
+        seq, replay) }
+    }
+  }
+}
+
+fn emit_lines(deps, lines, printed) {
+  let output = ctl.deps_output(deps)
+  list.foldl(fn(acc, line) {
+    let _ = output(line)
+    cons(line, acc)
+  }, printed, lines)
+}
+
+fn write_error_text(stage) {
+  str.concat("error sending message: write ", str.concat(stage, " failed"))
+}
+
+fn prompt_write_error(write, sid, text) {
+  if write(new_line(NEW_REQUEST_ID)) != 0 {
+    write_error_text("session/new")
+  } else if write(prompt_line(PROMPT_REQUEST_ID, sid, text)) != 0 {
+    write_error_text("session/prompt")
+  } else { "" }
+}
+
+fn stop_timer(deps, timer_ms) {
+  if timer_ms > 0 {
+    let _ = ctl.deps_cancel_timeout(deps)(self())
+    0
+  } else { 0 }
+}
+
+fn finish_watch(deps, c, timer_ms, code, printed) {
+  let _ = stop_timer(deps, timer_ms)
+  let _ = conn.close(c)
+  printed
+}
+
+// ---- watch actor：load 回放 → follow 实时 update；退出码沿用 ctl/client 的 ADT ----
+
+fn watch_finish(deps, c, timer_ms, follow, seq, code, printed) {
+  // W3-2：watch 结束在 stderr 输出 __seq 单行（watch_model.go:652 followWatch 末尾）。__seq
+  // 取已输出最后一行的序号（= 下一待发序号 - 1），不每行输出（契约 C8/D5/D9）。
+  let _ = ctl.ops_warn(ctl.deps_ops(deps), str.concat("__seq:", str.from_int(seq - 1)))
+  let p = finish_watch(deps, c, timer_ms, code, printed)
+  watch_loop(deps, c, follow, timer_ms, seq, p, code, true, true)
+}
+
+fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) {
+    receive {
+        AcpStart(sid) -> {
+      let write = fn(frame) { conn.write_line(c, frame) }
+      if write(load_line(LOAD_REQUEST_ID, sid)) != 0 {
+        let _ = ctl.ops_warn(ctl.deps_ops(deps), write_error_text("session/load"))
+        watch_finish(deps, c, timer_ms, follow, seq, 1, printed)
+      } else {
+        let read = conn.read_line(c)
+        let _ = read(self())
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+      }
+    }
+    conn.Line(line) -> {
+      // 真实 Conn 每次 read 只投递一帧，处理完必须续读，否则 wait 永久挂起。
+      let read = conn.read_line(c)
+      let _ = read(self())
+      if done {
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+      } else if is_result_for(line, LOAD_REQUEST_ID) {
+        // load result 之前的 update 都是历史回放；不 follow 时到此停止。
+        if follow {
+          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true)
+        } else {
+          watch_finish(deps, c, timer_ms, follow, seq, 0, printed)
+        }
+      } else if is_error_for(line, LOAD_REQUEST_ID) {
+        watch_finish(deps, c, timer_ms, follow, seq, 2, printed)
+      } else {
+        match map_update(line, seq, replay_done == false) {
+          Mapped(lines, turn_end) -> {
+            let next = emit_lines(deps, lines, printed)
+            let next_seq = seq + list.length(lines)
+            if turn_end {
+              watch_finish(deps, c, timer_ms, follow, next_seq, 0, next)
+            } else {
+              watch_loop(deps, c, follow, timer_ms, next_seq, next, code, false, replay_done)
+            }
+          }
+        }
+      }
+    }
+    ctlclient.ClientTick -> {
+      if done {
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+      } else { watch_finish(deps, c, timer_ms, follow, seq, 2, printed) }
+    }
+    ctlclient.ClientDisconnect -> {
+      if done {
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+      } else { watch_finish(deps, c, timer_ms, follow, seq, 1, printed) }
+    }
+    ctlclient.FetchClient(reply) -> {
+      let _ = send(reply, ctlclient.ClientReply(
+        ctlclient.WatchResult(code : code, printed : list.reverse(printed))))
+      watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+    }
+    ctlclient.ClientDoneProbe(reply) -> {
+      let _ = send(reply, ctlclient.ClientDoneReply(done))
+      watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+    }
+    _ -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+  }
+}
+
+pub fn watch(c, sid, follow, timeout, deps, from_seq) {
+  let timer_ms = ctlclient.timeout_ms(timeout)
+  let observer = spawn(fn {
+    watch_loop(deps, c, follow, timer_ms, from_seq + 1, nil, 0, false, false)
+  })
+  let _ = send(observer, AcpStart(sid))
+  if timer_ms > 0 {
+    let arm = ctl.deps_arm_timeout(deps)
+    let _ = arm(timer_ms, observer)
+    0
+  } else { 0 }
+  observer
+}
+
+fn summary_text(lines, text) {
+  list.foldl(fn(acc, line) {
+    match ctlprotocol.decode_update(line) {
+      result.Ok(entry) -> match ctlprotocol.entry_event(entry) {
+        types.TextDelta(s) -> str.concat(acc, s)
+        _ -> acc
+      }
+      result.Err(_) -> acc
+    }
+  }, text, lines)
+}
+
+fn reason_of(lines, fallback) {
+  list.foldl(fn(acc, line) {
+    match ctlprotocol.decode_update(line) {
+      result.Ok(entry) -> match ctlprotocol.entry_event(entry) {
+        types.TurnEnd(r) -> r
+        _ -> acc
+      }
+      result.Err(_) -> acc
+    }
+  }, fallback, lines)
+}
+
+fn send_finish(deps, c, timer_ms, code, reason, printed, text, summary) {
+  let _ = stop_timer(deps, timer_ms)
+  let _ = if summary && str.length(str.trim(text)) > 0 {
+    ctl.deps_output(deps)(str.trim(text))
+  } else { 0 }
+  let _ = conn.close(c)
+  0
+}
+
+fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+    sid, run_id, wait) {
+  receive {
+    AcpWriteFailed(reason) -> {
+      let _ = stop_timer(deps, timer_ms)
+      let _ = conn.close(c)
+      send_loop(deps, c, timer_ms, seq, 1, true, reason, printed, text, summary,
+        sid, run_id, wait)
+    }
+    AcpStart(start_sid) -> {
+      // 非 --wait 的帧在 send_start 里同步写完（原版 requestAsync 写完即返回），
+      // 这里只给 --wait 写帧并续读；非等待模式立即 done，不消费 prompt result。
+      if wait {
+        let write = fn(frame) { conn.write_line(c, frame) }
+        let reason = prompt_write_error(write, start_sid, text)
+        if str.length(reason) > 0 {
+          let _ = stop_timer(deps, timer_ms)
+          let _ = conn.close(c)
+          send_loop(deps, c, timer_ms, seq, 1, true, reason, printed, text, summary,
+            sid, run_id, wait)
+        } else {
+          let read = conn.read_line(c)
+          let _ = read(self())
+          send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+            sid, run_id, wait)
+        }
+      } else { send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text,
+        summary, sid, run_id, wait) }
+    }
+    conn.Line(line) -> {
+      let read = conn.read_line(c)
+      let _ = read(self())
+      if done {
+        send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+          sid, run_id, wait)
+      } else if is_error_for(line, PROMPT_REQUEST_ID) {
+        let msg = error_message(line)
+        let _ = send_finish(deps, c, timer_ms, 1, msg, printed, text, summary)
+        send_loop(deps, c, timer_ms, seq, 1, true, msg, printed, text, summary,
+          sid, run_id, wait)
+      } else {
+        match map_update(line, seq, false) {
+          Mapped(lines, turn_end) -> {
+            let next_printed = if summary { printed } else {
+              emit_lines(deps, lines, printed)
+            }
+            let next_text = summary_text(lines, text)
+            let next_seq = seq + list.length(lines)
+            if turn_end {
+              let r = reason_of(lines, "done")
+              let exit_code = if str.index_of(r, "error:") == 0 { 1 } else { 0 }
+              let _ = send_finish(deps, c, timer_ms, exit_code, r, next_printed,
+                next_text, summary)
+              send_loop(deps, c, timer_ms, next_seq, exit_code, true, r,
+                next_printed, next_text, summary, sid, run_id, wait)
+            } else {
+              send_loop(deps, c, timer_ms, next_seq, code, false, reason,
+                next_printed, next_text, summary, sid, run_id, wait)
+            }
+          }
+        }
+      }
+    }
+    ctlclient.ClientTick -> {
+      if done {
+        send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+          sid, run_id, wait)
+      } else {
+        let _ = stop_timer(deps, timer_ms)
+        let _ = conn.close(c)
+        send_loop(deps, c, timer_ms, seq, 2, true, reason, printed, text, summary,
+          sid, run_id, wait)
+      }
+    }
+    ctlclient.ClientDisconnect -> {
+      if done {
+        send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+          sid, run_id, wait)
+      } else {
+        let _ = stop_timer(deps, timer_ms)
+        let _ = conn.close(c)
+        send_loop(deps, c, timer_ms, seq, 1, true, reason, printed, text, summary,
+          sid, run_id, wait)
+      }
+    }
+    ctlsend.SendProbe(reply) -> {
+      let err = if code == 1 && str.length(reason) > 0 &&
+        str.index_of(reason, "error:") != 0 { reason } else { "" }
+      let _ = send(reply, ctlsend.SendReply(ctlsend.SendResult(code : code,
+        done : done, reason : reason, error : err)))
+      send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+        sid, run_id, wait)
+    }
+    _ -> send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+      sid, run_id, wait)
+  }
+}
+
+pub fn send_start(c, sid, text, wait, summary, run_id, deps) {
+  let timer_ms = ctlclient.timeout_ms("4m")
+  // 非 --wait 不依赖 TurnEnd / JSON-RPC result：写完帧即可收口退出。
+  let done = wait == false
+  let actor = spawn(fn {
+    send_loop(deps, c, timer_ms, 1, 0, done, "", nil, text, summary, sid,
+      run_id, wait)
+  })
+  let _ = if wait == false {
+    let write = fn(frame) { conn.write_line(c, frame) }
+    let reason = prompt_write_error(write, sid, text)
+    if str.length(reason) > 0 {
+      // 写失败走 actor 收口：不打印成功 ack，由 CLI 以原版文案非零退出。
+      let _ = send(actor, AcpWriteFailed(reason))
+    } else {
+      let _ = ctl.deps_output(deps)(str.concat("message sent to run ", run_id))
+      let _ = send(actor, AcpStart(sid))
+    }
+  } else { let _ = send(actor, AcpStart(sid)); 0 }
+  if timer_ms > 0 {
+    let arm = ctl.deps_arm_timeout(deps)
+    let _ = arm(timer_ms, actor)
+    0
+  } else { 0 }
+  actor
+}

@@ -1,0 +1,250 @@
+{
+  "id": "commands/discovery-readonly",
+  "module": "commands",
+  "source": "原项目 pkg/app/rpc_help_handlers.go:88-125（help/skills 的 Commands 表）、pkg/app/rpc_config_handlers.go:549-613（model/context 描述与 Available Models）、pkg/app/rpc_session_handlers.go:441-465（session 描述）、pkg/app/rpc_message_handlers.go:158-170（messages 描述）、pkg/app/rpc_app.go:358-390（未知命令客户端报错）；Anchor 输出结构 pkg/app/render.go:433-466,556-604,706-733；输出形态金标准 /tmp/a10-orig-golden.txt（原版实测 /help,/context,/session,/messages,/skills,/model）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "skills": [
+      {
+        "name": "tmux",
+        "description": "Terminal orchestration"
+      }
+    ],
+    "models": [
+      {
+        "index": 0,
+        "ref": "opencode/hy4-flash-free",
+        "name": "hy4 flash free",
+        "current": true
+      },
+      {
+        "index": 1,
+        "ref": "openai/gpt-test",
+        "name": "gpt test",
+        "current": false
+      }
+    ],
+    "session": {
+      "id": "session-r1",
+      "name": "r1",
+      "model": "opencode/hy4-flash-free",
+      "streaming": false,
+      "messages": 2,
+      "pending": 0,
+      "role": "coder",
+      "file": "/tmp/session-r1.jsonl",
+      "ai-pid": "4242",
+      "ai-log": "/tmp/trace-r1.json",
+      "ai-cwd": "/tmp",
+      "context-window": 2048,
+      "compaction-limit": 1900,
+      "compaction-reserve": 128,
+      "compaction-keep-recent-tokens": 1024,
+      "thinking-level": "medium",
+      "auto-compaction": true,
+      "compacting": false
+    },
+    "messages": [
+      {
+        "index": 0,
+        "role": "user",
+        "preview": "hello"
+      },
+      {
+        "index": 1,
+        "role": "assistant",
+        "preview": "world"
+      }
+    ],
+    "stats": {
+      "tokensUsed": 1024,
+      "tokensMax": 2048,
+      "systemTokens": 256,
+      "toolsTokens": 128,
+      "totalMessages": 2,
+      "userMessages": 1,
+      "assistantMessages": 1,
+      "toolCalls": 0,
+      "toolResults": 0,
+      "compactions": 0,
+      "autoCompaction": true,
+      "streaming": false,
+      "messagesTokens": 640
+    },
+    "steps": [
+      {
+        "line": "/help",
+        "outcome": "Reply",
+        "contains": [
+          "Commands:",
+          "  [slash] help - Show available slash commands"
+        ],
+        "absent": [
+          "[skill]",
+          "/skill:tmux"
+        ]
+      },
+      {
+        "line": "/help junk",
+        "outcome": "Reply",
+        "contains": [
+          "Commands:",
+          "  [slash] help - Show available slash commands"
+        ]
+      },
+      {
+        "line": "/skills",
+        "outcome": "Reply",
+        "contains": [
+          "Commands:",
+          "  [slash] /skill:tmux - Terminal orchestration",
+          "  [slash] trace-events - Configure trace events"
+        ],
+        "absent": [
+          "[skill] tmux"
+        ],
+        "order": [
+          "  [slash] /skill:tmux - ",
+          "  [slash] trace-events - "
+        ]
+      },
+      {
+        "line": "/model",
+        "outcome": "Reply",
+        "contains": [
+          "Available Models",
+          "0: opencode/hy4-flash-free - hy4 flash free [current]",
+          "Usage: /model <index>"
+        ]
+      },
+      {
+        "line": "/session",
+        "outcome": "Reply",
+        "contains": [
+          "Session:",
+          "  id: session-r1",
+          "  role: coder",
+          "  file: /tmp/session-r1.jsonl",
+          "  ai-pid: 4242",
+          "  ai-log: /tmp/trace-r1.json",
+          "  ai-cwd: /tmp",
+          "  model: opencode/hy4-flash-free",
+          "  context-window: 2048",
+          "  compaction-limit: 1900",
+          "  compaction-reserve: 128",
+          "  compaction-keep-recent-tokens: 1024",
+          "  thinking-level: medium",
+          "  auto-compaction: on",
+          "  messages: 2",
+          "  pending: 0",
+          "  streaming: off",
+          "  compacting: off"
+        ],
+        "order": [
+          "  id:",
+          "  name:",
+          "  role:",
+          "  file:",
+          "  ai-pid:",
+          "  ai-log:",
+          "  ai-cwd:",
+          "  model:",
+          "  context-window:",
+          "  compaction-limit:",
+          "  compaction-reserve:",
+          "  compaction-keep-recent-tokens:",
+          "  thinking-level:",
+          "  auto-compaction:",
+          "  messages:",
+          "  pending:",
+          "  streaming:",
+          "  compacting:"
+        ]
+      },
+      {
+        "line": "/messages",
+        "outcome": "Reply",
+        "contains": [
+          "Messages (2):",
+          "[0] user: hello",
+          "[1] assistant: world"
+        ]
+      },
+      {
+        "line": "/context",
+        "outcome": "Reply",
+        "contains": [
+          "Context Usage",
+          "     Messages: ~0k tokens (31.2%)",
+          " Session Stats",
+          " Compactions: 0",
+          " Cost: $0.0000",
+          " Auto-compaction: on",
+          " Model: opencode/hy4-flash-free",
+          " Context window: 2k tokens",
+          " Session total: 1k tokens (all turns)",
+          " Streaming: off",
+          "     Messages: ~0k tokens (31.2%)"
+        ]
+      },
+      {
+        "line": "/nonexistent-cmd",
+        "outcome": "Prompt",
+        "contains": [
+          "/nonexistent-cmd"
+        ]
+      },
+      {
+        "line": "/",
+        "outcome": "Prompt",
+        "contains": [
+          "/"
+        ]
+      },
+      {
+        "line": "/MODEL",
+        "outcome": "Prompt",
+        "contains": [
+          "/MODEL"
+        ]
+      },
+      {
+        "line": "/skill:tmux do it",
+        "outcome": "Prompt",
+        "contains": [
+          "<skill name=\"tmux\">",
+          "do it"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "catalog_names": [
+      "abort",
+      "compact",
+      "context",
+      "env",
+      "export_html",
+      "follow-up",
+      "fork",
+      "help",
+      "messages",
+      "model",
+      "new",
+      "quit",
+      "resume",
+      "rewind",
+      "session",
+      "set",
+      "show",
+      "skills",
+      "steer",
+      "thinking",
+      "toggle",
+      "trace-events"
+    ],
+    "available_last": "skill:tmux"
+  }
+}

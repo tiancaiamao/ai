@@ -1,0 +1,181 @@
+{
+  "id": "acp/session-load-hydrate",
+  "module": "acp",
+  "source": "任务书 W4-5 fake L2 + .pge/w4-decisions.md D2/D5/D8；原版 /Users/genius/project/ai/pkg/protocol/acp.go:325-351（session/load replay）、/Users/genius/project/ai/pkg/app/rpc_setup.go:33-50（LoadSession）与 /Users/genius/project/ai/pkg/session/session.go:107-135（messages.jsonl 读取）；Hydration 来源 modules/agent/hydrate.ta、session_actor.replay(store)",
+  "normalize": [],
+  "input": {
+    "sessionId": "acp-wiring-1",
+    "system": "sys-w45",
+    "now": "2026-12-01T00:00:00Z",
+    "prompts": [
+      "PROMPT-ONE-W45",
+      "PROMPT-TWO-W45",
+      "PROMPT-THREE-W45"
+    ],
+    "llm_script": [
+      [
+        "text_delta:REPLY-ONE-W45",
+        "done:1:1"
+      ],
+      [
+        "text_delta:REPLY-TWO-W45",
+        "done:2:1"
+      ],
+      [
+        "text_delta:REPLY-THREE-W45",
+        "done:3:1"
+      ]
+    ],
+    "replay_messages": [
+      {
+        "role": "user",
+        "timestamp": 1,
+        "metadata": {
+          "kind": "compactionSummary"
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nSUMMARY-SENTINEL-W45\n</summary>"
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "timestamp": 2,
+        "content": [
+          {
+            "type": "text",
+            "text": "VISIBLE-USER-W45"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "timestamp": 3,
+        "content": [
+          {
+            "type": "text",
+            "text": "VISIBLE-REPLY-W45"
+          }
+        ]
+      }
+    ],
+    "replay_states": [
+      {
+        "lastSeq": 10,
+        "lastCompaction": {
+          "type": "compaction",
+          "id": "c-w45",
+          "timestamp": "2026-12-01T00:00:00Z",
+          "summary": "SUMMARY-SENTINEL-W45",
+          "snapshotRef": "c-w45.snap",
+          "tokensBefore": 10,
+          "firstKeptEntryId": "m-w45"
+        },
+        "messages": [
+          {
+            "role": "assistant",
+            "timestamp": 8,
+            "stopReason": "tool_calls",
+            "content": [
+              {
+                "type": "toolCall",
+                "id": "call-w45",
+                "name": "bash",
+                "arguments": {
+                  "command": "echo hi"
+                }
+              }
+            ]
+          },
+          {
+            "role": "toolResult",
+            "timestamp": 9,
+            "toolCallId": "call-w45",
+            "toolName": "bash",
+            "isError": false,
+            "content": [
+              {
+                "type": "text",
+                "text": "tool-output-w45"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "timestamp": 10,
+            "content": [
+              {
+                "type": "text",
+                "text": "VISIBLE-USER-W45"
+              }
+            ]
+          }
+        ],
+        "archived": [
+          {
+            "role": "user",
+            "timestamp": 1,
+            "content": [
+              {
+                "type": "text",
+                "text": "ARCHIVED-SENTINEL-W45"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "lastSeq": 12,
+        "lastCompaction": {
+          "type": "compaction",
+          "id": "c-w45-2",
+          "timestamp": "2026-12-01T00:00:01Z",
+          "summary": "SECOND-SENTINEL-W45",
+          "snapshotRef": "c-w45-2.snap",
+          "tokensBefore": 12,
+          "firstKeptEntryId": "m-w45-2"
+        },
+        "messages": [
+          {
+            "role": "user",
+            "timestamp": 12,
+            "content": [
+              {
+                "type": "text",
+                "text": "SECOND-VISIBLE-W45"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "replay_updates": 3,
+    "replay_variants": [
+      "user_message_chunk",
+      "agent_message_chunk",
+      "available_commands_update"
+    ],
+    "reload_frames": 4,
+    "first_roles": [
+      "system",
+      "system",
+      "user",
+      "assistant",
+      "tool",
+      "user",
+      "user"
+    ],
+    "summary_sentinel": "SUMMARY-SENTINEL-W45",
+    "second_sentinel": "SECOND-SENTINEL-W45",
+    "archived_sentinel": "ARCHIVED-SENTINEL-W45",
+    "tool_call_id": "call-w45",
+    "llm_requests": 2,
+    "turn_ends": 2,
+    "pid_count": 1,
+    "repeat_semantics": "overwrite"
+  }
+}

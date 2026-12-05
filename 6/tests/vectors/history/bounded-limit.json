@@ -1,0 +1,12 @@
+{
+  "id": "history/bounded-limit",
+  "module": "history",
+  "source": "原源码：pkg/session/history.go:14-26（HistoryDefaultLimit=20 / HistoryMaxLimit=100）与 :498-506（boundedLimit：<=0 用默认、封顶上限）；截断/摘录归 W8-4 输出层，本层只给数值有界化",
+  "normalize": [],
+  "input": {
+    "cases": [0, -5, 1, 20, 21, 100, 101, 10000]
+  },
+  "expect": {
+    "limits": [20, 20, 1, 20, 21, 100, 100, 100]
+  }
+}

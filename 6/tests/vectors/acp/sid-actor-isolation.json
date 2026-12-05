@@ -1,0 +1,32 @@
+{
+  "id": "acp/sid-actor-isolation",
+  "module": "acp",
+  "source": "用户验收场景 + 规格推导：.pge/tasks/task-W4-3-sid-actor.md「两个 sid 交替 prompt，各自 actor_pid 稳定且请求体不串 sentinel」；.pge/w4-decisions.md D5（一进程内多 session 并存，禁止把 A 的 actor 拿去承载 B）；docs/design.md D7",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "system": "sys-w43-iso",
+    "a": {
+      "sessionId": "sid-w43-A",
+      "prompts": ["W43-A-FIRST-9a1", "W43-A-SECOND"],
+      "llm_script": [
+        ["text_delta:W43-A-REPLY-1", "done:1:1"],
+        ["text_delta:W43-A-REPLY-2", "done:2:1"]
+      ]
+    },
+    "b": {
+      "sessionId": "sid-w43-B",
+      "prompts": ["W43-B-FIRST-2f7", "W43-B-SECOND"],
+      "llm_script": [
+        ["text_delta:W43-B-REPLY-1", "done:3:1"],
+        ["text_delta:W43-B-REPLY-2", "done:4:1"]
+      ]
+    }
+  },
+  "expect": {
+    "requests_per_sid": 2,
+    "pid_count_per_sid": 1,
+    "pids_different": true,
+    "a_bodies_have_b_sentinel": false,
+    "b_bodies_have_a_sentinel": false
+  }
+}

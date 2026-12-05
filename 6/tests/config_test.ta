@@ -1,0 +1,272 @@
+// tests/config_test.ta — L1：用假 FS 跑 docs/modules/01-config.md §7 的 8 个 config 向量。
+// 断言失败打印 vector id / path / got / want；expect 字段由向量文件给出，测试不内置期望值。
+
+import "ai6:modules/config" as config
+import "ai6:src/main" as main
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+
+fn string_dict(v) {
+  dict.str_from_list(list.map(fn(f) {
+    let value = json.field_value(f)
+    dict.Entry(json.string_value(json.field_key(f)),
+      if json.is_string(value) { json.string_value(value) } else { "" })
+  }, json.object_fields(v)))
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+}
+
+fn entry(k, v) {
+  dict.Entry(k, v)
+}
+
+fn jstr(s) { json.JStr(s) }
+fn jint(n) { json.JInt(n) }
+fn jbool(b) { json.JBool(b) }
+fn jlist(xs) { json.JArr(list.map(jstr, xs)) }
+
+fn model_view(m) {
+  match m {
+    config.Model(id, provider, baseUrl, api, contextWindow, maxTokens, reasoning, input, name) -> [
+      entry("model.id", jstr(id)),
+      entry("model.name", jstr(name)),
+      entry("model.provider", jstr(provider)),
+      entry("model.baseUrl", jstr(baseUrl)),
+      entry("model.api", jstr(api)),
+      entry("model.contextWindow", jint(contextWindow)),
+      entry("model.maxTokens", jint(maxTokens)),
+      entry("model.reasoning", jbool(reasoning)),
+      entry("model.input", jlist(input))
+    ]
+  }
+}
+
+fn found_view(cfg, expect) {
+  let id = json.string_value(json.object_get(expect, "found.id"))
+  match config.find_model(cfg, id) {
+    option.Some(m) -> list.map(fn(e) {
+      let k = dict.entry_key(e)
+      dict.Entry(str.replace(k, "model.", "found."), dict.entry_val(e))
+    }, model_view(m))
+    option.None -> [entry("found.id", jstr("<not found>"))]
+  }
+}
+
+fn skill_names(skills) {
+  list.map(fn(s) {
+    match s { config.Skill(n, _, _, _, _, _, _) -> n }
+  }, skills)
+}
+
+fn skill_paths(skills) {
+  list.map(fn(s) {
+    match s { config.Skill(_, _, p, _, _, _, _) -> p }
+  }, skills)
+}
+
+
+fn first_aliases(skills) {
+  match skills {
+    nil -> nil
+    cons(s, _) -> match s { config.Skill(_, _, _, aliases, _, _, _) -> aliases }
+  }
+}
+
+fn compactor_view(c) {
+  match c {
+    config.Compactor(maxTokens, keepRecentTokens, reserveTokens, toolCallCutoff,
+      toolSummaryAutomation, gracePeriod, autoCompact) -> [
+      entry("compactor.maxTokens", jint(maxTokens)),
+      entry("compactor.keepRecentTokens", jint(keepRecentTokens)),
+      entry("compactor.reserveTokens", jint(reserveTokens)),
+      entry("compactor.toolCallCutoff", jint(toolCallCutoff)),
+      entry("compactor.toolSummaryAutomation", jstr(toolSummaryAutomation)),
+      entry("compactor.gracePeriod", jint(gracePeriod)),
+      entry("compactor.autoCompact", jbool(autoCompact))
+    ]
+  }
+}
+
+fn role_view(cfg, role) {
+  match role {
+    config.Role(name, _, _, _, _, _, prompt) -> [
+      entry("role.name", jstr(name)),
+      entry("role.visible_tools", jlist(config.visible_tools(cfg))),
+      entry("role.prompt", jstr(prompt))
+    ]
+  }
+}
+
+// CLI --model 是 serve 在 config.load 之后经 SetAgentModel 应用的；这里用
+// 同一条纯解析链（main.resolve_model_value）观察 CLI 值在 role config 之上的胜出结果。
+fn cli_view(cfg, value) {
+  if str.length(value) == 0 {
+    ""
+  } else {
+    match main.resolve_model_value(cfg, value) {
+      result.Ok(m) -> match m {
+        config.Model(id, provider, _, _, _, _, _, _, _) -> str.concat(id, str.concat("/", provider))
+      }
+      result.Err(e) -> e
+    }
+  }
+}
+
+// cfg_view: 把 Config 投影为扁平 JSON，expect 里的每个键都能定位一个观测点。
+fn cfg_view(cfg, expect, cli) {
+  match cfg {
+    config.Config(m, thinking, comp, conc, out, lg, models, skills, role, cpath, psrc, warns) -> {
+      let concurrency = match conc {
+        config.Concurrency(maxConcurrentTools, queueTimeout) -> [
+          entry("concurrency.maxConcurrentTools", jint(maxConcurrentTools)),
+          entry("concurrency.queueTimeout", jint(queueTimeout))
+        ]
+      }
+      let tool_output = match out {
+        config.ToolOutput(maxChars) -> [entry("toolOutput.maxChars", jint(maxChars))]
+      }
+      let log = match lg {
+        config.Log(level, file) -> [
+          entry("log.level", jstr(level)),
+          entry("log.file", jstr(file))
+        ]
+      }
+      let common_fields = list.append([
+        entry("thinking", jstr(thinking)),
+        entry("cli.model", jstr(cli_view(cfg, cli))),
+        entry("config_path", jstr(cpath)),
+        entry("path_source", jstr(psrc)),
+        entry("models.count", jint(list.length(models))),
+                entry("skills.count", jint(list.length(skills))),
+        entry("skills.names", jlist(skill_names(skills))),
+        entry("skills.paths", jlist(skill_paths(skills))),
+        entry("skills.aliases", jlist(first_aliases(skills))),
+        entry("warnings", jlist(warns))
+      ], role_view(cfg, role))
+      let all = list.append(list.append(model_view(m), found_view(cfg, expect)),
+        list.append(compactor_view(comp),
+          list.append(concurrency, list.append(tool_output, list.append(log, common_fields)))))
+      json.JObj(dict.str_from_list(all))
+
+    }
+  }
+}
+
+fn field_label(vec, path, key) {
+  str.concat(harness.vector_id(vec), str.concat(" ", str.concat(path, str.concat(" ", key))))
+}
+
+fn check_expect(vec, path, expect, actual, n) {
+  list.foldl(fn(acc, f) {
+    let key = json.string_value(json.field_key(f))
+    let want = json.field_value(f)
+    let got = json.object_get(actual, key)
+    let label = field_label(vec, path, key)
+    if json.is_string(want) {
+      acc + harness.expect_str(label, json.string_value(got), json.string_value(want))
+    } else if json.is_int(want) {
+      acc + harness.expect_int(label, json.int_value(got), json.int_value(want))
+    } else if json.is_bool(want) {
+      acc + harness.expect_bool(label, json.bool_value(got), json.bool_value(want))
+    } else if json.is_array(want) {
+      acc + harness.expect_list_str(label, strings(got), strings(want))
+    } else {
+      print(str.concat("FAIL - ", str.concat(label, ": unsupported expect type")))
+      acc + 1
+    }
+  }, n, json.object_fields(expect))
+}
+
+fn load_error(vec, path, env, fs, expect) {
+  let want = json.string_value(json.object_get(expect, "error"))
+  let label = field_label(vec, path, "error")
+  match config.load(env, fs) {
+    result.Err(got) -> harness.expect_str(label, got, want)
+    result.Ok(_) -> harness.expect_str(label, "<Ok>", want)
+  }
+}
+
+// 多 case 向量：每个 case 自带 env/files/expect，标签带 case 名便于定位。
+fn run_case(vec, path, case) {
+  let env = string_dict(json.object_get(case, "env"))
+  let fs = string_dict(json.object_get(case, "files"))
+  let expect = json.object_get(case, "expect")
+  let cli = json.string_value(json.object_get(case, "cli"))
+  let label_path = str.concat(path, str.concat("#",
+    json.string_value(json.object_get(case, "name"))))
+  if null?(json.object_get(expect, "error")) {
+    match config.load(env, fs) {
+      result.Err(msg) -> {
+        print(str.concat("FAIL - ", str.concat(harness.vector_id(vec), str.concat(" ",
+          str.concat(label_path, str.concat(": load returned Err: ", msg))))))
+        1
+      }
+      result.Ok(cfg) -> check_expect(vec, label_path, expect, cfg_view(cfg, expect, cli), 0)
+    }
+  } else {
+    load_error(vec, label_path, env, fs, expect)
+  }
+}
+
+fn run_vector(path) {
+  let vec = harness.load_vector(path)
+  let cases = json.array_items(json.object_get(json.object_get(vec, "input"), "cases"))
+  if list.length(cases) > 0 {
+    list.foldl(fn(n, case) { n + run_case(vec, path, case) }, 0, cases)
+  } else {
+    let input = json.object_get(vec, "input")
+    let expect = json.object_get(vec, "expect")
+    let env = string_dict(json.object_get(input, "env"))
+    let fs = string_dict(json.object_get(input, "files"))
+    if null?(json.object_get(expect, "error")) {
+      match config.load(env, fs) {
+        result.Err(msg) -> {
+          print(str.concat("FAIL - ", str.concat(harness.vector_id(vec), str.concat(" ",
+            str.concat(path, str.concat(": load returned Err: ", msg))))))
+          1
+        }
+        result.Ok(cfg) -> check_expect(vec, path, expect, cfg_view(cfg, expect,
+          json.string_value(json.object_get(input, "cli"))), 0)
+      }
+    } else {
+      load_error(vec, path, env, fs, expect)
+    }
+  }
+}
+
+fn main() {
+  let paths = [
+    "tests/vectors/config/override-path.json",
+    "tests/vectors/config/default-path.json",
+    "tests/vectors/config/defaults.json",
+    "tests/vectors/config/model-lookup.json",
+        "tests/vectors/config/skill-frontmatter.json",
+    "tests/vectors/config/skill-discovery-nested.json",
+    "tests/vectors/config/skill-discovery-sources.json",
+    "tests/vectors/config/skill-discovery-collision.json",
+    "tests/vectors/config/skill-discovery-symlink.json",
+    "tests/vectors/config/skill-discovery-explicit-file.json",
+    "tests/vectors/config/role-whitelist.json",
+    "tests/vectors/config/missing-all.json",
+    "tests/vectors/config/role-missing.json",
+    "tests/vectors/config/role-symlink.json",
+    "tests/vectors/config/model-display-name.json",
+    "tests/vectors/config/role-model-thinking.json"
+  ]
+  let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths)
+    if failures == 0 {
+    print("PASS (16 config vectors)")
+  } else {
+    print(str.concat("FAILURES: ", str.from_int(failures)))
+    harness.finish("config", failures)
+  }
+}

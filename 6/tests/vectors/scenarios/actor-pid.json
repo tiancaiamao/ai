@@ -1,0 +1,30 @@
+{
+  "id": "scenarios/actor-pid",
+  "module": "scenarios",
+  "source": "规格推导 + 用户验收场景：.pge/w4-decisions.md D1（trace 带 actor_pid，不动 wire 协议）与 D5（sid→actor，同 session 复用/不同 session 换 actor）；.pge/tasks/task-W4-2-hydrate-entry.md「同 session 两次 prompt 同 pid / 不同 session 不同 pid」",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "system": "sys-pid",
+    "now": "t-pid",
+    "sessionId": "session-A",
+    "prompt": "first question",
+    "llm_script": [
+      ["text_delta:FIRST", "done:1:1"],
+      ["text_delta:SECOND", "done:2:2"]
+    ],
+    "other": {
+      "sessionId": "session-B",
+      "prompt": "other session",
+      "llm_script": [
+        ["text_delta:OTHER", "done:3:3"]
+      ]
+    }
+  },
+  "expect": {
+    "same_session_pids": 2,
+    "different_session_pids": 1,
+    "same_session_equal": true,
+    "different_session_unequal": true,
+    "turn_pids_match_llm": true
+  }
+}

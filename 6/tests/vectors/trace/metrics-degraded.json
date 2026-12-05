@@ -1,0 +1,20 @@
+{
+  "id": "trace/metrics-degraded",
+  "module": "trace",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/types.go:9-27（CategoryMetrics 存在）；用户指示「metrics 划掉」+ 规格推导：docs/modules/08-trace.md §5 R8.8（降级为 log + WARN）",
+  "normalize": [],
+  "input": {
+    "dir": "/run/trace/metrics-degraded",
+    "ids": ["tr-5"],
+    "times": ["2026-11-21T00:00:00.000Z"],
+    "ops": [
+      {"op": "emit", "name": "metrics.flush", "phase": "I", "spanId": "s1", "parentSpanId": "", "category": "metrics", "fields": {"count": 3}}
+    ]
+  },
+  "expect": {
+    "warn_count": 1,
+    "warn_text": "WARN trace metrics category degraded to log: metrics.flush",
+    "category": "log",
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"metrics.flush\",\"phase\":\"I\",\"traceId\":\"tr-5\",\"spanId\":\"s1\",\"parentSpanId\":\"\",\"category\":\"log\",\"fields\":{\"count\":3}}\n"
+  }
+}

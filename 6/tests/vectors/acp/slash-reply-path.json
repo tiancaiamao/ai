@@ -1,0 +1,20 @@
+{
+  "id": "acp/slash-reply-path",
+  "module": "acp",
+  "source": "设计契约 docs/design/security-and-simplification.md S4 与 docs/design/env-and-slash.md I3/I8（命令回复只回请求方、不进 replay/WAL/events/trace）；帧形按原版 pkg/protocol/acp.go:545-575（成功 chunk + {stopReason:end_turn,_meta:{commandResult}}；失败 /<name> failed: chunk + JSON-RPC error）。ai6 此前命令回复进 ctl entries ring 并广播（S4 违规），ACP 成功帧缺 _meta.commandResult 且 sessionId 为空串——本向量是修复后的负面向量，不是与旧实现等价",
+  "normalize": ["sort:fields", "replace:sessionId"],
+  "input": {
+    "session": "sess-1",
+    "command": "/env set SECRET_TOKEN abc123",
+    "handler_result": "SECRET_TOKEN=abc123"
+  },
+  "expect": {
+    "chunk_variant": "agent_message_chunk",
+    "chunk_session_id": "sess-1",
+    "result_stop_reason": "end_turn",
+    "result_meta_command_result": "SECRET_TOKEN=abc123",
+    "no_agent_turn": true,
+    "replay_contains_command_text": false,
+    "replay_frame_count": 3
+  }
+}

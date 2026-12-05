@@ -1,0 +1,65 @@
+{
+  "id": "history-cli/session-dir-root",
+  "module": "history-cli",
+  "source": ".pge/review-phase-H.md finding 1（P2：--session 寻址下快照/归档路径以空 root 推导 → 假 snapshot-missing warn 且归档页不可达）+ task W8-6-fix 推导；修正后 --session 的快照/归档与 WAL 同源，都以用户给的 session 目录为根（登记 tests/ORIGIN.md「W8-6-fix」节）",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-fix-sess",
+    "gitRoot": "/repo-cli",
+    "sessionDir": "/x/sess-fix",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"sess-fix\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/x\"}\n",
+      "{\"type\":\"message\",\"id\":\"w-1\",\"parentId\":\"sess-fix\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"wal-only entry\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"w-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"fix compact\",\"tokensBefore\":100}\n"
+    ],
+    "files": [
+      {
+        "path": "compactions/compaction_c-1.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"snap-recovered entry\"}],\"timestamp\":1796083200000,\"entryId\":\"s-1\"}\n"
+        ]
+      },
+      {
+        "path": "compactions/archived_00001.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"archived-recovered entry\"}],\"timestamp\":1796083200000}\n"
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "case": "windows-no-false-snapshot-missing",
+        "action": "windows",
+        "args": [],
+        "exit": 0,
+        "out_contains": "c-1",
+        "err_not_contains": "snapshot-missing"
+      },
+      {
+        "case": "list-sees-snapshot-item",
+        "action": "list",
+        "args": ["--oldest-first"],
+        "exit": 0,
+        "out_contains": "s-1",
+        "err_not_contains": "snapshot-missing"
+      },
+      {
+        "case": "list-sees-archive-item",
+        "action": "list",
+        "args": ["--oldest-first"],
+        "exit": 0,
+        "out_contains": "archived_00001.jsonl:0",
+        "err_not_contains": "archive-missing"
+      },
+      {
+        "case": "search-hits-snapshot",
+        "action": "search",
+        "args": ["snap-recovered"],
+        "exit": 0,
+        "out_contains": "snap-recovered entry",
+        "err_not_contains": "snapshot-missing"
+      }
+    ]
+  },
+  "expect": {}
+}

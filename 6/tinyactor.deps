@@ -1,0 +1,5 @@
+# ai6 的 TinyActor 依赖：一行一棵树，<树名> <本地目录>。
+# ai6 = 本仓库自身（测试用 "ai6:tests/..." 导入）；tinyactor = TA 工具链与标准库。
+# vendor/ 由 `make vendor` 生成，不入库。
+ai6	.
+tinyactor	/Users/genius/project/tinyactor-ai6-baseline

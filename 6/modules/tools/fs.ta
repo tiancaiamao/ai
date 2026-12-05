@@ -1,0 +1,381 @@
+// modules/tools/fs.ta — read/write/edit/multi_edit/grep/find/change_workspace。
+// 约束：文件副作用只经注入的 ExecCtx.fs；子进程只经注入的 Proc；本模块不 import 上层，
+// 也不调用真实的文件或进程副作用原语。
+
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const DEFAULT_READ_LIMIT = 4000
+const DEFAULT_MATCH_LIMIT = 100
+
+fn ok(output) { types.ToolResult(id: "", ok: true, output: output) }
+fn fail(msg) { types.ToolResult(id: "", ok: false, output: msg) }
+
+fn is_abs(p) { str.length(p) > 0 && str.char_at(p, 0) == 47 }
+
+fn starts(s, prefix) {
+  str.length(s) >= str.length(prefix) &&
+    str.substr(s, 0, str.length(prefix)) == prefix
+}
+
+// norm: POSIX 风格的纯字符串归一（不访问文件系统，不解析符号链接）。
+fn norm(p) {
+  let parts = str.split(p, "/")
+  let stack = list.foldl(fn(acc, part) {
+    if part == "" || part == "." {
+      acc
+    } else if part == ".." {
+      if null?(acc) { acc } else { cdr(acc) }
+    } else {
+      cons(part, acc)
+    }
+  }, nil, parts)
+  let body = str.join(list.reverse(stack), "/")
+  if is_abs(p) { str.concat("/", body) } else { body }
+}
+
+fn contains_root(full, roots) {
+  if null?(roots) {
+    false
+  } else {
+    let root = norm(car(roots))
+    if full == root || starts(full, str.concat(root, "/")) {
+      true
+    } else {
+      contains_root(full, cdr(roots))
+    }
+  }
+}
+
+// resolve: ~ 展开 + 相对 cwd + 归一 + 允许根检查；越界返回 nil，调用方不得触碰 fs/proc。
+fn resolve(requested, ctx) {
+  match ctx {
+    types.ExecCtx(cwd, _, _, _, roots, home, _, _, _, _) -> {
+      let expanded = if starts(requested, "~/") {
+        path.join(home, str.substr(requested, 2, str.length(requested) - 2))
+      } else if is_abs(requested) {
+        requested
+      } else {
+        path.join(cwd, requested)
+      }
+      let absolute = if is_abs(expanded) { expanded } else { path.join(cwd, expanded) }
+      let full = norm(absolute)
+      let allowed = if null?(roots) { cons(cwd, nil) } else { roots }
+      if contains_root(full, allowed) { full } else { nil }
+    }
+  }
+}
+
+fn int_arg(args, key, default) {
+  let v = json.object_get(args, key)
+  if json.is_int(v) { json.int_value(v) } else { default }
+}
+
+fn str_arg(args, key, default) {
+  let v = json.object_get(args, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+fn bool_arg(args, key) {
+  let v = json.object_get(args, key)
+  json.is_bool(v) && json.bool_value(v)
+}
+
+fn drop_last(lines) {
+  if null?(cdr(lines)) { nil } else { cons(car(lines), drop_last(cdr(lines))) }
+}
+
+fn split_lines(text) {
+  let lines = str.split(text, "\n")
+  if null?(lines) { nil } else if car(list.reverse(lines)) == "" {
+    drop_last(lines)
+  } else {
+    lines
+  }
+}
+
+fn slice(lines, from, count) {
+  if count <= 0 || null?(lines) {
+    nil
+  } else if from > 0 {
+    slice(cdr(lines), from - 1, count)
+  } else {
+    cons(car(lines), slice(cdr(lines), 0, count - 1))
+  }
+}
+
+fn read_lines(text, offset, limit) {
+  let lines = split_lines(text)
+  let total = list.length(lines)
+  let start = if offset < 1 { 1 } else if offset > total { total } else { offset }
+  let count = if limit < 0 { 0 } else if limit > total - start + 1 { total - start + 1 } else { limit }
+  slice(lines, start - 1, count)
+}
+
+pub fn read(args, ctx) {
+  let requested = json.object_get(args, "path")
+  if json.is_string(requested) == false {
+    fail("invalid path argument")
+  } else {
+    match resolve(json.string_value(requested), ctx) {
+      nil -> fail(str.concat("path outside allowed root: ", json.string_value(requested)))
+      full -> match ctx {
+        types.ExecCtx(_, _, _, _, _, _, types.Fs(read_file, _, _), _, _, _) -> {
+          let text = read_file(full)
+          if null?(text) {
+            fail(str.concat("failed to read file ", full))
+          } else {
+            let lines = read_lines(text, int_arg(args, "offset", 1),
+              int_arg(args, "limit", DEFAULT_READ_LIMIT))
+            ok(str.join(lines, "\n"))
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn write(args, ctx) {
+  let requested = json.object_get(args, "path")
+  let content = json.object_get(args, "content")
+  if json.is_string(requested) == false || json.is_string(content) == false {
+    fail("invalid arguments")
+  } else {
+    match resolve(json.string_value(requested), ctx) {
+      nil -> fail(str.concat("path outside allowed root: ", json.string_value(requested)))
+      full -> match ctx {
+        types.ExecCtx(_, _, _, _, _, _, types.Fs(_, write_file, mkdir_p), _, _, _) -> {
+          let text = json.string_value(content)
+          let _ = mkdir_p(path.dirname(full))
+          let _ = write_file(full, text)
+          ok(str.concat("Successfully wrote ", str.concat(str.from_int(str.length(text)),
+            str.concat(" bytes to ", full))))
+        }
+      }
+    }
+  }
+}
+
+fn positions(s, needle, from, acc) {
+  let rel = str.index_of(str.substr(s, from, str.length(s) - from), needle)
+  if rel < 0 {
+    list.reverse(acc)
+  } else {
+    let pos = from + rel
+    positions(s, needle, pos + str.length(needle), cons(pos, acc))
+  }
+}
+
+fn line_of(s, pos) {
+  list.length(str.split(str.substr(s, 0, pos), "\n"))
+}
+
+fn replace_at(s, start, width, replacement) {
+  str.concat(str.substr(s, 0, start), str.concat(replacement,
+    str.substr(s, start + width, str.length(s) - start - width)))
+}
+
+fn replace_once(text, old, replacement) {
+  let ps = positions(text, old, 0, nil)
+  if null?(ps) {
+    result.Err(str.concat("oldText not found: ", old))
+  } else if null?(cdr(ps)) {
+    let start = car(ps)
+    result.Ok(replace_at(text, start, str.length(old), replacement))
+  } else {
+    let lines = list.map(fn(p) { str.concat("line ", str.from_int(line_of(text, p))) }, ps)
+    result.Err(str.concat("ambiguous oldText: matches at ", str.join(lines, ", ")))
+  }
+}
+
+fn apply_edits(items, text, index) {
+  if null?(items) {
+    result.Ok(text)
+  } else {
+    let item = car(items)
+    let old = json.object_get(item, "oldText")
+    let new = json.object_get(item, "newText")
+    let prefix = str.concat("edits[", str.concat(str.from_int(index), "]: "))
+    if json.is_string(old) == false || json.is_string(new) == false {
+      result.Err(str.concat(prefix, "requires oldText/newText strings"))
+    } else if json.string_value(old) == "" {
+      result.Err(str.concat(prefix, "oldText cannot be empty"))
+    } else {
+      match replace_once(text, json.string_value(old), json.string_value(new)) {
+        result.Err(msg) -> result.Err(str.concat(prefix, msg))
+        result.Ok(next) -> apply_edits(cdr(items), next, index + 1)
+      }
+    }
+  }
+}
+
+// edit / multi_edit：所有改动先在工作串上完成，只有全部成功后写回一次。
+fn edit_file(args, ctx, items) {
+  let requested = json.object_get(args, "path")
+  if json.is_string(requested) == false {
+    fail("path must be a string")
+  } else {
+    match resolve(json.string_value(requested), ctx) {
+      nil -> fail(str.concat("path outside allowed root: ", json.string_value(requested)))
+      full -> match ctx {
+        types.ExecCtx(_, _, _, _, _, _, types.Fs(read_file, write_file, _), _, _, _) -> {
+          let original = read_file(full)
+          if null?(original) {
+            fail(str.concat("failed to read file ", full))
+          } else {
+            match apply_edits(items, original, 0) {
+              result.Err(msg) -> fail(msg)
+              result.Ok(edited) -> {
+                let _ = write_file(full, edited)
+                ok(str.concat("Applied ", str.concat(str.from_int(list.length(items)),
+                  str.concat(" edit(s) to ", full))))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn edit(args, ctx) {
+  let old = json.object_get(args, "oldText")
+  let new = json.object_get(args, "newText")
+  if json.is_string(old) == false {
+    fail("oldText must be a string")
+  } else if json.is_string(new) == false {
+    fail("newText must be a string")
+  } else if json.string_value(old) == "" {
+    fail("oldText cannot be empty")
+  } else {
+    let obj = json.JObj(dict.insert(dict.insert(dict.str_new(), "oldText", old),
+      "newText", new))
+    edit_file(args, ctx, cons(obj, nil))
+  }
+}
+
+pub fn multi_edit(args, ctx) {
+  let edits = json.object_get(args, "edits")
+  if json.is_array(edits) == false || null?(json.array_items(edits)) {
+    fail("edits must be a non-empty array")
+  } else {
+    edit_file(args, ctx, json.array_items(edits))
+  }
+}
+
+fn proc_call(ctx, argv) {
+  match ctx {
+    // find/grep 子进程不注入 env：I6 作用域是 bash 工具的 child env，
+    // W7-2 只覆盖 bash 路径（空表 = 无前缀）。
+    types.ExecCtx(cwd, timeout_sec, _, _, _, _, _, _, _, _) ->
+      types.ProcCall(argv: argv, stdin: "", cwd: cwd, timeoutSec: timeout_sec,
+        env: types.EnvTable(nil, nil))
+  }
+}
+
+fn invoke_proc(proc, call) {
+  match proc {
+    types.Proc(run) -> run(call)
+  }
+}
+
+fn limited_lines(stdout, limit) {
+  let lines = list.filter(fn(s) { str.length(s) > 0 }, str.split(stdout, "\n"))
+  str.join(slice(lines, 0, limit), "\n")
+}
+
+fn command_result(outcome, limit, kind) {
+  match outcome {
+    types.ProcOutcome(_, stdout, stderr, _) -> {
+      let body = limited_lines(stdout, limit)
+      if str.length(stderr) > 0 {
+        fail(str.concat(kind, str.concat(" failed: ", stderr)))
+      } else if str.length(body) == 0 {
+        ok("No matches found")
+      } else {
+        ok(body)
+      }
+    }
+  }
+}
+
+pub fn grep(args, ctx, proc) {
+  let pattern = json.object_get(args, "pattern")
+  if json.is_string(pattern) == false {
+    fail("invalid pattern argument")
+  } else {
+    let default_path = str_arg(args, "path", ".")
+    match resolve(default_path, ctx) {
+      nil -> fail(str.concat("path outside allowed root: ", default_path))
+      search_path -> {
+        let limit0 = int_arg(args, "limit", DEFAULT_MATCH_LIMIT)
+        let limit = if limit0 <= 0 { DEFAULT_MATCH_LIMIT } else { limit0 }
+        let base = cons("--no-heading", cons("--line-number",
+          cons("--color=never", nil)))
+        let flags1 = if bool_arg(args, "ignoreCase") {
+          list.append(base, cons("-i", nil))
+        } else { base }
+        let flags2 = if bool_arg(args, "literal") {
+          list.append(flags1, cons("-F", nil))
+        } else { flags1 }
+        let context = int_arg(args, "context", 0)
+        let flags3 = if context > 0 {
+          list.append(flags2, cons("-C", cons(str.from_int(context), nil)))
+        } else { flags2 }
+        let flags4 = list.append(flags3, cons("-m", cons(str.from_int(limit), nil)))
+        let glob = str_arg(args, "filePattern", "")
+        let flags5 = if str.length(glob) > 0 {
+          list.append(flags4, cons("--glob", cons(glob, nil)))
+        } else { flags4 }
+                let tail = cons(json.string_value(pattern), cons(search_path, nil))
+        // TA process.run 无 PATH 解析（ORIGIN P5-T2a 先例）；/usr/bin/env 前缀
+        // 恢复原版 Go exec.Command("rg") 的 PATH 语义（grep.go:105-126）。
+        let argv = list.append(cons("/usr/bin/env", cons("rg", flags5)), tail)
+        command_result(invoke_proc(proc, proc_call(ctx, argv)), limit, "grep")
+      }
+    }
+  }
+}
+
+pub fn find(args, ctx, proc) {
+  let pattern = json.object_get(args, "pattern")
+  if json.is_string(pattern) == false {
+    fail("find: missing string parameter 'pattern'")
+  } else {
+    let default_path = str_arg(args, "path", ".")
+    match resolve(default_path, ctx) {
+      nil -> fail(str.concat("path outside allowed root: ", default_path))
+      search_path -> {
+        let limit0 = int_arg(args, "limit", DEFAULT_MATCH_LIMIT)
+        let limit = if limit0 <= 0 { DEFAULT_MATCH_LIMIT } else { limit0 }
+                // TA process.run 无 PATH 解析（ORIGIN P5-T2a 先例）；/usr/bin/env 前缀
+        // 恢复原版 exec 的 PATH 语义（真实会话中裸名 spawn failed 的修复）。
+        let base = cons("/usr/bin/env", cons("find", cons(search_path,
+          cons("-type", cons("f", cons("-name", cons(json.string_value(pattern), nil)))))))
+        let glob = str_arg(args, "filePattern", "")
+        let argv = if str.length(glob) > 0 {
+          list.append(base, cons("-path", cons(glob, nil)))
+        } else { base }
+        command_result(invoke_proc(proc, proc_call(ctx, argv)), limit, "find")
+      }
+    }
+  }
+}
+
+pub fn change_workspace(args, ctx) {
+  let requested = json.object_get(args, "path")
+  if json.is_string(requested) == false {
+    fail("invalid path argument")
+  } else {
+    match resolve(json.string_value(requested), ctx) {
+      nil -> fail(str.concat("path outside allowed root: ", json.string_value(requested)))
+      full -> ok(str.concat("Workspace changed to: ", str.concat(full,
+        "\nAll subsequent file operations will be relative to this directory.")))
+    }
+  }
+}

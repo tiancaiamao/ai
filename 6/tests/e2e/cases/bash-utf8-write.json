@@ -1,0 +1,27 @@
+{
+  "id": "bash-utf8-write",
+  "origin": "设计推导：验证 bash 工具多字节 argv 写入字节级正确（历史上 ORIGIN.md 损坏事件的后验回归）；同时验证 agent 能按要求完成落盘动作。",
+  "role": "coder",
+  "timeout_sec": 240,
+  "cleanup_files": [
+    "/tmp/ai6-e2e-write.txt"
+  ],
+  "prompts": [
+    "用 bash 工具执行 bash(command=\"printf '中文—破折号-OK' > /tmp/ai6-e2e-write.txt\")，然后告诉我执行结果。"
+  ],
+  "answer": {
+    "must_contain": [],
+    "must_not_contain": [
+      "permission denied",
+      "command not found"
+    ]
+  },
+  "verify_files": {
+    "/tmp/ai6-e2e-write.txt": {
+      "utf8": true,
+      "exact": "中文—破折号-OK"
+    }
+  },
+  "tool_error_allowlist": [],
+  "max_tool_calls": 6
+}

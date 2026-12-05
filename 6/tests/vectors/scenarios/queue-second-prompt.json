@@ -1,0 +1,106 @@
+{
+ "id": "scenarios/queue-second-prompt",
+ "module": "scenarios",
+ "source": "规格推导：docs/design.md §5 P0 Feature 7(2)、docs/modules/06-agent.md §4 R6.10、§7 agent/queue 与 docs/modules/09-test-harness.md §7 L2；来源锚点 /Users/genius/project/ai/pkg/agent/agent.go:190-215,547-553（followUpQueue FIFO）；期望第二条 prompt 的 WAL/请求继承第一轮 assistant 结果，组合自 L1 agent/queue + agent/text-only",
+ "normalize": [
+  "drop:ts",
+  "sort:fields",
+  "loopback-port",
+  "fixed:apiKey",
+  "inline:sse"
+ ],
+ "input": {
+  "system": "sys-l2",
+  "sessionId": "sc-queue",
+  "prompt": "first question",
+  "tools": [],
+  "tool_output": "",
+  "decide_script": [
+   "none",
+   "none"
+  ],
+  "compact_summary": "SUMMARY-ONLY",
+  "enqueue_after_events": 1,
+  "enqueue_prompt": "second question",
+  "now": "2026-11-22T00:00:00Z",
+  "sse_bodies": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"FIRST\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]",
+   "data: {\"choices\":[{\"delta\":{\"content\":\"SECOND\"}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2}}\n\ndata: [DONE]"
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)",
+   "TurnStart",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "event_details": [
+   "TurnStart",
+   "TextDelta:FIRST",
+   "TokenUsage:1|1",
+   "TurnEnd:done",
+   "TurnStart",
+   "TextDelta:SECOND",
+   "TokenUsage:2|2",
+   "TurnEnd:done"
+  ],
+  "turn_boundaries": [
+   "TurnStart",
+   "TurnEnd(done)",
+   "TurnStart",
+   "TurnEnd(done)"
+  ],
+  "wal_types": [
+   "msg",
+   "msg",
+   "msg",
+   "msg"
+  ],
+  "wal_details": [
+   "user|first question||",
+   "assistant|FIRST||",
+   "user|second question||",
+   "assistant|SECOND||"
+  ],
+  "tool_calls": [],
+  "request_messages": [
+   [
+    "system|sys-l2||",
+    "user|first question||"
+   ],
+   [
+    "system|sys-l2||",
+    "user|first question||",
+    "assistant|FIRST||",
+    "user|second question||"
+   ]
+  ],
+  "trace_labels": [
+   "turn|B|id-1||{}",
+   "turn_start|I|id-1||{}",
+   "llm_call|B|id-1-llm0|id-1|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-1|id-1|{\"body\":\"<request-body>\"}",
+   "llm_prefix_cache_check|I|id-1-llm0|id-1|{\"curr_messages\":1,\"diverge_index\":-1,\"hit\":false,\"model\":\"fake-model\",\"model_changed\":false,\"prev_messages\":0,\"reason\":\"cold_start\",\"system_changed\":false,\"tools_changed\":false}",
+   "text_delta|C|id-1|id-1|{\"chars\":5,\"delta\":\"FIRST\"}",
+   "llm_call|E|id-1-llm0|id-1|{\"duration_ms\":0,\"input_tokens\":1,\"output_tokens\":1,\"prefix_cache_hit\":false,\"prefix_cache_reason\":\"cold_start\",\"total_tokens\":2}",
+   "turn_end|I|id-1||{\"reason\":\"done\"}",
+   "turn|E|id-1||{\"reason\":\"done\"}",
+   "turn|B|id-2||{}",
+   "turn_start|I|id-2||{}",
+   "llm_call|B|id-2-llm0|id-2|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-2|id-2|{\"body\":\"<request-body>\"}",
+   "text_delta|C|id-2|id-2|{\"chars\":6,\"delta\":\"SECOND\"}",
+   "llm_call|E|id-2-llm0|id-2|{\"duration_ms\":0,\"input_tokens\":2,\"output_tokens\":2,\"prefix_cache_hit\":true,\"prefix_cache_reason\":\"appended\",\"total_tokens\":4}",
+   "turn_end|I|id-2||{\"reason\":\"done\"}",
+   "turn|E|id-2||{\"reason\":\"done\"}"
+  ],
+  "llm_calls": 2,
+  "turn_start_count": 2,
+  "turn_end_count": 2
+ }
+}

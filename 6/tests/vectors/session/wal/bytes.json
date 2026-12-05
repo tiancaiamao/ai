@@ -1,0 +1,27 @@
+{
+  "id": "session/wal/bytes",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §3/§5/§7；docs/design.md §4 D5、§5 P0 Feature 6、§6 边界条件；新格式不兼容旧 session R4.9；固定 ts/payload 的编码字节（外层字段顺序 seq,type,ts,payload；payload 用 json.write 规范化键序；末尾 \\n）",
+  "normalize": [],
+  "input": {
+    "entry": {
+      "type": "message",
+      "id": "m-1",
+      "parentId": null,
+      "timestamp": "2026-11-21T00:00:00Z",
+      "seq": 1,
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "line1\nline2"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "line": "{\"id\":\"m-1\",\"message\":{\"content\":[{\"text\":\"line1\\nline2\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n"
+  }
+}

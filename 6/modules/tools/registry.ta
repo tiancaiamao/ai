@@ -1,0 +1,124 @@
+// modules/tools/registry.ta — 不可变注册表与 specs()。
+// TA 没有顶层可变状态，注册表按值传递；bash 由 exec.execute 分发（保留 P2-T4a
+// guard/截断语义），其余 builtin 在此绑定 fs / skills 的 runner。
+
+import "ai6:modules/tools/fs" as fs
+import "ai6:modules/tools/skills" as skills
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/cmp" as cmp
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+pub type Registry {
+  Registry(entries : List(types.ToolEntry))
+}
+
+pub fn new() {
+  Registry(builtin_entries(nil))
+}
+
+fn builtin_entries(acc) {
+  let acc1 = with("write",
+    "Write content to a file.",
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write\"},\"content\":{\"type\":\"string\",\"description\":\"Content to write to the file\"}},\"required\":[\"path\",\"content\"]}", acc)
+  let acc2 = with("read",
+    "Read a file with 1-indexed offset and line limit.",
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read (relative or absolute)\"},\"offset\":{\"type\":\"number\",\"description\":\"Line number to start reading from (1-indexed). Defaults to 1.\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of lines to read. Defaults to 4000.\"}},\"required\":[\"path\"]}", acc1)
+  let acc3 = with("edit",
+    "Edit a file by replacing text. Requires exact match or normalized match (trailing whitespace + Unicode chars).",
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit (relative or absolute)\"},\"oldText\":{\"type\":\"string\",\"description\":\"Text to search for and replace. Must match exactly or with normalized trailing whitespace and Unicode characters.\"},\"newText\":{\"type\":\"string\",\"description\":\"New text to replace the old text with.\"}},\"required\":[\"path\",\"oldText\",\"newText\"]}", acc2)
+  let acc4 = with("multi_edit",
+    "Apply multiple find-and-replace edits to one file atomically.",
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the file to edit\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"]},\"description\":\"Ordered list of {oldText, newText} replacements\"}},\"required\":[\"path\",\"edits\"]}", acc3)
+  let acc5 = with("grep",
+    "Search file contents for a pattern. Returns matching lines with file paths and line numbers.",
+    "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Search pattern (regular expression)\"},\"path\":{\"type\":\"string\",\"description\":\"Path to search in (default: current directory)\"},\"filePattern\":{\"type\":\"string\",\"description\":\"File pattern to filter (e.g., '*.go')\"},\"ignoreCase\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default: false)\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal string instead of regex (default: false)\"},\"context\":{\"type\":\"integer\",\"description\":\"Number of context lines to show before and after each match (default: 0)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of matches to return (default: 100)\"}},\"required\":[\"pattern\"]}", acc4)
+  let acc6 = with("find",
+    "Find files by name pattern.",
+    "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Name pattern to search for\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search in (default: current directory)\"},\"filePattern\":{\"type\":\"string\",\"description\":\"File pattern to filter (e.g., '*.ta')\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of matches to return (default: 100)\"}},\"required\":[\"pattern\"]}", acc5)
+  let acc7 = with("find_skill",
+    "Find an available skill by concise keywords.",
+    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Extract concise keywords from user input first, then search.\"},\"load\":{\"type\":\"boolean\",\"description\":\"If true, returns full skill content instead of listing. Requires name parameter.\"},\"name\":{\"type\":\"string\",\"description\":\"Exact skill name to load (used with load=true for direct loading)\"}},\"required\":[]}", acc6)
+  let acc8 = with("change_workspace",
+    "Change the current working directory.",
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Path to the new workspace directory (relative or absolute)\"}},\"required\":[\"path\"]}", acc7)
+  with("bash",
+    "Execute bash commands in the current working directory.",
+    "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in SECONDS (not milliseconds; default: 120, 0 for no timeout, max 14400). On timeout, command is killed.\",\"minimum\":0}},\"required\":[\"command\"]}", acc8)
+}
+
+fn with(name, description, schema_text, acc) {
+  cons(entry(name, description, schema_text), acc)
+}
+
+fn entry(name, description, schema_text) {
+  types.ToolEntry(types.ToolSpec(name: name, description: description,
+    schema: json.parse_or_fail(schema_text)), runner_for(name))
+}
+
+// runner_for: 除 bash 外的 8 个 builtin 全部可执行；bash 仍走 exec.execute 的专用路径。
+fn runner_for(name) {
+  fn(args, ctx, proc) {
+    if name == "read" { fs.read(args, ctx) }
+    else if name == "write" { fs.write(args, ctx) }
+    else if name == "edit" { fs.edit(args, ctx) }
+    else if name == "multi_edit" { fs.multi_edit(args, ctx) }
+    else if name == "grep" { fs.grep(args, ctx, proc) }
+    else if name == "find" { fs.find(args, ctx, proc) }
+    else if name == "change_workspace" { fs.change_workspace(args, ctx) }
+    else if name == "find_skill" { skills.find_skill(args, ctx) }
+    else { types.ToolResult(id: "", ok: false,
+      output: str.concat("tool not implemented: ", name)) }
+  }
+}
+
+fn entry_name(e) {
+  match e {
+    types.ToolEntry(types.ToolSpec(name, _, _), _) -> name
+  }
+}
+
+pub fn register(reg, name, spec, run) {
+  match reg {
+    Registry(entries) -> Registry(cons(types.ToolEntry(spec, run),
+      list.filter(fn(e) { entry_name(e) != name }, entries)))
+  }
+}
+
+fn role_allows(ctx, name) {
+  match ctx {
+            types.ExecCtx(_, _, _, roles, _, _, _, _, _, _) ->
+      if null?(roles) { true } else { list.member(name, roles) }
+  }
+}
+
+pub fn specs(reg, ctx) {
+  match reg {
+    Registry(entries) -> {
+      let allowed = list.filter(fn(e) { role_allows(ctx, entry_name(e)) }, entries)
+      let sorted = list.keysort(cmp.str_cmp, entry_name, allowed)
+      list.map(fn(e) {
+        match e {
+          types.ToolEntry(spec, _) -> spec
+        }
+      }, sorted)
+    }
+  }
+}
+
+fn find_entry(entries, name) {
+  if null?(entries) {
+    nil
+  } else {
+    let first = car(entries)
+    if entry_name(first) == name { first } else { find_entry(cdr(entries), name) }
+  }
+}
+
+// lookup: 返回 ToolEntry 或 nil；未知工具由 exec.execute 归一为 ok:false。
+pub fn lookup(reg, name) {
+  match reg {
+    Registry(entries) -> find_entry(entries, name)
+  }
+}

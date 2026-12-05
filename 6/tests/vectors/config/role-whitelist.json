@@ -1,0 +1,19 @@
+{
+  "id": "config/role-whitelist",
+  "module": "config",
+  "source": "实测 ~/.ai/roles/coder/agent.yaml 2026-11-21；docs/modules/01-config.md §5 R1.9、§7",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6", "AI_ROLE": "coder"},
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/roles/coder/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\nmemory: ./memory.md\ntools:\n  - name: read\n    enabled: true\n  - name: bash\n    enabled: false\n  - name: write\n    enabled: true\nmiddlewares:\n  - name: destructive_guard\n    enabled: true\n  - name: noisy\n    enabled: false\n",
+      "/home/ai6/.ai/roles/coder/system_prompt.md": "You are coder.\n"
+    }
+  },
+  "expect": {
+    "role.name": "coder",
+    "role.visible_tools": ["read", "write"],
+    "role.prompt": "You are coder.\n"
+  }
+}

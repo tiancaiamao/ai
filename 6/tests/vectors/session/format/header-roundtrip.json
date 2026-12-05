@@ -1,0 +1,30 @@
+{
+  "id": "session/format/header-roundtrip",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/entries.go:30-45 SessionHeader + :32 CurrentSessionVersion；规格推导 docs/design/session-and-resume.md §3.1",
+  "normalize": [],
+  "input": {
+    "header": {
+      "type": "session",
+      "version": 1,
+      "id": "s-1",
+      "timestamp": "2026-11-27T00:00:00Z",
+      "cwd": "/Users/genius/project/ai6",
+      "gitCommit": "abc123",
+      "gitVersion": "v1",
+      "junk": "drop me"
+    }
+  },
+  "expect": {
+    "header": {
+      "type": "session",
+      "version": 1,
+      "id": "s-1",
+      "timestamp": "2026-11-27T00:00:00Z",
+      "cwd": "/Users/genius/project/ai6",
+      "gitCommit": "abc123",
+      "gitVersion": "v1"
+    },
+    "line": "{\"cwd\":\"/Users/genius/project/ai6\",\"gitCommit\":\"abc123\",\"gitVersion\":\"v1\",\"id\":\"s-1\",\"timestamp\":\"2026-11-27T00:00:00Z\",\"type\":\"session\",\"version\":1}\n"
+  }
+}

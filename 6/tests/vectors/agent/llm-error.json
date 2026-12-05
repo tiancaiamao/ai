@@ -1,0 +1,22 @@
+{
+  "id": "agent/llm-error",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/llm_retry.go:16-54 shouldRetryLLMError（重试归 llm 层，agent 层不重试）；/Users/genius/project/ai/pkg/agent/event.go:129-140 NewErrorEvent；规格推导 docs/modules/06-agent.md §5 R6.7、§6、§7",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-error", "text": "question", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "llm_script": ["start", "error:rate_limit|rate limit exceeded", "done"]
+  },
+  "expect": {
+    "events": ["TurnStart", "Error", "TurnEnd(error)"],
+    "event_details": ["TurnStart", "Error:rate limit exceeded|rate_limit", "TurnEnd:error"],
+    "wal_messages": ["user"],
+    "wal_details": ["user|question||"],
+    "llm_calls": 1,
+    "tool_calls": [],
+    "turn_start_count": 1,
+    "turn_end_reasons": ["error"]
+  }
+}

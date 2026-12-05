@@ -1,0 +1,18 @@
+{
+  "id": "acp/client-usage-update",
+  "module": "acp",
+  "source": "原源码 /Users/genius/project/ai/pkg/protocol/acp.go:673-685（usage_update.used=Usage.TotalTokens、size=ContextWindow()）；.pge/w3-decisions.md D19 拆棒：W3-4a 定 ContextUsage 语义/编解码，W3-4b 切 stdout 字面行；原实测 legacy 行 input=used, output=size 属于 Shape borrowing，不是等价语义",
+  "normalize": [],
+  "input": {
+    "cases": [
+      {
+        "name": "usage_update maps to ContextUsage stdout line",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "usage_update", "used": 123, "size": 456}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "ContextUsage", "used": 123, "size": 456}, "seq": 1}}],
+        "turn_end": false
+      }
+    ]
+  },
+  "expect": {}
+}

@@ -1,0 +1,354 @@
+// tests/prompt_test.ta — R5 AGENTS.md 两级加载纯规则（L1）。
+// 只读向量 + 调用方注入的 read；不访问真实文件、LLM 或进程。
+
+import "ai6:modules/prompt" as prompt
+import "ai6:modules/llm/types" as llm
+import "ai6:src/deps" as real_deps
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+type ReadCall { ReadCall(path : String) }
+type ReadAsk { ReadAsk(reply : Pid) }
+
+// W5-8：冻结向量用的注入 read / 重建步号计数器；不碰真实文件与 LLM。
+type FreezeRead { FreezeRead(path : String) }
+type FreezeReadAsk { FreezeReadAsk(reply : Pid) }
+type FreezeSeqNext { FreezeSeqNext(reply : Pid) }
+type FreezeSeqPeek { FreezeSeqPeek(reply : Pid) }
+type FreezeState { FreezeState(prefixes : List(String), checks : Int) }
+
+
+fn recorder(calls) {
+  receive {
+    ReadCall(path) -> recorder(list.append(calls, [path]))
+    ReadAsk(reply) -> {
+      let _ = send(reply, calls)
+      recorder(calls)
+    }
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn strings(v) {
+  list.map(fn(x) { json.string_value(x) }, json.array_items(v))
+}
+
+fn repeat(text, n) {
+  list.foldl(fn(acc, _) { str.concat(acc, text) }, "", list.range(0, n))
+}
+
+fn wrap(content) {
+  str.concat("<agent:instructions>\n",
+    str.concat(content, "\n</agent:instructions>"))
+}
+
+fn read_from(files, contents, long_count, path) {
+  let key = json.object_get(files, path)
+  if json.is_string(key) {
+    let name = json.string_value(key)
+    if name == "long" {
+      repeat("x", long_count)
+    } else {
+      let text = json.object_get(contents, name)
+      if json.is_string(text) { json.string_value(text) } else { nil }
+    }
+  } else { nil }
+}
+
+fn check_content(label, expect, text, expected_block, long_count, expect_length) {
+  if expect == "empty" {
+    harness.check(str.concat(label, "empty content"), str.length(text) == 0) +
+      harness.check(str.concat(label, "empty block omitted"),
+        prompt.instructions_block(text) == "")
+  } else if expect == "block" {
+    harness.check(str.concat(label, "verbatim block"),
+      prompt.instructions_block(text) == expected_block)
+  } else if expect == "long" {
+    let want = repeat("x", long_count)
+    harness.check(str.concat(label, "full content"), text == want) +
+      harness.check(str.concat(label, "no truncation"),
+        prompt.instructions_block(text) == wrap(want)) +
+      harness.check(str.concat(label, "length"),
+        str.length(prompt.instructions_block(text)) == expect_length)
+  } else {
+    harness.check(str.concat(label, "unexpected content"), false)
+  }
+}
+
+fn run_case(v, input, cwd, long_count, c) {
+  let rec = spawn(fn { recorder(nil) })
+  let files = json.object_get(c, "files")
+  let contents = json.object_get(input, "contents")
+  let read = fn(path) {
+    let _ = send(rec, ReadCall(path))
+    read_from(files, contents, long_count, path)
+  }
+  let got = prompt.load_agents_md(cwd, read)
+  let _ = send(rec, ReadAsk(self()))
+  let calls = receive { xs -> xs }
+  let label = str.concat(harness.vector_id(v), str.concat(" (",
+    str.concat(js(c, "name", "?"), "): ")))
+  let expect = js(c, "expect", "none")
+  let value_checks = match got {
+    option.None -> harness.check(str.concat(label, "no instructions"),
+      expect == "none") + harness.check(str.concat(label, "no block"),
+      prompt.instructions_block("") == "")
+    option.Some(text) -> check_content(label, expect, text,
+      js(c, "expected_block", ""), long_count, ji(c, "expect_length", 0))
+  }
+  value_checks + harness.check(str.concat(label, "read calls"),
+    str.join(calls, "|") == str.join(strings(json.object_get(c, "calls")), "|"))
+}
+
+fn block_order_ok(prefix) {
+  let s = str.index_of(prefix, "<agent:skills>")
+  let i = str.index_of(prefix, "<agent:instructions>")
+  if i < 0 { s >= 0 }
+  else if s < 0 { i >= 0 }
+  else { s < i }
+}
+
+fn run_real_ctx_probe() {
+  let base = cons(llm.Message("user", "real input", "", nil, ""), nil)
+  let built = real_deps.ctx_build_from("- alpha: first", "RULE-LINE",
+    "stable system", base)
+  harness.check("real deps ctx_build is not identity", list.length(built) == 2) +
+    harness.check("real deps prefix is one user message",
+      message_role(car(built)) == "user") +
+    harness.check("real deps prefix bytes match prompt rule",
+      message_content(car(built)) ==
+        prompt.prefix_text("- alpha: first", "RULE-LINE")) +
+    harness.check("real deps system stays top-level and clean",
+      str.index_of(message_content(car(built)), "stable system") < 0)
+}
+
+fn run_prefix_case(v, first_user, c) {
+
+  let label = str.concat(harness.vector_id(v), str.concat(" (",
+    str.concat(js(c, "name", "?"), "): ")))
+  let skills = js(c, "skills", "")
+  let instructions = js(c, "instructions", "")
+  let want = js(c, "expect", "")
+  let base = cons(llm.Message("user", first_user, "", nil, ""), nil)
+  let built = prompt.ctx_build(base, skills, instructions)
+  let text_checks = harness.check(str.concat(label, "prefix_text bytes"),
+    prompt.prefix_text(skills, instructions) == want)
+  if str.length(want) == 0 {
+    text_checks +
+      harness.check(str.concat(label, "no prefix message"), list.length(built) == 1) +
+      harness.check(str.concat(label, "request starts at real input"),
+        message_content(car(built)) == first_user)
+  } else {
+    let prefix = message_content(car(built))
+    text_checks +
+      harness.check(str.concat(label, "prefix is message 0, role=user"),
+        list.length(built) == ji(c, "expect_messages", 0) &&
+          message_role(car(built)) == "user") +
+      harness.check(str.concat(label, "prefix message bytes"), prefix == want) +
+                  harness.check(str.concat(label, "skills before instructions"),
+        block_order_ok(prefix)) +
+      harness.check(str.concat(label, "real input after prefix"),
+        message_content(car(cdr(built))) == first_user)
+  }
+}
+
+fn message_content(m) {
+  match m { llm.Message(_, content, _, _, _) -> content }
+}
+
+fn message_role(m) {
+  match m { llm.Message(role, _, _, _, _) -> role }
+}
+
+fn run_prefix_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  list.foldl(fn(n, c) { n + run_prefix_case(v, js(input, "first_user", ""), c) }, 0,
+    json.array_items(json.object_get(input, "cases")))
+}
+
+fn freeze_recorder(calls) {
+  receive {
+    FreezeRead(path) -> freeze_recorder(list.append(calls, [path]))
+    FreezeReadAsk(reply) -> {
+      let _ = send(reply, calls)
+      freeze_recorder(calls)
+    }
+  }
+}
+
+fn freeze_calls(rec) {
+  let _ = send(rec, FreezeReadAsk(self()))
+  receive { xs -> xs }
+}
+
+fn freeze_seq_loop(n) {
+  receive {
+    FreezeSeqNext(reply) -> {
+      let _ = send(reply, n)
+      freeze_seq_loop(n + 1)
+    }
+    FreezeSeqPeek(reply) -> {
+      let _ = send(reply, n)
+      freeze_seq_loop(n)
+    }
+  }
+}
+
+fn freeze_seq_next(seq) {
+  let _ = send(seq, FreezeSeqNext(self()))
+  receive { n -> n }
+}
+
+fn freeze_seq_peek(seq) {
+  let _ = send(seq, FreezeSeqPeek(self()))
+  receive { n -> n }
+}
+
+fn freeze_read(rec, path, versions, n) {
+  let _ = send(rec, FreezeRead(path))
+  if n < list.length(versions) { list.nth(versions, n) } else { "" }
+}
+
+fn state_prefixes(st) {
+  match st { FreezeState(prefixes, _) -> prefixes }
+}
+
+fn state_checks(st) {
+  match st { FreezeState(_, checks) -> checks }
+}
+
+fn run_freeze_case(v, input, c) {
+  let label = str.concat(harness.vector_id(v), str.concat(" (",
+    str.concat(js(c, "name", "?"), "): ")))
+  let rec = spawn(fn { freeze_recorder(nil) })
+  let seq = spawn(fn { freeze_seq_loop(0) })
+  let cache = real_deps.prefix_cache_new()
+  let stats_path = js(input, "stats_path", "")
+  let skills = strings(json.object_get(input, "skills_versions"))
+  let rules = strings(json.object_get(input, "instructions_versions"))
+  // 每次真正重建才推进 rotation，并读 stats + AGENTS.md；命中时 build 根本不被调用。
+  let build = fn(_sid, cwd) {
+    let n = freeze_seq_next(seq)
+    let s = freeze_read(rec, stats_path, skills, n)
+    let i = freeze_read(rec, prompt.agents_md_path(cwd, false), rules, n)
+    prompt.prefix_text(s, i)
+  }
+  let base = cons(llm.Message("user", "real input", "", nil, ""), nil)
+  let check_step = fn(st, step) {
+    let step_label = str.concat(label, str.concat(js(step, "name", "?"), ": "))
+    let text = real_deps.frozen_prefix(cache, js(step, "session", ""),
+      js(step, "cwd", ""), js(step, "model", ""), build)
+    let calls = freeze_calls(rec)
+    let paths = strings(json.object_get(step, "expect_paths"))
+    let version = ji(step, "expect_version", 0)
+    let injected = prompt.ctx_build_frozen(base, text)
+    let checks = harness.check(str.concat(step_label, "frozen bytes"),
+      text == prompt.prefix_text(list.nth(skills, version), list.nth(rules, version))) +
+      harness.check(str.concat(step_label, "read count"),
+        list.length(calls) == ji(step, "expect_reads", 0)) +
+      harness.check(str.concat(step_label, "read paths"),
+        str.join(calls, "|") == str.join(paths, "|")) +
+      harness.check(str.concat(step_label, "rebuild count"),
+        freeze_seq_peek(seq) == version + 1) +
+      harness.check(str.concat(step_label, "model absent from prefix"),
+        str.index_of(text, js(step, "model", "")) < 0) +
+      harness.check(str.concat(step_label, "frozen text re-injected as one user message"),
+        list.length(injected) == 2 && message_role(car(injected)) == "user" &&
+          message_content(car(cdr(injected))) == "real input")
+    let prefixes = state_prefixes(st)
+    let same = ji(step, "expect_same_as", -1)
+    let reuse_checks = if same >= 0 {
+      harness.check(str.concat(step_label, "same key reuses bytes"),
+        text == list.nth(prefixes, same))
+    } else if list.length(prefixes) > 0 {
+      harness.check(str.concat(step_label, "changed key rebuilds bytes"),
+        text != list.nth(prefixes, list.length(prefixes) - 1))
+    } else { 0 }
+    let forbid_checks = list.foldl(fn(n, f) {
+      n + harness.check(str.concat(step_label, "old skills block absent"),
+        str.index_of(text, json.string_value(f)) < 0)
+    }, 0, json.array_items(json.object_get(step, "forbid")))
+    FreezeState(list.append(prefixes, cons(text, nil)),
+      state_checks(st) + checks + reuse_checks + forbid_checks)
+  }
+  let final = list.foldl(check_step, FreezeState(nil, 0),
+    json.array_items(json.object_get(c, "steps")))
+  state_checks(final)
+}
+
+fn run_freeze_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  list.foldl(fn(n, c) { n + run_freeze_case(v, input, c) }, 0,
+    json.array_items(json.object_get(input, "cases")))
+}
+
+
+fn freeze_key_check() {
+  // 字符串常量里的内嵌 NUL 会被编译器截断；用运行时拼接构造期望值。
+  let key = prompt.freeze_key("sid", "/cwd")
+  let want = str.concat("sid", str.concat(str.chr(0), "/cwd"))
+  harness.check("freeze key uses NUL separator",
+    str.length(key) == 8 && str.char_at(key, 3) == 0 && key == want)
+}
+
+// W5-11b：runtime_state 模板逐字断言（对应原版 llm_stream.go:494-517 与 runtime_meta.go:121-124）。
+fn runtime_state_template_checks() {
+  let full = prompt.runtime_state_snapshot("  run-1  ", " coder ", " /work/one ", " /repo/root ")
+  let full_want = "<agent:runtime_state/>\n  run_id:   run-1  \n  role: \"coder\"\n  current_workdir: \"/work/one\"\n  startup_path: \"/repo/root\""
+  let minimal = prompt.runtime_state_snapshot("", "  ", "/work", " ")
+  let minimal_want = "<agent:runtime_state/>\n  current_workdir: \"/work\"\n  startup_path: \"unknown\""
+  let escaped = prompt.runtime_state_snapshot("r", "a\"b", "/c\\d", "  ")
+  let escaped_want = "<agent:runtime_state/>\n  run_id: r\n  role: \"a\\\"b\"\n  current_workdir: \"/c\\\\d\"\n  startup_path: \"unknown\""
+  let bell_role = str.concat("x", str.concat(str.chr(7), "y"))
+  let control = prompt.runtime_state_snapshot("", bell_role, "/w", "/s")
+  let control_want = "<agent:runtime_state/>\n  role: \"x\\ay\"\n  current_workdir: \"/w\"\n  startup_path: \"/s\""
+  let forbidden = ["model", "token", "message", "should", "do not"]
+  harness.check("runtime_state full template", full == full_want) +
+  harness.check("runtime_state omits blank run_id/role", minimal == minimal_want) +
+  harness.check("runtime_state YAML quoting", escaped == escaped_want) +
+  harness.check("runtime_state control char quoting", control == control_want) +
+  harness.check("runtime_state empty identity -> no message",
+    prompt.runtime_state_snapshot("", "  ", "", "\t") == "") +
+  list.foldl(fn(n, term) {
+    n + harness.check(str.concat("runtime_state excludes ", term),
+      str.index_of(full, term) < 0)
+  }, 0, forbidden)
+}
+
+pub fn main() {
+  let v = harness.load_vector("tests/vectors/prompt/agents-md-shadow.json")
+  let input = json.object_get(v, "input")
+  let cwd = js(input, "cwd", "")
+  let long_count = ji(input, "long_count", 0)
+  let failures = list.foldl(fn(n, c) { n + run_case(v, input, cwd, long_count, c) }, 0,
+    json.array_items(json.object_get(input, "cases"))) +
+    run_prefix_vector("tests/vectors/prompt/prefix-blocks.json") +
+    run_real_ctx_probe() +
+    freeze_key_check() +
+  runtime_state_template_checks() +
+  run_freeze_vector("tests/vectors/prompt/prefix-freeze.json")
+
+
+  if failures == 0 {
+    print("prompt: PASS (3 vectors)")
+
+    0
+  } else {
+    print(str.concat("prompt: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("prompt", failures)
+  }
+}

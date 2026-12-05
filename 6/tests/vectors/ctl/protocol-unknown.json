@@ -1,0 +1,43 @@
+{
+  "id": "ctl/protocol-unknown",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.4（未知 method 回错误但不断连）、§6；对照 /Users/genius/project/ai/docs/rpc-protocol.md 的 method-not-found 错误处理",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "unknown-cli",
+    "messages": [
+      {
+        "id": 8,
+        "method": "nope",
+        "params": {}
+      },
+      {
+        "id": 9,
+        "method": "prompt",
+        "params": {
+          "text": "after unknown",
+          "source": "send"
+        }
+      }
+    ],
+    "events": []
+  },
+  "expect": {
+    "error_code": "unknown_method",
+    "error_message_contains": "nope",
+    "error_response_id": 8,
+    "followup": {
+      "id": 9,
+      "result": {
+        "queued": true
+      }
+    },
+    "agent_calls": [
+      "prompt|after unknown|send"
+    ],
+    "close_calls": 0
+  }
+}

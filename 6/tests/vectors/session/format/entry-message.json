@@ -1,0 +1,48 @@
+{
+  "id": "session/format/entry-message",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/entries.go:48-70 SessionEntry、/Users/genius/project/ai/pkg/context/message.go:10-90 AgentMessage；实测 ~/.ai/sessions/--Users-genius-project-ai6--/02e29e1a-1507-4501-9632-8b502f93e992/messages.jsonl",
+  "normalize": [],
+  "input": {
+    "line": "{\"id\":\"m-1\",\"message\":{\"content\":[{\"text\":\"hello\",\"type\":\"text\"},{\"thinking\":\"plan\",\"type\":\"thinking\"},{\"arguments\":{\"extra\":\"keep-me\",\"path\":\"a.ta\"},\"id\":\"call-1\",\"name\":\"read\",\"type\":\"toolCall\"}],\"entryId\":\"wrong\",\"metadata\":{\"kind\":\"assistant\",\"unknown\":\"drop me\",\"userVisible\":false},\"role\":\"assistant\",\"timestamp\":1764192001000,\"usage\":{\"input\":10,\"junk\":9}},\"parentId\":null,\"timestamp\":\"2026-11-27T00:00:01Z\",\"type\":\"message\",\"unknownTop\":\"drop me\"}"
+  },
+  "expect": {
+    "entry": {
+      "type": "message",
+      "id": "m-1",
+      "parentId": null,
+      "timestamp": "2026-11-27T00:00:01Z",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "hello"
+          },
+          {
+            "type": "thinking",
+            "thinking": "plan"
+          },
+          {
+            "id": "call-1",
+            "type": "toolCall",
+            "name": "read",
+            "arguments": {
+              "path": "a.ta",
+              "extra": "keep-me"
+            }
+          }
+        ],
+        "timestamp": 1764192001000,
+        "metadata": {
+          "kind": "assistant",
+          "userVisible": false
+        },
+        "usage": {
+          "input": 10
+        },
+        "entryId": "wrong"
+      }
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "id": "trace/perfetto-shape",
+  "module": "trace",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/perfetto.go:36-47（WriteEvents / displayTimeUnit / traceEvents）、:66-84（name,ph,ts,pid,tid,args）；规格推导：docs/modules/08-trace.md §3 R8.6、§7（pid/tid 固定 1，字段顺序按任务约束）",
+  "normalize": [
+    "replace:ts=quote (TA 48-bit Int: JSON 解析前把微秒整数加引号)"
+  ],
+  "input": {
+    "events": [
+      {
+        "ts": "2026-11-21T00:00:00.000Z",
+        "name": "turn",
+        "phase": "B",
+        "traceId": "tr-2",
+        "spanId": "s-1",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "kind": "outer"
+        }
+      },
+      {
+        "ts": "2026-11-21T00:00:01.500000Z",
+        "name": "tool.exec",
+        "phase": "X",
+        "traceId": "tr-2",
+        "spanId": "s-2",
+        "parentSpanId": "s-1",
+        "category": "tool",
+        "fields": {
+          "dur_ms": 12,
+          "ok": true
+        }
+      }
+    ]
+  },
+  "expect": {
+    "json_parse_ok": true,
+    "displayTimeUnit": "ms",
+    "names": [
+      "turn",
+      "tool.exec"
+    ],
+    "phases": [
+      "B",
+      "X"
+    ],
+    "ts": [
+      "1795219200000000",
+      "1795219201500000"
+    ],
+    "pid": [
+      1,
+      1
+    ],
+    "tid": [
+      1,
+      1
+    ],
+    "args": [
+      {
+        "kind": "outer"
+      },
+      {
+        "dur_ms": 12,
+        "ok": true
+      }
+    ],
+    "output": "{\"traceEvents\":[{\"name\":\"turn\",\"cat\":\"event\",\"ph\":\"B\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"kind\":\"outer\"}},{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219201500000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"ok\":true}}],\"displayTimeUnit\":\"ms\"}"
+  }
+}

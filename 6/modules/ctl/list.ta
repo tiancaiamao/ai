@@ -1,0 +1,62 @@
+// modules/ctl/list.ta — 列出 run 状态；PID 收敛由 registry.load() 写穿 run.json。
+
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/registry" as registry
+import "ai6:modules/ctl/types" as ctl
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+// W2-4：只在真实 run（有 status.json）上追加传输标记；原有 <id> <status> 两列不动。
+pub fn mark_of(meta_text, has_status) {
+  if has_status == false { "" } else {
+    let meta = match json.try_parse(meta_text) {
+      result.Err(_) -> json.JObj(dict.str_new())
+      result.Ok(v) -> v
+    }
+    if str.length(js(meta, "acpSocket", "")) > 0 { " acp" } else { " legacy" }
+  }
+}
+
+fn session_of(meta_text) {
+  let meta = match json.try_parse(meta_text) {
+    result.Err(_) -> json.JObj(dict.str_new())
+    result.Ok(v) -> v
+  }
+  js(meta, "session", "-")
+}
+
+fn status_of(id, status, mark, session) {
+  // D21：status 已由 registry.load() 写穿收敛到 run.json 的四态；ls 只展示。
+  // G8.3：末列是 run.json 的 session（H3 的 Session 字段），无值显示 '-'。
+  str.concat(id, str.concat(" ", str.concat(status, str.concat(mark,
+    str.concat(" ", session)))))
+}
+
+
+pub fn run(deps) {
+  let reg = registry.load(deps)
+  let output = ctl.deps_output(deps)
+  let fields = json.object_fields(reg)
+  let home = ctl.deps_home(deps)
+  let fs = ctl.deps_fs(deps)
+  list.each(fn(f) {
+    let id = json.string_value(json.field_key(f))
+    let status = json.string_value(json.field_value(f))
+    let dir = paths.run_dir(home, id)
+    let meta = ctl.fs_read(fs, str.concat(dir, "/run.json"))
+    let has_status = file.exists(paths.status_path(dir)) > 0
+    output(status_of(id, status, mark_of(meta, has_status), session_of(meta)))
+
+    0
+  }, fields)
+  0
+}

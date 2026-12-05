@@ -1,0 +1,19 @@
+{
+  "id": "ctl/send-command-replay",
+  "module": "ctl",
+  "source": "原版实测 /tmp/a10-orig-golden.txt：斜杠命令只产生输出、不产生 _turn_end；send 打印命令输出后等到 timeout 才 exit 2。ai6 锚点 modules/ctl/send.ta（subscribe 回放行先于 subscribe result 到达）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "cmd-replay-cli",
+    "send_text": "/help",
+    "request_id": 1,
+    "from_seq": 1,
+    "delta": "Commands:\n  [slash] help - Show available slash commands"
+  },
+  "expect": {
+    "print_count": 1,
+    "pending": true
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "id": "transport/hub-notification-broadcast",
+  "module": "transport",
+  "source": "/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubBroadcastNotification",
+  "normalize": [],
+  "input": {"conn_ids": ["A", "B"], "method": "session/update"},
+  "expect": {
+    "frame": "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n"
+  }
+}

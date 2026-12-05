@@ -1,0 +1,26 @@
+{
+  "id": "ctl/ls-pid-failed-w31",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/ls/ls.go:52-58（running 且 !IsRunning → status=failed + FinishedAt=now，写穿 run.json）、meta.go:138-173（IsRunning 用 kill -0）；裁定 D21（不写 stale）；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-w31-dead",
+    "now": "1763761200",
+    "target": "run-dead",
+    "alive_pids": [],
+    "files": {
+      "/tmp/ai6-w31-dead/.ai/runs/run-dead/run.json": "{\"id\":\"run-dead\",\"pid\":9101,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"running\",\"started_at\":1001,\"finished_at\":0,\"name\":\"run-dead\",\"pid_start_time\":1000,\"createdAt\":\"1001\",\"role\":\"coder\",\"socket\":\"127.0.0.1:47001\"}",
+      "/tmp/ai6-w31-dead/.ai/runs/run-dead/status.json": "{\"id\":\"run-dead\",\"status\":\"running\"}"
+    }
+  },
+  "expect": {
+    "status": "failed",
+    "finished_at": 1763761200,
+    "ls_lines": [
+      "run-dead failed -"
+    ]
+  }
+}

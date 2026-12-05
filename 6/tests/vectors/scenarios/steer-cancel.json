@@ -1,0 +1,81 @@
+{
+  "id": "scenarios/steer-cancel",
+  "module": "scenarios",
+  "source": "R5 原版实测 F-GS11-1：busy steer 取消 in-flight 工具，WAL 先写 toolResult(Command canceled.\\n\\nOutput:\\n, toolName=bash, 原 toolCallId)，再写 steer user；原源码 pkg/tools/bash.go:489-495、pkg/agent/agent.go:481-530",
+  "normalize": [
+    "drop:ts",
+    "sort:fields",
+    "loopback-port",
+    "fixed:apiKey",
+    "inline:sse"
+  ],
+  "input": {
+    "system": "sys-steer",
+    "sessionId": "sc-steer",
+    "prompt": "do four sleeps",
+    "tools": [
+      "bash"
+    ],
+    "hold_tools": true,
+    "now": "2026-11-27T00:00:00Z",
+    "enqueue_after_events": 3,
+    "enqueue_prompt": "STEER-MARK: stop now",
+    "cancel_after_gate": true,
+    "sse_bodies": [
+      "data: {\"choices\":[{\"delta\":{\"content\":\"WORKING\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 25\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"STEER-ACK\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]"
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "TextDelta",
+      "ToolStart",
+      "TurnEnd(cancelled)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "TextDelta:WORKING",
+      "ToolStart:c1|bash",
+      "TurnEnd:cancelled",
+      "TurnStart",
+      "TextDelta:STEER-ACK",
+      "TokenUsage:3|2",
+      "TurnEnd:done"
+    ],
+    "turn_boundaries": [
+      "TurnStart",
+      "TurnEnd(cancelled)",
+      "TurnStart",
+      "TurnEnd(done)"
+    ],
+    "wal_details": [
+      "user|do four sleeps||",
+      "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+      "toolResult|Command canceled.\n\nOutput:\n|c1|",
+      "user|STEER-MARK: stop now||",
+      "assistant|STEER-ACK||"
+    ],
+    "wal_tool_names": [
+      "",
+      "",
+      "bash",
+      "",
+      ""
+    ],
+    "tool_calls": [
+      "bash|{\"command\":\"sleep 25\"}"
+    ],
+    "cancel_records": [
+      "tool"
+    ],
+    "llm_calls": 2,
+    "turn_start_count": 2,
+    "turn_end_count": 1,
+    "turn_end_cancelled_count": 1
+  }
+}

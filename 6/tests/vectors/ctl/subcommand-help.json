@@ -1,0 +1,72 @@
+{
+  "id": "ctl/subcommand-help",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/send/send.go:21-25、/Users/genius/project/ai/subcommand/kill/kill.go:18-21、/Users/genius/project/ai/subcommand/run/watch_model.go:412-415、/Users/genius/project/ai/subcommand/ls/ls.go:14-20、/Users/genius/project/ai/subcommand/acp/acp.go:20-25（flag.NewFlagSet + -h/--help → stdout usage / exit 0）；实测：/Users/genius/project/ai6/tests/e2e/FINDINGS.md F-GS1-1",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "commands": [
+      "serve",
+      "send",
+      "watch",
+      "kill",
+      "ls",
+      "acp"
+    ],
+    "flags": {
+      "serve": [
+        "--id",
+        "--id-file",
+        "--role",
+        "--name",
+        "--input-file",
+        "--model",
+        "--timeout",
+        "--help",
+        "default coder"
+      ],
+      "send": [
+        "--id",
+        "--id-file",
+        "--wait",
+        "--summary",
+        "--timeout",
+        "--help",
+        "default 4m"
+      ],
+      "watch": [
+        "--id",
+        "--id-file",
+        "--follow",
+        "--pretty",
+        "--session",
+        "--timeout",
+        "--help",
+        "default 10m"
+      ],
+      "kill": [
+        "--id",
+        "--id-file",
+        "--force",
+        "--help"
+      ],
+      "ls": [
+        "--help"
+      ],
+      "acp": [
+        "--help"
+      ]
+    },
+    "help_args": [
+      "-h",
+      "--help"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "command_handlers_called": 0,
+    "listen_calls": 0,
+    "id_file_writes": 0
+  }
+}

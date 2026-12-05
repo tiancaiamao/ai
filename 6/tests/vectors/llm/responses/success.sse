@@ -1,0 +1,7 @@
+data: {"choices":[{"delta":{"content":"h"}}]}
+
+data: {"choices":[{"delta":{"content":"e"}}]}
+
+data: {"choices":[{"delta":{"content":"l"}}]}
+
+data: [DONE]

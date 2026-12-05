@@ -1,0 +1,17 @@
+{
+  "id": "transport/hub-response-routing",
+  "module": "transport",
+  "source": "/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubResponseRouting",
+  "normalize": [],
+  "input": {
+    "conn_ids": [
+      "A",
+      "B"
+    ],
+    "orig_id": 1
+  },
+  "expect": {
+    "response_a": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"toA\"}\n",
+    "response_b": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"toB\"}\n"
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "id": "tools/sudo/boundaries",
+  "module": "tools",
+    "source": "GAPS G7.3（引号/管道/注释/$() 命令边界）；逐字锚点原版 pkg/tools/sudo.go:85-218（readShellToken 单/双引号、$() 嵌套、裸词停字符集；rewriteSudoInvocations 的 commandStart/afterPipe/;; 组合算符/# 注释吞到串尾规则）；AC3/AC4：边界识别 + 复合命令两处 rewrite → 密码写两次（passwordLines × count）；W9-5-fix：SUDO_PASSWORD 覆盖值不进 env 前缀（密文禁入 /bin/sh -c argv），argv 无前缀",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "tool": "bash",
+    "args": {
+      "command": "echo sudo && \"sudo\" -l; xsudo -a | sudo -k; (sudo id); $(sudo whoami); sudo -v\n# sudo comment"
+    },
+    "proc": {
+      "code": 0,
+      "stdout": "",
+      "stderr": "",
+      "timedOut": false
+    },
+    "ctx": {
+      "cwd": "/workspace",
+      "timeoutSec": 120,
+      "maxChars": 10000,
+      "roleTools": [],
+      "env": {
+        "set": {
+          "SUDO_PASSWORD": "pw"
+        }
+      }
+    }
+  },
+  "expect": {
+    "ok": true,
+    "output": "",
+        "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "echo sudo && \"sudo\" -l; xsudo -a | sudo -k; (sudo -S -p '' id); $(sudo whoami); sudo -S -p '' -v\n# sudo comment"
+      ]
+    ],
+    "proc_stdin": [
+      "pw\npw\n"
+    ],
+    "proc_env_set": [
+      "SUDO_PASSWORD=pw"
+    ],
+    "proc_env_unset": []
+  }
+}

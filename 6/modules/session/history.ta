@@ -1,0 +1,365 @@
+// modules/session/history.ta — W8-3a：history 读侧数据面前半（纯逻辑 + 注入 Fs）。
+// 只读导航层（H1）：不写 WAL、不触发 compaction、不切 session、不产生 turn。
+// 代际唯一来源是 messages.jsonl 里的 compaction entry 线性序列（H5/D6 附）：
+// 首个 window id = session header id，其后依次 = compaction entry id；无树/leaf/branch。
+// window id 与 message entry id 是两种 id：本层给出结构化错误，文案留 W8-4。
+// 查询前全量加载的成本按 D6 附接受；这里只经注入 Fs 读，不打开真实文件。
+
+import "ai6:modules/common" as common
+import "ai6:modules/session/actor" as actor
+import "ai6:modules/session/format" as format
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/strconv" as strconv
+
+// IdKind 让调用方能判别调用方给的 id 到底是 window 还是 message entry。
+pub type IdKind {
+  WindowId
+  EntryId
+  UnknownId
+}
+
+// Window 只放数据面已确定的字段；item_count / 分页由 W8-4 输出层补。
+pub type Window {
+  Window(id : String, created_at : String, tokens_before : Int,
+    summary : String, generation : Int)
+}
+
+pub fn window_id(w) {
+  match w { Window(id, _, _, _, _) -> id }
+}
+
+pub fn window_created_at(w) {
+  match w { Window(_, created_at, _, _, _) -> created_at }
+}
+
+pub fn window_tokens_before(w) {
+  match w { Window(_, _, tokens_before, _, _) -> tokens_before }
+}
+
+pub fn window_summary(w) {
+  match w { Window(_, _, _, summary, _) -> summary }
+}
+
+pub fn window_generation(w) {
+  match w { Window(_, _, _, _, generation) -> generation }
+}
+
+// window 对象天然带 WindowId 类型；message entry 由 entryId 字段标识。
+pub fn window_kind(_w) { WindowId }
+
+pub fn kind_name(k) {
+  match k {
+    WindowId -> "window"
+    EntryId -> "entry"
+    UnknownId -> "unknown"
+  }
+}
+
+fn fs_read(fs, p) {
+  match fs { actor.Fs(read, _, _, _, _, _, _, _, _, _) -> read(p) }
+}
+
+fn fs_list_dir(fs, p) {
+  match fs { actor.Fs(_, _, _, _, _, _, _, _, _, list_dir) -> list_dir(p) }
+}
+
+fn jstr(s) { json.JStr(s) }
+
+// 结构化错误：kind 可判断，id/hint/target_kind 供 W8-4 拼 H5 文案；
+// 本层不写面向用户的完整句子（session 层不知道调用方的 --id/--session）。
+fn err(kind, detail, id, hint, target_kind) {
+  json.write(json.JObj(dict.str_from_list([
+    dict.Entry("detail", jstr(detail)), dict.Entry("hint", jstr(hint)),
+    dict.Entry("id", jstr(id)), dict.Entry("kind", jstr(kind)),
+    dict.Entry("target_kind", jstr(target_kind))
+  ])))
+}
+
+fn text_field(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { "" }
+}
+
+fn int_field(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { 0 }
+}
+
+fn header_window(h) {
+  Window(text_field(h, "id"), text_field(h, "timestamp"), 0, "", 0)
+}
+
+fn compaction_window(e, generation) {
+  Window(text_field(e, "id"), text_field(e, "timestamp"),
+    int_field(e, "tokensBefore"), text_field(e, "summary"), generation)
+}
+
+// 半行或损坏 entry 按 S8 crash-prefix 口径跳过；代际只认可解码的 compaction。
+fn compaction_windows(lines, generation) {
+  match lines {
+    nil -> nil
+    cons(line, rest) -> match format.decode_entry(line) {
+      result.Ok(e) -> if text_field(e, "type") == "compaction" {
+        cons(compaction_window(e, generation), compaction_windows(rest, generation + 1))
+      } else {
+        compaction_windows(rest, generation)
+      }
+      result.Err(_) -> compaction_windows(rest, generation)
+    }
+  }
+}
+
+// windows_of_text 是纯函数：入参 WAL 文本，出参线性代际（header 在前、旧→新）。
+pub fn windows_of_text(text) {
+  if text == "" {
+    result.Err(err("wal-empty", "WAL has no session header", "", "", ""))
+  } else {
+    match str.split(text, "\n") {
+      nil -> result.Err(err("wal-empty", "WAL has no session header", "", "", ""))
+      cons(head, rest) -> match format.decode_header(head) {
+        result.Err(_) -> result.Err(err("bad-header", "session header is missing or invalid",
+          "", "", ""))
+        result.Ok(h) -> result.Ok(cons(header_window(h), compaction_windows(rest, 1)))
+      }
+    }
+  }
+}
+
+pub fn windows(fs, home, root, sid) {
+  let p = actor.messages_path(home, root, sid)
+  let text = fs_read(fs, p)
+  if null?(text) {
+    result.Err(err("wal-missing", "session WAL is missing", p, "", ""))
+  } else {
+    windows_of_text(text)
+  }
+}
+
+pub fn window_ids(wins) { list.map(window_id, wins) }
+
+pub fn is_window_id(id, wins) { list.member(id, window_ids(wins)) }
+
+fn entry_id_or_empty(m) { text_field(m, "entryId") }
+
+// S9：回放时 entryId 已注入消息；index→entryId 只读该字段，不另建映射。
+pub fn entry_id_at(messages, index) {
+  if index < 0 || index >= list.length(messages) {
+    result.Err(err("entry-index-out-of-range",
+      str.concat("index ", str.from_int(index)), "", "", ""))
+  } else {
+    let m = list.nth(messages, index)
+    let v = json.object_get(m, "entryId")
+    if json.is_string(v) {
+      result.Ok(json.string_value(v))
+    } else {
+      result.Err(err("entry-id-missing", "message has no injected entryId", "", "", ""))
+    }
+  }
+}
+
+fn entries_with_id(messages, id) {
+  list.filter(fn(m) { entry_id_or_empty(m) == id }, messages)
+}
+
+pub fn id_kind(id, wins, messages) {
+  if is_window_id(id, wins) {
+    WindowId
+  } else {
+    match entries_with_id(messages, id) {
+      nil -> UnknownId
+      cons(_, _) -> EntryId
+    }
+  }
+}
+
+// H5 数据面：window id 交进 entry 寻址必须给可判断的类型错误，而不是 not found。
+pub fn entry_lookup(id, wins, messages) {
+  if is_window_id(id, wins) {
+    result.Err(err("window-id-as-entry", "window id is not a message entry", id,
+      "list --window", "window"))
+  } else {
+    match entries_with_id(messages, id) {
+      nil -> result.Err(err("entry-not-found", "no message entry with this id", id,
+        "", "entry"))
+      cons(m, _) -> result.Ok(m)
+    }
+  }
+}
+
+fn is_archive_page(name) {
+  if common.starts_with(name, "archived_") && common.ends_with(name, ".jsonl") {
+    let n = str.length(name)
+        if n == 20 {
+      match strconv.str_to_int(str.substr(name, 9, 5), 10) {
+        result.Ok(_) -> true
+        result.Err(_) -> false
+      }
+    } else {
+      false
+    }
+  } else {
+    false
+  }
+}
+
+// G8.5 发布门：只有 compactions/ 下存在 archived_NNNNN.jsonl 才可发布 history。
+// 纯函数形式便于 L1 精确断言，fs 版本只是把注入的目录项喂进来。
+pub fn gate_names(names) {
+  list.length(list.filter(is_archive_page, names)) > 0
+}
+
+pub fn publication_gate(fs, home, root, sid) {
+  gate_names(fs_list_dir(fs, actor.compactions_dir(home, root, sid)))
+}
+
+// ---------- W8-3b：归档页/快照读取 + 全量加载 + warn-跳过（H7/H8） ----------
+
+// Recovery：单次查询补回的被压缩内容 + warn 记录（H8：不静默吞，也不整查询失败）。
+// messages 顺序：按 WAL 中 compaction entry 顺序的快照消息在前，归档页按页号升序在后。
+pub type Recovery {
+  Recovery(messages : List(json.Json), warns : List(String))
+}
+
+pub fn recovery_messages(r) {
+  match r { Recovery(messages, _) -> messages }
+}
+
+pub fn recovery_warns(r) {
+  match r { Recovery(_, warns) -> warns }
+}
+
+// 快照/归档页每行一条消息 JSON（与 format.snapshot_text 落盘形状一致）；
+// 空行跳过；任一行坏 → 整份失败（原版 loadSnapshotMessages 一行解码失败即整份
+// err，entries.go:264-282，H8 由此把整份降级为 warn+跳过而不是部分内容）。
+fn parse_message_lines(lines, acc) {
+  match lines {
+    nil -> result.Ok(list.reverse(acc))
+    cons(line, rest) -> {
+      let t = str.trim(line)
+      if t == "" {
+        parse_message_lines(rest, acc)
+      } else {
+                match json.try_parse(t) {
+          result.Err(_) -> result.Err(t)
+          result.Ok(v) -> if json.is_object(v) {
+            parse_message_lines(rest, cons(v, acc))
+          } else {
+            result.Err(t)
+          }
+        }
+      }
+    }
+  }
+}
+
+// WAL 文本里的 compaction entry（线性链，D6 附）；坏行按 S8 crash-prefix 跳过，
+// 与 compaction_windows 同口径。
+fn compaction_entries(lines) {
+  match lines {
+    nil -> nil
+    cons(line, rest) -> match format.decode_entry(line) {
+      result.Ok(e) -> if text_field(e, "type") == "compaction" {
+        cons(e, compaction_entries(rest))
+      } else {
+        compaction_entries(rest)
+      }
+      result.Err(_) -> compaction_entries(rest)
+    }
+  }
+}
+
+// 单个 compaction 的快照消息（S7：快照文件名带 entry ID，按 snapshotRef 拼路径，
+// 不从 entry ID 反推）。snapshotRef 为空的 legacy compaction 静默跳过——
+// 原版只在 SnapshotRef != "" 时 warn（history.go:417-425）。
+fn snapshot_of(fs, home, root, sid, entry) {
+  let ref = text_field(entry, "snapshotRef")
+  if ref == "" {
+    result.Ok(nil)
+  } else {
+    let text = fs_read(fs, actor.snapshot_path_ref(home, root, sid, ref))
+    if null?(text) {
+      result.Err(str.concat("snapshot-missing: ", ref))
+    } else {
+      match parse_message_lines(str.split(text, "\n"), nil) {
+        result.Ok(ms) -> result.Ok(ms)
+        result.Err(_) -> result.Err(str.concat("snapshot-corrupt: ", ref))
+      }
+    }
+  }
+}
+
+fn archive_num(name) {
+  match strconv.str_to_int(str.substr(name, 9, 5), 10) {
+    result.Ok(n) -> n
+    result.Err(_) -> 0
+  }
+}
+
+// 归档页名按页号升序（原版 saveArchivedMessages 分页写入序，compact.go:592-635）；
+// 判定与发布门同一个 is_archive_page。
+pub fn archive_pages(names) {
+  list.sort(fn(a, b) { archive_num(a) - archive_num(b) },
+    list.filter(is_archive_page, names))
+}
+
+fn archive_of(fs, home, root, sid, name) {
+  let text = fs_read(fs, actor.archive_path(home, root, sid, archive_num(name)))
+  if null?(text) {
+    result.Err(str.concat("archive-missing: ", name))
+  } else {
+    match parse_message_lines(str.split(text, "\n"), nil) {
+      result.Ok(ms) -> result.Ok(ms)
+      result.Err(_) -> result.Err(str.concat("archive-corrupt: ", name))
+    }
+  }
+}
+
+fn pluck_ok(r) {
+  match r {
+    result.Ok(ms) -> ms
+    result.Err(_) -> nil
+  }
+}
+
+fn pluck_err(r) {
+  match r {
+    result.Ok(_) -> nil
+    result.Err(w) -> cons(w, nil)
+  }
+}
+
+// H7+H8 单次查询的数据面。先触发注入的 ensure（actor 层是 ensure_fully_loaded，
+// W8-4 接线；锚点原版 prepareHistory，history.go:191-194），再整份读 messages.jsonl
+// （全量，不走 read_range/size 尾读；D6 附接受该成本，非 bug），然后补回
+// 每个 compaction 的快照消息与全部归档页。损坏/缺失快照或归档页只 warn+跳过
+// 该份，其余照常返回，不把整查询变成错误；WAL 缺失仍是整查询错误（与 windows 同口径）。
+pub fn recovered(fs, home, root, sid, ensure) {
+  let _ = ensure()
+  let p = actor.messages_path(home, root, sid)
+  let text = fs_read(fs, p)
+  if null?(text) {
+    result.Err(err("wal-missing", "session WAL is missing", p, "", ""))
+  } else {
+    let snaps = list.map(fn(e) { snapshot_of(fs, home, root, sid, e) },
+      compaction_entries(str.split(text, "\n")))
+    let arcs = list.map(fn(n) { archive_of(fs, home, root, sid, n) },
+      archive_pages(fs_list_dir(fs, actor.compactions_dir(home, root, sid))))
+    result.Ok(Recovery(
+      list.append(
+        list.foldl(fn(acc, r) { list.append(acc, pluck_ok(r)) }, nil, snaps),
+        list.foldl(fn(acc, r) { list.append(acc, pluck_ok(r)) }, nil, arcs)),
+      list.append(
+        list.foldl(fn(acc, r) { list.append(acc, pluck_err(r)) }, nil, snaps),
+        list.foldl(fn(acc, r) { list.append(acc, pluck_err(r)) }, nil, arcs))))
+  }
+}
+
+// 原版 boundedLimit（history.go:498-506）：<=0 用默认 20，封顶 100；
+// 截断/摘录归 W8-4 输出层，这里只给数值有界化。
+pub fn bounded_limit(limit) {
+  if limit <= 0 { 20 } else if limit > 100 { 100 } else { limit }
+}

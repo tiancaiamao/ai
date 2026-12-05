@@ -1,0 +1,22 @@
+{
+  "id": "acp/send-nonwait-fire-and-forget",
+  "module": "acp",
+  "source": "原版锚点 /Users/genius/project/ai/subcommand/send/send.go:83-89（非 --wait 调 PromptAsync 后立即打印 message sent to run 并退出）与 /Users/genius/project/ai/pkg/protocol/acp_client.go:280-296（requestAsync 写完帧就返回、不等 JSON-RPC result）；W2-4b 曾错误声称原版等回执并让 ai6 等 result，W2-4c 恢复原版 fire-and-forget。/compact 后的 WAL 竞态改由 tests/real_smoke.sh 有界轮询解决。",
+  "normalize": [],
+  "input": {
+    "probe_wait_ms": 150,
+    "result_frame": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "stopReason": "end_turn"
+      }
+    }
+  },
+  "expect": {
+    "done_before_ack": true,
+    "frames_before_return": 2,
+    "prompt_frames_before_return": 1,
+    "done_after_ack": true
+  }
+}

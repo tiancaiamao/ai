@@ -1,0 +1,80 @@
+// modules/context/types.ta — context 纯函数层的类型与向量归一化（P3-T2a）。
+// 不 import llm/tools/session/agent/ctl/trace/config；配置值全部由调用方注入。
+
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+// Content 对应原版四种 ContentBlock：text / thinking / tool_call / image。
+// Unknown 不直接计字符，只在 ExtractText 回退时提供空文本（与原版未知块一致）。
+pub type Content {
+  Text(s : String)
+  Thinking(s : String)
+  ToolCall(name : String, argsJson : String)
+  Image
+}
+
+// Message 只保留估算与可见性所需字段；role 留给后续 compact / prompt 阶段。
+pub type Message {
+  Message(role : String, content : List(Content), visible : Bool)
+}
+
+// ToolDef 的 parameters 用 JNull 表示 Go 的 nil map（omitempty 时省略字段）。
+pub type ToolDef {
+  ToolDef(name : String, description : String, parameters : json.Json)
+}
+
+// BudgetCfg 的字段与原版 LLMDecideConfig 一一对应，keepRecent 默认 5。
+pub type BudgetCfg {
+  BudgetCfg(softThreshold : Int, hardLimit : Int, tierMedium : Int, tierHigh : Int,
+    intervalLow : Int, intervalMedium : Int, intervalHigh : Int, keepRecent : Int)
+}
+
+pub type CompactDecision { None; Ask; Force }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+// args_json: 原版对非 nil 的 Arguments map 做 json.Marshal；nil 或非对象时不计字符。
+fn args_json(v) {
+  if null?(v) || json.is_null(v) || json.is_object(v) == false {
+    ""
+  } else {
+    json.write(v)
+  }
+}
+
+fn content_from_json(v) {
+  let t = js(v, "type", "text")
+  if t == "text" {
+    Text(js(v, "text", ""))
+  } else if t == "thinking" {
+    Thinking(js(v, "thinking", ""))
+  } else if t == "tool_call" {
+    ToolCall(js(v, "name", ""), args_json(json.object_get(v, "arguments")))
+  } else if t == "image" {
+    Image
+  } else {
+    Text("")
+  }
+}
+
+// message_from_json: 字符串消息是确定性向量的简写，等价于一条可见 text block。
+pub fn message_from_json(v) {
+  if json.is_string(v) {
+    Message("user", cons(Text(json.string_value(v)), nil), true)
+  } else {
+    let visible = json.object_get(v, "visible")
+    Message(js(v, "role", ""),
+      list.map(content_from_json, json.array_items(json.object_get(v, "content"))),
+      if json.is_bool(visible) { json.bool_value(visible) } else { true })
+  }
+}
+
+pub fn tool_from_json(v) {
+  let p = json.object_get(v, "parameters")
+  ToolDef(js(v, "name", ""), js(v, "description", ""),
+    if null?(p) { json.JNull } else { p })
+}

@@ -1,0 +1,49 @@
+{
+  "id": "ctl/system-prompt",
+  "module": "ctl",
+  "source": "原项目 subcommand/helpers/helpers.go:12-35（ParseSystemPrompt：@file、空路径报错、>64KB 截断 + warn）；pkg/app/rpc_helpers.go:13-20（buildSystemPrompt：--system-prompt 覆盖 role 与内建 prompt）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "role": "ROLE-PROMPT",
+    "files": {
+      "/prompt.txt": "CUSTOM FROM FILE"
+    },
+    "cases": [
+      {
+        "name": "override",
+        "flag": "CUSTOM TEXT",
+        "expect": "CUSTOM TEXT"
+      },
+      {
+        "name": "file",
+        "flag": "@/prompt.txt",
+        "expect": "CUSTOM FROM FILE"
+      },
+      {
+        "name": "empty-path",
+        "flag": "@   ",
+        "error": "empty file path after '@' in --system-prompt"
+      },
+      {
+        "name": "missing-file",
+        "flag": "@/missing.txt",
+        "error": "read system-prompt file \"/missing.txt\""
+      },
+      {
+        "name": "large-file",
+        "flag": "@/large.txt",
+        "repeat": 70000,
+        "expect_length": 65536,
+        "warn": "system-prompt file too large, truncating to 64KB size=70000"
+      },
+      {
+        "name": "fallback",
+        "flag": "",
+        "expect": "ROLE-PROMPT"
+      }
+    ]
+  },
+  "expect": {}
+}

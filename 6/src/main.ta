@@ -1,0 +1,2378 @@
+// src/main.ta — CLI 分发与真实 deps 装配入口。
+// dispatch 可注入 handler 以便 L1 确定性地观察路由；main 使用真实 handler。
+
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/acp/client" as acpclient
+import "ai6:modules/acp/server" as acp_server
+import "ai6:modules/agent/loop" as agent_loop
+import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/commands" as commands
+import "ai6:modules/common" as common
+import "ai6:modules/config" as config
+import "ai6:modules/ctl/client" as client
+import "ai6:modules/ctl/events" as eventsctl
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/kill" as killctl
+import "ai6:modules/ctl/list" as listctl
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/resolve" as resolve
+import "ai6:modules/ctl/send" as sendctl
+import "ai6:modules/ctl/serve" as servectl
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/session/actor" as session_actor
+import "ai6:modules/session/format" as session_format
+import "ai6:modules/session/history" as history
+import "ai6:src/acp_io" as acp_io
+import "ai6:src/deps" as deps
+import "ai6:src/transport" as transport
+import "ai6:modules/transport/hub" as hub
+import "ai6:modules/transport/unix" as unix
+
+
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/fs" as fs_lib
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/strconv" as strconv
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+pub type CliHandlers {
+  CliHandlers(serve, watch, send, kill, ls, history, help, unknown)
+  CliHandlersAcp(serve, watch, send, kill, ls, acp, history, help, unknown)
+}
+
+fn usage() {
+  str.join([
+  "ai6 — TinyActor rewrite",
+  "usage: bin/ai <command> [options]",
+  "commands: serve, watch, send, kill, ls, acp, history",
+  "  --help, -h            print this help",
+  "  history <action>      read-only session history（见 ai history help）",
+    "  serve --id <id> --id-file <path> [--role coder] [--name n] [--input-file f] [--model provider/id]",
+  "  watch --id <id> [--follow] [--timeout 2m] [--pretty]",
+  "  send  --id <id> [--wait] <text>",
+  "  kill  <id>",
+  "  ls",
+  "  acp                   ACP JSON-RPC 2.0 over stdio (NDJSON)"], "\n")
+}
+
+// ---------- dispatch ----------
+
+fn flag_has_help(args) {
+  list.foldl(fn(found, a) { found || a == "--help" || a == "-h" }, false, args)
+}
+
+fn route(cmd, rest, serve_h, watch_h, send_h, kill_h, ls_h, acp_h, history_h,
+  help_h, unknown_h) {
+  // 子命令 help 走纯 usage 快路径：不建 deps、不 listen、不写 id-file（F-GS1-1）。
+  if cmd == "--help" || cmd == "-h" {
+    help_h(cmd)
+  } else if cmd == "serve" || cmd == "watch" || cmd == "send" ||
+    cmd == "kill" || cmd == "ls" || cmd == "acp" || cmd == "history" {
+    if flag_has_help(rest) { help_h(cmd) } else {
+      if cmd == "serve" { serve_h(rest) }
+      else if cmd == "watch" { watch_h(rest) }
+      else if cmd == "send" { send_h(rest) }
+      else if cmd == "kill" { kill_h(rest) }
+      else if cmd == "ls" { ls_h(rest) }
+      else if cmd == "acp" { acp_h(rest) }
+      else { history_h(rest) }
+    }
+  } else {
+    unknown_h(cmd)
+  }
+}
+
+pub fn dispatch(args, handlers) {
+  if null?(args) { 2 } else {
+    match handlers {
+      CliHandlers(serve_h, watch_h, send_h, kill_h, ls_h, history_h, help_h, unknown_h) ->
+        route(car(args), cdr(args), serve_h, watch_h, send_h, kill_h, ls_h,
+        fn(_) { 0 }, history_h, help_h, unknown_h)
+      CliHandlersAcp(serve_h, watch_h, send_h, kill_h, ls_h, acp_h, history_h,
+        help_h, unknown_h) ->
+        route(car(args), cdr(args), serve_h, watch_h, send_h, kill_h, ls_h,
+        acp_h, history_h, help_h, unknown_h)
+    }
+  }
+}
+
+// ---------- history 子命令（G8.4 前半，W8-4a：命令面与寻址） ----------
+// H1 只读导航：本节所有 fs 访问只读（read/list_dir），不写 WAL / registry、
+// 不触发 compaction、不切 session、不产生 turn。输出契约（H4/H9 有界化、列头、
+// JSONL/单对象、truncated 标记）归 W8-4b；本轮 list/search 输出为过渡 summary
+// 行，差异登记 tests/ORIGIN.md W8-4a 节。
+// flag 矩阵逐字对齐共享 skill ~/.ai/skills/session-history/SKILL.md（D5；不改共享副本）。
+
+const HISTORY_ACTIONS = cons("windows", cons("list", cons("read", cons("search", nil))))
+
+// 每个 action 注册的 flag（契约 §2 flag 支持矩阵；全局 --id/--session/--json 另计）。
+fn history_action_flags(action) {
+  if action == "windows" {
+    cons("--limit", cons("--oldest-first", nil))
+  } else if action == "list" {
+    cons("--window", cons("--role", cons("--no-tool", cons("--entry",
+      cons("--limit", cons("--max-chars", cons("--oldest-first", nil)))))))
+  } else if action == "read" {
+    cons("--entry", cons("--offset-chars", cons("--max-chars", nil)))
+  } else {
+        cons("--window", cons("--role", cons("--no-tool", cons("--limit",
+      cons("--case-sensitive", nil)))))
+  }
+}
+
+fn history_value_flag(flag) {
+  list.member(flag, cons("--id", cons("--session", cons("--limit",
+    cons("--max-chars", cons("--offset-chars",
+      cons("--window", cons("--role", cons("--entry", nil)))))))))
+}
+
+fn history_flag_defaults() {
+  dict.str_from_list([
+    dict.Entry("id", json.JStr("")), dict.Entry("session", json.JStr("")),
+    dict.Entry("limit", json.JStr("")), dict.Entry("max-chars", json.JStr("")),
+    dict.Entry("offset-chars", json.JStr("")), dict.Entry("window", json.JStr("")),
+    dict.Entry("role", json.JStr("")), dict.Entry("entry", json.JStr("")),
+    dict.Entry("json", json.JBool(false)), dict.Entry("oldest-first", json.JBool(false)),
+    dict.Entry("no-tool", json.JBool(false)), dict.Entry("case-sensitive", json.JBool(false))
+  ])
+}
+
+// flag 拼写错或不属于该 action：只列本 action（加全局）注册的 flag，并指向
+// `ai history help`，不 dump 全局 usage（契约 §5、O10）。
+fn history_flag_error(action, flag) {
+  let all = list.append(cons("--id", cons("--session", cons("--json", nil))),
+    history_action_flags(action))
+  str.join(cons(str.concat(str.concat("unknown or unsupported flag for ",
+    str.concat(action, ": ")), flag),
+    cons(str.concat("accepted flags: ", str.join(all, " ")),
+    cons("see `ai history help`", nil))), "\n")
+}
+
+fn history_parse_loop(allowed, rest, d, pos) {
+  match rest {
+    nil -> result.Ok(json.JObj(dict.insert(d, "query",
+      json.JStr(str.join(list.reverse(pos), " ")))))
+    cons(a, xs) -> {
+      if str.length(a) >= 2 && str.substr(a, 0, 2) == "--" {
+        if list.member(a, allowed) == false {
+          result.Err(a)
+        } else if history_value_flag(a) {
+          match xs {
+            nil -> result.Err(a)
+            cons(v, ys) -> history_parse_loop(allowed, ys,
+              dict.insert(d, str.substr(a, 2, str.length(a) - 2), json.JStr(v)), pos)
+          }
+        } else {
+          history_parse_loop(allowed, xs,
+            dict.insert(d, str.substr(a, 2, str.length(a) - 2), json.JBool(true)), pos)
+        }
+      } else {
+        history_parse_loop(allowed, xs, d, cons(a, pos))
+      }
+    }
+  }
+}
+
+// 四 action 的 flags 解析：未知/越界 flag → Err(flag 名)；多词 positional 由
+// strings.Join 同口径合成整串 query（契约 §2）。flags 值形态与 modules/ctl/flags
+// 一致（JObj 包 dict），读取用 flags.string/flags.bool。
+pub fn history_flags(action, args) {
+  let allowed = list.append(cons("--id", cons("--session", cons("--json", nil))),
+    history_action_flags(action))
+  match history_parse_loop(allowed, args, history_flag_defaults(), nil) {
+    result.Err(flag) -> result.Err(history_flag_error(action, flag))
+    result.Ok(f) -> result.Ok(f)
+  }
+}
+
+pub fn history_usage() {
+  str.join([
+    "usage: ai history <windows|list|read|search> [flags]",
+    "  windows --id <run-id|prefix> [--limit N] [--oldest-first] [--json]",
+    "  list    --id <run-id|prefix> [--window <id>] [--role user|assistant|tool|system|developer]",
+    "          [--no-tool] [--entry <id>] [--limit N] [--max-chars N] [--oldest-first] [--json]",
+    "  read    --entry <entry-id> [--offset-chars N] [--max-chars N] --id <run-id|prefix> [--json]",
+    "  search  <query> --id <run-id|prefix> [--window <id>] [--role <role>] [--no-tool]",
+    "          [--limit N] [--case-sensitive] [--json]",
+    "  global: --id <run-id|prefix> (required; no cwd auto-select) | --session <dir> (escape hatch, wins over --id) | --json"
+  ], "\n")
+}
+
+// ---------- history 寻址（H2/H5） ----------
+
+pub type HistoryTarget {
+  HistoryTarget(root : String, sid : String, dir : String, err : String,
+    candidates : List(String))
+}
+
+fn history_fs_read(fs, p) {
+  match fs { ctl.Fs(read, _, _, _, _) -> read(p) }
+}
+
+fn history_fs_list(fs, p) {
+  match fs { ctl.Fs(_, _, _, _, list_dir) -> list_dir(p) }
+}
+
+// 只读扫描 runs/*/run.json → dict(id → JArr[session, cwd])；目录缺 run.json 或
+// 坏 JSON 跳过（不做任何写穿，H1）。cwd 供 P2-2 按命中 run 的元数据推导 session 根。
+fn history_run_metas(fs, home, names) {
+  list.foldl(fn(acc, n) {
+    let p = str.concat(paths.run_dir_from_name(home, n), "/run.json")
+    match json.try_parse(history_fs_read(fs, p)) {
+      result.Err(_) -> acc
+      result.Ok(v) -> {
+                let rid = js(v, "id", "")
+        if str.length(rid) == 0 { acc } else {
+          // dict 值必须是 json 值：object_fields 会按 Field(JStr(k), v) 重组。
+          dict.insert(acc, rid, json.JArr(cons(json.JStr(js(v, "session", "")),
+            cons(json.JStr(js(v, "cwd", "")), nil))))
+        }
+      }
+    }
+  }, dict.str_new(), names)
+}
+
+// run.json 的 session/cwd 字段（JArr 编码见 history_run_metas）。
+fn history_meta_session(v) {
+  match v { json.JArr(cons(s, _)) -> json.string_value(s); _ -> "" }
+}
+
+fn history_meta_cwd(v) {
+  match v {
+    json.JArr(cons(_, rest)) -> match rest {
+      cons(c, _) -> json.string_value(c)
+      _ -> ""
+    }
+    _ -> ""
+  }
+}
+
+// run.json 无 session 字段（旧 run）：明确错误并指向 --session（契约 §5）。
+// P2-2：session 根取 root_of(run cwd)；cwd 缺失由 root_of 回退 CLI git root
+//（原版 sessionDirForRun 回退 os.Getwd() 的同位）。
+fn history_from_meta(root_of, id, session, cwd) {
+  if str.length(session) == 0 {
+    HistoryTarget("", "", "", str.concat("run ", str.concat(id,
+      " has no session in run.json; use --session <session-dir>")), nil)
+  } else {
+    HistoryTarget(root_of(cwd), session, "", "", nil)
+  }
+}
+
+// 歧义候选列表有界（原版 helpers.go:91-119 bounded list）：排序后取前 5，
+// 超出部分计数提示，不猜测。
+fn history_candidates(metas, cap) {
+  let ids = list.sort(fn(a, b) { str.cmp(a, b) },
+    list.map(fn(e) { json.string_value(json.field_key(e)) }, metas))
+  if list.length(ids) > cap {
+    list.append(history_take(cap, ids),
+      cons(str.concat(str.from_int(list.length(ids) - cap), " more"), nil))
+  } else { ids }
+}
+
+// H2 显式寻址：--session 优先于 --id（O16 逃生门，直接指向 session 目录，越过
+// run 解析）；--id 精确匹配优先、再唯一前缀，歧义报错并列候选；无 cwd 自动选择、
+// 无 --latest。命中任意状态（running/done/failed）的 run。只读扫描 runs/*/run.json，
+// 不经 registry.load()——那会把 dead running 写穿 failed，违反 H1 只读。
+// P2-2：--id 的 root 由 root_of(run cwd) 推导（root_of 由 CLI 注入：cwd 缺失回退
+// 当前 git root，等价原版 os.Getwd() 回退）。
+pub fn history_resolve(fs, home, root_of, id, session_path) {
+  let sp = str.trim(session_path)
+  let rid = str.trim(id)
+  if str.length(sp) > 0 {
+    HistoryTarget("", path.basename(sp), sp, "", nil)
+  } else if str.length(rid) == 0 {
+    HistoryTarget("", "", "",
+      "--id is required (no cwd auto-select); pass --id <run-id|prefix> or --session <session-dir>", nil)
+  } else {
+    let metas = json.object_fields(json.JObj(history_run_metas(fs, home,
+      history_fs_list(fs, paths.runs_root(home)))))
+    let exact = list.filter(fn(e) { json.string_value(json.field_key(e)) == rid }, metas)
+    if list.length(exact) > 0 {
+      let e = list.nth(exact, 0)
+      history_from_meta(root_of, rid, history_meta_session(json.field_value(e)),
+        history_meta_cwd(json.field_value(e)))
+    } else {
+      let pre = list.filter(fn(e) { common.starts_with(
+        json.string_value(json.field_key(e)), rid) }, metas)
+      if list.length(pre) == 0 {
+        HistoryTarget("", "", "", str.concat("no run matches --id ", rid), nil)
+      } else if list.length(pre) == 1 {
+        let e = list.nth(pre, 0)
+        history_from_meta(root_of, json.string_value(json.field_key(e)),
+          history_meta_session(json.field_value(e)),
+          history_meta_cwd(json.field_value(e)))
+      } else {
+        HistoryTarget("", "", "", str.concat("ambiguous --id prefix: ", rid),
+          history_candidates(pre, 5))
+      }
+    }
+  }
+}
+
+// H5：window id 误交 entry 寻址：指出正确 flag（list --window），并提示保留
+// 原 --id/--session，不给替用户拼好的整条命令（契约 §5）。
+pub fn history_misuse_message(id) {
+  str.concat("window id ", str.concat(id,
+    " is not a message entry; use `list --window <window-id>` (keep --id/--session as-is)"))
+}
+
+fn history_take(n, xs) {
+  if n <= 0 { nil } else {
+    match xs {
+      nil -> nil
+      cons(x, rest) -> cons(x, history_take(n - 1, rest))
+    }
+  }
+}
+
+// ---------- history 四 action 输出契约（W8-4b：H4/H6/H9） ----------
+// 行为锚点：原版 subcommand/history/{output,actions}.go、pkg/session/history.go。
+// ai6 差异登记 tests/ORIGIN.md W8-4b：线性 WAL 位置归属（firstKeptEntryId 切代、
+// 位置序回退 compaction 行）、快照/归档项寻址与检索扩展（H7）、字符数按字节口径
+// （ASCII 等价）、毫秒时间戳转秒精度 RFC3339、JSON 键序为字典序。
+// H1 只读：本节仍只做 fs read/list_dir，不写任何文件。
+
+const HISTORY_MAX_OUT = 40000
+const HISTORY_TRUNC_MARKER = "…[output truncated at 40000 chars, refine your query]"
+
+// 一次调用的数据面：items 旧→新（含窗口归属）+ warn 列表（H8）。
+type HistLoaded {
+  HistLoaded(items : List(json.Json), warns : List(String))
+}
+
+// 线性 WAL 代际边界：compaction 的 firstKeptEntryId 位置起归该 compaction 窗口。
+type HistBound {
+  HistBound(kept : String, comp : String)
+}
+
+fn history_bound_kept(b) {
+  match b { HistBound(k, _) -> k }
+}
+
+fn history_bound_comp(b) {
+  match b { HistBound(_, c) -> c }
+}
+
+// json.string_value/int_value 对缺失或非目标类型返回 nil，收口为 ""/0。
+fn history_sfield(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { "" }
+}
+
+fn history_ifield(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { 0 }
+}
+
+fn history_cat3(a, b, c) {
+  str.concat(a, str.concat(b, c))
+}
+
+fn history_cat4(a, b, c, d) {
+  str.concat(a, str.concat(b, str.concat(c, d)))
+}
+
+// epoch 毫秒 → RFC3339 UTC（秒精度；原版 timestampFromMillis 为 RFC3339Nano，
+// 整秒时同形，差异登记 ORIGIN）。0/缺失 → ""（原版同口径）。
+fn history_pad2(n) {
+  let s = str.from_int(n)
+  if str.length(s) < 2 { str.concat("0", s) } else { s }
+}
+
+fn history_ms_ts(ms) {
+  if ms <= 0 { "" } else {
+    let secs = ms / 1000
+    let days = secs / 86400
+    let rem = secs % 86400
+    // civil_from_days（Hinnant 算法；与 time.UnixMilli().UTC() 的日期部分同结果）
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    history_cat4(str.join([str.from_int(y), history_pad2(m), history_pad2(d)], "-"),
+      "T", str.join([history_pad2(rem / 3600), history_pad2((rem % 3600) / 60),
+        history_pad2(rem % 60)], ":"), "Z")
+  }
+}
+
+// 全局 40000 上限（原版 boundedWriter.emitRecord/flush）：逐条累计可见字符，
+// 超限条目与其后所有条目都不输出；flush 按模式补文本标记或 JSONL 通知行（H4/H9）。
+fn history_emit_loop(out, xs, acc) {
+  match xs {
+    nil -> acc
+    cons(x, rest) -> {
+      let n = acc + str.length(x)
+      if n > HISTORY_MAX_OUT { 0 - 1 } else {
+        let _ = out(x)
+        history_emit_loop(out, rest, n)
+      }
+    }
+  }
+}
+
+fn history_flush(out, xs, json_mode) {
+  let end = history_emit_loop(out, xs, 0)
+  if end >= 0 { 0 } else {
+    let _ = if json_mode {
+      out(str.concat("{\"history_truncated\":true,\"notice\":\"",
+        str.concat(HISTORY_TRUNC_MARKER, "\"}")))
+    } else {
+      out(HISTORY_TRUNC_MARKER)
+    }
+    0
+  }
+}
+
+// HistoryItem JSON（原版 history.go HistoryItem 字段名）；dict 键按字典序序列化；
+// tool_name/window_id 空时省略（omitempty 口径）。
+fn history_item_make(entry_id, role, window_id, ts, content, tool_name) {
+  let base = [
+    dict.Entry("content", json.JStr(content)),
+    dict.Entry("entry_id", json.JStr(entry_id)),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("timestamp", json.JStr(ts)),
+    dict.Entry("total_chars", json.JInt(str.length(content)))
+  ]
+  let f1 = if str.length(tool_name) > 0 {
+    list.append(base, cons(dict.Entry("tool_name", json.JStr(tool_name)), nil))
+  } else { base }
+  let f2 = if str.length(window_id) > 0 {
+    list.append(f1, cons(dict.Entry("window_id", json.JStr(window_id)), nil))
+  } else { f1 }
+  json.JObj(dict.str_from_list(f2))
+}
+
+// ExtractText：拼接 content 里 type=text 块的 text（原版 message.ExtractText）。
+fn history_text_of(msg) {
+  list.foldl(fn(acc, b) {
+    if json.is_object(b) && history_sfield(b, "type") == "text" {
+      str.concat(acc, history_sfield(b, "text"))
+    } else { acc }
+  }, "", json.array_items(json.object_get(msg, "content")))
+}
+
+fn history_role_of(msg) {
+  let r = history_sfield(msg, "role")
+  if r == "toolResult" { "tool" } else { r }
+}
+
+// message 对象 → HistoryItem；entryId 缺失用 fallback id（快照 `<compid>:<i>`、
+// 归档页 `<name>:<i>`；原版 snapshotItemsLocked 同口径）。
+fn history_item_of_msg(msg, window_id, ts, fallback_id) {
+  let id = history_sfield(msg, "entryId")
+  history_item_make(if str.length(id) > 0 { id } else { fallback_id },
+    history_role_of(msg), window_id, ts, history_text_of(msg),
+    history_sfield(msg, "toolName"))
+}
+
+// 线性 WAL 的代际边界表（WAL 序）：每个 compaction 一条 firstKept → compaction id。
+fn history_bounds(lines, acc) {
+  match lines {
+    nil -> list.reverse(acc)
+    cons(line, rest) -> match session_format.decode_entry(str.trim(line)) {
+      result.Err(_) -> history_bounds(rest, acc)
+      result.Ok(e) -> if history_sfield(e, "type") == "compaction" {
+        history_bounds(rest, cons(HistBound(history_sfield(e, "firstKeptEntryId"),
+          history_sfield(e, "id")), acc))
+      } else { history_bounds(rest, acc) }
+    }
+  }
+}
+
+// WAL 线性扫描（旧→新），消息按位置归属代际（A2 线性链的代际推导）：消息 id 命中
+// 下一个 firstKeptEntryId 时切到该 compaction 窗口，否则遇到 compaction 行时切
+//（无 firstKept 的 legacy compaction 回退行位置）；坏行跳过（S8 crash-prefix 口径）。
+fn history_scan(lines, bounds, window_id, acc) {
+  match lines {
+    nil -> list.reverse(acc)
+    cons(line, rest) -> {
+      let t = str.trim(line)
+      if t == "" {
+        history_scan(rest, bounds, window_id, acc)
+      } else {
+        match session_format.decode_entry(t) {
+          result.Err(_) -> history_scan(rest, bounds, window_id, acc)
+          result.Ok(e) -> {
+            let ty = history_sfield(e, "type")
+            if ty == "compaction" {
+              let cid = history_sfield(e, "id")
+              let nb = match bounds {
+                cons(h, tl) -> if history_bound_kept(h) == "" &&
+                  history_bound_comp(h) == cid { tl } else { bounds }
+                nil -> bounds
+              }
+              history_scan(rest, nb, cid, acc)
+            } else if ty == "message" {
+              let eid = history_sfield(e, "id")
+              let hit = match bounds {
+                cons(h, tl) -> if history_bound_kept(h) != "" &&
+                  history_bound_kept(h) == eid { tl } else { bounds }
+                nil -> bounds
+              }
+              let w = match bounds {
+                cons(h, _) -> if history_bound_kept(h) != "" &&
+                  history_bound_kept(h) == eid { history_bound_comp(h) }
+                  else { window_id }
+                nil -> window_id
+              }
+              let item = history_item_of_msg(json.object_get(e, "message"), w,
+                history_sfield(e, "timestamp"), eid)
+              history_scan(rest, hit, w, cons(item, acc))
+            } else {
+              history_scan(rest, bounds, window_id, acc)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn history_wal_items(text) {
+  let lines = str.split(text, "\n")
+  // 首个 window 的 id = session header id（H5）；header 行解码失败则从 "" 起。
+  let head = match lines {
+    nil -> ""
+    cons(h, _) -> match session_format.decode_header(h) {
+      result.Ok(hd) -> history_sfield(hd, "id")
+      result.Err(_) -> ""
+    }
+  }
+  history_scan(lines, history_bounds(lines, nil), head, nil)
+}
+
+// 快照/归档页消息行 → HistoryItem（一行一条 message JSON；任一行坏 → 整份失败，
+// H8 把整份降级 warn+跳过）。快照项窗口 = compaction id；归档页不反推代际
+//（窗口为空），fallback id 前缀由调用方给。
+fn history_msgfile_parse(lines, window_id, fb_prefix, i, acc) {
+  match lines {
+    nil -> result.Ok(list.reverse(acc))
+    cons(line, rest) -> {
+      let t = str.trim(line)
+      if t == "" {
+        history_msgfile_parse(rest, window_id, fb_prefix, i, acc)
+      } else {
+        match json.try_parse(t) {
+          result.Err(_) -> result.Err(0)
+          result.Ok(v) -> if json.is_object(v) {
+            history_msgfile_parse(rest, window_id, fb_prefix, i + 1,
+              cons(history_item_of_msg(v, window_id,
+                history_ms_ts(history_ifield(v, "timestamp")),
+                str.concat(fb_prefix, str.from_int(i))), acc))
+          } else { result.Err(0) }
+        }
+      }
+    }
+  }
+}
+
+// 加载聚合：items 前向拼接、warns 收集（H8：只 warn，不把查询变错误）。
+fn history_loaded_push(l, items, warns) {
+  match l {
+    HistLoaded(xs, ws) -> HistLoaded(list.append(xs, items),
+      list.append(ws, warns))
+  }
+}
+
+fn history_comps_of(lines, acc) {
+  match lines {
+    nil -> list.reverse(acc)
+    cons(line, rest) -> match session_format.decode_entry(str.trim(line)) {
+      result.Ok(e) -> if history_sfield(e, "type") == "compaction" {
+        history_comps_of(rest, cons(e, acc))
+      } else { history_comps_of(rest, acc) }
+      result.Err(_) -> history_comps_of(rest, acc)
+    }
+  }
+}
+
+// 单个 compaction 的快照项（S7：按 snapshotRef 拼路径；空 ref 的 legacy 静默跳过，
+// 原版只在 SnapshotRef != "" 时 warn）。P2-1：路径以调用方给的 session 目录 sdir
+// 为根（--session 时即用户给的目录，--id 时为 canonical session_dir），不再经
+// 空 root 的 sanitize 推导。
+fn history_snap_load(fs, sdir, comp, l) {
+  let ref = history_sfield(comp, "snapshotRef")
+  if ref == "" { l } else {
+    let text = history_fs_read(fs, path.join(sdir, ref))
+    if null?(text) {
+      history_loaded_push(l, nil, cons(str.concat("snapshot-missing: ", ref), nil))
+    } else {
+      match history_msgfile_parse(str.split(text, "\n"),
+        history_sfield(comp, "id"), str.concat(history_sfield(comp, "id"), ":"),
+        0, nil) {
+        result.Err(_) -> history_loaded_push(l, nil,
+          cons(str.concat("snapshot-corrupt: ", ref), nil))
+        result.Ok(items) -> history_loaded_push(l, items, nil)
+      }
+    }
+  }
+}
+
+fn history_snaps_walk(fs, sdir, comps, l) {
+  match comps {
+    nil -> l
+    cons(c, rest) -> history_snaps_walk(fs, sdir, rest,
+      history_snap_load(fs, sdir, c, l))
+  }
+}
+
+fn history_snaps_load(fs, sdir, lines, l) {
+  history_snaps_walk(fs, sdir, history_comps_of(lines, nil), l)
+}
+
+fn history_archive_num(name) {
+  match strconv.str_to_int(str.substr(name, 9, 5), 10) {
+    result.Ok(n) -> n
+    result.Err(_) -> 0
+  }
+}
+
+// 归档页项（H7/O20）：页号升序读取；缺失/损坏整页 warn+跳过。P2-1：页路径以
+// sdir 为根，命名复用 actor 的 archived_NNNNN 口径。
+fn history_arch_load(fs, sdir, names, l) {
+  match names {
+    nil -> l
+    cons(n, rest) -> {
+      let text = history_fs_read(fs, path.join(path.join(sdir, "compactions"),
+        session_actor.archive_name(history_archive_num(n))))
+      let l1 = if null?(text) {
+        history_loaded_push(l, nil, cons(str.concat("archive-missing: ", n), nil))
+      } else {
+        match history_msgfile_parse(str.split(text, "\n"), "",
+          str.concat(n, ":"), 0, nil) {
+          result.Err(_) -> history_loaded_push(l, nil,
+            cons(str.concat("archive-corrupt: ", n), nil))
+          result.Ok(items) -> history_loaded_push(l, items, nil)
+        }
+      }
+      history_arch_load(fs, sdir, rest, l1)
+    }
+  }
+}
+
+// 全量范围去重：线性 WAL 保留全量消息，快照/归档页是副本；按 entryId 首见
+//（位置序在前）保留，空 id 不去重（ai6 推导，ORIGIN 登记；原版分区不相交）。
+fn history_dedup(items, seen, acc) {
+  match items {
+    nil -> list.reverse(acc)
+    cons(it, rest) -> {
+      let id = history_sfield(it, "entry_id")
+      if str.length(id) > 0 && list.member(id, seen) {
+        history_dedup(rest, seen, acc)
+      } else {
+        history_dedup(rest, cons(id, seen), cons(it, acc))
+      }
+    }
+  }
+}
+
+// 一次调用的数据面（H7+H8）：WAL 位置归属项 + 每个 compaction 快照项 + 归档页项，
+// 按 entryId 去重；缺失/损坏份只进 warns。P2-1：快照/归档以 sdir 为根。
+fn history_scope(fs, sdir, text) {
+  match history_arch_load(fs, sdir,
+    history.archive_pages(history_fs_list(fs,
+      path.join(sdir, "compactions"))),
+    history_snaps_load(fs, sdir, str.split(text, "\n"),
+      HistLoaded(history_wal_items(text), nil))) {
+    HistLoaded(items, warns) -> HistLoaded(history_dedup(items, nil, nil), warns)
+  }
+}
+
+// role / --no-tool 过滤（原版 filterHistoryItems；ai6 消息角色仅
+// user/assistant/tool，system/developer 不产生）。
+fn history_filter(items, role, no_tool, acc) {
+  match items {
+    nil -> list.reverse(acc)
+    cons(it, rest) -> {
+      let r = history_sfield(it, "role")
+      if (str.length(role) == 0 || r == role) &&
+        (no_tool == false || r != "tool") {
+        history_filter(rest, role, no_tool, cons(it, acc))
+      } else { history_filter(rest, role, no_tool, acc) }
+    }
+  }
+}
+
+fn history_of_window(items, window_id, acc) {
+  match items {
+    nil -> list.reverse(acc)
+    cons(it, rest) -> {
+      let w = history_sfield(it, "window_id")
+      if str.length(w) > 0 && w == window_id {
+        history_of_window(rest, window_id, cons(it, acc))
+      } else { history_of_window(rest, window_id, acc) }
+    }
+  }
+}
+
+// 与 history_take（String）分开：TinyActor 无 let-polymorphism，泛型 helper
+// 被首次调用单态化（见 ux-log）。
+fn history_take_items(n, xs) {
+  if n <= 0 { nil } else {
+    match xs {
+      nil -> nil
+      cons(x, rest) -> cons(x, history_take_items(n - 1, rest))
+    }
+  }
+}
+
+fn history_take_wins(n, xs) {
+  if n <= 0 { nil } else {
+    match xs {
+      nil -> nil
+      cons(x, rest) -> cons(x, history_take_wins(n - 1, rest))
+    }
+  }
+}
+
+// --entry 祖先链：位置序前缀（原版 itemsToEntryLocked）；未命中再找单条
+//（快照/归档恢复项；原版 findHistoryItemLocked 同构）。
+fn history_chain(items, entry, acc) {
+  match items {
+    nil -> result.Err(0)
+    cons(it, rest) -> if history_sfield(it, "entry_id") == entry {
+      result.Ok(list.reverse(cons(it, acc)))
+    } else { history_chain(rest, entry, cons(it, acc)) }
+  }
+}
+
+fn history_find(items, entry) {
+  match items {
+    nil -> result.Err(0)
+    cons(it, rest) -> if history_sfield(it, "entry_id") == entry {
+      result.Ok(it)
+    } else { history_find(rest, entry) }
+  }
+}
+
+// --entry 寻址公共口径（list 链 / read 单条）：window id 误用给 H5 文案；
+// 未命中给 entry-not-found。
+fn history_entry_items(all, entry, wins) {
+  if history.is_window_id(entry, wins) {
+    result.Err(history_misuse_message(entry))
+  } else {
+    match history_chain(all, entry, nil) {
+      result.Ok(chain) -> result.Ok(chain)
+      result.Err(_) -> match history_find(all, entry) {
+        result.Ok(it) -> result.Ok(cons(it, nil))
+        result.Err(_) -> result.Err(str.concat("entry-not-found: ", entry))
+      }
+    }
+  }
+}
+
+// list 总数探测（原版 totalItemCount）：满 100 时总数未知，摘要给下界「100+」。
+fn history_probe_count(items, n) {
+  if n >= 100 { 100 } else {
+    match items {
+      nil -> n
+      cons(_, rest) -> history_probe_count(rest, n + 1)
+    }
+  }
+}
+
+// 摘要行（原版 formatSummary）：totalKnown=false 时总数是下界「100+」。
+fn history_summary_line(kind, shown, total, known) {
+  if known && shown == total {
+    history_cat3(str.from_int(total), str.concat(" ", kind), "(s)\n")
+  } else if known {
+    history_cat4("showing ", str.from_int(shown),
+      str.concat(" of ", str.from_int(total)),
+      str.concat(" ", str.concat(kind, "(s)\n")))
+  } else {
+    history_cat4("showing ", str.from_int(shown),
+      str.concat(" of ", str.from_int(total)),
+      str.concat("+ ", str.concat(kind, "(s)\n")))
+  }
+}
+
+// list 单条内容截断（原版 truncateHistoryContent）：N 为原始字符数而非输出长度。
+fn history_trunc_content(content, limit) {
+  if str.length(content) <= limit { content } else {
+    history_cat3(str.substr(content, 0, limit),
+      str.concat("…[truncated, ", str.from_int(str.length(content))),
+      " chars total]")
+  }
+}
+
+fn history_trunc_item(item, limit) {
+  let c = history_sfield(item, "content")
+  if str.length(c) <= limit { item } else {
+    json.JObj(dict.insert(json.object_dict(item), "content",
+      json.JStr(history_trunc_content(c, limit))))
+  }
+}
+
+// read 字符级分页（原版 sliceHistoryContent）：offset 超界返回空 content +
+// 原 total_chars（「到头了」合法，exit 0）。
+fn history_slice(content, offset, limit) {
+  let n = str.length(content)
+  if offset >= n { "" } else {
+    str.substr(content, offset,
+      if limit < n - offset { limit } else { n - offset })
+  }
+}
+
+// search 摘录 ≤400（原版 historyMatch/matchWindow）：命中点前后各 199 字符，
+// 越界补省略号并压回预算；未命中回退 truncate 400。大小写不敏感在 lower 串定位
+//（字节口径，ASCII 等价）。
+fn history_excerpt(content, query, cs) {
+  let hay = if cs { content } else { str.lower(content) }
+  let needle = if cs { query } else { str.lower(query) }
+  let at = str.index_of(hay, needle)
+  if at < 0 {
+    let n = str.length(content)
+    str.substr(content, 0, if n < 400 { n } else { 400 })
+  } else {
+    let n = str.length(content)
+    let from = if at - 199 < 0 { 0 } else { at - 199 }
+    let to = if at + str.length(needle) + 199 > n { n }
+      else { at + str.length(needle) + 199 }
+    let prefix = if from > 0 { "…" } else { "" }
+    let suffix = if to < n { "…" } else { "" }
+    // 省略号按 1 个字符计（rune 口径，与原版一致；str.length 对“…”是 3 字节）。
+    let budget = 400 - (if str.length(prefix) > 0 { 1 } else { 0 })
+      - (if str.length(suffix) > 0 { 1 } else { 0 })
+    let span = to - from
+    let blen = if span > budget { budget } else { span }
+    history_cat3(prefix, str.substr(content, from, blen), suffix)
+  }
+}
+
+// search 命中记录（字面子串，无正则/无 AND）；total_count 截取后回填。
+fn history_search_rec(item, query, cs) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("entry_id", json.JStr(history_sfield(item, "entry_id"))),
+    dict.Entry("match", json.JStr(history_excerpt(history_sfield(item, "content"),
+      query, cs))),
+    dict.Entry("role", json.JStr(history_sfield(item, "role"))),
+    dict.Entry("timestamp", json.JStr(history_sfield(item, "timestamp"))),
+    dict.Entry("total_count", json.JInt(0)),
+    dict.Entry("window_id", json.JStr(history_sfield(item, "window_id")))
+  ]))
+}
+
+fn history_search_walk(items, query, cs, acc) {
+  match items {
+    nil -> list.reverse(acc)
+    cons(it, rest) -> {
+      let c = history_sfield(it, "content")
+      let hit = if cs {
+        str.index_of(c, query) >= 0
+      } else {
+        str.index_of(str.lower(c), str.lower(query)) >= 0
+      }
+      if hit {
+        history_search_walk(rest, query, cs,
+          cons(history_search_rec(it, query, cs), acc))
+      } else { history_search_walk(rest, query, cs, acc) }
+    }
+  }
+}
+
+fn history_set_total(ms, total, acc) {
+  match ms {
+    nil -> list.reverse(acc)
+    cons(m, rest) -> history_set_total(rest, total,
+      cons(json.JObj(dict.insert(json.object_dict(m), "total_count",
+        json.JInt(total))), acc))
+  }
+}
+
+// ---------- 文本模式格式化（原版 output.go formatHeader/formatWindow/…） ----------
+
+fn history_trim_nl(s) {
+  let n = str.length(s)
+  if n > 0 && str.substr(s, n - 1, 1) == "\n" {
+    history_trim_nl(str.substr(s, 0, n - 1))
+  } else { s }
+}
+
+fn history_prefix_lines(xs, acc) {
+  match xs {
+    nil -> str.join(list.reverse(acc), "")
+    cons(x, rest) -> history_prefix_lines(rest,
+      cons(str.concat("    ", str.concat(x, "\n")), acc))
+  }
+}
+
+// compaction summary 预览 ≤200（原版 truncateRunes(summary, 200)）。
+fn history_summary_preview(w) {
+  let s = history.window_summary(w)
+  let n = str.length(s)
+  if n <= 200 { s } else { str.substr(s, 0, 200) }
+}
+
+// windows JSON 记录：item_count = 该代位置项 ∪ 快照项去重计数。
+fn history_window_obj(w, items, cnt) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("created_at", json.JStr(history.window_created_at(w))),
+    dict.Entry("item_count", json.JInt(cnt)),
+    dict.Entry("summary_preview", json.JStr(history_summary_preview(w))),
+    dict.Entry("tokens_before", json.JInt(history.window_tokens_before(w))),
+    dict.Entry("window_id", json.JStr(history.window_id(w)))
+  ]))
+}
+
+fn history_window_objs(wins, items, limit, acc) {
+  if limit <= 0 { list.reverse(acc) } else {
+    match wins {
+      nil -> list.reverse(acc)
+      cons(w, rest) -> {
+        let wid = history.window_id(w)
+        let cnt = list.length(history_dedup(history_of_window(items, wid, nil),
+          nil, nil))
+        history_window_objs(rest, items, limit - 1,
+          cons(history_window_obj(w, items, cnt), acc))
+      }
+    }
+  }
+}
+
+fn history_fmt_window_text(w) {
+  let preview = history_sfield(w, "summary_preview")
+  history_cat4(str.join([history_sfield(w, "window_id"),
+    str.concat("created=", history_sfield(w, "created_at")),
+    str.concat("tokens_before=", str.from_int(history_ifield(w, "tokens_before"))),
+    str.concat("items=", str.from_int(history_ifield(w, "item_count")))], "\t"),
+    "\n    summary: ", if str.length(preview) == 0 { "(no summary)" } else { preview },
+    "\n")
+}
+
+fn history_fmt_item_text(it) {
+  let content = history_trim_nl(history_sfield(it, "content"))
+  let body = if str.length(content) == 0 { "    (empty)\n" } else {
+    history_prefix_lines(str.split(content, "\n"), nil)
+  }
+  let tool = if str.length(history_sfield(it, "tool_name")) > 0 {
+    history_cat3("    tool: ", history_sfield(it, "tool_name"), "\n")
+  } else { "" }
+  history_cat4(str.join([history_sfield(it, "entry_id"),
+    history_sfield(it, "role"), history_sfield(it, "timestamp"),
+    str.concat("chars=", str.from_int(history_ifield(it, "total_chars")))], "\t"),
+    "\n", tool, str.concat(body, "\n"))
+}
+
+fn history_fmt_search_text(r) {
+  history_cat4(str.join([history_sfield(r, "entry_id"), history_sfield(r, "role"),
+    str.concat("window=", history_sfield(r, "window_id")),
+    history_sfield(r, "timestamp")], "\t"), "\n    ",
+    history_sfield(r, "match"), "\n\n")
+}
+
+// H8：快照/归档缺失或损坏只 warn（stderr），其余结果照常（O13/O20）。
+fn history_emit_warns(warns, err_out) {
+  list.foldl(fn(_, w) { err_out(str.concat("ai history: ", w)) }, 0, warns)
+}
+
+// ---------- 四 action 契约输出 ----------
+
+// windows：列头 + 每代一块；默认新→旧（原版 reverseWindows）、--oldest-first
+// 保持旧→新、--limit 经 bounded_limit（H4）；summary 恒 shown==total（原版
+// 同口径）；--json 为 JSONL，无列头/摘要（H9）。
+// P2-1：四 action 的快照/归档路径参数收敛为 session 目录 sdir（调用方在
+// history_run 统一推导：--session 即用户目录，--id 即 canonical session_dir）。
+fn history_windows_out(fs, sdir, f, text, out, err_out) {
+  match history.windows_of_text(text) {
+    result.Err(e) -> {
+      let _ = err_out(str.concat("ai history: ", session_format.error_kind(e)))
+      1
+    }
+    result.Ok(wins) -> {
+      match history_snaps_load(fs, sdir, str.split(text, "\n"),
+        HistLoaded(history_wal_items(text), nil)) {
+        HistLoaded(items, warns) -> {
+          let ordered = if flags.bool(f, "oldest-first") { wins } else {
+            list.reverse(wins)
+          }
+          let objs = history_window_objs(ordered, items,
+            history.bounded_limit(str.to_int(flags.string(f, "limit", ""))), nil)
+          let n = list.length(objs)
+          let json_mode = flags.bool(f, "json")
+          let lines = if json_mode {
+            list.map(fn(o) { json.write(o) }, objs)
+          } else {
+            cons("WINDOW_ID\tCREATED(UTC)\tTOKENS_BEFORE\tITEMS\n",
+              list.append(list.map(history_fmt_window_text, objs),
+                cons(history_summary_line("window", n, n, true), nil)))
+          }
+          let _ = history_emit_warns(warns, err_out)
+          history_flush(out, lines, json_mode)
+          0
+        }
+      }
+    }
+  }
+}
+
+// list 范围（原版 historyItemsLocked）：--entry 祖先链优先；--window 单代；
+// 缺省 = 全部位置项。
+fn history_list_scope(all, wins, entry, window_id) {
+  if str.length(entry) > 0 {
+    history_entry_items(all, entry, wins)
+  } else if str.length(window_id) == 0 {
+    result.Ok(all)
+  } else if history.is_window_id(window_id, wins) {
+    result.Ok(history_of_window(all, window_id, nil))
+  } else {
+    result.Err(str.concat("history window ", str.concat(window_id, " not found")))
+  }
+}
+
+// list：列头、role/--no-tool 过滤、--entry 祖先链、--window 单代、默认新→旧、
+// limit 20/100、max-chars 400/2000、总数探测 100+（H4/H9）。
+fn history_list_out(fs, sdir, f, text, out, err_out) {
+  match history.windows_of_text(text) {
+    result.Err(e) -> {
+      let _ = err_out(str.concat("ai history: ", session_format.error_kind(e)))
+      1
+    }
+    result.Ok(wins) -> match history_scope(fs, sdir, text) {
+      HistLoaded(all, warns) -> match history_list_scope(all, wins,
+        flags.string(f, "entry", ""), flags.string(f, "window", "")) {
+        result.Err(msg) -> {
+          let _ = history_emit_warns(warns, err_out)
+          let _ = err_out(str.concat("ai history: ", msg))
+          1
+        }
+        result.Ok(base) -> {
+          let filtered = history_filter(base, flags.string(f, "role", ""),
+            flags.bool(f, "no-tool"), nil)
+          let ordered = if flags.bool(f, "oldest-first") { filtered } else {
+            list.reverse(filtered)
+          }
+          let mc = str.to_int(flags.string(f, "max-chars", ""))
+          let max_chars = if mc <= 0 { 400 } else if mc > 2000 { 2000 } else { mc }
+          let recs = list.map(fn(it) { history_trunc_item(it, max_chars) },
+            history_take_items(
+              history.bounded_limit(str.to_int(flags.string(f, "limit", ""))),
+              ordered))
+          let total = history_probe_count(filtered, 0)
+          let shown = list.length(recs)
+          let json_mode = flags.bool(f, "json")
+          let lines = if json_mode {
+            list.map(fn(r) { json.write(r) }, recs)
+          } else {
+            cons("ENTRY_ID\tROLE\tTIMESTAMP(UTC)\tCHARS\n",
+              list.append(list.map(history_fmt_item_text, recs),
+                cons(history_summary_line("item", shown, total, total < 100),
+                  nil)))
+          }
+          let _ = history_emit_warns(warns, err_out)
+          history_flush(out, lines, json_mode)
+          0
+        }
+      }
+    }
+  }
+}
+
+// read 范围：单条（位置序或快照/归档恢复项）；window id 误用走 H5 文案。
+fn history_read_scope(all, entry, wins) {
+  history_entry_items(all, entry, wins)
+}
+
+fn history_last(xs) {
+  match xs {
+    nil -> json.JObj(dict.str_from_list([]))
+    cons(x, rest) -> match rest {
+      nil -> x
+      cons(_, _) -> history_last(rest)
+    }
+  }
+}
+
+// read：--entry 必填、offset<0 exit 1、max-chars 20000/50000、offset 超界空
+// content + total_chars exit 0（§5）；--json 单对象（H9），文本为 key: value 块
+//（原版 runRead）。
+fn history_read_out(fs, sdir, f, text, out, err_out) {
+  let entry = flags.string(f, "entry", "")
+  let off = str.to_int(flags.string(f, "offset-chars", ""))
+  if str.length(entry) == 0 {
+    let _ = err_out("ai history: read requires --entry <entry-id>; see `ai history help`")
+    1
+  } else if off < 0 {
+    let _ = err_out("ai history: --offset-chars must not be negative")
+    1
+  } else {
+    match history.windows_of_text(text) {
+      result.Err(e) -> {
+        let _ = err_out(str.concat("ai history: ", session_format.error_kind(e)))
+        1
+      }
+      result.Ok(wins) -> match history_scope(fs, sdir, text) {
+        HistLoaded(all, warns) -> match history_read_scope(all, entry, wins) {
+          result.Err(msg) -> {
+            let _ = history_emit_warns(warns, err_out)
+            let _ = err_out(str.concat("ai history: ", msg))
+            1
+          }
+          result.Ok(chain) -> {
+            let it = history_last(chain)
+            let mc = str.to_int(flags.string(f, "max-chars", ""))
+            let max_chars = if mc <= 0 { 20000 } else if mc > 50000 { 50000 }
+              else { mc }
+            let shown = json.JObj(dict.insert(json.object_dict(it), "content",
+              json.JStr(history_slice(history_sfield(it, "content"), off,
+                max_chars))))
+            if flags.bool(f, "json") {
+              let _ = out(json.write(shown))
+            } else {
+              let content = history_sfield(shown, "content")
+              let n = str.length(content)
+              // 原版 runRead：末尾无换行时补一个换行；单次 out 调用输出整块。
+              let body = if n > 0 && str.substr(content, n - 1, 1) != "\n" {
+                str.concat(content, "\n")
+              } else { content }
+              let _ = out(history_cat4(str.join([
+                str.concat("entry_id: ", history_sfield(shown, "entry_id")),
+                str.concat("role: ", history_sfield(shown, "role")),
+                str.concat("timestamp: ", history_sfield(shown, "timestamp")),
+                str.concat("total_chars: ",
+                  str.from_int(history_ifield(shown, "total_chars")))], "\n"),
+                if str.length(history_sfield(shown, "tool_name")) > 0 {
+                  str.concat("\ntool_name: ", history_sfield(shown, "tool_name"))
+                } else { "" },
+                "\n\n", body))
+            }
+            0
+          }
+        }
+      }
+    }
+  }
+}
+
+// search 范围（原版 searchItemsLocked 的 ai6 扩展）：缺省 = 全部消息 + 快照 +
+// 归档页（H7）；--window 只搜单代（归档页窗口为空，天然排除）。
+fn history_search_scope(all, wins, window_id) {
+  if str.length(window_id) == 0 {
+    result.Ok(all)
+  } else if history.is_window_id(window_id, wins) {
+    result.Ok(history_of_window(all, window_id, nil))
+  } else {
+    result.Err(str.concat("history window ", str.concat(window_id, " not found")))
+  }
+}
+
+// search：字面子串（无正则/无 AND）、默认大小写不敏感、query 1..1000、0 命中
+// exit 0（H6）；摘录 ≤400；limit 20/100；每条结果自带 total_count。
+fn history_search_out(fs, sdir, f, text, out, err_out) {
+  let q = flags.string(f, "query", "")
+  if str.length(str.trim(q)) == 0 {
+    let _ = err_out("ai history: search requires <query>; see `ai history help`")
+    1
+  } else if str.length(q) > 1000 {
+    let _ = err_out("ai history: search query exceeds 1000 characters")
+    1
+  } else {
+    match history.windows_of_text(text) {
+      result.Err(e) -> {
+        let _ = err_out(str.concat("ai history: ", session_format.error_kind(e)))
+        1
+      }
+      result.Ok(wins) -> match history_scope(fs, sdir, text) {
+        HistLoaded(all, warns) -> match history_search_scope(all, wins,
+          flags.string(f, "window", "")) {
+          result.Err(msg) -> {
+            let _ = history_emit_warns(warns, err_out)
+            let _ = err_out(str.concat("ai history: ", msg))
+            1
+          }
+          result.Ok(base) -> {
+            let cs = flags.bool(f, "case-sensitive")
+            let hits = history_search_walk(
+              history_filter(base, flags.string(f, "role", ""),
+                flags.bool(f, "no-tool"), nil), q, cs, nil)
+            let total = list.length(hits)
+            let recs = history_set_total(history_take_items(
+              history.bounded_limit(str.to_int(flags.string(f, "limit", ""))),
+              hits), total, nil)
+            let json_mode = flags.bool(f, "json")
+            let lines = if json_mode {
+              list.map(fn(r) { json.write(r) }, recs)
+            } else {
+              cons("ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+                list.append(list.map(history_fmt_search_text, recs),
+                  cons(history_summary_line("match", list.length(recs), total,
+                    true), nil)))
+            }
+            let _ = history_emit_warns(warns, err_out)
+            history_flush(out, lines, json_mode)
+            0
+          }
+        }
+      }
+    }
+  }
+}
+
+fn history_target_error(t, err_out) {
+  match t {
+    HistoryTarget(_, _, _, msg, candidates) -> {
+      let _ = err_out(str.concat("ai history: ", msg))
+      let _ = list.foldl(fn(acc, c) {
+        let _ = err_out(str.concat("  candidate: ", c))
+        acc
+      }, 0, candidates)
+      1
+    }
+  }
+}
+
+// 四 action 统一入口：flags 解析 → 寻址 → 读 WAL → action。全程只读（H1）；
+// out / err_out 为注入的打印机，返回 CLI 退出码（0 成功，1 调用方错误）。
+// P2-1/P2-2：快照/归档/WAL 都以同一个 session 目录为根 —— --session 时是用户
+// 给的目录（与 WAL 同源），--id 时由 root_of(run cwd) 推导 canonical 布局。
+pub fn history_run(fs, home, root_of, action, args, out, err_out) {
+  match history_flags(action, args) {
+    result.Err(msg) -> { let _ = err_out(msg); 1 }
+    result.Ok(f) -> {
+      match history_resolve(fs, home, root_of, flags.string(f, "id", ""),
+        flags.string(f, "session", "")) {
+        HistoryTarget(troot, tsid, tdir, msg, candidates) -> {
+          if str.length(msg) > 0 {
+            history_target_error(HistoryTarget("", "", "", msg, candidates), err_out)
+          } else {
+            let sdir = if str.length(tdir) > 0 { tdir } else {
+              session_actor.session_dir(home, troot, tsid)
+            }
+            let wal = path.join(sdir, "messages.jsonl")
+            let text = history_fs_read(fs, wal)
+            if null?(text) {
+              let _ = err_out(str.concat("ai history: session WAL is missing: ", wal))
+              1
+                        } else if action == "windows" {
+              history_windows_out(fs, sdir, f, text, out, err_out)
+            } else if action == "read" {
+              history_read_out(fs, sdir, f, text, out, err_out)
+            } else if action == "list" {
+              history_list_out(fs, sdir, f, text, out, err_out)
+            } else {
+              history_search_out(fs, sdir, f, text, out, err_out)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------- 参数/id-file helpers ----------
+
+const VALUE_FLAGS =["--id", "--id-file", "--input", "--input-file", "--name",
+"--role", "--session", "--system-prompt", "--model", "--timeout", "--max-turns", "--http"]
+
+fn flag_needs_value(a) {
+  if str.length(a) < 2 { false } else {
+    str.substr(a, 0, 2) == "--" && list.member(a, VALUE_FLAGS)
+  }
+}
+
+fn positional_text(args) {
+  match args {
+    nil -> ""
+    cons(a, rest) -> {
+      if flag_needs_value(a) {
+        match rest {
+          nil -> ""
+          cons(_, xs) -> positional_text(xs)
+        }
+      } else if str.length(a) >= 2 && str.substr(a, 0, 2) == "--" {
+        positional_text(rest)
+      } else { a }
+    }
+  }
+}
+
+fn role_flag(args) {
+  match args {
+    nil -> ""
+    cons("--role", cons(r, _)) -> r
+    cons(_, rest) -> role_flag(rest)
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn id_path(home, id, explicit) {
+  if str.length(explicit) > 0 { explicit } else {
+    path.join(path.join(path.join(home, ".ai"), "runs"), str.concat(id, "/id.json"))
+  }
+}
+
+fn id_file_text(home, id, explicit) {
+  file.read(id_path(home, id, explicit))
+}
+
+fn addr_of(text) {
+  match json.try_parse(text) {
+    result.Err(_) -> ""
+    result.Ok(v) -> js(v, "socket", "")
+  }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+// W2-4：按 run.json 自动选路；legacy JSONL 仍是原路径，ACP 握手失败才降级。
+const ACP_HANDSHAKE_MS = 1000
+
+fn route_of_file(cdep, file) {
+  let text = ctl.fs_read(ctl.deps_fs(cdep), file)
+  let meta = match json.try_parse(text) {
+    result.Err(_) -> json.JObj(dict.str_new())
+    result.Ok(v) -> v
+  }
+  let pid = ji(meta, "pid", 0)
+  let alive = match ctl.deps_ops(cdep) {
+    ctl.CtlOps(_, _, is_alive, _, _, _, _, _) -> is_alive(pid)
+  }
+  let acp_path = js(meta, "acpSocket", "")
+  let exists = if str.length(acp_path) > 0 { file.exists(acp_path) > 0 } else { false }
+  acpclient.route_of(text, alive, exists,
+    fn() { acpclient.open(acp_path, ACP_HANDSHAKE_MS) })
+}
+
+fn read_flags(args) {
+  match flags.parse(args) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(f) -> result.Ok(f)
+  }
+}
+
+pub fn subscription_from(f) {
+  let n = str.to_int(flags.string(f, "session", "0"))
+  if n < 1 { 1 } else { n }
+}
+
+fn fail(msg) {
+  acp_io.log(str.concat("ai: ", msg))
+  2
+}
+
+fn fail_with(code, msg) {
+  let _ = file.write("/dev/stderr", str.concat("ai: ", str.concat(msg, "\n")))
+  code
+}
+
+// serve 的 ACP socket：Hub 只复用 W2-2 路由，协议层仍是同一套 acp_server。
+// legacy loopback 控制面继续由 ctl server 提供，二者并存（W2-4 之前不改 CLI）。
+fn serve_acp_socket(rd, dir) {
+  let sock = paths.control_socket(dir)
+  let h = hub.new()
+    match unix.listen(sock, h) {
+    // 长 TMPDIR 导致 sun_path 超限时只放弃 UDS 入口；legacy loopback 与 agent loop 必须照常跑。
+    result.Err(e) -> {
+      acp_io.log(str.concat("acp socket disabled: ", e))
+      deps.wait_stop(rd)
+    }
+    result.Ok(s) -> {
+      let rt = acp_runtime(rd, self())
+      let _ = acp_server.start(rt, hub.conn_of(h))
+      let code = deps.wait_stop(rd)
+      let _ = unix.close(s)
+      code
+    }
+  }
+}
+
+// ---------- 真实命令 handlers ----------
+
+fn real_serve(args) {
+  match read_flags(args) {
+    result.Err(msg) -> fail(msg)
+    result.Ok(f) -> match deps.build_serve_with_prompt(role_flag(args),
+      flags.string(f, "id", ""), flags.string(f, "system-prompt", "")) {
+      result.Err(msg) -> fail(msg)
+      result.Ok(rd) -> {
+        let run_id = deps.run_id_of(rd)
+        // --model provider/id（锚点：原版 pkg/app/rpc_app.go ResolveModelOption）：
+        // serve 启动时切换活跃模型；SetAgentModel 先于首个 prompt 入队，必被先处理。
+        match apply_model_flag(rd, flags.string(f, "model", "")) {
+          result.Err(msg) -> fail(msg)
+          result.Ok(_) -> real_serve_started(f, rd, args, run_id)
+        }
+      }
+    }
+  }
+}
+
+// 纯解析：--model 值 → Model 或错误文案。锚点：原版 pkg/app/rpc_app.go:516
+// ResolveModelOption（provider/id 精确匹配，纯 id 遍历；失败 "unknown model: %s"）。
+pub fn resolve_model_value(cfg, value) {
+  let v = str.trim(value)
+  if str.length(v) == 0 {
+    result.Err("empty model value")
+  } else {
+    match acp_model_from_value(cfg, v) {
+      option.Some(m) -> result.Ok(m)
+      option.None -> result.Err(str.concat("unknown model: ", v))
+    }
+  }
+}
+
+// 解析并应用 --model；空值跳过（用默认 config 模型）。
+pub fn apply_model_flag(rd, value) {
+  let v = str.trim(value)
+  if str.length(v) == 0 {
+    result.Ok(0)
+  } else {
+    match resolve_model_value(deps.config_of(rd), v) {
+      result.Ok(m) -> {
+        let _ = deps.set_agent_model(rd, m, acp_io.log)
+        result.Ok(0)
+      }
+      result.Err(msg) -> result.Err(msg)
+    }
+  }
+}
+
+fn real_serve_started(f, rd, args, run_id) {
+  {
+        let cdep = deps.deps_of(rd)
+        let home = deps.home_of(rd)
+                let supplied_id = flags.string(f, "id", "")
+        let supplied_file = flags.string(f, "id-file", "")
+        let with_id = if str.length(supplied_id) > 0 { args } else {
+          list.append(args, cons("--id", cons(run_id, nil)))
+        }
+        let full_args = if str.length(supplied_file) > 0 { with_id } else {
+          list.append(with_id, cons("--id-file", cons(id_path(home, run_id, ""), nil)))
+        }
+        match servectl.start_with_agent(deps.agent_of(rd), full_args, cdep) {
+
+                    ctl.ServeResult(code, stderr, run_id, _, socket, dir, session_id) -> {
+            if code != 0 {
+              if str.length(stderr) > 0 { acp_io.log(stderr) }
+              code
+            } else {
+                                                        let _ = deps.set_server_session(rd, session_id)
+              // ACP server 的 sid 取自 deps 的 sid_box；必须与 run.json / legacy ctl 同一 sid。
+              let _ = deps.set_session_id(rd, session_id)
+              let _ = servectl.record_acp_socket(cdep, run_id, paths.control_socket(dir))
+              let _ = servectl.record_session(cdep, run_id, session_id)
+              acp_io.log(str.concat("serving ", str.concat(run_id, str.concat(" ", socket))))
+              serve_acp_socket(rd, dir)
+            }
+          }
+        }
+      }
+}
+
+fn client_fetch(pid) {
+
+  let _ = send(pid, client.FetchClient(self()))
+  match recv() {
+    client.ClientReply(client.WatchResult(code, _)) -> code
+  }
+}
+
+fn client_fetch_count(pid) {
+  let _ = send(pid, client.FetchClient(self()))
+  match recv() {
+    client.ClientReply(client.WatchResult(_, printed)) -> list.length(printed)
+  }
+}
+
+fn wait_done(pid, deadline) {
+  if client.is_done(pid) { 0 } else if deadline > 0 && time.monotonic_ms() >= deadline { 2 } else {
+    let _ = time.sleep(20)
+    wait_done(pid, deadline)
+  }
+}
+
+fn finish_watch(pid, deadline, timeout_text, rd, rid, from_seq) {
+  let code = wait_done(pid, deadline)
+  let _ = report_timeout("watch", timeout_text, code)
+  let result_code = client_fetch(pid)
+  // W3-2：watch 的 seq 接续点——终值 = from_seq + len(printed)（恒等式）；只 ACP 分支落盘。
+  let _ = if str.length(rid) > 0 {
+    servectl.record_watch_seq(deps.deps_of(rd), rid, from_seq + client_fetch_count(pid))
+  } else { 0 }
+  let _ = transport.close_all(deps.transport_of(rd))
+  if code != 0 { code } else { result_code }
+}
+
+// W3-2：--since 字节旁路（原版 watch_model.go:503-532 machineWatch）——只读 events.jsonl，
+// 不解析 ACP socket、不建立连接；output 走 stdout（print 语义），warn 走 stderr。
+fn watch_since(rd, rid, since) {
+  let path = paths.events_path(paths.run_dir(deps.home_of(rd), rid))
+  let size_of = fn(p) {
+    match fs_lib.stat(p) {
+      result.Ok(st) -> result.Ok(fs_lib.stat_size(st))
+      result.Err(e) -> result.Err(e)
+    }
+  }
+  eventsctl.machine_read(fn(p, off, len) { fs_lib.read_range(p, off, len) }, size_of,
+    fn(text) { print(text) }, fn(text) { acp_io.log(text) }, path, since)
+}
+
+fn real_watch(args) {
+  match read_flags(args) {
+    result.Err(msg) -> fail(msg)
+    result.Ok(f) -> match deps.build() {
+      result.Err(msg) -> fail(msg)
+      result.Ok(rd) -> {
+        let id = flags.string(f, "id", "")
+        let explicit = flags.string(f, "id-file", "")
+        let cdep = deps.deps_of(rd)
+        // W3-2：--since 与 --follow 的分支顺序按原版（watch_model.go:436/:460）：
+        // --follow 优先走 ACP follow；只给 --since 时才走 events.jsonl 字节旁路。
+        let follow = flags.bool(f, "follow")
+        let since = str.to_int(flags.string(f, "since", "-1"))
+        let bypass = since >= 0 && follow == false
+        let target = if bypass {
+          resolve.machine(cdep, id, explicit)
+        } else { resolve.resolve(cdep, id, explicit) }
+        match target {
+          resolve.Failed(code, msg) -> fail_with(code, msg)
+          resolve.Resolved(rid, file) -> if bypass {
+            watch_since(rd, rid, since)
+          } else {
+            let from = subscription_from(f)
+            let timeout_text = if str.length(flags.string(f, "timeout", "")) > 0 {
+              flags.string(f, "timeout", "")
+            } else { "10m" }
+            let deadline = deadline_for(timeout_text, "watch")
+            match route_of_file(cdep, file) {
+              acpclient.Acp(c, sid, _) -> {
+                let from_seq = servectl.read_watch_seq(cdep, rid)
+                let pid = acpclient.watch(c, sid, flags.bool(f, "follow"), timeout_text,
+                  cdep, from_seq)
+                finish_watch(pid, deadline, timeout_text, rd, rid, from_seq)
+              }
+              acpclient.Legacy(addr) -> {
+                if str.length(addr) == 0 {
+                  fail_with(1, str.concat("bad id file: ", file))
+                } else {
+                  let pid = client.watch(addr, from, flags.bool(f, "follow"),
+                    timeout_text, cdep)
+                  let _ = transport.register(deps.transport_of(rd), addr, pid)
+                  finish_watch(pid, deadline, timeout_text, rd, "", -1)
+                }
+              }
+              acpclient.Unusable(msg) -> fail_with(1, msg)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+
+fn finish_send(pid, deadline, timeout_text, rd) {
+  let wait_code = wait_send(pid, deadline)
+  let _ = report_timeout("send", timeout_text, wait_code)
+  let r = sendctl.result(pid)
+  let _ = report_prompt_error(r)
+  let _ = transport.close_all(deps.transport_of(rd))
+  if wait_code != 0 { wait_code } else { sendctl.result_code(r) }
+}
+
+fn real_send(args) {
+  match read_flags(args) {
+    result.Err(msg) -> fail(msg)
+    result.Ok(f) -> match deps.build() {
+      result.Err(msg) -> fail(msg)
+      result.Ok(rd) -> {
+        let id = flags.string(f, "id", "")
+        let explicit = flags.string(f, "id-file", "")
+        let cdep = deps.deps_of(rd)
+        match resolve.resolve(cdep, id, explicit) {
+          resolve.Failed(code, msg) -> fail_with(code, msg)
+          resolve.Resolved(rid, file) -> {
+            let from = subscription_from(f)
+            let timeout_text = if str.length(flags.string(f, "timeout", "")) > 0 {
+              flags.string(f, "timeout", "")
+            } else { "4m" }
+            let deadline = deadline_for(timeout_text, "send")
+            match route_of_file(cdep, file) {
+              acpclient.Acp(c, sid, _) -> {
+                let pid = acpclient.send_start(c, sid, positional_text(args),
+                  flags.bool(f, "wait"), flags.bool(f, "summary"), rid, cdep)
+                finish_send(pid, deadline, timeout_text, rd)
+              }
+              acpclient.Legacy(addr) -> {
+                if str.length(addr) == 0 {
+                  fail_with(1, str.concat("bad id file: ", file))
+                } else {
+                  let connect = ctl.deps_connect(cdep)
+                  let sid = ctl.socket_id(connect(addr, "cli-send"))
+                  let pid = sendctl.start(sid, positional_text(args),
+                    flags.bool(f, "wait"), flags.bool(f, "summary"), rid, 1, from, cdep)
+                  let _ = transport.register(deps.transport_of(rd), "cli-send", pid)
+                  finish_send(pid, deadline, timeout_text, rd)
+                }
+              }
+              acpclient.Unusable(msg) -> fail_with(1, msg)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+
+fn wait_send(pid, deadline) {
+  if sendctl.is_done(pid) { 0 } else if deadline > 0 && time.monotonic_ms() >= deadline { 2 } else {
+    let _ = time.sleep(20)
+    wait_send(pid, deadline)
+  }
+}
+
+// 超时值来自 --timeout 本身，不再用固定 60s 轮询上限（F-GS1-4）。
+fn deadline_for(text, cmd) {
+  let ms = flags.duration_ms(text, flags.default_timeout_ms(cmd))
+  if ms > 0 { time.monotonic_ms() + ms } else { 0 }
+}
+
+fn report_timeout(cmd, text, code) {
+  if code == 2 {
+    let _ = file.write("/dev/stderr", str.concat(flags.timeout_message(cmd, text), "\n"))
+    0
+  } else { 0 }
+}
+
+// prompt 失败的 JSON-RPC error.message 由 client 逐字带回，CLI 写 stderr。
+// 原版 protocol/acp.go 对 prompt 失败统一加 `error: session/prompt failed: ` 前缀。
+fn report_prompt_error(r) {
+  let msg = sendctl.result_error(r)
+  if str.length(msg) == 0 { 0 }
+  else if str.index_of(msg, "error sending message:") == 0 {
+    // ACP 写失败与原版 send.go:84-87 同文案，不能再套 legacy 前缀。
+    let _ = file.write("/dev/stderr", str.concat(msg, "\n"))
+    0
+  } else {
+    let _ = file.write("/dev/stderr", str.concat("error: session/prompt failed: ",
+      str.concat(msg, "\n")))
+    0
+    }
+}
+
+fn real_kill(args) {
+  match read_flags(args) {
+    result.Err(msg) -> fail(msg)
+    result.Ok(f) -> {
+            let id = flags.string(f, "id", "")
+      let explicit = flags.string(f, "id-file", "")
+      let target = if str.length(id) > 0 { id } else { positional_text(args) }
+      if str.length(target) == 0 && str.length(explicit) == 0 {
+        fail("missing id")
+      } else {
+        match deps.build() {
+          result.Err(msg) -> fail(msg)
+          result.Ok(rd) -> {
+            let cdep = deps.deps_of(rd)
+            match resolve.resolve(cdep, target, explicit) {
+              resolve.Failed(code, msg) -> fail_with(code, msg)
+                                          resolve.Resolved(rid, file) -> {
+                let code = match route_of_file(cdep, file) {
+                  acpclient.Acp(c, sid, _) -> {
+                                                            let cancel = fn() { acpclient.cancel(c, sid, cdep) }
+                    killctl.run_file_acp(cdep, rid, file, flags.bool(f, "force"), cancel)
+                  }
+                  acpclient.Legacy(_) -> {
+                    let addr = addr_of(ctl.fs_read(ctl.deps_fs(cdep), file))
+                    let _ = if str.length(addr) > 0 {
+                      let _ = ctl.deps_connect(cdep)(addr, "cli-kill")
+                      0
+                    } else { 0 }
+                    killctl.run_file(cdep, rid, file, flags.bool(f, "force"))
+                  }
+                  acpclient.Unusable(msg) -> fail_with(1, msg)
+                }
+                let _ = transport.close_all(deps.transport_of(rd))
+                code
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn real_ls(args) {
+  match deps.build() {
+    result.Err(msg) -> fail(msg)
+    result.Ok(rd) -> listctl.run(deps.deps_of(rd))
+  }
+}
+
+// W8-4a：history 真实 handler。接线 = deps（fs/home/git root）注入 + 本文件
+// history_run（查询核心是 W8-3 的 modules/session/history.ta）。全程只读（H1）。
+// P2-2：git root 不再取 CLI 调用时值，而是 history_run 内按命中 run 的 cwd 推导。
+fn real_history(args) {
+  match args {
+    nil -> { print(history_usage()); 0 }
+    cons(action, rest) ->
+      if action == "help" || action == "-h" {
+        // skill 提示语 `ai history help` 口径：打印 per-action usage（F-GS1-1：不建 deps）。
+        print(history_usage())
+        0
+      } else if list.member(action, HISTORY_ACTIONS) == false {
+        let _ = file.write("/dev/stderr", str.concat(
+          str.concat("ai: unknown history action: ", str.concat(action, "\n")),
+          history_usage()))
+        2
+      } else {
+        match deps.build() {
+          result.Err(msg) -> fail(msg)
+          result.Ok(rd) -> {
+            let cdep = deps.deps_of(rd)
+            // P2-2：--id 的 session 根按命中 run.json 的 cwd 推导（send/ls/kill
+            // 同口径，跨目录可用）；run.json 无 cwd 时回退当前 git root
+            //（原版 sessionDirForRun 回退 os.Getwd() 的同位）。
+            let root_of = fn(cwd) {
+              if str.length(cwd) == 0 { deps.current_git_root() } else {
+                deps.git_root_of(cwd)
+              }
+            }
+            history_run(ctl.deps_fs(cdep), deps.home_of(rd), root_of,
+              action, rest, fn(s) { print(s) },
+              fn(s) { file.write("/dev/stderr", str.concat(s, "\n")) })
+          }
+        }
+      }
+  }
+}
+
+
+// D4：maxTurns 只由进程环境注入（取证/装配级），不进 ACP wire；默认 0 = 不限。
+// 生产 CLI 不设该变量时行为完全不变。
+fn acp_max_turns() {
+  match os.getenv("AI6_MAX_TURNS") {
+    option.Some(raw) -> {
+      let n = str.to_int(str.trim(raw))
+      if n > 0 { n } else { 0 }
+    }
+    option.None -> 0
+  }
+}
+
+// ---------- ACP stdio 前端（ACP-3） ----------
+// stdout 只写 JSON-RPC 帧；配置告警走 acp_io.log → stderr。
+// ACP 与 serve 共用 deps 装配；仅把 warn 改道 stderr（AC4a-3/4）。
+// 三个回调是 server.Runtime 的接缝：事件进 sink，TurnEnd 由真实 agent 发出。
+pub fn acp_real_start_turn(agent_deps, sid, text, sink) {
+  agent_loop.run_turn(agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp"), agent_deps, sink)
+}
+
+// W4-3：Runtime 层的 sid → actor 映射（只加不删）。registry 独占 entries。
+// GetAgent 返回 option：None 表示本 sid 尚未登记；已登记但忙时不覆盖。
+type AcpAgentLookup { AcpAgentLookup(found : option.Option(Pid)) }
+type AcpGetAgent { AcpGetAgent(sid : String, reply : Pid) }
+type AcpPutAgent { AcpPutAgent(sid : String, pid : Pid) }
+type AcpReapAgents { AcpReapAgents(reply : Pid) }
+type AcpReaped { AcpReaped(count : Int) }
+
+fn acp_agent_registry_loop(agents) {
+  receive {
+    AcpGetAgent(sid, reply) -> {
+      let _ = send(reply, AcpAgentLookup(dict.get(agents, sid)))
+      acp_agent_registry_loop(agents)
+    }
+    AcpPutAgent(sid, pid) -> acp_agent_registry_loop(dict.insert(agents, sid, pid))
+    AcpReapAgents(reply) -> {
+      list.each(agent_loop.stop, dict.values(agents))
+      let _ = send(reply, AcpReaped(dict.size(agents)))
+      acp_agent_registry_loop(dict.str_new())
+    }
+  }
+}
+
+pub fn acp_agent_registry_new() -> Pid {
+  spawn(fn { acp_agent_registry_loop(dict.str_new()) })
+}
+
+// W4-5：session/load 的 agent 面。state 来自调用方对 session_actor.replay(store)
+// 的 lazy 结果；hydration 只灌入该 sid 自己的常驻 actor，不借用其它 sid。
+pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
+  match hydrate.decode_history(state) {
+    result.Err(err) -> {
+      let _ = acp_io.log(str.concat("acp hydrate decode failed: ", hydrate.error_kind(err)))
+      false
+    }
+    result.Ok(hs) -> {
+      let seq = match json.object_get(state, "lastSeq") {
+        json.JInt(n) -> n + 1
+        _ -> 1
+      }
+      let found = acp_agent_registry_pid(registry, sid)
+      let pid = if option.is_some(found) {
+        option.unwrap(found)
+      } else {
+        let created = agent_loop.spawn_idle(agent_deps, sink)
+        let _ = send(registry, AcpPutAgent(sid, created))
+        created
+      }
+      agent_loop.hydrate_full(pid, hs, seq)
+      true
+    }
+  }
+}
+
+// W4-4：可观测的 registry 快照（reap 前后用 monitor 验证 pid 退出）。
+pub fn acp_agent_registry_pid(registry, sid) -> option.Option(Pid) {
+  let _ = send(registry, AcpGetAgent(sid, self()))
+  receive {
+    AcpAgentLookup(found) -> found
+  }
+}
+
+// W4-4：停掉全部常驻 actor 并清空映射；shutdown / EOF 调用。
+pub fn acp_agent_reap_all(registry) -> Int {
+  let _ = send(registry, AcpReapAgents(self()))
+  receive {
+    AcpReaped(count) -> count
+  }
+}
+
+// W4-4：复用 broker 把每次 start_turn 收口到同一 sid 的常驻 actor。
+// 单独 actor 的好处：server actor 的邮箱不会被 AgentLookup / ProbeDone 插队。
+type AcpReuseStart {
+    AcpReuseStart(deps : agent_types.Deps, sid : String, text : String, sink : Pid, reply : Pid)
+}
+type AcpReuseStarted { AcpReuseStarted(pid : Pid) }
+
+fn acp_reuse_start_one(registry, agent_deps, sid, text, sink) {
+  let _ = send(registry, AcpGetAgent(sid, self()))
+  let found = receive {
+    AcpAgentLookup(v) -> v
+  }
+  let prompt = agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp")
+  if option.is_some(found) {
+    let pid = option.unwrap(found)
+        match agent_loop.try_prompt_if_idle_timed(pid, prompt) {
+      agent_loop.ProbeAccepted -> pid
+      // 忙时拒绝：排到同一常驻 actor 的队列，保持与外部语义「prompt 依次执行」一致。
+      agent_loop.ProbeBusy -> {
+        let _ = agent_loop.enqueue(pid, prompt)
+        pid
+      }
+      // 1000ms 探测超时是可检测失败：显式记 stderr，再把 prompt 排到同一 actor。
+      agent_loop.ProbeTimeout -> {
+        let _ = acp_io.log(str.concat("acp reuse probe timeout: ", sid))
+        let _ = agent_loop.enqueue(pid, prompt)
+        pid
+      }
+      // 陈旧回复/异型消息：同样按拒绝处理，记 stderr 并排队到同一 actor。
+      agent_loop.ProbeStale -> {
+        let _ = acp_io.log(str.concat("acp reuse probe stale reply: ", sid))
+        let _ = agent_loop.enqueue(pid, prompt)
+        pid
+      }
+    }
+  } else {
+    let pid = acp_real_start_turn(agent_deps, sid, text, sink)
+    let _ = send(registry, AcpPutAgent(sid, pid))
+    pid
+  }
+}
+
+fn acp_reuse_broker_loop(registry) {
+  receive {
+    AcpReuseStart(deps, sid, text, sink, reply) -> {
+      let pid = acp_reuse_start_one(registry, deps, sid, text, sink)
+      let _ = send(reply, AcpReuseStarted(pid))
+      acp_reuse_broker_loop(registry)
+    }
+  }
+}
+
+pub fn acp_reuse_broker_new(registry) -> Pid {
+  spawn(fn { acp_reuse_broker_loop(registry) })
+}
+
+pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
+  let _ = send(broker, AcpReuseStart(agent_deps, sid, text, sink, self()))
+  receive {
+    AcpReuseStarted(pid) -> pid
+  }
+}
+
+pub fn acp_real_cancel(agent) { agent_loop.cancel(agent) }
+
+pub fn acp_real_enqueue(agent, sid, text) {
+  acp_real_enqueue_source(agent, sid, text, "user")
+}
+
+pub fn acp_real_enqueue_source(agent, sid, text, source) {
+  agent_loop.enqueue(agent, agent_types.Prompt(sid, text, source, acp_max_turns(), "acp"))
+}
+
+// ACP 的 /skill:<name> 不是命令：在普通 prompt 路径展开技能全文再驱动 turn。
+pub fn acp_prompt_text(cmd_deps, text) {
+  let t = str.trim(text)
+  if str.length(t) >= 7 && str.substr(t, 0, 7) == "/skill:" {
+    match commands.run(cmd_deps, t) {
+      commands.Prompt(expanded) -> expanded
+      _ -> text
+    }
+  } else { text }
+}
+
+type SetSid { SetSid(sid : String) }
+type GetSid { GetSid(reply : Pid) }
+type GetModelDeps { GetModelDeps(reply : Pid) }
+type SetModelDeps { SetModelDeps(d : agent_types.Deps) }
+type Closed { Closed }
+
+fn acp_sid_loop(current) {
+  receive {
+    SetSid(sid) -> acp_sid_loop(sid)
+    GetSid(reply) -> {
+      let _ = send(reply, current)
+      acp_sid_loop(current)
+    }
+  }
+}
+
+fn acp_current_sid(sids) {
+  let _ = send(sids, GetSid(self()))
+  match recv() { sid -> sid }
+}
+
+// set_config_option 切换模型后，后续 turn 必须用新 deps 起 loop。
+fn acp_model_deps_loop(d) {
+  receive {
+    GetModelDeps(reply) -> {
+      let _ = send(reply, d)
+      acp_model_deps_loop(d)
+    }
+    SetModelDeps(next) -> acp_model_deps_loop(next)
+  }
+}
+
+fn acp_current_model_deps(ref) {
+  let _ = send(ref, GetModelDeps(self()))
+  match recv() { d -> d }
+}
+
+fn acp_models(cfg) {
+  match cfg {
+    config.Config(_, _, _, _, _, _, models, _, _, _, _, _) ->
+      list.map(fn(m) {
+        match m {
+          config.Model(id, provider, _, _, _, _, _, _, _) -> acp.ModelSpec(id, id, provider)
+        }
+      }, models)
+  }
+}
+
+fn acp_commands(cfg) {
+  match cfg {
+    config.Config(_, _, _, _, _, _, _, skills, _, _, _, _) ->
+      list.map(fn(cmd) {
+        match cmd {
+          commands.CommandInfo(name, description, _) -> acp.Command(name, description)
+        }
+      }, commands.available(list.map(fn(sk) {
+        match sk {
+          config.Skill(name, description, _, _, _, _, _) ->
+            commands.SkillInfo(name, description)
+        }
+      }, skills)))
+  }
+}
+
+// ---------- session/load：WAL → ACP 回放历史适配器（ACP-4b） ----------
+// 严格对照原版 replayHistory / sendReplayText：
+// 跳过 metadata.kind=compactionSummary/runtimeState；user 文本→user_message_chunk；
+// assistant thinking→agent_thought_chunk、正文→agent_message_chunk；tool call→tool_call
+// 与 tool_call_update；中断而悬空的 call 在末尾按 completed 收尾。
+type WalToolResult { WalToolResult(id : String, text : String, ok : Bool) }
+
+const COMPACT_PREFIX = "The conversation history before this point was compacted into the following summary:"
+
+fn acp_array(v) {
+  if json.is_array(v) { json.array_items(v) } else { nil }
+}
+
+fn acp_bool(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn acp_skip_payload(payload) {
+  // 真实 session store 的 kind 在 message.metadata.kind；语义 payload 仍读 meta.kind。
+  let kind = js(json.object_get(payload, "meta"), "kind",
+    js(json.object_get(payload, "metadata"), "kind", ""))
+  kind == "compactionSummary" || kind == "runtimeState"
+}
+
+fn acp_block_text(block, thinking) {
+  if thinking { js(block, "thinking", "") } else { js(block, "text", "") }
+}
+
+fn acp_block_history(role, block) {
+  let thinking = js(block, "type", "") == "thinking" ||
+    js(block, "thinking", "") != ""
+  let text = acp_block_text(block, thinking)
+  if text == "" || acp_skip_payload(block) { nil } else if role == "user" {
+    [acp.HistoryUser(text)]
+  } else if role == "assistant" {
+    if thinking { [acp.HistoryThought(text)] } else { [acp.HistoryAgent(text)] }
+  } else { nil }
+}
+
+fn acp_tool_result(payload) {
+  let role = js(payload, "role", "")
+  if role != "tool" && role != "toolResult" { option.None } else {
+    let id = js(payload, "toolCallId", "")
+    if id == "" { option.None } else {
+      let text = list.foldl(fn(acc, block) {
+        let t = js(block, "text", "")
+        if t == "" { acc } else { str.concat(acc, t) }
+      }, "", acp_array(json.object_get(payload, "content")))
+      option.Some(WalToolResult(id, text,
+        acp_bool(payload, "isError", false) == false))
+    }
+  }
+}
+
+fn acp_find_result(id, results) {
+  match results {
+    nil -> option.None
+    cons(r, rest) -> match r {
+      WalToolResult(rid, _, _) -> if rid == id { option.Some(r) } else { acp_find_result(id, rest) }
+    }
+  }
+}
+
+fn acp_call_args(call) {
+  let encoded = js(call, "argumentsJson", "")
+  if encoded == "" {
+    // 真实 WAL 的 content toolCall 直接用 arguments 对象，不包 JSON 字符串。
+    json.object_get(call, "arguments")
+  } else {
+    match json.try_parse(encoded) {
+      result.Ok(args) -> args
+      result.Err(_) -> json.JNull
+    }
+  }
+}
+
+fn acp_content_calls(payload) {
+  list.foldl(fn(acc, block) {
+    if js(block, "type", "") == "toolCall" && js(block, "id", "") != "" {
+      list.append(acc, [block])
+    } else { acc }
+  }, nil, acp_array(json.object_get(payload, "content")))
+}
+
+fn acp_call_history(results, calls) {
+  list.foldl(fn(acc, call) {
+    let id = js(call, "id", "")
+    if id == "" { acc } else {
+      match acp_find_result(id, results) {
+        option.Some(r) -> match r {
+          WalToolResult(_, text, ok) -> list.append(acc, [acp.HistoryTool(id,
+            js(call, "name", ""), acp_call_args(call), text, ok)])
+        }
+        option.None -> acc
+      }
+    }
+  }, nil, calls)
+}
+
+fn acp_dangling_history(calls) {
+  list.map(fn(call) {
+    acp.HistoryTool(js(call, "id", ""), js(call, "name", ""), acp_call_args(call), "", true)
+  }, calls)
+}
+
+fn acp_calls_of(payload) {
+  if acp_skip_payload(payload) { nil } else if js(payload, "role", "") != "assistant" {
+    nil
+  } else {
+    list.append(acp_array(json.object_get(payload, "toolCalls")),
+      acp_content_calls(payload))
+  }
+}
+
+fn acp_dangling_calls(messages, results) {
+  list.foldl(fn(acc, payload) {
+    list.foldl(fn(inner, call) {
+      let id = js(call, "id", "")
+      if id == "" { inner } else {
+        match acp_find_result(id, results) {
+          option.Some(_) -> inner
+          option.None -> list.append(inner, [call])
+        }
+      }
+    }, acc, acp_calls_of(payload))
+  }, nil, messages)
+}
+
+fn acp_message_history(results, payload) {
+  if acp_skip_payload(payload) { nil } else {
+    let role = js(payload, "role", "")
+    let from_blocks = list.foldl(fn(acc, block) {
+      list.append(acc, acp_block_history(role, block))
+    }, nil, acp_array(json.object_get(payload, "content")))
+    let is_summary = list.foldl(fn(yes, block) {
+      yes || str.index_of(js(block, "text", ""), COMPACT_PREFIX) == 0
+    }, false, acp_array(json.object_get(payload, "content")))
+    if is_summary { nil } else {
+      list.append(from_blocks, acp_call_history(results, acp_calls_of(payload)))
+    }
+  }
+}
+
+pub fn acp_history_from_wal(s) {
+  acp_history_from_messages(json.array_items(json.object_get(s, "messages")))
+}
+
+// D24：终态 reason 为 stop/end_turn/length；tool_calls/toolUse 仅在该 turn
+// 没有悬挂工具调用时收尾，悬挂判定复用 acp_dangling_calls 的结果。
+fn acp_terminal_reason(reason, dangling) {
+  if reason == "stop" || reason == "end_turn" || reason == "length" { true }
+  else {
+    (reason == "tool_calls" || reason == "toolUse") && list.length(dangling) == 0
+  }
+}
+
+// 从消息尾部倒着找第一个可见的业务消息：终态 assistant 表示 turn 已收尾；
+// toolResult 是工具回合中间态，跳过；遇到 user 说明本轮未收尾。
+fn acp_turn_complete_rev(messages, dangling) {
+  match messages {
+    nil -> false
+    cons(payload, rest) -> {
+      if acp_skip_payload(payload) { acp_turn_complete_rev(rest, dangling) }
+      else {
+        let role = js(payload, "role", "")
+        if role == "assistant" {
+          acp_terminal_reason(js(payload, "stopReason", ""), dangling)
+        } else if role == "user" { false }
+        else { acp_turn_complete_rev(rest, dangling) }
+      }
+    }
+  }
+}
+
+// ACP loadSession：消息来自 session store 的 EnsureFullyLoaded（同一会话只全扫一次）。
+pub fn acp_history_from_messages(messages) {
+  let results = list.foldl(fn(acc, payload) {
+    match acp_tool_result(payload) {
+      option.Some(r) -> list.append(acc, [r])
+      option.None -> acc
+    }
+  }, nil, messages)
+  let dangling = acp_dangling_calls(messages, results)
+  let history = list.append(
+    list.foldl(fn(acc, payload) {
+      list.append(acc, acp_message_history(results, payload))
+    }, nil, messages),
+    acp_dangling_history(dangling))
+  if acp_turn_complete_rev(list.reverse(messages), dangling) {
+    list.append(history, [acp.HistoryTurnEnd("done")])
+  } else { history }
+}
+
+// provider/id 与原版 ResolveModelOption 一致；纯 id 按 config.find_model 解析。
+pub fn acp_model_from_value(cfg, value) {
+  let slash = str.index_of(value, "/")
+  if slash < 0 {
+    config.find_model(cfg, value)
+  } else {
+    let provider = str.substr(value, 0, slash)
+    let id = str.substr(value, slash + 1, str.length(value) - slash - 1)
+    match cfg {
+      config.Config(_, _, _, _, _, _, models, _, _, _, _, _) ->
+        list.foldl(fn(found, m) {
+          match found {
+            option.Some(_) -> found
+            option.None -> match m {
+              config.Model(mid, mp, _, _, _, _, _, _, _) ->
+                if mid == id && mp == provider { option.Some(m) } else { option.None }
+            }
+          }
+        }, option.None, models)
+    }
+  }
+}
+
+// 从 real_acp 抽出的 Runtime 装配：stdio 与 UDS 两个入口共用同一套 ACP 协议能力。
+// pub 供 L1 注入假 wrapper/假 LLM 验证 --model 装配链（P1-2）。
+pub fn acp_runtime(rd, owner) {
+  let cfg = deps.config_of(rd)
+  let home = deps.home_of(rd)
+  let session_root = deps.session_root(home)
+  let agent_deps = deps.agent_deps_current(rd)
+  let sids = spawn(fn { acp_sid_loop("") })
+  let depref = spawn(fn { acp_model_deps_loop(agent_deps) })
+  let acp_registry = acp_agent_registry_new()
+  let acp_broker = acp_reuse_broker_new(acp_registry)
+  let models = acp_models(cfg)
+  let commands = acp_commands(cfg)
+  let new_session = fn() {
+    let sid = deps.session_id(rd)
+    let _ = send(sids, SetSid(sid))
+    sid
+  }
+  let has_session = fn(sid) {
+    // deps.session_root 已是 <home>/.ai/sessions/<git-root>，不要再当 git root 传一次。
+    file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
+  }
+  let history = fn(sid) {
+    let _ = send(sids, SetSid(sid))
+    // D8：UI replay 仍读磁盘全量；先切 deps 的 sid_box，避免新进程里读到空会话。
+    let _ = deps.set_session_id(rd, sid)
+    match deps.command_deps_of(rd) {
+      commands.Deps(commands.Read(_, _, _, read_messages, _, _), _) ->
+        acp_history_from_messages(read_messages())
+    }
+  }
+  let hydrate_session = fn(load_sid, sink) {
+    // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。
+    let _ = send(sids, SetSid(load_sid))
+    let _ = deps.set_session_id(rd, load_sid)
+    let state = session_actor.replay(deps.session_store_of(rd))
+    acp_load_hydrate(acp_current_model_deps(depref), acp_registry, load_sid, sink, state)
+  }
+  let cmd_deps = deps.command_deps_of(rd)
+  let start_turn = fn(prompt_sid, text, sink) {
+    let expanded = acp_prompt_text(cmd_deps, text)
+    acp_real_start_turn_reuse_broker(acp_broker, acp_current_model_deps(depref),
+      prompt_sid, expanded, sink)
+  }
+  let cancel = fn(agent) { acp_real_cancel(agent) }
+  let enqueue = fn(agent, text, source) {
+    acp_real_enqueue_source(agent, acp_current_sid(sids), text, source)
+  }
+  let set_model = fn(_id, value) {
+    match acp_model_from_value(cfg, value) {
+      option.Some(m) -> {
+        let _ = deps.set_agent_model(rd, m, acp_io.log)
+        let _ = deps.command_set_model(rd, m)
+        let _ = send(depref, SetModelDeps(deps.with_model(deps.agent_deps_of(rd), m)))
+        value
+      }
+      option.None -> value
+    }
+  }
+  let shutdown = fn() {
+    let _ = acp_agent_reap_all(acp_registry)
+    let _ = send(owner, Closed)
+    0
+  }
+  let get_config = fn(key, default) {
+    commands.effect_get_config(cmd_deps, key, default)
+  }
+  let run_command = fn(name, args) {
+    let line = str.concat("/", str.concat(name,
+      if str.length(args) == 0 { "" } else { str.concat(" ", args) }))
+    match commands.run(cmd_deps, line) {
+      commands.Reply(text) -> acp.CommandOk(text, json.JNull)
+      // W7-3 /env：结构化结果进 `_meta.commandResult`（明文只回请求方，I7/I8）。
+      commands.ReplyValue(text, value) -> acp.CommandOk(text, value)
+      commands.Fail(reason) -> acp.CommandFail(reason)
+      commands.Prompt(text) -> acp.CommandOk(str.concat("prompt: ", text), json.JNull)
+      commands.Quit -> {
+        let _ = shutdown()
+        acp.CommandOk("quit", json.JNull)
+      }
+    }
+  }
+  acp_server.Runtime(new_session, fn() { models }, fn() { commands },
+    has_session, history, hydrate_session, start_turn, cancel, enqueue, set_model,
+    run_command, shutdown, get_config)
+}
+
+// `ai acp` 与 serve 同形制注册 run，再并行开 UDS ACP 入口；stdio 路径不动。
+fn acp_register_and_listen(rd) {
+  let cdep = deps.deps_of(rd)
+  let id = ctl.deps_new_id(cdep)
+  let dir = paths.run_dir(deps.home_of(rd), id)
+  let created_at = ctl.deps_now(cdep)
+  let sock = paths.control_socket(dir)
+  let _ = servectl.register_acp_run(cdep, id, sock, "acp", id, created_at)
+  let _ = servectl.record_session(cdep, id, deps.session_id(rd))
+  let h = hub.new()
+  match unix.listen(sock, h) {
+    result.Err(e) -> {
+      acp_io.log(str.concat("acp socket listen failed: ", e))
+      option.None
+    }
+    result.Ok(s) -> {
+      let rt = acp_runtime(rd, self())
+      let _ = acp_server.start(rt, hub.conn_of(h))
+      option.Some(s)
+    }
+  }
+}
+
+fn real_acp(args) {
+  if list.member("--help", args) || list.member("-h", args) {
+    print(usage())
+    0
+  } else {
+    match deps.build_with_warn("", acp_io.log) {
+      result.Err(msg) -> {
+        acp_io.log(str.concat("acp: config: ", msg))
+        2
+      }
+      result.Ok(rd) -> {
+        let socket_server = acp_register_and_listen(rd)
+        let rt = acp_runtime(rd, self())
+        let _ = acp_server.start(rt, acp_io.start_conn())
+        receive { _ -> 0 }
+        match socket_server {
+          option.Some(s) -> {
+            let _ = unix.close(s)
+            0
+          }
+          option.None -> 0
+        }
+      }
+    }
+  }
+}
+
+fn real_help(cmd) {
+  // usage 只写 stdout，且在任何 deps.build() 之前返回（F-GS1-1）。
+  // history 的 per-action usage 在 src/main.ta 本文件（不在 modules/ctl/flags）。
+  if cmd == "history" { print(history_usage()) } else { print(flags.usage(cmd)) }
+  0
+}
+
+fn real_unknown(name) {
+  // 未知子命令：顶层 usage + 错误到 stderr、非零退出（原版 flag/usage 语义）。
+  let _ = file.write("/dev/stderr", str.concat("ai: unknown command: ",
+    str.concat(name, str.concat("\n", flags.usage("")))))
+  2
+}
+
+fn real_handlers() {
+  CliHandlersAcp(real_serve, real_watch, real_send, real_kill, real_ls,
+  real_acp, real_history, real_help, real_unknown)
+}
+
+fn main() {
+  let args = os.args()
+  let rest = if null?(args) { nil } else { cdr(args) }
+  os.exit(dispatch(rest, real_handlers()))
+}

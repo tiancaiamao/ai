@@ -1,0 +1,36 @@
+{
+  "id": "llm/error/reasoning-required",
+  "module": "llm",
+  "source": "原源码 /Users/genius/project/ai/pkg/llm/errors.go:104-119,129-174,197-214,277-323；/Users/genius/project/ai/pkg/agent/llm_retry.go:15-20,40-63,155-190；docs/modules/02-llm.md §5 R2.7-R2.8、§7",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "base_delay_ms": 1000,
+    "attempts": [
+      {
+        "status": 400,
+        "body": "{\"error\":{\"message\":\"reasoning_content must be passed back to the API\"}}"
+      },
+      {
+        "status": 200,
+        "body": ""
+      }
+    ]
+  },
+  "expect": {
+    "kind": "reasoning_required",
+    "retry_count": 1,
+    "requests": 2,
+    "events": [
+      "request:400:reasoning_required",
+      "retry:1:1000",
+      "request:200:api",
+      "done"
+    ],
+    "delays": [
+      1000
+    ]
+  }
+}

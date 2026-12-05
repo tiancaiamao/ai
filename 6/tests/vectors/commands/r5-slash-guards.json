@@ -1,0 +1,25 @@
+{
+  "id": "commands/r5-slash-guards",
+  "module": "commands",
+  "source": "R5 原版实测（ai send --wait）：/steer 空参 usage、/follow-up 非 busy、/abort 非 streaming；原源码 /Users/genius/project/ai/pkg/app/rpc_help_handlers.go:14-40、pkg/app/rpc_config_handlers.go:200-230",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "effects": {
+      "steer:": {"err": "usage: /steer <message>"},
+      "steer:STOP NOW": {"ok": "{\n  \"status\": \"steered\"\n}"},
+      "follow-up:hi": {"err": "agent is not busy"},
+      "abort:": {"err": "agent is not streaming"},
+      "set:steering-mode bogus": {"err": "invalid steering mode; valid: all, immediate, one-at-a-time"},
+      "set:follow-up-mode bogus": {"err": "invalid follow-up mode; valid: all, immediate, one-at-a-time"}
+    },
+    "steps": [
+      {"line": "/steer", "outcome": "Fail", "contains": ["/steer failed: usage: /steer <message>"]},
+      {"line": "/steer STOP NOW", "outcome": "Reply", "contains": ["\"status\": \"steered\""]},
+      {"line": "/follow-up hi", "outcome": "Fail", "contains": ["/follow-up failed: agent is not busy"]},
+      {"line": "/abort", "outcome": "Fail", "contains": ["/abort failed: agent is not streaming"]},
+      {"line": "/set steering-mode bogus", "outcome": "Fail", "contains": ["/set failed: invalid steering mode; valid: all, immediate, one-at-a-time"]},
+      {"line": "/set follow-up-mode bogus", "outcome": "Fail", "contains": ["/set failed: invalid follow-up mode; valid: all, immediate, one-at-a-time"]}
+    ]
+  },
+  "expect": {"catalog_names": [], "available_last": ""}
+}

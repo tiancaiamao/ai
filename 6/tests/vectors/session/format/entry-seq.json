@@ -1,0 +1,30 @@
+{
+  "id": "session/format/entry-seq",
+  "module": "session",
+  "source": "规格推导 docs/design/session-and-resume.md §3.2、§9 A5（seq 为 ai6 追加字段）；原源码 /Users/genius/project/ai/pkg/session/entries.go:48-70（未知字段忽略）",
+  "normalize": [],
+  "input": {
+    "entry": {
+      "type": "message",
+      "id": "m-1",
+      "parentId": null,
+      "timestamp": "2026-11-27T00:00:01Z",
+      "seq": 7,
+      "message": {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "t"
+          }
+        ],
+        "timestamp": 1764192001000
+      },
+      "unknown": "drop me"
+    }
+  },
+  "expect": {
+    "line": "{\"id\":\"m-1\",\"message\":{\"content\":[{\"text\":\"t\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":1764192001000},\"parentId\":null,\"seq\":7,\"timestamp\":\"2026-11-27T00:00:01Z\",\"type\":\"message\"}\n",
+    "seq": 7
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "auth/env-fallback",
+  "module": "auth",
+  "source": "原版 /Users/genius/project/ai/pkg/config/auth.go ResolveAPIKeyWithProxy/resolveAPIKeyFromAuth（auth-first、provider 专属 env、大小写不敏感 provider 键）；P8 AC1；无 auth entry 时回退 provider 专属 env",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "provider": "opencode",
+    "env": {
+      "HOME": "/home/ai6",
+      "OPENCODE_API_KEY": "provider-env-key"
+    },
+    "files": {}
+  },
+  "expect": {
+    "key": "provider-env-key"
+  }
+}

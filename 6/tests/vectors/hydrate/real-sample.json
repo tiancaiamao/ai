@@ -1,0 +1,150 @@
+{
+  "id": "hydrate/real-sample",
+  "module": "agent/hydrate",
+  "source": "实测：只读复制 /Users/genius/.ai/sessions/--Users-genius-project-ai--/f2c43600-6411-4655-864c-65042b127056/messages.jsonl 的 4/5/69/72 行到 /tmp/W4-1-real-messages.jsonl；原版 /Users/genius/project/ai/pkg/session/entries.go:88-103,163-250",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "8e98cef6",
+        "parentId": "2ec6b457",
+        "timestamp": "2026-09-05T23:54:40.933905Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "**Assessing available skills for exploration**"
+            },
+            {
+              "id": "call_PLodluEDRiWFgvNZP5uQrR1Y",
+              "type": "toolCall",
+              "name": "find_skill",
+              "arguments": {
+                "load": false,
+                "name": "",
+                "query": "learn codebase repository conventions prompts agent loop"
+              }
+            }
+          ],
+          "timestamp": 1788652480897,
+          "metadata": {
+            "kind": "assistant"
+          },
+          "api": "openai-codex-responses",
+          "provider": "openai-codex",
+          "model": "gpt-5.6-luna",
+          "usage": {
+            "input": 4265,
+            "output": 168,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 4433,
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0
+            }
+          },
+          "stopReason": "tool_calls"
+        }
+      },
+      {
+        "type": "message",
+        "id": "7b27d301",
+        "parentId": "8e98cef6",
+        "timestamp": "2026-09-05T23:54:40.977867Z",
+        "message": {
+          "role": "toolResult",
+          "content": [
+            {
+              "type": "text",
+              "text": "- agent-self-governance: Self-governance protocol for autonomous agents: WAL (Write-Ahead Log), VBR (Verify Before Reporting), ADL (Anti-Divergence Limit), VFM (Value-For-Mone...\n  Path: /Users/genius/.ai/skills/agent-self-governance/SKILL.md\n- code-rag: |\n  Path: /Users/genius/.ai/skills/code-rag/SKILL.md\n- coding-agent: Run Codex CLI, Claude Code, Kiro CLI, OpenCode, or Pi Coding Agent via background process for programmatic control.\n  Path: /Users/genius/.ai/skills/coding-agent/SKILL.md\n- debate: Orchestrate a real-time alternating debate between two subagents using ai serve/send. Judge controls rounds by prompting each agent in turn.\n  Path: /Users/genius/.ai/skills/debate/SKILL.md\n- explore: Explore codebases, repositories, or topics and collect key information for later phases. Use for code exploration, architecture analysis, and informat...\n  Path: /Users/genius/.ai/skills/explore/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill."
+            }
+          ],
+          "timestamp": 1788652480977,
+          "metadata": {
+            "kind": "tool_result"
+          },
+          "toolCallId": "call_PLodluEDRiWFgvNZP5uQrR1Y",
+          "toolName": "find_skill"
+        }
+      },
+      {
+        "type": "message",
+        "id": "9a8e943c",
+        "parentId": "e6d562fb",
+        "timestamp": "2026-09-05T23:59:07.68271Z",
+        "message": {
+          "role": "toolResult",
+          "content": [
+            {
+              "type": "text",
+              "text": "Successfully wrote 15761 bytes to /Users/genius/project/ai/explorer/goose.md"
+            }
+          ],
+          "timestamp": 1788652747676,
+          "metadata": {
+            "kind": "tool_result"
+          },
+          "toolCallId": "call_WLoiNFv4e0TETe0q6U5eJbuz",
+          "toolName": "write"
+        }
+      },
+      {
+        "type": "message",
+        "id": "0cdd5535",
+        "parentId": "4047be25",
+        "timestamp": "2026-09-05T23:59:18.872993Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "DONE"
+            }
+          ],
+          "timestamp": 1788652758872,
+          "metadata": {
+            "kind": "assistant"
+          },
+          "api": "openai-codex-responses",
+          "provider": "openai-codex",
+          "model": "gpt-5.6-luna",
+          "usage": {
+            "input": 19096,
+            "output": 5,
+            "cacheRead": 31232,
+            "cacheWrite": 0,
+            "totalTokens": 50333,
+            "cost": {
+              "input": 0,
+              "output": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "total": 0
+            }
+          },
+          "stopReason": "stop"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "assistant|||call_PLodluEDRiWFgvNZP5uQrR1Y:find_skill:{\"load\":false,\"name\":\"\",\"query\":\"learn codebase repository conventions prompts agent loop\"}|**Assessing available skills for exploration**|stop=tool_calls|tool=|err=false/false|kind=message|summary=|unknown=0",
+      "toolResult|- agent-self-governance: Self-governance protocol for autonomous agents: WAL (Write-Ahead Log), VBR (Verify Before Reporting), ADL (Anti-Divergence Limit), VFM (Value-For-Mone...\n  Path: /Users/genius/.ai/skills/agent-self-governance/SKILL.md\n- code-rag: |\n  Path: /Users/genius/.ai/skills/code-rag/SKILL.md\n- coding-agent: Run Codex CLI, Claude Code, Kiro CLI, OpenCode, or Pi Coding Agent via background process for programmatic control.\n  Path: /Users/genius/.ai/skills/coding-agent/SKILL.md\n- debate: Orchestrate a real-time alternating debate between two subagents using ai serve/send. Judge controls rounds by prompting each agent in turn.\n  Path: /Users/genius/.ai/skills/debate/SKILL.md\n- explore: Explore codebases, repositories, or topics and collect key information for later phases. Use for code exploration, architecture analysis, and informat...\n  Path: /Users/genius/.ai/skills/explore/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.|call_PLodluEDRiWFgvNZP5uQrR1Y|||stop=|tool=find_skill|err=false/false|kind=message|summary=|unknown=0",
+      "toolResult|Successfully wrote 15761 bytes to /Users/genius/project/ai/explorer/goose.md|call_WLoiNFv4e0TETe0q6U5eJbuz|||stop=|tool=write|err=false/false|kind=message|summary=|unknown=0",
+      "assistant|DONE||||stop=stop|tool=|err=false/false|kind=message|summary=|unknown=0"
+    ],
+    "ids": [
+      "8e98cef6",
+      "7b27d301",
+      "9a8e943c",
+      "0cdd5535"
+    ]
+  }
+}

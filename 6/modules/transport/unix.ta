@@ -1,0 +1,208 @@
+// modules/transport/unix.ta — W2-3：run 目录 Unix socket 的 Conn 适配与监听。
+// socket 文件生命周期由本模块负责（0600 / stale / 活 socket 冲突由 net.listen_unix 保证）；
+// 每条 accept 得到的 fd 只做「按行读 / 按行写 / 幂等关闭」，路由仍完全交给 W2-2 的 Hub。
+// 真实 fd 只出现在本文件与 stdio 适配层；协议层只看 conn.Conn。
+
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/framing" as framing
+import "ai6:modules/transport/hub" as hub
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/net" as net
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type Server {
+  Server(fd : Int, path : String, closer : Pid, acceptor : Pid)
+}
+
+type CloseNow { CloseNow(reply : Pid) }
+
+// fd 可能被多处要求关闭（EOF pump / Hub 写失败 / 进程退出）；closer 串行化并去重，
+// 避免重复 close 到一个已被复用的 fd 上。
+fn closer_loop(fd, closed) {
+  receive {
+    CloseNow(reply) -> {
+      if closed == false {
+        let _ = net.close(fd)
+        0
+      } else { 0 }
+      let _ = send(reply, 0)
+      closer_loop(fd, true)
+    }
+  }
+}
+
+fn close_fd(closer) {
+  let _ = send(closer, CloseNow(self()))
+  match recv() { _ -> 0 }
+}
+
+// ---------- 单条 UDS 连接的 Conn ----------
+
+type Data { Data(chunk : String) }
+type InputEof { InputEof }
+type ReadError { ReadError }
+type ReadRequest { ReadRequest(target : Pid) }
+
+fn deliver(rest, target, queued, eof) {
+  match target {
+    option.Some(t) -> match queued {
+      cons(line, more) -> {
+        let _ = send(t, conn.Line(line))
+        reader_loop(rest, option.None, more, eof)
+      }
+      nil -> if eof {
+        let _ = send(t, 'eof)
+        reader_loop(rest, option.None, nil, eof)
+      } else {
+        reader_loop(rest, target, queued, eof)
+      }
+    }
+    option.None -> reader_loop(rest, target, queued, eof)
+  }
+}
+
+fn reader_loop(rest, target, queued, eof) {
+  receive {
+    ReadRequest(t) -> deliver(rest, option.Some(t), queued, eof)
+    Data(chunk) -> match framing.scan(rest, chunk) {
+      framing.Scan(lines, next) -> deliver(next, target, list.append(queued, lines), eof)
+    }
+    InputEof -> deliver("", target, list.append(queued, framing.flush(rest)), true)
+    ReadError -> deliver("", target, list.append(queued, framing.flush(rest)), true)
+    _ -> reader_loop(rest, target, queued, eof)
+  }
+}
+
+// net.read 的 nil 表示 VM 已挂起本 actor 等 fd 可读；重试不会忙等。
+// EOF/硬错误关掉本连接，Hub 的 forwarder 会收到 'eof 并移除路由；其它连接不受影响。
+fn pump(reader, fd, closer) {
+  // net.read 有副作用：先 let 绑定再 match，避免 match 逐分支重复读取而吞掉后续数据。
+  let chunk = net.read(fd, 4096)
+  match chunk {
+    nil -> pump(reader, fd, closer)
+    'eof -> {
+      let _ = send(reader, InputEof)
+      let _ = close_fd(closer)
+      0
+    }
+    -1 -> {
+      let _ = send(reader, ReadError)
+      let _ = close_fd(closer)
+      0
+    }
+    chunk -> {
+      if string?(chunk) && str.length(chunk) > 0 {
+        let _ = send(reader, Data(chunk))
+        0
+      } else { 0 }
+      pump(reader, fd, closer)
+    }
+  }
+}
+
+fn write_all(fd, text, n) {
+  if n <= 0 { 0 } else {
+    let written = net.write(fd, text)
+    match written {
+      nil -> write_all(fd, text, n)
+      -1 -> -1
+      written -> if int?(written) && written > 0 && written <= n {
+        if written == n { 0 } else {
+          write_all(fd, str.substr(text, written, n - written), n - written)
+        }
+      } else { -1 }
+    }
+  }
+}
+
+fn conn_of_fd(fd) {
+  let reader = spawn(fn { reader_loop("", option.None, nil, false) })
+  let closer = spawn(fn { closer_loop(fd, false) })
+  let me = self()
+  let _ = spawn(fn { pump(reader, fd, closer) })
+  let id = str.concat("uds-", str.from_int(fd))
+  let read = fn(target) {
+    let _ = send(reader, ReadRequest(target))
+    0
+  }
+  let write = fn(frame) {
+    framing.write_line(fn(bytes) { write_all(fd, bytes, str.length(bytes)) }, frame)
+  }
+  let close = fn() { close_fd(closer) }
+  conn.Conn(id, read, write, close)
+}
+
+// W2-4：客户端侧 UDS 连接，和 server 侧 conn_of_fd 共用同一套 reader/writer/closer。
+// connect_unix_timeout 的 nil 代表连接仍在飞行中；这里按有界等待纪律直接报 timeout，
+// 不把无界重试留给调用方。
+pub fn connect(path, ms) {
+  let raw = net.connect_unix_timeout(path, ms)
+  match raw {
+    fd when int?(fd) && fd >= 0 -> result.Ok(conn_of_fd(fd))
+    'path_too_long -> result.Err("path_too_long")
+    'no_dir -> result.Err("no_dir")
+    'denied -> result.Err("denied")
+    'not_socket -> result.Err("not_socket")
+    'refused -> result.Err("refused")
+    'timeout -> result.Err("timeout")
+    nil -> result.Err("timeout")
+    _ -> result.Err("error")
+  }
+}
+
+// ---------- accept 循环 ----------
+
+
+fn accept_loop(fd, h) {
+  // net.accept 会在无连接时让 VM 挂起本 actor 等 fd；不能套 receive 等消息，
+  // 否则连接到达时没人调用 accept。停止由 close(fd) 唤醒 accept 返回 -1 完成。
+  let accepted = net.accept(fd)
+  match accepted {
+    cfd when int?(cfd) && cfd >= 0 -> {
+      // 立即 EOF 的连接也会走到这里：pump 关掉它，Hub 只标记该 slot 死亡，
+      // 不会给上游 ACP server 发 eof；accept 循环继续接收后续客户端。
+      let c = conn_of_fd(cfd)
+      let _ = hub.add_conn(h, c)
+      accept_loop(fd, h)
+    }
+    nil -> accept_loop(fd, h)
+    -1 -> 0
+    _ -> accept_loop(fd, h)
+  }
+}
+
+
+// path 的 0600 / stale 清理 / 活 socket 冲突都由 net.listen_unix 负责；
+// 这里只把错误符号变成可断言的字符串，避免协议层依赖 raw primitive 的 union 形状。
+pub fn listen(path, h) {
+  // 同上：listen_unix 会创建/清理 socket 文件，先绑定再 match。
+  let raw = net.listen_unix(path)
+  match raw {
+    fd when int?(fd) && fd >= 0 -> {
+      let closer = spawn(fn { closer_loop(fd, false) })
+      let acceptor = spawn(fn { accept_loop(fd, h) })
+      result.Ok(Server(fd, path, closer, acceptor))
+    }
+    'path_too_long -> result.Err("path_too_long")
+    'no_dir -> result.Err("no_dir")
+    'denied -> result.Err("denied")
+    'not_socket -> result.Err("not_socket")
+    'in_use -> result.Err("in_use")
+    _ -> result.Err("error")
+  }
+}
+
+// 正常退出：停止 accept、关监听 fd、移除 socket 文件。
+// 不等待 acceptor 回执：它可能正挂在 net.accept 的 fd 等待里，close(fd) 会唤醒它。
+pub fn close(s) {
+  match s {
+    Server(_, path, closer, _) -> {
+      let code = close_fd(closer)
+      let _ = file.remove(path)
+      code
+    }
+  }
+}

@@ -1,0 +1,194 @@
+{
+  "id": "tools/concurrency/peak",
+  "module": "tools",
+  "source": "原项目 pkg/agent/executor.go:19-59（semaphore 并发上限）；docs/modules/03-tools.md §4/§6 R3.6、§7；docs/design.md §5 P0 Feature 3(4)",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 1,
+    "maxChars": 10000,
+    "concurrency": {
+      "maxConcurrentTools": 5,
+      "queueTimeout": 2
+    },
+    "commands": [
+      "printf t0",
+      "printf t1",
+      "printf t2",
+      "printf t3",
+      "printf t4",
+      "printf t5",
+      "printf t6",
+      "printf t7",
+      "printf t8",
+      "printf t9"
+    ],
+    "proc": [
+      {
+        "code": 0,
+        "stdout": "t0",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t1",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t2",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t3",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t4",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t5",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t6",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t7",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t8",
+        "stderr": "",
+        "timedOut": false
+      },
+      {
+        "code": 0,
+        "stdout": "t9",
+        "stderr": "",
+        "timedOut": false
+      }
+    ]
+  },
+  "expect": {
+    "limit": 5,
+    "acquire": 10,
+    "release": 10,
+    "peak": 5,
+        "queued": 5,
+    "timeouts": 0,
+    "results": [
+      {
+        "ok": true,
+        "output": "t0"
+      },
+      {
+        "ok": true,
+        "output": "t1"
+      },
+      {
+        "ok": true,
+        "output": "t2"
+      },
+      {
+        "ok": true,
+        "output": "t3"
+      },
+      {
+        "ok": true,
+        "output": "t4"
+      },
+      {
+        "ok": true,
+        "output": "t5"
+      },
+      {
+        "ok": true,
+        "output": "t6"
+      },
+      {
+        "ok": true,
+        "output": "t7"
+      },
+      {
+        "ok": true,
+        "output": "t8"
+      },
+      {
+        "ok": true,
+        "output": "t9"
+      }
+    ],
+    "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "printf t0"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t1"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t2"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t3"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t4"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t5"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t6"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t7"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t8"
+      ],
+      [
+        "/bin/sh",
+        "-c",
+        "printf t9"
+      ]
+    ]
+  }
+}

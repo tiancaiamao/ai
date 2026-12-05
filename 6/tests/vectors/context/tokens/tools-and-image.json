@@ -1,0 +1,49 @@
+{
+  "id": "context/tokens/tools-and-image",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/context/token_estimation.go:10-20 EstimateTokens, :23-56 EstimateToolsTokens, :59-103 EstimateMessageTokens, :106-141 estimateMessageChars；docs/modules/05-context.md §5 R5.1、§7",
+  "normalize": ["sort:fields"],
+  "input": {
+    "system": "SYSTEM-PROMPT",
+    "tools": [
+      {
+        "name": "bash",
+        "description": "Run shell",
+        "parameters": {
+          "type": "object",
+          "properties": {"command": {"type": "string"}},
+          "required": ["command"]
+        }
+      },
+      {
+        "name": "read",
+        "description": "Read file",
+        "parameters": {
+          "type": "object",
+          "properties": {"path": {"type": "string"}},
+          "required": ["path"]
+        }
+      }
+    ],
+    "messages": [
+      {"role": "user", "visible": true, "content": [{"type": "text", "text": "hello"}]},
+      {"role": "assistant", "visible": true, "content": [
+        {"type": "thinking", "thinking": "reason"},
+        {"type": "tool_call", "name": "bash", "arguments": {"command": "echo hi"}}
+      ]},
+      {"role": "user", "visible": true, "content": [{"type": "image"}]},
+      {"role": "user", "visible": false, "content": [{"type": "text", "text": "hidden-long-text"}]}
+    ]
+  },
+  "expect": {
+    "system_chars": 13,
+    "tools_json": "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run shell\",\"parameters\":{\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"],\"type\":\"object\"}}},{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read file\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"}}}]",
+    "tools_json_chars": 335,
+    "tools_tokens": 83,
+    "tools_chars": 332,
+    "message_chars": 4836,
+    "estimate": 1295,
+    "repeat_100_hash_same": true
+  },
+  "comment": "tools_json 按 Go json.Marshal([]toolDef) 的 struct 字段顺序拼接：外层 type,function；内层 name,description,parameters(omitempty)。parameters 为 map，键按字典序升序（properties,required,type），与 TA json.write 一致。字符数为字节数，全部字符串为 ASCII；图片按 4800 chars 计，visible:false 消息计 0。tools_chars = (tools_json_chars/4)*4，与原版 EstimateTokens 把 EstimateToolsTokens 结果乘回 4 的写法一致。"
+}

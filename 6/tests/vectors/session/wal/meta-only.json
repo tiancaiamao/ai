@@ -1,0 +1,27 @@
+{
+  "id": "session/wal/meta-only",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §3/§5/§7；docs/design.md §4 D5、§5 P0 Feature 6、§6 边界条件；新格式不兼容旧 session R4.5；meta entry 只更新 meta，不动 messages，lastSeq 递增",
+  "normalize": [
+    "sort:fields"
+  ],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/tmp/x\",\"id\":\"s-meta-only\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n",
+      "{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"m1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+      "{\"id\":\"i2\",\"name\":\"new-name\",\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"title\":\"New Title\",\"type\":\"session_info\"}\n"
+    ]
+  },
+  "expect": {
+    "lastSeq": 2,
+    "lastCompaction": null,
+    "messages": [
+      "m1"
+    ],
+    "meta": {
+      "name": "new-name",
+      "title": "New Title"
+    },
+    "message_count": 1
+  }
+}

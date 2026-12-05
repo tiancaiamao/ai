@@ -1,0 +1,514 @@
+// modules/transport/hub.ta — W2-2：Conn 之上的多客户端汇聚层（先按路由向量实现）。
+// Hub 自身实现 Conn 契约：上游 ACP server 只看到一条 Conn；下游 Conn 用 fake 或真实端点注入。
+// 请求 id 只在 Hub 内部改写，response 恢复原 id 后定向回原连接。
+
+import "ai6:modules/transport/conn" as conn
+import "ai6:modules/transport/framing" as framing
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+
+pub type Hub { Hub(conn : conn.Conn, pid : Pid) }
+
+type Slot { Slot(idx : Int, id : String, c : conn.Conn, alive : Bool) }
+type Route { Route(uid : Int, idx : Int, orig : json.Json, load : Bool) }
+type LoadState { LoadState(uid : Int, idx : Int, updates : List(String), aborted : Bool) }
+type State {
+  State(slots : List(Slot), routes : List(Route), next : Int,
+    target : option.Option(Pid), queued : List(String), closed : Bool, removed : List(String),
+    active : option.Option(LoadState))
+}
+
+type AddReq { AddReq(c : conn.Conn, reply : Pid) }
+type AddReply { AddReply(idx : Int) }
+type Inbound { Inbound(idx : Int, text : String) }
+type Eof { Eof(idx : Int) }
+type ReadReq { ReadReq(target : Pid, reply : Pid) }
+type WriteReq { WriteReq(frame : String, reply : Pid) }
+type RemovedReq { RemovedReq(reply : Pid) }
+type CloseReq { CloseReq(reply : Pid) }
+type Ack { Ack }
+type WriteReply { WriteReply(code : Int) }
+type RemovedReply { RemovedReply(ids : List(String)) }
+type Target { Target(idx : Int, c : conn.Conn, text : String) }
+type WriteResult { WriteResult(idx : Int, code : Int) }
+type WriteDone { WriteDone(results : List(WriteResult), reply : Pid) }
+type Routed { Routed(state : State, code : Int, items : List(Target)) }
+
+fn initial_state() {
+  State(nil, nil, 0, option.None, nil, false, nil, option.None)
+}
+
+fn mk_state(slots, routes, next, target, queued, closed, removed, active) {
+  State(slots, routes, next, target, queued, closed, removed, active)
+}
+
+// 除主动切换 load 状态的分支外，其余状态转换都保留当前 activeLoad。
+fn keep(s, slots, routes, next, target, queued, closed, removed) {
+  mk_state(slots, routes, next, target, queued, closed, removed, st_active(s))
+}
+
+fn with_active(s, active) {
+  mk_state(st_slots(s), st_routes(s), st_next(s), st_target(s), st_queued(s),
+    st_closed(s), st_removed(s), active)
+}
+
+fn st_slots(s) { match s { State(a, _, _, _, _, _, _, _) -> a } }
+fn st_routes(s) { match s { State(_, a, _, _, _, _, _, _) -> a } }
+fn st_next(s) { match s { State(_, _, a, _, _, _, _, _) -> a } }
+fn st_target(s) { match s { State(_, _, _, a, _, _, _, _) -> a } }
+fn st_queued(s) { match s { State(_, _, _, _, a, _, _, _) -> a } }
+fn st_closed(s) { match s { State(_, _, _, _, _, a, _, _) -> a } }
+fn st_removed(s) { match s { State(_, _, _, _, _, _, a, _) -> a } }
+fn st_active(s) { match s { State(_, _, _, _, _, _, _, a) -> a } }
+
+fn load_uid_of(text) {
+  let v = json.parse(text)
+  let m = json.object_get(v, "method")
+  let id = request_id(v)
+  if json.is_string(m) && json.string_value(m) == "session/load" && null?(id) == false {
+    option.Some(json.int_value(id))
+  } else {
+    option.None
+  }
+}
+
+fn response_has_error(v) {
+  let e = json.object_get(v, "error")
+  null?(e) == false && json.is_null(e) == false
+}
+
+fn abort_active(s, idx) {
+  match st_active(s) {
+    option.None -> s
+    option.Some(LoadState(uid, aidx, _, _)) -> if aidx == idx {
+      with_active(s, option.Some(LoadState(uid, aidx, nil, true)))
+    } else {
+      s
+    }
+  }
+}
+
+fn slot_id(c) { conn.id(c) }
+
+fn forward_loop(idx, c, hub_pid) {
+  receive {
+            conn.Line(text) -> {
+      let _ = send(hub_pid, Inbound(idx, text))
+      // Conn.read_line 是一次性注册：读完必须再次注册，否则 EOF 无人接收。
+      let read = conn.read_line(c)
+      let _ = read(self())
+      forward_loop(idx, c, hub_pid)
+    }
+    'eof -> {
+      let _ = send(hub_pid, Eof(idx))
+      0
+    }
+    _ -> forward_loop(idx, c, hub_pid)
+  }
+}
+
+fn deliver_target(target, text, s) {
+  let _ = send(target, conn.Line(text))
+  let s1 = keep(s, st_slots(s), st_routes(s), st_next(s), option.None, st_queued(s),
+    st_closed(s), st_removed(s))
+  // 与 Go 的 ReadMessage 一致：load 请求被交给 server 的那一刻开启 activeLoad。
+  match load_uid_of(text) {
+    option.None -> s1
+    option.Some(uid) -> match find_route(uid, st_routes(s1)) {
+      option.None -> s1
+      option.Some(Route(_, ridx, _, _)) -> with_active(s1,
+        option.Some(LoadState(uid, ridx, nil, false)))
+    }
+  }
+}
+
+fn request_id(v) {
+  let id = json.object_get(v, "id")
+  if json.is_object(v) && null?(id) == false && json.is_null(id) == false {
+    id
+  } else {
+    nil
+  }
+}
+
+fn method_of(v) {
+  json.string_value(json.object_get(v, "method"))
+}
+
+fn rewrite_request(text, uid) {
+  let v = json.parse(text)
+  if null?(request_id(v)) == false {
+    json.write(json.JObj(dict.insert(json.object_dict(v), "id", json.JInt(uid))))
+  } else {
+    text
+  }
+}
+
+fn drop_routes(idx, rest) {
+  if null?(rest) { nil } else {
+    match car(rest) {
+      Route(uid, owner, _, _) -> {
+        if owner == idx { drop_routes(idx, cdr(rest)) } else { cons(car(rest), drop_routes(idx, cdr(rest))) }
+      }
+    }
+  }
+}
+
+fn find_route(uid, rest) {
+  if null?(rest) { option.None } else {
+    match car(rest) {
+      Route(ruid, idx, orig, load) -> {
+        if ruid == uid { option.Some(Route(ruid, idx, orig, load)) } else { find_route(uid, cdr(rest)) }
+      }
+    }
+  }
+}
+
+fn remove_route(uid, rest) {
+  if null?(rest) { nil } else {
+    match car(rest) {
+      Route(ruid, _, _, _) -> {
+        if ruid == uid { remove_route(uid, cdr(rest)) } else { cons(car(rest), remove_route(uid, cdr(rest))) }
+      }
+    }
+  }
+}
+
+fn slot_of(idx, rest) {
+  if null?(rest) { option.None } else {
+    match car(rest) {
+      Slot(sidx, id, c, alive) -> {
+        if sidx == idx { option.Some(Slot(sidx, id, c, alive)) } else { slot_of(idx, cdr(rest)) }
+      }
+    }
+  }
+}
+
+fn mark_dead(idx, rest) {
+  if null?(rest) { nil } else {
+    match car(rest) {
+      Slot(sidx, id, c, alive) -> {
+        if sidx == idx {
+          cons(Slot(sidx, id, c, false), mark_dead(idx, cdr(rest)))
+        } else {
+          cons(car(rest), mark_dead(idx, cdr(rest)))
+        }
+      }
+    }
+  }
+}
+
+fn fail_slot(s, idx) {
+  match slot_of(idx, st_slots(s)) {
+    option.None -> s
+    option.Some(Slot(_, id, c, _)) -> {
+      let _ = conn.close(c)
+      let s1 = keep(s, mark_dead(idx, st_slots(s)), drop_routes(idx, st_routes(s)), st_next(s),
+        st_target(s), st_queued(s), st_closed(s),
+        if list.member(id, st_removed(s)) { st_removed(s) } else { list.append(st_removed(s), [id]) })
+      abort_active(s1, idx)
+    }
+  }
+}
+
+// 写操作交给独立 actor：Conn.write_line 内部有 recv()，若直接在 Hub actor 里调用，
+// 会抢走 Hub 邮箱里的 Inbound/ReadReq 等消息（load 期间尤其明显）。
+fn write_items(items, acc) {
+  if null?(items) { list.reverse(acc) } else {
+    match car(items) {
+      Target(idx, c, text) -> {
+        let code = conn.write_line(c, text)
+        write_items(cdr(items), cons(WriteResult(idx, code), acc))
+      }
+    }
+  }
+}
+
+fn write_once(items, hub_pid, reply) {
+  let results = write_items(items, nil)
+  let _ = send(hub_pid, WriteDone(results, reply))
+  0
+}
+
+fn apply_results(s, results) {
+  if null?(results) { s } else {
+    match car(results) {
+      WriteResult(idx, code) -> if code != 0 {
+        apply_results(fail_slot(s, idx), cdr(results))
+      } else {
+        apply_results(s, cdr(results))
+      }
+    }
+  }
+}
+
+fn result_code(results) {
+  if null?(results) { 0 } else {
+    match car(results) {
+      WriteResult(_, code) -> if code != 0 { -1 } else { result_code(cdr(results)) }
+    }
+  }
+}
+
+fn broadcast_slots(rest, text, s, items) {
+  if null?(rest) { Routed(s, 0, items) } else {
+    match car(rest) {
+      Slot(idx, _, c, alive) -> if alive {
+        broadcast_slots(cdr(rest), text, s,
+          list.append(items, [Target(idx, c, text)]))
+      } else {
+        broadcast_slots(cdr(rest), text, s, items)
+      }
+    }
+  }
+}
+
+fn broadcast_all(s, text) {
+  broadcast_slots(st_slots(s), text, s, nil)
+}
+
+fn replay_broadcast_items(s, updates) {
+  if null?(updates) { nil } else {
+    match broadcast_slots(st_slots(s), car(updates), s, nil) {
+      Routed(_, _, more) -> list.append(more, replay_broadcast_items(s, cdr(updates)))
+    }
+  }
+}
+
+fn replay_target_items(idx, c, updates) {
+  if null?(updates) { nil } else {
+    cons(Target(idx, c, car(updates)), replay_target_items(idx, c, cdr(updates)))
+  }
+}
+
+fn route_update(s, text) {
+  match st_active(s) {
+    option.None -> broadcast_all(s, text)
+    option.Some(LoadState(uid, idx, updates, aborted)) -> if aborted {
+      Routed(s, 0, nil)
+    } else {
+      match slot_of(idx, st_slots(s)) {
+        option.None -> Routed(with_active(s,
+          option.Some(LoadState(uid, idx, nil, true))), 0, nil)
+        option.Some(Slot(_, _, _, alive)) -> if alive {
+          Routed(with_active(s, option.Some(LoadState(uid, idx,
+            list.append(updates, [text]), false))), 0, nil)
+        } else {
+          Routed(with_active(s,
+            option.Some(LoadState(uid, idx, nil, true))), 0, nil)
+        }
+      }
+    }
+  }
+}
+
+fn restore_id(v, orig) {
+
+  json.write(json.JObj(dict.insert(json.object_dict(v), "id", orig)))
+}
+
+fn route_out(s, text) {
+  let v = json.parse(text)
+  if json.is_object(v) == false {
+    Routed(s, -1, nil)
+  } else {
+    let method = json.object_get(v, "method")
+        if json.is_string(method) && json.string_value(method) == "session/update" {
+      route_update(s, text)
+    } else if null?(method) == false {
+      broadcast_all(s, text)
+    } else {
+      let id = json.object_get(v, "id")
+
+      if null?(id) || json.is_null(id) || json.is_int(id) == false {
+        Routed(s, 0, nil)
+      } else {
+        let uid = json.int_value(id)
+        match find_route(uid, st_routes(s)) {
+          option.None -> Routed(s, 0, nil)
+          option.Some(Route(_, idx, orig, is_load)) -> {
+            let active = st_active(s)
+            let replay = match active {
+              option.Some(LoadState(aid, _, ups, _)) -> if is_load && aid == uid { ups } else { nil }
+              option.None -> nil
+            }
+            let aborted = match active {
+              option.Some(LoadState(aid, _, _, ab)) -> is_load && aid == uid && ab
+              option.None -> false
+            }
+            let cleared = if is_load {
+              match active {
+                option.Some(LoadState(aid, _, _, _)) -> if aid == uid { option.None } else { active }
+                option.None -> active
+              }
+            } else {
+              active
+            }
+            let s1 = with_active(keep(s, st_slots(s), remove_route(uid, st_routes(s)), st_next(s),
+              st_target(s), st_queued(s), st_closed(s), st_removed(s)), cleared)
+            match slot_of(idx, st_slots(s1)) {
+              option.None -> Routed(s1, 0, nil)
+              option.Some(Slot(_, _, c, alive)) -> if alive {
+                let out = Target(idx, c, restore_id(v, orig))
+                let items = if is_load && aborted == false && response_has_error(v) {
+                  list.append(replay_broadcast_items(s1, replay), [out])
+                } else if is_load && aborted == false {
+                  list.append(replay_target_items(idx, c, replay), [out])
+                } else {
+                  [out]
+                }
+                Routed(s1, 0, items)
+              } else {
+                Routed(s1, 0, nil)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn loop(s) {
+  receive {
+    AddReq(c, reply) -> {
+      let idx = list.length(st_slots(s))
+      let slots = list.append(st_slots(s), [Slot(idx, slot_id(c), c, true)])
+            let _ = send(reply, AddReply(idx))
+      loop(keep(s, slots, st_routes(s), st_next(s), st_target(s), st_queued(s),
+        st_closed(s), st_removed(s)))
+    }
+    Inbound(idx, text) -> {
+      let v = json.parse(text)
+      let uid = st_next(s) + 1
+      let rewritten = rewrite_request(text, uid)
+      let routes = st_routes(s)
+      let routes1 = if null?(request_id(v)) {
+        routes
+      } else {
+      let is_load = match load_uid_of(text) { option.None -> false, option.Some(_) -> true }
+        list.append(routes, [Route(uid, idx, request_id(v), is_load)])
+      }
+      let s1 = keep(s, st_slots(s), routes1, uid, st_target(s), st_queued(s),
+        st_closed(s), st_removed(s))
+      match st_target(s1) {
+        option.Some(t) -> loop(deliver_target(t, rewritten, s1))
+        option.None -> loop(keep(s1, st_slots(s1), st_routes(s1), st_next(s1),
+          st_target(s1), list.append(st_queued(s1), [rewritten]), st_closed(s1), st_removed(s1)))
+      }
+    }
+    Eof(idx) -> {
+      let slots = mark_dead(idx, st_slots(s))
+      let removed = match slot_of(idx, st_slots(s)) {
+        option.None -> st_removed(s)
+        option.Some(Slot(_, id, _, _)) -> if list.member(id, st_removed(s)) {
+          st_removed(s)
+        } else {
+          list.append(st_removed(s), [id])
+        }
+      }
+      let s1 = keep(s, slots, drop_routes(idx, st_routes(s)), st_next(s),
+        st_target(s), st_queued(s), st_closed(s), removed)
+      loop(abort_active(s1, idx))
+    }
+    ReadReq(target, reply) -> {
+      let _ = send(reply, Ack)
+      if st_closed(s) {
+        let _ = send(target, 'eof)
+        loop(s)
+      } else {
+        match st_queued(s) {
+          nil -> loop(keep(s, st_slots(s), st_routes(s), st_next(s),
+            option.Some(target), st_queued(s), st_closed(s), st_removed(s)))
+          cons(line, rest) -> loop(deliver_target(target, line, keep(s, st_slots(s),
+            st_routes(s), st_next(s), option.None, rest, st_closed(s), st_removed(s))))
+        }
+      }
+    }
+    WriteReq(frame, reply) -> {
+      match route_out(s, framing.frame_text(frame)) {
+        Routed(s1, code, items) -> {
+          if null?(items) {
+            let _ = send(reply, WriteReply(code))
+            loop(s1)
+          } else {
+            let me = self()
+            let _ = spawn(fn { write_once(items, me, reply) })
+            loop(s1)
+          }
+        }
+      }
+    }
+    WriteDone(results, reply) -> {
+      let _ = send(reply, WriteReply(result_code(results)))
+      loop(apply_results(s, results))
+    }
+    RemovedReq(reply) -> {
+      let _ = send(reply, RemovedReply(st_removed(s)))
+      loop(s)
+    }
+    CloseReq(reply) -> {
+      let s1 = keep(s, st_slots(s), st_routes(s), st_next(s), st_target(s), st_queued(s),
+        true, st_removed(s))
+      match st_target(s1) {
+        option.Some(t) -> let _ = send(t, 'eof)
+        option.None -> 0
+      }
+      let _ = send(reply, Ack)
+      loop(s1)
+    }
+    _ -> loop(s)
+  }
+}
+
+pub fn new() {
+  let pid = spawn(fn { loop(initial_state()) })
+  // 所有同步收口都按回复类型选择性接收：调用方邮箱里可能同时有 agent 事件，
+  // 裸 recv() 会把事件当回复摘走。不匹配的回复留在邮箱里，绝不静默丢弃。
+  let read = fn(target) {
+    let _ = send(pid, ReadReq(target, self()))
+    receive { Ack -> 0 }
+  }
+  let write = fn(frame) {
+    let _ = send(pid, WriteReq(frame, self()))
+    receive { WriteReply(code) -> code }
+  }
+  let close = fn() {
+    let _ = send(pid, CloseReq(self()))
+    receive { Ack -> 0 }
+  }
+  Hub(conn.Conn("hub", read, write, close), pid)
+}
+
+pub fn add_conn(h, c) {
+  match h { Hub(_, pid) -> {
+    let _ = send(pid, AddReq(c, self()))
+    receive { AddReply(idx) -> {
+      // 读注册在 add_conn 返回前完成，避免调用方立即 feed 时丢帧。
+      let fp = spawn(fn { forward_loop(idx, c, pid) })
+      let read = conn.read_line(c)
+      let _ = read(fp)
+      idx
+    } }
+  } }
+}
+
+pub fn conn_of(h) {
+  match h { Hub(c, _) -> c }
+}
+
+pub fn removed(h) {
+  match h { Hub(_, pid) -> {
+    let _ = send(pid, RemovedReq(self()))
+    receive { RemovedReply(ids) -> ids }
+  } }
+}
+
+pub fn close(h) {
+  match h { Hub(_, pid) -> {
+    let _ = send(pid, CloseReq(self()))
+    receive { Ack -> 0 }
+  } }
+}

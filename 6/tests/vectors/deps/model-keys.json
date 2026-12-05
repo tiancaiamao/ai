@@ -1,0 +1,18 @@
+{
+  "id": "deps/model-keys",
+  "module": "deps",
+  "source": "原源码 `/Users/genius/project/ai/pkg/app/rpc_config_handlers.go:482-520,139-167`；`pkg/config/model_helpers.go:76-84`（无 API key 的模型不列出、不占索引）；用户 R3 追加要求 6；R5 任务 5：`pkg/app/render.go:596-600` 显示 `models.json` 的 `name`，缺失回落 id",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "models": [
+      {"id": "hy4-flash-free", "provider": "opencode", "name": "Hy4 flash Free", "hasKey": true},
+      {"id": "gpt-test", "provider": "openai", "hasKey": false},
+      {"id": "glm", "provider": "zai", "hasKey": true}
+    ]
+  },
+  "expect": {
+    "listed": ["0: opencode/hy4-flash-free - Hy4 flash Free [current]", "1: zai/glm - glm"],
+    "arg_ok": [["0", "hy4-flash-free"], ["1", "glm"], ["zai/glm", "glm"]],
+    "arg_err": [["2", "model index out of range"], ["zai/", "invalid model selector: zai/"], ["openai/gpt-test", "unknown model: openai/gpt-test"]]
+  }
+}

@@ -1,0 +1,126 @@
+{
+  "id": "config/role-model-thinking",
+  "module": "config",
+  "source": "原版 pkg/app/rpc_setup.go:124-157（role model 无 --model 时应用、thinking_level 覆盖全局、CLI --model 最后覆盖）；pkg/agentconfig/config.go:26-27,35-39,80-86（YAML 字段、六档白名单与错误文案）；roles/orchestrator/agent.yaml 的 provider/id 形式；docs/design/role-and-instructions.md:24,74,110-116；.pge/w5-decisions.md W5-D10；任务书 W5-6",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "cases": [
+      {
+        "name": "role-model-bare-id",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "orchestrator"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000},\"thinkingLevel\":\"medium\"}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{\"zai\":{\"models\":[{\"id\":\"glm-5.3\",\"baseUrl\":\"https://z.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\"]}]},\"other\":{\"models\":[{\"id\":\"cli-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":200000,\"maxTokens\":8000,\"reasoning\":false,\"input\":[\"text\"]}]}}}",
+          "/home/ai6/.ai/roles/orchestrator/agent.yaml": "version: 1\nmodel: glm-5.3\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/orchestrator/system_prompt.md": "You are orchestrator.\n"
+        },
+        "expect": {
+          "model.id": "glm-5.3",
+          "model.provider": "zai",
+          "model.baseUrl": "https://z.test/v1",
+          "model.contextWindow": 128000,
+          "model.reasoning": true,
+          "thinking": "medium",
+          "role.prompt": "You are orchestrator.\n"
+        }
+      },
+      {
+        "name": "role-model-provider-id",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "orchestrator"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000},\"thinkingLevel\":\"medium\"}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{\"zai\":{\"models\":[{\"id\":\"glm-5.3\",\"baseUrl\":\"https://z.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\"]}]},\"other\":{\"models\":[{\"id\":\"cli-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":200000,\"maxTokens\":8000,\"reasoning\":false,\"input\":[\"text\"]}]}}}",
+          "/home/ai6/.ai/roles/orchestrator/agent.yaml": "version: 1\nmodel: zai/glm-5.3\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/orchestrator/system_prompt.md": "You are orchestrator.\n"
+        },
+        "expect": {
+          "model.id": "glm-5.3",
+          "model.provider": "zai",
+          "model.baseUrl": "https://z.test/v1",
+          "model.api": "openai-completions",
+          "thinking": "medium"
+        }
+      },
+      {
+        "name": "cli-overrides-role-model",
+        "cli": "other/cli-model",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "orchestrator"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000},\"thinkingLevel\":\"medium\"}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{\"zai\":{\"models\":[{\"id\":\"glm-5.3\",\"baseUrl\":\"https://z.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\"]}]},\"other\":{\"models\":[{\"id\":\"cli-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":200000,\"maxTokens\":8000,\"reasoning\":false,\"input\":[\"text\"]}]}}}",
+          "/home/ai6/.ai/roles/orchestrator/agent.yaml": "version: 1\nmodel: zai/glm-5.3\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/orchestrator/system_prompt.md": "You are orchestrator.\n"
+        },
+        "expect": {
+          "model.id": "glm-5.3",
+          "cli.model": "cli-model/other"
+        }
+      },
+      {
+        "name": "role-thinking-overrides-global",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "orchestrator"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000},\"thinkingLevel\":\"medium\"}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{\"zai\":{\"models\":[{\"id\":\"glm-5.3\",\"baseUrl\":\"https://z.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\"]}]},\"other\":{\"models\":[{\"id\":\"cli-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":200000,\"maxTokens\":8000,\"reasoning\":false,\"input\":[\"text\"]}]}}}",
+          "/home/ai6/.ai/roles/orchestrator/agent.yaml": "version: 1\nthinking_level: xhigh\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/orchestrator/system_prompt.md": "You are orchestrator.\n"
+        },
+        "expect": {
+          "thinking": "xhigh",
+          "model.id": "global-model",
+          "model.baseUrl": "https://global.test/v1"
+        }
+      },
+      {
+        "name": "missing-fields-keep-global",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "orchestrator"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000},\"thinkingLevel\":\"medium\"}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{\"zai\":{\"models\":[{\"id\":\"glm-5.3\",\"baseUrl\":\"https://z.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\"]}]},\"other\":{\"models\":[{\"id\":\"cli-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":200000,\"maxTokens\":8000,\"reasoning\":false,\"input\":[\"text\"]}]}}}",
+          "/home/ai6/.ai/roles/orchestrator/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/orchestrator/system_prompt.md": "You are orchestrator.\n"
+        },
+        "expect": {
+          "thinking": "medium",
+          "model.id": "global-model",
+          "model.provider": "zai",
+          "model.baseUrl": "https://global.test/v1"
+        }
+      },
+      {
+        "name": "invalid-thinking-hard-error",
+        "env": {
+          "HOME": "/home/ai6",
+          "AI_ROLE": "orchestrator"
+        },
+        "files": {
+          "/home/ai6/.ai/config.json": "{\"model\":{\"id\":\"global-model\",\"provider\":\"zai\",\"baseUrl\":\"https://global.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":4096,\"maxTokens\":1000},\"thinkingLevel\":\"medium\"}",
+          "/home/ai6/.ai/models.json": "{\"providers\":{\"zai\":{\"models\":[{\"id\":\"glm-5.3\",\"baseUrl\":\"https://z.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":40000,\"reasoning\":true,\"input\":[\"text\"]}]},\"other\":{\"models\":[{\"id\":\"cli-model\",\"baseUrl\":\"https://other.test/v1\",\"api\":\"openai-completions\",\"contextWindow\":200000,\"maxTokens\":8000,\"reasoning\":false,\"input\":[\"text\"]}]}}}",
+          "/home/ai6/.ai/roles/orchestrator/agent.yaml": "version: 1\nthinking_level: ultra\nsystem_prompt: ./system_prompt.md\n",
+          "/home/ai6/.ai/roles/orchestrator/system_prompt.md": "You are orchestrator.\n"
+        },
+        "expect": {
+          "error": "invalid thinking_level \"ultra\" in agent config: valid values are off, minimal, low, medium, high, xhigh"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "id": "tools/bash/timeout-clamp",
+  "module": "tools",
+  "source": "原项目 pkg/tools/bash.go:211-223（timeout 请求 > 14400s 时 clamp 到 4h 并在输出里给出警告；0=不限时）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "tool": "bash",
+    "args": {
+      "command": "echo ok",
+      "timeout": 20000
+    },
+    "proc": {
+      "code": 0,
+      "stdout": "ok",
+      "stderr": "",
+      "timedOut": false
+    },
+    "ctx": {
+      "cwd": "/workspace",
+      "timeoutSec": 120,
+      "maxChars": 10000,
+      "roleTools": []
+    }
+  },
+  "expect": {
+    "ok": true,
+    "output_contains": [
+      "timeout clamped",
+      "20000",
+      "14400",
+      "ok"
+    ],
+    "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "echo ok"
+      ]
+    ],
+    "call_timeout_sec": 14400
+  }
+}

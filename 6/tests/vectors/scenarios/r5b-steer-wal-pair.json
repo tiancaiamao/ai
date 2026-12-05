@@ -1,0 +1,138 @@
+{
+ "id": "ctl/r5b-steer-wal-pair",
+ "module": "scenarios",
+ "source": "R5b 缺陷 F-R5-2 + F-R5-1：原版 session messages.jsonl 第 5/6 行 assistant(toolCall, stopReason=tool_calls) → toolResult(同 toolCallId, Command canceled.\\n\\nOutput:\\n, 无 isError) → steer user（/Users/genius/project/ai/pkg/app/rpc_app.go:190-201），busy 来自 isStreaming 而非入口（rpc_app.go:350-432）；本 L2 模拟 serve --input-file 起长工具后以 source=steer 中途插话",
+ "normalize": [
+  "drop:ts",
+  "sort:fields",
+  "loopback-port",
+  "fixed:apiKey",
+  "inline:sse"
+ ],
+ "input": {
+  "system": "sys-r5b",
+  "sessionId": "r5b-steer-wal",
+  "prompt": "input-file long task",
+  "tools": [
+   "bash"
+  ],
+  "hold_tools": true,
+  "now": "2026-11-27T00:00:00Z",
+  "enqueue_after_events": 3,
+  "enqueue_prompt": "STEER-MARK: reply STEER-ACK only",
+  "enqueue_source": "steer",
+  "cancel_after_gate": true,
+  "sse_bodies": [
+   "data: {\"choices\":[{\"delta\":{\"content\":\"WORKING\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 25\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]",
+   "data: {\"choices\":[{\"delta\":{\"content\":\"STEER-ACK\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]"
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "TextDelta",
+   "ToolStart",
+   "TurnEnd(cancelled)",
+   "TurnStart",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "event_details": [
+   "TurnStart",
+   "TextDelta:WORKING",
+   "ToolStart:c1|bash",
+   "TurnEnd:cancelled",
+   "TurnStart",
+   "TextDelta:STEER-ACK",
+   "TokenUsage:3|2",
+   "TurnEnd:done"
+  ],
+  "turn_boundaries": [
+   "TurnStart",
+   "TurnEnd(cancelled)",
+   "TurnStart",
+   "TurnEnd(done)"
+  ],
+  "wal_types": [
+   "msg",
+   "msg",
+   "msg",
+   "msg",
+   "msg"
+  ],
+  "wal_details": [
+   "user|input-file long task||",
+   "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+   "toolResult|Command canceled.\n\nOutput:\n|c1|",
+   "user|STEER-MARK: reply STEER-ACK only||",
+   "assistant|STEER-ACK||"
+  ],
+  "wal_tool_names": [
+   "",
+   "",
+   "bash",
+   "",
+   ""
+  ],
+  "wal_stop_reasons": [
+   "",
+   "tool_calls",
+   "",
+   "",
+   "stop"
+  ],
+  "wal_has_is_error": [
+   "false",
+   "false",
+   "false",
+   "false",
+   "false"
+  ],
+  "tool_calls": [
+   "bash|{\"command\":\"sleep 25\"}"
+  ],
+  "trace_labels": [
+   "turn|B|id-1||{}",
+   "turn_start|I|id-1||{}",
+   "llm_call|B|id-1-llm0|id-1|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-1|id-1|{\"body\":\"<request-body>\"}",
+   "llm_prefix_cache_check|I|id-1-llm0|id-1|{\"curr_messages\":1,\"diverge_index\":-1,\"hit\":false,\"model\":\"fake-model\",\"model_changed\":false,\"prev_messages\":0,\"reason\":\"cold_start\",\"system_changed\":false,\"tools_changed\":false}",
+   "text_delta|C|id-1|id-1|{\"chars\":7,\"delta\":\"WORKING\"}",
+   "tool_call_delta|C|id-1|id-1|{\"content_index\":-1,\"tool_call_id\":\"c1\",\"tool_name\":\"bash\"}",
+   "llm_call|E|id-1-llm0|id-1|{\"duration_ms\":0,\"input_tokens\":2,\"output_tokens\":1,\"prefix_cache_hit\":false,\"prefix_cache_reason\":\"cold_start\",\"total_tokens\":3}",
+   "tool_execution_start|I|c1|id-1|{\"tool_call_id\":\"c1\",\"tool_name\":\"bash\"}",
+   "tool.cancel|X|c1|id-1|{\"name\":\"bash\",\"tool_call_id\":\"c1\"}",
+   "turn_end|I|id-1||{\"reason\":\"cancelled\"}",
+   "turn|E|id-1||{\"reason\":\"cancelled\"}",
+   "turn|B|id-2||{}",
+   "turn_start|I|id-2||{}",
+   "llm_call|B|id-2-llm0|id-2|{\"api\":\"openai-completions\",\"model\":\"fake-model\",\"provider\":\"fake\"}",
+   "llm_request_json|I|id-2|id-2|{\"body\":\"<request-body>\"}",
+   "text_delta|C|id-2|id-2|{\"chars\":9,\"delta\":\"STEER-ACK\"}",
+   "llm_call|E|id-2-llm0|id-2|{\"duration_ms\":0,\"input_tokens\":3,\"output_tokens\":2,\"prefix_cache_hit\":true,\"prefix_cache_reason\":\"appended\",\"total_tokens\":5}",
+   "turn_end|I|id-2||{\"reason\":\"done\"}",
+   "turn|E|id-2||{\"reason\":\"done\"}"
+  ],
+  "cancel_records": [
+   "tool"
+  ],
+  "request_messages": [
+   [
+    "system|sys-r5b||",
+    "user|input-file long task||"
+   ],
+   [
+    "system|sys-r5b||",
+    "user|input-file long task||",
+    "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+    "tool|Command canceled.\n\nOutput:\n|c1|",
+    "user|STEER-MARK: reply STEER-ACK only||"
+   ]
+  ],
+  "llm_calls": 2,
+  "turn_start_count": 2,
+  "turn_end_count": 1,
+  "turn_end_cancelled_count": 1
+ }
+}

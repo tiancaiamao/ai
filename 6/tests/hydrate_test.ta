@@ -1,0 +1,295 @@
+// tests/hydrate_test.ta — W4-1 L1：WAL/快照 → llm.Message 的唯一水合解码器。
+// 纯旁路：只调用 modules/agent/hydrate 的纯函数；不接 session/load、不读真实 WAL。
+// 可选 AI6_HYDRATE_CORPUS 指向只读复制到 /tmp 的真实 messages.jsonl，做整段量级检查。
+// AI6_HYDRATE_COMPACTION_CORPUS 是常规门里带 compaction 的 163 条语料（缺失则跳过，
+// 不依赖真实 HOME）；`make test-module M=hydrate` 会注入这两个变量。
+// 裸跑（不经过 make）需 TA_ACTOR_HEAP=134217728，否则 actor heap arena 会耗尽。
+
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/session/format" as format
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn input_of(v) { json.object_get(v, "input") }
+fn expect_of(v) { json.object_get(v, "expect") }
+fn strs(x) { list.map(json.string_value, json.array_items(x)) }
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+fn vec_bool(v, path, what, got, want) {
+  vec_str(v, path, what, if got { "true" } else { "false" }, if want { "true" } else { "false" })
+}
+fn vec_list(v, path, what, got, want) { harness.expect_list_str(label(v, path, what), got, want) }
+fn vec_int(v, path, what, got, want) { vec_str(v, path, what, str.from_int(got), str.from_int(want)) }
+
+fn decode_all(entries) { list.map(hydrate.decode_entry, entries) }
+fn signature(r) {
+  match r {
+    result.Ok(h) -> hydrate.signature(h)
+    result.Err(e) -> str.concat("ERR:", e)
+  }
+}
+fn signatures(rs) { str.join(list.map(signature, rs), "\n") }
+
+// canonical 保持：普通 canonical entry 解码后必须逐字等于 format.decode_message 的结果。
+fn canonical_identity(v, path, entries, rs) {
+  let pairs = list.zip(entries, rs)
+    list.foldl(fn(fails, p) {
+    match p {
+      list.Zip(e, r) -> if json.string_value(json.object_get(e, "type")) != "message" { fails } else {
+        match format.decode_message(json.object_get(e, "message")) {
+          result.Err(_) -> fails + 1
+          result.Ok(want) -> match r {
+            result.Err(_) -> fails + 1
+            result.Ok(h) -> fails + vec_str(v, path, "canonical identity",
+              json.write(hydrate.canonical(h)), json.write(want))
+          }
+        }
+      }
+    }
+  }, 0, pairs)
+}
+
+fn run_signatures(path) {
+  let v = harness.load_vector(path)
+  let ex = expect_of(v)
+  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let rs = decode_all(entries)
+    let want = match json.object_get(ex, "signatures") {
+    json.JArr(items) -> str.join(list.map(json.string_value, items), "\n")
+    _ -> json.string_value(json.object_get(ex, "signature"))
+  }
+  let identity_fails = if null?(json.object_get(ex, "canonicalContentTypes")) {
+    canonical_identity(v, path, entries, rs)
+  } else { 0 }
+  vec_str(v, path, "signatures", signatures(rs), want) + identity_fails
+}
+
+fn run_pairs(path) {
+  let v = harness.load_vector(path)
+  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let hs = list.foldl(fn(acc, r) {
+    match r { result.Ok(h) -> list.append(acc, cons(h, nil)); result.Err(_) -> acc }
+  }, nil, decode_all(entries))
+  let pairs = list.foldl(fn(acc, h) {
+    let call_ids = if hydrate.role(h) == "assistant" {
+      list.map(fn(c) {
+        match c { llm.ToolCall(id, _, _) -> id }
+      }, hydrate.tool_calls(h))
+    } else { nil }
+    let result_id = hydrate.tool_call_id(h)
+    let results = if hydrate.role(h) == "toolResult" && str.length(result_id) > 0 {
+      cons(str.concat(result_id, str.concat(":", hydrate.content(h))), nil)
+    } else { nil }
+    list.append(acc, list.append(call_ids, results))
+  }, nil, hs)
+  vec_list(v, path, "call/result pairing", pairs,
+    strs(json.object_get(expect_of(v), "pairs")))
+}
+
+fn run_errors(path) {
+  let v = harness.load_vector(path)
+  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let got = list.map(fn(r) {
+    match r { result.Ok(_) -> ""; result.Err(e) -> format.error_kind(e) }
+  }, decode_all(entries))
+  vec_list(v, path, "error kinds", got, strs(json.object_get(expect_of(v), "errors")))
+}
+
+fn content_types(h) {
+  list.map(fn(b) { json.string_value(json.object_get(b, "type")) },
+    json.array_items(json.object_get(hydrate.canonical(h), "content")))
+}
+
+fn run_content_types(path) {
+  let v = harness.load_vector(path)
+  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let got = match decode_all(entries) {
+    cons(result.Ok(h), _) -> content_types(h)
+    _ -> nil
+  }
+  vec_list(v, path, "canonical content types", got,
+    strs(json.object_get(expect_of(v), "canonicalContentTypes")))
+}
+
+fn run_history(path) {
+  let v = harness.load_vector(path)
+  let states = json.array_items(json.object_get(input_of(v), "states"))
+  let got = list.map(fn(s) {
+    match hydrate.decode_history(s) {
+      result.Err(e) -> str.concat("ERR:", e)
+      result.Ok(hs) -> str.join(list.map(hydrate.signature, hs), "\n")
+    }
+  }, states)
+    let want = list.map(fn(items) { str.join(strs(items), "\n") },
+    json.array_items(json.object_get(expect_of(v), "signatures")))
+  vec_list(v, path, "history signatures", got, want)
+}
+
+fn run_real_sample(path) {
+  let v = harness.load_vector(path)
+  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let rs = decode_all(entries)
+  let got_ids = list.map(fn(r) {
+    match r { result.Ok(h) -> hydrate.entry_id(h); result.Err(_) -> "" }
+  }, rs)
+  vec_list(v, path, "entry ids", got_ids, strs(json.object_get(expect_of(v), "ids"))) +
+    vec_str(v, path, "real signatures", signatures(rs),
+      str.join(strs(json.object_get(expect_of(v), "signatures")), "\n")) +
+    canonical_identity(v, path, entries, rs)
+}
+
+// 整段真实样本 + 10k 合成输入：不 panic、条目数守恒、抽样字段正确、耗时可观测。
+fn real_corpus(v, path) {
+  let raw = file.read(path)
+  if null?(raw) { 0 } else {
+    let text = if null?(raw) { "" } else { raw }
+    let lines = list.filter(fn(l) { str.length(str.trim(l)) > 0 }, str.split(text, "\n"))
+    let entries = list.filter(fn(e) {
+      let t = json.string_value(json.object_get(e, "type"))
+      t == "message" || t == "compaction" || t == "branch_summary"
+    }, list.foldl(fn(acc, l) {
+      match json.try_parse(l) {
+        result.Ok(e) -> list.append(acc, cons(e, nil))
+        result.Err(_) -> acc
+      }
+    }, nil, lines))
+    let rs = decode_all(entries)
+    let bad = list.length(list.filter(fn(r) {
+      match r { result.Err(_) -> true; result.Ok(_) -> false }
+    }, rs))
+    let roles = list.map(fn(r) {
+      match r { result.Ok(h) -> hydrate.role(h); result.Err(_) -> "ERR" }
+    }, rs)
+    let sample = decode_all(json.array_items(
+      json.object_get(json.object_get(v, "input"), "entries")))
+    print(str.concat("hydrate real-corpus lines=",
+      str.concat(str.from_int(list.length(lines)),
+        str.concat(" entries=", str.concat(str.from_int(list.length(entries)),
+          str.concat(" decode_errors=", str.concat(str.from_int(bad),
+            str.concat(" first_roles=", str.join(list.take(3, roles), ",")))))))))
+    // 不再假设「首个三角色固定是 user,assistant,toolResult」：那是某一份样本的偶然形状。
+    // 抽样一致性由向量自身的 entries→signatures 钉住，长语料只核无解码错误 + 条目守恒。
+    vec_str(v, path, "real-corpus vector sample consistent", signatures(sample),
+      str.join(strs(json.object_get(expect_of(v), "signatures")), "\n")) +
+      vec_int(v, path, "real-corpus decode errors", bad, 0) +
+      vec_bool(v, path, "real-corpus entries preserved",
+        list.length(entries) == list.length(rs), true)
+  }
+}
+
+fn synthetic_entry(i) {
+  let k = str.from_int(i)
+  let m = json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(str.concat("msg-", k))),
+      dict.Entry("type", json.JStr("text"))])), nil))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(i))
+  ]))
+  json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(k)),
+    dict.Entry("message", m),
+    dict.Entry("timestamp", json.JStr("2026-09-05T23:54:34.797049Z")),
+    dict.Entry("type", json.JStr("message"))
+  ]))
+}
+
+fn scale_check() {
+  let t0 = time.now_ms()
+  let rs = decode_all(list.map(synthetic_entry, list.range(0, 10000)))
+  let ms = time.now_ms() - t0
+  let bad = list.length(list.filter(fn(r) {
+    match r { result.Err(_) -> true; result.Ok(_) -> false }
+  }, rs))
+  print(str.concat("hydrate 10k messages ms=",
+    str.concat(str.from_int(ms),
+      str.concat(" decoded=", str.concat(str.from_int(list.length(rs)),
+        str.concat(" errors=", str.from_int(bad)))))))
+  if list.length(rs) == 10000 && bad == 0 && ms < 30000 { 0 } else { 1 }
+}
+
+// W5-11a：session 写出的 message.metadata.kind=runtimeState 必须被 hydrate 回带；
+// llm.Message 形状不变，canary 等其余 kind 仍是普通消息。
+fn kind_entry(kind, text) {
+  let message = json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)),
+      dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("metadata", json.JObj(dict.str_from_list([
+      dict.Entry("kind", json.JStr(kind))
+    ]))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(0))
+  ]))
+  json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr("rs-1")),
+    dict.Entry("message", message),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z")),
+    dict.Entry("type", json.JStr("message"))
+  ]))
+}
+
+fn check_runtime_state_kind() {
+  let id = "hydrate/runtime-state-kind"
+  let f1 = match hydrate.decode_entry(kind_entry("runtimeState", "identity payload")) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (decode)"), format.error_kind(err), "")
+    result.Ok(h) -> harness.expect_str(str.concat(id, " (kind)"), hydrate.kind(h), "runtimeState") +
+      harness.expect_str(str.concat(id, " (content)"), hydrate.content(h), "identity payload") +
+      harness.expect_str(str.concat(id, " (summary)"), hydrate.summary(h), "") +
+      harness.expect_str(str.concat(id, " (llm.Message unchanged)"), match hydrate.message(h) {
+        llm.Message(role, _, _, _, _) -> role
+      }, "user")
+  }
+  let f2 = match hydrate.decode_entry(kind_entry("canary", "canary marker")) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (canary decode)"), format.error_kind(err), "")
+    result.Ok(h) -> harness.expect_str(str.concat(id, " (canary kind)"), hydrate.kind(h), "message")
+  }
+  f1 + f2
+}
+
+pub fn main() {
+  let fails =
+    run_signatures("tests/vectors/hydrate/text-roundtrip.json") +
+    run_signatures("tests/vectors/hydrate/tool-pair.json") +
+    run_pairs("tests/vectors/hydrate/tool-pair.json") +
+    run_signatures("tests/vectors/hydrate/multi-call-interleave.json") +
+    run_pairs("tests/vectors/hydrate/multi-call-interleave.json") +
+    run_signatures("tests/vectors/hydrate/stop-reason-legacy.json") +
+    run_signatures("tests/vectors/hydrate/summaries.json") +
+    run_history("tests/vectors/hydrate/history-summary.json") +
+    run_signatures("tests/vectors/hydrate/reasoning.json") +
+    run_signatures("tests/vectors/hydrate/unknown-block.json") +
+    run_content_types("tests/vectors/hydrate/unknown-block.json") +
+    run_errors("tests/vectors/hydrate/bad-entry.json") +
+    run_signatures("tests/vectors/hydrate/top-level-toolcalls.json") +
+    run_content_types("tests/vectors/hydrate/top-level-toolcalls.json") +
+    run_real_sample("tests/vectors/hydrate/real-sample.json") +
+    check_runtime_state_kind()
+
+  let corpus_fails = match os.getenv("AI6_HYDRATE_CORPUS") {
+    option.None -> 0
+    option.Some(path) -> real_corpus(harness.load_vector("tests/vectors/hydrate/real-sample.json"), path)
+  }
+  let compaction_fails = match os.getenv("AI6_HYDRATE_COMPACTION_CORPUS") {
+    option.None -> 0
+    option.Some(path) -> real_corpus(harness.load_vector("tests/vectors/hydrate/real-sample.json"), path)
+  }
+  let scale_fails = scale_check()
+  let total = fails + corpus_fails + compaction_fails + scale_fails
+  if total == 0 { print("hydrate: PASS"); 0 }
+  else { print(str.concat("hydrate: FAIL (", str.concat(str.from_int(total), " assertions)"))); harness.finish("hydrate", total) }
+}

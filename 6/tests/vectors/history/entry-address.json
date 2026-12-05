@@ -1,0 +1,28 @@
+{
+  "id": "history/entry-address",
+  "module": "history",
+  "source": "原项目 pkg/app/rpc_session_handlers.go:253-291 resolveMessageIndex（GetMessages 的 index + msg.EntryID 直接解析，越界返回 false）；契约 docs/design/session-and-resume.md S9「entry ID 进消息对象」、docs/design/history-cli.md §2 的 list/read 寻址；设计推导：纯函数把越界/缺 entryId 分成可判断错误",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-history",
+    "gitRoot": "/repo",
+    "sessionId": "sess-h",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+      "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"first compact\",\"tokensBefore\":1000}\n",
+      "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":3,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"message\",\"id\":\"e-3\",\"parentId\":\"e-2\",\"timestamp\":\"2026-12-01T00:00:04Z\",\"seq\":4,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"after-2\"}],\"timestamp\":0}}\n"
+    ],
+    "indices": [0, 1, 2],
+    "out_of_range": 9,
+    "lookup_id": "e-2",
+    "raw_messages": [{"role": "user", "content": [{"type": "text", "text": "no entry id"}]}]
+  },
+  "expect": {
+    "entry_ids": ["e-1", "e-2", "e-3"],
+    "out_of_range_kind": "entry-index-out-of-range",
+    "lookup_entry_id": "e-2",
+    "missing_entry_id_kind": "entry-id-missing"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "id": "auth/codex-expired",
+  "module": "auth",
+  "source": "R5 任务 4：过期 token 至少给明确错误（原版自动 refresh 本轮不实现，偏差记入 ORIGIN）；/Users/genius/project/ai/pkg/auth/codex_oauth.go:393-460",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "provider": "openai-codex",
+    "env": {"HOME": "/home/ai6", "AI6_NOW_MS": "1700000000000"},
+    "files": {
+      "/home/ai6/.ai/auth.json": "{\"openai-codex\":{\"type\":\"oauth\",\"access\":\"STALE-ACCESS\",\"refresh\":\"CODEX-REFRESH\",\"expires\":1600000000000}}"
+    }
+  },
+  "expect": {"error": "codex OAuth access token expired; refresh required"}
+}

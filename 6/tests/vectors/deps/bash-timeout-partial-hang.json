@@ -1,0 +1,22 @@
+{
+  "id": "deps/bash-timeout-partial-hang",
+  "module": "deps",
+  "source": "实测（orchestrator 真 CLI 复现 F-R1-reg-1）：先输出 partial 再挂住的命令，timeout=2 必须保留已输出内容并置 timed_out=true；nil（暂无数据）不能当作 EOF。",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "marker": "/tmp/ai6-bash-timeout-partial-hang.marker",
+    "timeout_sec": 2,
+    "command": "echo partial-no-output; sleep 4; touch @MARKER@",
+    "wait_ms": 2300,
+    "unlimited_command": "echo unlimited-partial-ok"
+  },
+  "expect": {
+    "timed_out": true,
+    "code_nonzero": true,
+    "stdout_contains": "partial-no-output",
+    "min_elapsed_ms": 1800,
+    "grandchild_marker_exists": false,
+    "unlimited_timed_out": false,
+    "unlimited_stdout_contains": "unlimited-partial-ok"
+  }
+}

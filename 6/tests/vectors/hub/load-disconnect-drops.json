@@ -1,0 +1,8 @@
+{
+  "id": "transport/hub-load-disconnect-drops",
+  "module": "transport",
+  "source": "/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubLoadDisconnectDropsReplay",
+  "normalize": [],
+  "input": {"conn_ids": ["A", "B"], "method": "session/load", "disconnect": "A"},
+  "expect": {"b_writes": 0}
+}

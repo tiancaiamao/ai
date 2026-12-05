@@ -1,0 +1,108 @@
+{
+  "id": "scenarios/steer-queue-front",
+  "module": "scenarios",
+  "source": "规格推导（组合设计契约）：docs/modules/06-agent.md §6 :258（busy 时 enqueue 进 FIFO；steer 取消当前回合并把新 prompt 放到队列前部，三种路径只写同一 OuterState.messages）× R6.12（每 prompt 恰一次 TurnStart/TurnEnd，cancelled 计一次）× R6.9（cancel 合成 toolResult）；组合强化 scenarios/r5b-steer-wal-pair（R5b 原源码锚点 /Users/genius/project/ai/pkg/app/rpc_app.go:190-201,350-432）：在已有 follow-up 排队的情况下再 steer，断言 steer prompt 先于先入队的 follow-up 被处理（队列前部可观察）且 WAL 每条消息恰一次",
+  "normalize": [
+    "drop:ts",
+    "sort:fields",
+    "loopback-port",
+    "fixed:apiKey",
+    "inline:sse"
+  ],
+  "input": {
+    "system": "sys-front",
+    "sessionId": "sc-front",
+    "prompt": "long task",
+    "tools": [
+      "bash"
+    ],
+    "tool_output": "",
+    "hold_tools": true,
+    "now": "2026-11-27T00:00:00Z",
+    "enqueue_after_events": 3,
+    "enqueue_prompt": "queued follow-up",
+    "enqueue_source": "user",
+    "steer_after_events": 3,
+    "steer_prompt": "STEER: do this first",
+    "steer_source": "steer",
+    "sse_bodies": [
+      "data: {\"choices\":[{\"delta\":{\"content\":\"WORKING\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 25\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"FRONT-ACK\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"QUEUED-ACK\"}}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":3}}\n\ndata: [DONE]"
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "TextDelta",
+      "ToolStart",
+      "TurnEnd(cancelled)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "turn_boundaries": [
+      "TurnStart",
+      "TurnEnd(cancelled)",
+      "TurnStart",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TurnEnd(done)"
+    ],
+    "wal_details": [
+      "user|long task||",
+      "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+      "toolResult|Command canceled.\n\nOutput:\n|c1|",
+      "user|STEER: do this first||",
+      "assistant|FRONT-ACK||",
+      "user|queued follow-up||",
+      "assistant|QUEUED-ACK||"
+    ],
+        "wal_tool_names": [
+      "",
+      "",
+      "bash",
+      "",
+      "",
+      "",
+      ""
+    ],
+    "tool_calls": [
+      "bash|{\"command\":\"sleep 25\"}"
+    ],
+    "cancel_records": [
+      "tool"
+    ],
+    "request_messages": [
+      [
+        "system|sys-front||",
+        "user|long task||"
+      ],
+      [
+        "system|sys-front||",
+        "user|long task||",
+        "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+        "tool|Command canceled.\n\nOutput:\n|c1|",
+        "user|STEER: do this first||"
+      ],
+      [
+        "system|sys-front||",
+        "user|long task||",
+        "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+        "tool|Command canceled.\n\nOutput:\n|c1|",
+        "user|STEER: do this first||",
+        "assistant|FRONT-ACK||",
+        "user|queued follow-up||"
+      ]
+    ],
+    "llm_calls": 3,
+    "turn_start_count": 3,
+    "turn_end_count": 2,
+    "turn_end_cancelled_count": 1
+  }
+}

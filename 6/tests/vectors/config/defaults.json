@@ -1,0 +1,28 @@
+{
+  "id": "config/defaults",
+  "module": "config",
+  "source": "原项目 pkg/config/config.go:206-235 DefaultConfig、pkg/compact/compact.go:103-113 DefaultConfig；docs/modules/01-config.md §7",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6"},
+    "files": {
+      "/home/ai6/.ai/config.json": "{}"
+    }
+  },
+  "expect": {
+    "model.id": "glm-4.5-air",
+    "model.provider": "zai",
+    "thinking": "high",
+    "compactor.maxTokens": 8000,
+    "compactor.keepRecentTokens": 20000,
+    "compactor.reserveTokens": 16384,
+    "compactor.toolCallCutoff": 10,
+    "compactor.toolSummaryAutomation": "off",
+    "compactor.gracePeriod": 1,
+    "compactor.autoCompact": true,
+    "concurrency.maxConcurrentTools": 5,
+    "concurrency.queueTimeout": 60,
+    "toolOutput.maxChars": 10000,
+    "log.level": "info"
+  }
+}

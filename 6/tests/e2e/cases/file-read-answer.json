@@ -1,0 +1,30 @@
+{
+  "id": "file-read-answer",
+  "origin": "设计推导：自然使用第一形态——让 agent 读文件并回答内容级问题（不止『读到了』，还要答对）。中文内容同时覆盖 read 工具多字节路径。 首版 fixture 放 /tmp 触发 read 工具沙箱拒绝（allowedRoots 不含 /tmp，行为正确），移入 repo cwd 内消除该预期内错误。 『invalid command argument』= 原版同款（pkg/tools/bash.go:117-119 对错误参数名同样报错），模型误用后自行改用 read 恢复，非 ai6 缺陷。",
+  "role": "coder",
+  "timeout_sec": 240,
+  "fixture": {
+    "tests/tmp/e2e/marker.txt": "AI6-E2E-MARKER-7f3a\n这是一行中文内容，用于验证读取链路的字节完整性。\n最后一行是暗号：紫色河马42\n"
+  },
+  "cleanup_files": [
+    "tests/tmp/e2e/marker.txt"
+  ],
+  "prompts": [
+    "用 read(path=\"tests/tmp/e2e/marker.txt\") 读取文件，告诉我：1) 里面的大写英文标记是什么；2) 文件最后一行的暗号是什么。原样引用，不要改写。"
+  ],
+  "answer": {
+    "must_contain": [
+      "AI6-E2E-MARKER-7f3a",
+      "紫色河马42"
+    ],
+    "must_not_contain": [
+      "标记不存在",
+      "无法读取",
+      "读取失败"
+    ]
+  },
+  "tool_error_allowlist": [
+    "invalid command argument"
+  ],
+  "max_tool_calls": 6
+}

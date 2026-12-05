@@ -1,0 +1,61 @@
+{
+  "id": "deps/skill-stats-per-role",
+  "module": "deps",
+  "source": "docs/design/role-and-instructions.md I2/I8、§2.1、§3.1 步 11、§3.2、O11（:21,27,56,64,98-106,115,232）；docs/design/prompt-injection.md §4.2 记账/path（:120-127）；docs/design/GAPS.md:198；.pge/w5-audit.md:47；.pge/w5-decisions.md W5-D4/D7/D16；/Users/genius/project/ai/pkg/app/rpc_setup.go:202-218、pkg/skill/stats.go:53-59、pkg/skill/formatter.go:125-127；任务书 W5-13 A1-A7",
+  "normalize": [],
+  "input": {
+    "home": "/home/stats-role",
+    "gitRoot": "/work/stats-role",
+    "pathCases": [
+      {"name": "no-role-global", "role": "", "want": "/home/stats-role/.ai/skill-stats.json"},
+      {"name": "coder-role", "role": "coder", "want": "/home/stats-role/.ai/roles/coder/skill-stats.json"},
+      {"name": "reviewer-role", "role": "reviewer", "want": "/home/stats-role/.ai/roles/reviewer/skill-stats.json"},
+      {"name": "symlink-role-keeps-name", "role": "example", "want": "/home/stats-role/.ai/roles/example/skill-stats.json"}
+    ],
+    "setupCases": [
+      {"name": "no-role-never-creates", "role": "", "exists": false, "failCreate": false, "wantCalls": [], "wantWarn": "", "wantExists": false, "wantVersion": 0, "wantTopN": 0, "wantDecayStep": 0, "wantEntries": 0},
+      {"name": "role-missing-creates-once", "role": "coder", "exists": false, "failCreate": false, "wantCalls": ["exists:@PATH@", "create:@PATH@"], "wantWarn": "", "wantExists": true, "wantVersion": 1, "wantTopN": 10, "wantDecayStep": 0, "wantEntries": 0},
+      {"name": "role-existing-unchanged", "role": "coder", "exists": true, "file": "{\"decayStep\":3,\"entries\":[],\"topN\":10,\"version\":1}", "failCreate": false, "wantCalls": ["exists:@PATH@"], "wantWarn": "", "wantExists": true, "wantKeepBytes": true, "wantVersion": 0, "wantTopN": 0, "wantDecayStep": 0, "wantEntries": 0},
+      {"name": "create-failure-warns", "role": "reviewer", "exists": false, "failCreate": true, "wantCalls": ["exists:@PATH@", "create:@PATH@"], "wantWarn": "[SkillStats] failed to create stats file for role: role=reviewer path=/home/stats-role/.ai/roles/reviewer/skill-stats.json", "wantExists": false, "wantVersion": 0, "wantTopN": 0, "wantDecayStep": 0, "wantEntries": 0}
+    ],
+    "roleSourceCases": [
+      {
+        "name": "recover-from-meta",
+        "session": "s-reviewer",
+        "explicitRole": "",
+        "hasMeta": true,
+        "meta": {"id": "s-reviewer", "role": "reviewer"},
+        "expect": {"role": "reviewer", "warn": "", "path": "/home/stats-role/.ai/roles/reviewer/skill-stats.json"}
+      },
+      {
+        "name": "explicit-overrides-meta",
+        "session": "s-reviewer",
+        "explicitRole": "coder",
+        "hasMeta": true,
+        "meta": {"id": "s-reviewer", "role": "reviewer"},
+        "expect": {"role": "coder", "warn": "Role mismatch between session and current --role: session_role=reviewer current_role=coder", "path": "/home/stats-role/.ai/roles/coder/skill-stats.json"}
+      }
+    ],
+    "isolation": {
+      "roleA": "coder",
+      "roleB": "reviewer",
+      "skills": ["alpha", "beta", "gamma"],
+      "usageSkill": "alpha",
+      "usageNow": 7,
+      "wantCount": 1,
+      "seed": "{\"decayStep\":3,\"entries\":[],\"topN\":10,\"version\":1}"
+    },
+    "freeze": {
+      "role": "coder",
+      "sid": "s-stats",
+      "cwd": "/work/stats-role",
+      "step": 7,
+      "skills": ["alpha", "beta"],
+      "disk": {"version": 1, "topN": 10, "decayStep": 3, "entries": []},
+      "wantDecayStep": 3,
+      "wantLastShown": 7,
+      "wantCalls": ["read:@PATH@", "read:@PATH@", "write:@PATH@.tmp", "rename:@PATH@.tmp:@PATH@"],
+      "wantPrefixSkill": "alpha"
+    }
+  }
+}

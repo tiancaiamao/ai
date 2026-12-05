@@ -1,0 +1,32 @@
+{
+  "id": "llm/transport/chunked",
+  "module": "llm",
+  "source": "原版 Go net/http 自动解 chunked transfer-encoding；tinyactor lib/chunked.ta (P7-T1) 增量解码；本任务 P7-T2 AC4：跨 TCP 小分片仍按序交给 SSE",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "",
+    "script_file": "tests/vectors/llm/responses/success.sse",
+    "mode": "chunked"
+  },
+  "expect": {
+    "connect": "http|127.0.0.1|<PORT>",
+    "path": "/v1/chat/completions",
+    "session": "",
+    "events": ["start", "text_delta:h", "text_delta:e", "text_delta:l", "done"]
+  }
+}

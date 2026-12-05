@@ -1,0 +1,43 @@
+{
+  "id": "tools/find-skill/search-output",
+  "module": "tools",
+  "source": "原项目 pkg/tools/find_skill.go:259-281（排序后限 5 条；输出每条 \"- <name>: <desc>\\n  Path: <path>\"，无 FilePath 时 \"(from index — skill may not be currently loaded)\"；尾部提示 \"Use find_skill with name=<skill_name> and load=true to read the full skill.\"）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {
+      "/skills/alpha/SKILL.md": "# alpha\n",
+      "/skills/beta/SKILL.md": "# beta\n",
+      "/skills/gamma/SKILL.md": "# gamma\n",
+      "/skills/delta/SKILL.md": "# delta\n",
+      "/skills/epsilon/SKILL.md": "# epsilon\n",
+      "/skills/other/SKILL.md": "# other\n"
+    },
+    "skills": [
+      {"name": "alpha", "description": "Terminal multiplexer", "path": "/skills/alpha/SKILL.md", "keywords": ["terminal"]},
+      {"name": "beta", "description": "Terminal history", "path": "/skills/beta/SKILL.md", "keywords": ["terminal"]},
+      {"name": "gamma", "description": "Terminal scroll", "path": "/skills/gamma/SKILL.md", "keywords": ["terminal"]},
+      {"name": "delta", "description": "Terminal split", "path": "/skills/delta/SKILL.md", "keywords": ["terminal"]},
+      {"name": "epsilon", "description": "Terminal copy", "path": "/skills/epsilon/SKILL.md", "keywords": ["terminal"]},
+      {"name": "zeta", "description": "Terminal extras", "path": "", "keywords": ["terminal"]},
+      {"name": "other", "description": "Cooking recipes", "path": "/skills/other/SKILL.md", "keywords": ["food"]}
+    ],
+    "steps": [
+      {"tool": "find_skill", "args": {"query": "terminal"}},
+      {"tool": "find_skill", "args": {"query": "zeta"}}
+    ]
+  },
+  "expect": {
+    "results": [
+      {"ok": true, "output": "- alpha: Terminal multiplexer\n  Path: /skills/alpha/SKILL.md\n- beta: Terminal history\n  Path: /skills/beta/SKILL.md\n- delta: Terminal split\n  Path: /skills/delta/SKILL.md\n- epsilon: Terminal copy\n  Path: /skills/epsilon/SKILL.md\n- gamma: Terminal scroll\n  Path: /skills/gamma/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill."},
+      {"ok": true, "output": "- zeta: Terminal extras\n  (from index — skill may not be currently loaded)\nUse find_skill with name=<skill_name> and load=true to read the full skill."}
+    ],
+    "proc_calls": [],
+    "fs_calls": []
+  }
+}

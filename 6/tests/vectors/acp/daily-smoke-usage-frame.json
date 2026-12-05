@@ -1,0 +1,12 @@
+{
+  "id": "acp/daily-smoke-usage-frame",
+  "module": "acp",
+  "source": "原源码 /Users/genius/project/ai/pkg/protocol/acp.go:673-685（usage_update.used=Message.Usage.TotalTokens、size=ContextWindow()，assistant 且 size>0 才发）；.pge/w3-decisions.md D19；tests/vectors/acp/client-usage-update.json 的 123/456 同帧",
+  "normalize": [],
+  "input": {
+    "usage_frame": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "session-smoke-usage-fake", "update": {"sessionUpdate": "usage_update", "used": 123, "size": 456}}},
+    "turn_end_frame": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "session-smoke-usage-fake", "update": {"sessionUpdate": "_turn_end", "_meta": {"success": true, "error": ""}}}},
+    "expect_usage_event": {"type": "ContextUsage", "used": 123, "size": 456}
+  },
+  "expect": {}
+}

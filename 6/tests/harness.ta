@@ -1,0 +1,218 @@
+// tests/harness.ta — golden 向量加载与断言的最小骨架。
+// 只负责证据与断言；不实现任何业务模块行为。
+
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/option"
+import "tinyactor:lib/os"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/time"
+import "tinyactor:lib/timer"
+
+
+// tmp_dir: 所有测试临时产物的统一目录。
+pub fn tmp_dir() { "tests/tmp" }
+
+fn fail(msg) {
+  print(str.concat("vector error: ", msg))
+  os.exit(1)
+}
+
+fn has_string(v, key) {
+  let f = json.object_get(v, key)
+    null?(f) == false && json.is_string(f)
+}
+
+fn valid_vector(v) {
+  json.is_object(v) &&
+  has_string(v, "id") &&
+  has_string(v, "module") &&
+  has_string(v, "source") &&
+    null?(json.object_get(v, "normalize")) == false &&
+  json.is_array(json.object_get(v, "normalize"))
+}
+
+// load_vector: 读取并校验向量；缺必填字段时打印路径并退出，不让测试静默通过。
+pub fn load_vector(path) {
+  match json.try_load(path) {
+    result.Err(msg) -> fail(str.concat(path, str.concat(": ", msg)))
+    result.Ok(v) -> {
+      if valid_vector(v) { v } else { fail(str.concat(path, ": missing id/module/source/normalize")) }
+    }
+  }
+}
+
+pub fn vector_id(v) {
+  json.string_value(json.object_get(v, "id"))
+}
+
+pub fn vector_source(v) {
+  json.string_value(json.object_get(v, "source"))
+}
+
+// check: 布尔断言，返回 0=通过 / 1=失败（供测试累加失败数）。
+pub fn check(label, ok) {
+  if ok {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    print(str.concat("FAIL - ", label))
+    1
+  }
+}
+
+// finish: 测试入口统一失败出口。failures>0 时打印 FAIL - 摘要并以 1 退出；
+// 成功时返回 0，不额外打印，以保留各测试原有的 PASS 汇总文案。
+pub fn finish(name, failures) {
+  if failures > 0 {
+    print(str.concat("FAIL - ", str.concat(name,
+      str.concat(": ", str.concat(str.from_int(failures), " assertions failed")))))
+    os.exit(1)
+  }
+  0
+}
+
+// ---------- 有界等待辅助（B3.2）----------
+// 约定：所有测试侧等待都必须有上限；超时打印 what / waited_ms / peer / last_seen，
+// 并以 Bounded(failed=1) 让调用方计入 harness.finish，绝不静默继续。
+
+pub type Bounded { Bounded(value, failed : Int) }
+
+// WaitDone 带调用专属 token：超时 worker 的迟到回执留在邮箱里，但不会被
+// 下一次 wait_call 误认为自己的成功（选择性 receive 按 token 过滤）。
+type WaitDone { WaitDone(token : Pid, value) }
+type WaitTimeout { WaitTimeout(token : Pid) }
+
+pub fn value(b) -> 'a { match b { Bounded(v, _) -> v } }
+pub fn failed(b) -> Int { match b { Bounded(_, f) -> f } }
+
+pub fn wait_ok(v) -> Bounded { Bounded(v, 0) }
+
+// wait_fail: 唯一超时出口。打印可诊断信息，并把失败计数交给调用方累加。
+pub fn wait_fail(what, waited_ms, peer, last, sentinel) -> Bounded {
+  print(str.concat("WAIT-TIMEOUT what=", what))
+  print(str.concat("WAIT-TIMEOUT waited_ms=", str.from_int(waited_ms)))
+  print(str.concat("WAIT-TIMEOUT last_seen=", last))
+  print("WAIT-TIMEOUT peer=")
+  print(peer)
+  print(str.concat("FAIL - ", str.concat(what, ": wait timeout")))
+  Bounded(sentinel, 1)
+}
+
+// wait_fail_expected: 专供「预期超时」的负例向量。四字段与返回形状同 wait_fail，
+// 但不打印字面 `FAIL -`（改为 EXPECTED-TIMEOUT），否则 GREEN 日志会被
+// gate-integrity 的「FAIL - 必须为 0」不变量误判。真实超时仍走 wait_fail。
+pub fn wait_fail_expected(what, waited_ms, peer, last, sentinel) -> Bounded {
+  print(str.concat("WAIT-TIMEOUT what=", what))
+  print(str.concat("WAIT-TIMEOUT waited_ms=", str.from_int(waited_ms)))
+  print(str.concat("WAIT-TIMEOUT last_seen=", last))
+  print("WAIT-TIMEOUT peer=")
+  print(peer)
+  print(str.concat("EXPECTED-TIMEOUT what=", what))
+  Bounded(sentinel, 1)
+}
+
+fn wait_chunk(left) { if left > 100 { 100 } else { left } }
+
+// wait_call_with_fail: wait_call / wait_call_xfail 的共用实现；只有超时出口不同。
+fn wait_call_with_fail(what, ms, peer, last, sentinel, call, on_timeout) -> Bounded {
+  let reply = self()
+  let token = spawn(fn { 0 })
+  let timer_id = timer.send_after(reply, ms, WaitTimeout(token))
+  let _ = spawn(fn { let v = call(); let _ = send(reply, WaitDone(token, v)); 0 })
+  let start = time.monotonic_ms()
+  let out = receive {
+    WaitDone(t, v) when t == token -> Bounded(v, 0)
+    WaitTimeout(t) when t == token ->
+      on_timeout(what, time.monotonic_ms() - start, peer, last, sentinel)
+  }
+  let _ = timer.cancel(timer_id)
+  out
+}
+
+pub fn wait_call(what, ms, peer, last, sentinel, call) -> Bounded {
+  wait_call_with_fail(what, ms, peer, last, sentinel, call, wait_fail)
+}
+
+// wait_call_xfail: 与 wait_call 完全相同的 token 过滤语义，只把超时出口换成
+// wait_fail_expected（打印 EXPECTED-TIMEOUT 而非字面 FAIL -）。
+// 使用范围：仅限「预期必然超时」的负例向量（xfail），且调用方必须显式断言
+// harness.failed(b)==1；禁止用于任何真实等待点——误用会让 gate-integrity 的
+// 「FAIL - 必须为 0」不变量失去信号，把真实超时伪装成 GREEN。
+pub fn wait_call_xfail(what, ms, peer, last, sentinel, call) -> Bounded {
+  wait_call_with_fail(what, ms, peer, last, sentinel, call, wait_fail_expected)
+}
+
+// wait_recv: 针对调用方自己邮箱的选择性等待。matcher 返回 option.Some 才算命中；
+// 未命中消息会被打印（WAIT-SEE）后丢弃，因此只用于确认没有其他后续断言需要的等待点。
+pub fn wait_recv(what, ms, peer, last, sentinel, matcher) -> Bounded {
+  let start = time.monotonic_ms()
+  wait_recv_loop(what, start + ms, ms, start, peer, last, sentinel, matcher)
+}
+
+fn wait_recv_loop(what, deadline, budget, start, peer, last, sentinel, matcher) -> Bounded {
+  let left = deadline - time.monotonic_ms()
+  if left <= 0 {
+    wait_fail(what, time.monotonic_ms() - start, peer, last, sentinel)
+  } else {
+    match recv_after(wait_chunk(left)) {
+      nil -> wait_recv_loop(what, deadline, budget, start, peer, last, sentinel, matcher)
+      msg -> match matcher(msg) {
+        option.Some(v) -> Bounded(v, 0)
+        option.None -> {
+          print(str.concat("WAIT-SEE what=", what))
+          print(msg)
+          wait_recv_loop(what, deadline, budget, start, peer,
+            "(最后一条已见消息见上方 WAIT-SEE 行)", sentinel, matcher)
+        }
+      }
+    }
+  }
+}
+
+// expect_str: 字符串断言，失败时同时打印 got / want，便于定位 golden diff。
+
+pub fn expect_str(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    print(str.concat("FAIL - ", str.concat(label, str.concat(": got ", str.concat(got, str.concat(", want ", want))))))
+    1
+  }
+}
+
+// expect_xfail_str: 预期失败的断言（验证断言机制本身）。got != want 时打印
+// `XFAIL:` 并返回 1；不含字面 `FAIL -`，GREEN 可直接 grep 判零。
+pub fn expect_xfail_str(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+    0
+  } else {
+    print(str.concat("XFAIL: ", str.concat(label, str.concat(": got ", str.concat(got, str.concat(", want ", want))))))
+    1
+  }
+}
+
+// expect_int / expect_bool: 数值与布尔断言，失败打印 vector id / path / got / want 由 label 携带。
+pub fn expect_int(label, got, want) {
+  expect_str(label, str.from_int(got), str.from_int(want))
+}
+
+pub fn expect_bool(label, got, want) {
+  let g = if got { "true" } else { "false" }
+  let w = if want { "true" } else { "false" }
+  expect_str(label, g, w)
+}
+
+// expect_list_str: 字符串列表按序比较，用 "|" 连接后复用 expect_str 的 got/want 报告。
+pub fn expect_list_str(label, got, want) {
+  expect_str(label, str.join(got, "|"), str.join(want, "|"))
+}
+
+// expect_contains: 断言 needles 中的每一项都出现在 items 里（顺序无关）。
+pub fn expect_contains(label, items, needles) {
+  let all = list.foldl(fn(ok, n) { ok && list.member(n, items) }, true, needles)
+  expect_bool(label, all, true)
+}

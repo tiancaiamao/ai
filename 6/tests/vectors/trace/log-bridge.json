@@ -1,0 +1,18 @@
+{
+  "id": "trace/log-bridge",
+  "module": "trace",
+  "source": "原版锚点 /Users/genius/project/ai/pkg/traceevent/slog_bridge.go:26-38（slog 记录镜像为 trace 事件）、:92-125（fields level/source/message，attr trace_category 可改写类别，默认 CategoryLog）、:163-175（slogEventName：info/warn/error→log:info|warn|error）；R8.12；ai6 生产接线为 warn sink 镜像 log:warn（src/deps.ta traced_warn，W11-3a）",
+  "normalize": [],
+  "input": {
+    "logs": [
+      {"level": "warn", "source": "warn_sink", "message": "WARN trace flush failed: /run/t.jsonl", "ts": "2026-11-21T00:00:00Z", "traceId": "tr-log"},
+      {"level": "error", "source": "warn_sink", "message": "boom", "ts": "2026-11-21T00:00:01Z", "traceId": "tr-log"}
+    ]
+  },
+  "expect": {
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00Z\",\"name\":\"log:warn\",\"phase\":\"I\",\"traceId\":\"tr-log\",\"spanId\":\"\",\"parentSpanId\":\"\",\"category\":\"log\",\"fields\":{\"level\":\"warn\",\"message\":\"WARN trace flush failed: /run/t.jsonl\",\"source\":\"warn_sink\"}}\n{\"ts\":\"2026-11-21T00:00:01Z\",\"name\":\"log:error\",\"phase\":\"I\",\"traceId\":\"tr-log\",\"spanId\":\"\",\"parentSpanId\":\"\",\"category\":\"log\",\"fields\":{\"level\":\"error\",\"message\":\"boom\",\"source\":\"warn_sink\"}}\n",
+    "line_count": 2,
+    "names": ["log:warn", "log:error"],
+    "categories": ["log", "log"]
+  }
+}

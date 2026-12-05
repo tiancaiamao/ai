@@ -1,0 +1,29 @@
+{
+  "id": "w4-g4-6-ordering-real",
+  "mode": "acp",
+  "kind": "ordering",
+  "trace_sentinels": [
+    "ORDER-46-FIRST",
+    "ai6-e2e-g46/order.txt"
+  ],
+  "origin": "用户验收场景：.pge/tasks/task-W4-6-real-vectors.md G4.6（_turn_end/WAL/response 落盘顺序，三次无翻转）",
+  "timeout_sec": 300,
+  "expect": {
+    "turn_end": 3
+  },
+  "fixture": {
+    "/Users/genius/ai6-e2e-g46/order.txt": "ORDER-TOKEN-46\n"
+  },
+  "cleanup_files": [
+    "/Users/genius/ai6-e2e-g46/order.txt"
+  ],
+  "prompts": [
+    "精确调用 read(path=\"/Users/genius/ai6-e2e-g46/order.txt\") 一次，然后只回答一行：ORDER-46-FIRST。不要调用其他工具，不要补充解释。",
+    "精确调用 read(path=\"/Users/genius/ai6-e2e-g46/order.txt\") 一次，然后只回答一行：ORDER-46-SECOND。不要调用其他工具，不要补充解释。",
+    "精确调用 read(path=\"/Users/genius/ai6-e2e-g46/order.txt\") 一次，然后只回答一行：ORDER-46-THIRD。不要调用其他工具，不要补充解释。"
+  ],
+  "answer": {
+    "must_contain": [],
+    "must_not_contain": []
+  }
+}

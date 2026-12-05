@@ -1,0 +1,1111 @@
+// tests/tools_test.ta — L1：tools 模块 golden 向量（P2-T4a 7 + P2-T4b 9）。
+// 断言只读向量文件、ToolResult、假 Proc 的 ProcCall 与假 Fs 的调用/内容；不启动真实子进程，
+// 不碰真实文件。断言失败由 harness 打印 vector id + path + got/want。
+
+import "ai6:modules/config" as config
+import "ai6:modules/tools/concurrency" as concurrency
+import "ai6:modules/tools/env" as env
+import "ai6:modules/tools/exec" as exec
+import "ai6:modules/tools/registry" as registry
+import "ai6:modules/tools/skills" as skills
+import "ai6:modules/tools/skill_stats" as skill_stats
+import "ai6:modules/tools/sudo" as sudo
+import "ai6:modules/tools/types" as types
+import "ai6:tests/fake_concurrency" as fake_concurrency
+import "ai6:tests/fake_proc" as fake
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/cmp" as cmp
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn strings(v) {
+  list.map(json.string_value, json.array_items(v))
+}
+
+// ToolDone: 并发向量里每个工具 actor 把带序号的结果寄回主 actor。
+type ToolDone {
+  ToolDone(index : Int, result : types.ToolResult)
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_list_str(label(v, path, what), got, want)
+}
+
+fn vec_ok(v, path, what, condition) {
+  harness.check(label(v, path, what), condition)
+}
+
+fn object_keys(v) {
+  list.map(fn(f) { json.string_value(json.field_key(f)) }, json.object_fields(v))
+}
+
+fn string_dict(v) {
+  list.foldl(fn(d, k) {
+    dict.insert(d, k, json.string_value(json.object_get(v, k)))
+  }, dict.str_new(), object_keys(v))
+}
+
+fn ctx_json(input) {
+  let nested = json.object_get(input, "ctx")
+  if json.is_object(nested) { nested } else { input }
+}
+
+fn skill_from(v) {
+  config.Skill(name: json.string_value(json.object_get(v, "name")),
+    description: json.string_value(json.object_get(v, "description")),
+    path: json.string_value(json.object_get(v, "path")),
+    aliases: strings(json.object_get(v, "aliases")),
+    keywords: strings(json.object_get(v, "keywords")),
+    useWhen: strings(json.object_get(v, "useWhen")),
+    categories: strings(json.object_get(v, "categories")),
+    pinned: jbool(v, "pinned"),
+    source: jstr(v, "source", "user"),
+    disableModelInvocation: jbool(v, "disableModelInvocation"))
+}
+
+fn skills_from(v) {
+  list.map(skill_from, json.array_items(v))
+}
+
+fn ctx_from(input, ff) {
+  let v = ctx_json(input)
+  let cwd = json.string_value(json.object_get(v, "cwd"))
+  let roots_value = json.object_get(v, "allowedRoots")
+  let roots = if json.is_array(roots_value) { strings(roots_value) } else { cons(cwd, nil) }
+  let home_value = json.object_get(v, "homeDir")
+  let home = if json.is_string(home_value) { json.string_value(home_value) } else { cwd }
+  types.ExecCtx(
+    cwd: cwd,
+    timeoutSec: json.int_value(json.object_get(v, "timeoutSec")),
+    maxChars: json.int_value(json.object_get(v, "maxChars")),
+    roleTools: strings(json.object_get(v, "roleTools")),
+    allowedRoots: roots,
+    homeDir: home,
+    fs: fake.fs(ff),
+    skills: skills_from(json.object_get(input, "skills")),
+    env: types.EnvView(fn() { env_table_from(v) }),
+    envBase: env_base_from(v))
+}
+
+// W7-4：向量 ctx.envBase = {NAME: V...} 构造启动继承底表（sudo 密码回退读取用）；
+// 缺省为空表（既有向量不变）。
+fn env_base_from(v) {
+  let b = json.object_get(v, "envBase")
+  if json.is_object(b) == false {
+    nil
+  } else {
+    list.map(fn(k) {
+      types.EnvPair(k, json.string_value(json.object_get(b, k)))
+    }, object_keys(b))
+  }
+}
+
+// W7-2：向量 ctx.env = {"set": {K:V...}, "unset": [N...]} 构造固定快照表；
+// 缺省为空表（既有向量 argv 不变）。
+fn env_table_from(v) {
+  let e = json.object_get(v, "env")
+  if json.is_object(e) == false {
+    env.new()
+  } else {
+    let sets = json.object_get(e, "set")
+    let base = if json.is_object(sets) {
+      list.foldl(fn(t, k) {
+        env.set(t, k, json.string_value(json.object_get(sets, k)))
+      }, env.new(), object_keys(sets))
+    } else {
+      env.new()
+    }
+        list.foldl(fn(t, n) { env.unset(t, n) },
+      base, strings(json.object_get(e, "unset")))
+  }
+}
+
+fn spec_from(v) {
+  types.ToolSpec(
+    name: json.string_value(json.object_get(v, "name")),
+    description: json.string_value(json.object_get(v, "description")),
+    schema: json.object_get(v, "schema"))
+}
+
+fn spec_name(s) {
+  match s {
+    types.ToolSpec(name, _, _) -> name
+  }
+}
+
+fn argv_text(calls) {
+  list.map(fn(c) {
+    match c {
+      types.ProcCall(argv, _, _, _, _) -> str.join(argv, " ")
+    }
+  }, calls)
+}
+
+fn first_timeout(calls) {
+  match calls {
+    nil -> -1
+    cons(c, _) -> match c {
+      types.ProcCall(_, _, _, timeout_sec, _) -> timeout_sec
+    }
+  }
+}
+
+// ---- W7-2：ProcCall.env（child 视图快照）的可观察断言 ----
+fn first_env_table(calls) {
+  match calls {
+    nil -> env.new()
+    cons(c, _) -> match c {
+      types.ProcCall(_, _, _, _, t) -> t
+    }
+  }
+}
+
+// W7-4：ProcCall.stdin（sudo 密码行）的可观察断言：每次调用一行文本。
+fn stdin_texts(calls) {
+  list.map(fn(c) {
+    match c {
+      types.ProcCall(_, stdin, _, _, _) -> stdin
+    }
+  }, calls)
+}
+
+fn env_pair_name(p) {
+  match p {
+    types.EnvPair(n, _) -> n
+  }
+}
+
+fn env_set_texts(table) {
+  match table {
+    types.EnvTable(overrides, _) ->
+      list.map(fn(p) {
+        match p {
+          types.EnvPair(n, v) -> str.concat(n, str.concat("=", v))
+        }
+      }, list.keysort(cmp.str_cmp, env_pair_name, overrides))
+  }
+}
+
+fn env_unset_texts(table) {
+  match table {
+    types.EnvTable(_, deletions) -> list.sort(cmp.str_cmp, deletions)
+  }
+}
+
+fn expected_argv(v) {
+  list.map(fn(x) { str.join(strings(x), " ") }, json.array_items(v))
+}
+
+fn has(hay, needle) {
+  str.index_of(hay, needle) >= 0
+}
+
+fn ends_with(hay, suffix) {
+  let i = str.index_of(hay, suffix)
+  i >= 0 && i + str.length(suffix) == str.length(hay)
+}
+
+fn check_output(v, path, expect, output) {
+  let exact = json.object_get(expect, "output")
+  let exact_fails = if json.is_string(exact) {
+    vec_str(v, path, "output", output, json.string_value(exact))
+  } else { 0 }
+
+  let len = json.object_get(expect, "output_length")
+  let len_fails = if json.is_int(len) {
+    vec_int(v, path, "output length", str.length(output), json.int_value(len))
+  } else { 0 }
+
+  let prefix = json.object_get(expect, "output_prefix")
+  let prefix_fails = if json.is_string(prefix) {
+    vec_ok(v, path, str.concat("output prefix ", json.string_value(prefix)),
+      str.index_of(output, json.string_value(prefix)) == 0)
+  } else { 0 }
+
+  let suffix = json.object_get(expect, "output_suffix")
+  let suffix_fails = if json.is_string(suffix) {
+    vec_ok(v, path, str.concat("output suffix ", json.string_value(suffix)),
+      ends_with(output, json.string_value(suffix)))
+  } else { 0 }
+
+  let contains = json.array_items(json.object_get(expect, "output_contains"))
+  let contains_fails = list.foldl(fn(n, x) {
+    let needle = json.string_value(x)
+    n + vec_ok(v, path, str.concat("output contains ", needle), has(output, needle))
+  }, 0, contains)
+
+  exact_fails + len_fails + prefix_fails + suffix_fails + contains_fails
+}
+
+fn check_result(v, path, expect, result) {
+  match result {
+    types.ToolResult(_, ok, output) -> {
+      let want_ok = json.bool_value(json.object_get(expect, "ok"))
+      vec_bool(v, path, "ok", ok, want_ok) + check_output(v, path, expect, output)
+    }
+  }
+}
+
+fn check_calls_unordered(v, path, expect, calls) {
+  let want_argv = expected_argv(json.object_get(expect, "proc_calls"))
+  let got_argv = argv_text(calls)
+  let count_fails = vec_int(v, path, "ProcCall count", list.length(got_argv), list.length(want_argv))
+  let all = list.foldl(fn(ok, x) { ok && list.member(x, got_argv) }, true, want_argv)
+  let detail = str.concat(str.concat("got ", str.join(got_argv, "|")),
+    str.concat(" want ", str.join(want_argv, "|")))
+  let member_fails = vec_bool(v, path,
+    str.concat("ProcCall argv (unordered) ", detail), all, true)
+  count_fails + member_fails
+}
+
+fn check_calls(v, path, expect, calls) {
+  let want_argv = json.object_get(expect, "proc_calls")
+  let argv_fails = vec_list(v, path, "ProcCall argv", argv_text(calls), expected_argv(want_argv))
+  let timeout = json.object_get(expect, "call_timeout_sec")
+  let timeout_fails = if json.is_int(timeout) {
+    vec_int(v, path, "ProcCall timeoutSec", first_timeout(calls), json.int_value(timeout))
+  } else { 0 }
+  let env_set_want = json.object_get(expect, "proc_env_set")
+  let env_set_fails = if json.is_array(env_set_want) {
+    vec_list(v, path, "ProcCall env overrides",
+      env_set_texts(first_env_table(calls)), strings(env_set_want))
+  } else { 0 }
+  let env_unset_want = json.object_get(expect, "proc_env_unset")
+  let env_unset_fails = if json.is_array(env_unset_want) {
+    vec_list(v, path, "ProcCall env deletions",
+      env_unset_texts(first_env_table(calls)), strings(env_unset_want))
+  } else { 0 }
+  let stdin_want = json.object_get(expect, "proc_stdin")
+  let stdin_fails = if json.is_array(stdin_want) {
+    vec_list(v, path, "ProcCall stdin", stdin_texts(calls), strings(stdin_want))
+  } else { 0 }
+  argv_fails + timeout_fails + env_set_fails + env_unset_fails + stdin_fails
+}
+
+fn check_fs(v, path, expect, ff) {
+  let call_fails = vec_list(v, path, "Fs calls", fake.fs_calls(ff),
+    strings(json.object_get(expect, "fs_calls")))
+  let after = json.object_get(expect, "files_after")
+  let files_fails = list.foldl(fn(n, p) {
+    let got = fake.fs_content(ff, p)
+    let want = json.string_value(json.object_get(after, p))
+    n + if null?(got) {
+      vec_str(v, path, str.concat("file ", p), "<missing>", want)
+    } else {
+      vec_str(v, path, str.concat("file ", p), got, want)
+    }
+  }, 0, object_keys(after))
+  call_fails + files_fails
+}
+
+fn check_specs(v, path, expect, reg, ctx, all_ctx) {
+  let specs = registry.specs(reg, all_ctx)
+  let names = list.map(spec_name, specs)
+  let name_fails = vec_list(v, path, "spec names", names,
+    strings(json.object_get(expect, "names")))
+
+  let want_schemas = json.object_get(expect, "schemas")
+  let schema_fails = list.foldl(fn(n, s) {
+    match s {
+      types.ToolSpec(name, _, schema) -> n + vec_str(v, path,
+        str.concat("schema ", name), json.write(schema),
+        json.write(json.object_get(want_schemas, name)))
+    }
+  }, 0, specs)
+
+  let filtered = list.map(spec_name, registry.specs(reg, ctx))
+  let filter_fails = vec_list(v, path, "role filtered names", filtered,
+    strings(json.object_get(expect, "filtered_names")))
+  name_fails + schema_fails + filter_fails
+}
+
+fn step_tool(input, step) {
+  let value = json.object_get(step, "tool")
+  if json.is_string(value) { json.string_value(value) }
+  else { json.string_value(json.object_get(input, "tool")) }
+}
+
+fn run_steps(v, path, reg, ctx, proc, ff, steps, expects) {
+  if null?(steps) {
+    check_fs(v, path, json.object_get(v, "expect"), ff)
+  } else {
+    let name = step_tool(json.object_get(v, "input"), car(steps))
+    let args = json.object_get(car(steps), "args")
+    let result = exec.execute(reg, name, json.write(args), ctx, proc, concurrency.unlimited())
+    let expect = if null?(expects) {
+      json.object_get(v, "expect")
+    } else {
+      car(expects)
+    }
+    check_result(v, str.concat(path, str.concat(" step ", name)), expect, result) +
+      run_steps(v, path, reg, ctx, proc, ff, cdr(steps), cdr(expects))
+  }
+}
+
+fn require(v, path, what, ok) {
+  if ok { 0 } else {
+    let n = vec_ok(v, path, what, false)
+    harness.finish("tools require", 1)
+    n
+  }
+}
+
+// ---- W7-2：env 纯函数与串行化 box 直测（AC3 互斥清理 / AC5 并发；
+// AC1/AC2/AC4 的注入与转义由 tests/vectors/tools/env/** 向量覆盖）----
+fn bool_check(fails, label, ok) {
+  fails + harness.check(label, ok)
+}
+
+fn eq_check(fails, label, got, want) {
+  fails + harness.expect_str(label, got, want)
+}
+
+fn list_check(fails, label, got, want) {
+  fails + harness.expect_list_str(label, got, want)
+}
+
+fn managed_names(table) {
+  list.map(fn(e) {
+    match e {
+      types.ManagedEntry(n, _, _) -> n
+    }
+  }, env.managed_entries(table))
+}
+
+type WriterDone {
+  WriterDone()
+}
+
+// writer：交错写两张表（W 覆盖、U 删除），结束后向主 actor 报到。
+fn env_writer(me, box, n) {
+  if n <= 0 {
+    let _ = send(me, WriterDone())
+    0
+  } else {
+    let _ = env.box_set(box, "W", str.concat("v", str.from_int(n)))
+    let _ = env.box_unset(box, "U")
+    env_writer(me, box, n - 1)
+  }
+}
+
+// 每张快照的托管名字唯一（同一名字至多出现在覆盖/删除其中一张表里）
+// = 无半更新视图的直接证据（I13）。
+fn snapshot_ok(t) {
+  let names = managed_names(t)
+  list.length(list.uniq(cmp.str_cmp, names)) == list.length(names)
+}
+
+fn snapshot_loop(box, n) {
+  if n <= 0 {
+    true
+  } else {
+    snapshot_ok(env.box_snapshot(box)) && snapshot_loop(box, n - 1)
+  }
+}
+
+fn run_env_checks() {
+  let n1 = bool_check(0, "env/valid_name accepts K", env.valid_name("K"))
+  let n2 = bool_check(n1, "env/valid_name accepts _x1", env.valid_name("_x1"))
+  let n3 = bool_check(n2, "env/valid_name rejects leading digit",
+    env.valid_name("9x") == false)
+  let n4 = bool_check(n3, "env/valid_name rejects dash",
+    env.valid_name("A-B") == false)
+  let n5 = bool_check(n4, "env/valid_name rejects empty", env.valid_name("") == false)
+  let n6 = bool_check(n5, "env/valid_name rejects space",
+    env.valid_name("A B") == false)
+  // 空表前缀为空串：既有 bash 向量 argv 逐字节不变的依据。
+  let n7 = eq_check(n6, "env/prefix empty table", env.prefix(env.new()), "")
+  // AC3：set→unset 只剩 deletion（不残留 override）。
+  let t1 = env.unset(env.set(env.new(), "A", "1"), "A")
+  let n8 = eq_check(n7, "env/mutex set-then-unset prefix", env.prefix(t1), "unset A; ")
+  let n9 = list_check(n8, "env/mutex set-then-unset managed",
+    managed_names(t1), cons("A", nil))
+  let n10 = list_check(n9, "env/mutex set-then-unset overrides gone",
+    env_set_texts(t1), nil)
+  // AC3：unset→set 只剩 override（不残留 deletion）。
+  let t2 = env.set(env.unset(env.new(), "A"), "A", "2")
+  let n11 = eq_check(n10, "env/mutex unset-then-set prefix",
+    env.prefix(t2), "export A='2'; ")
+  let n12 = list_check(n11, "env/mutex unset-then-set deletions gone",
+    env_unset_texts(t2), nil)
+  // AC5/I13：writer 交错写，主 actor 连续快照，每张都是完整表。
+  let box = env.box_new()
+  let me = self()
+  let _ = spawn(fn { env_writer(me, box, 30) })
+  let n13 = bool_check(n12, "env/box interleave snapshots complete",
+    snapshot_loop(box, 30))
+  let _ = receive { WriterDone() -> 0 }
+    // 终态确定：最后一次 set 是 n=1（W=v1），U 只在 deletions。
+  let n14 = eq_check(n13, "env/box final prefix",
+    env.prefix(env.box_snapshot(box)), "export W='v1'; unset U; ")
+  n14
+}
+
+// ---- W7-4：sudo rewrite 纯函数 + stdin 密码通道直测（G7.3/G7.7/I10；
+// AC1/AC2/AC3/AC4/AC6 的 golden 向量见 tests/vectors/tools/sudo/**）----
+fn sudo_result_command(r) {
+  match r {
+    sudo.SudoResult(command, _) -> command
+  }
+}
+
+fn sudo_result_lines(r) {
+  match r {
+    sudo.SudoResult(_, lines) -> lines
+  }
+}
+
+fn rewrite_command(r) {
+  match r {
+    sudo.RewriteResult(command, _) -> command
+  }
+}
+
+// 每次 bash 调用经 box 快照 + envBase 回退读 SUDO_PASSWORD，再按密码有无走
+// 对应分支——AC5 运行时生效的直接证据（box 串行化保证 unset 先于下一次快照）。
+fn run_sudo_runtime_checks(n) {
+  let box = env.box_new()
+  let ff = fake.new_fs(dict.str_new())
+  let ctx = types.ExecCtx("/w", 120, 10000, nil, nil, "", fake.fs(ff), nil,
+    types.EnvView(fn() { env.box_snapshot(box) }),
+    cons(types.EnvPair("SUDO_PASSWORD", "basepw"), nil))
+  let outcome = types.ProcOutcome(code: 0, stdout: "out", stderr: "", timedOut: false)
+  let fp = fake.new(cons(outcome, cons(outcome, cons(outcome, nil))))
+  let reg = registry.new()
+  let args = str.concat("{\"command\":", str.concat(json.write(json.JStr("sudo id")), "}"))
+    // 调用 1：box 空 → 回退继承底表 basepw（原版 Lookup 的 os.LookupEnv 回退）。
+  let r1 = exec.execute(reg, "bash", args, ctx, fake.proc(fp), concurrency.unlimited())
+  // 运行时 unset 隐藏继承值（§4.5 不可见、不是回退）→ 调用 2 走 sudo -n。
+  let _ = env.box_unset(box, "SUDO_PASSWORD")
+  let r2 = exec.execute(reg, "bash", args, ctx, fake.proc(fp), concurrency.unlimited())
+  // 运行时 set 立即生效 → 调用 3 走 sudo -S。
+  let _ = env.box_set(box, "SUDO_PASSWORD", "npw")
+  let r3 = exec.execute(reg, "bash", args, ctx, fake.proc(fp), concurrency.unlimited())
+  let calls = fake.calls(fp)
+    let n1 = list_check(n, "sudo/runtime argv",
+    argv_text(calls),
+    cons("/bin/sh -c sudo -S -p '' id",
+      cons("/bin/sh -c unset SUDO_PASSWORD; sudo -n id",
+        cons("/bin/sh -c sudo -S -p '' id", nil))))
+  let n2 = list_check(n1, "sudo/runtime stdin",
+    stdin_texts(calls), cons("basepw\n", cons("", cons("npw\n", nil))))
+    // 密码不进整段 argv（含可能的 env 前缀）/result 正文（secret 边界）：
+  // 不再剥离 "; " 前缀，prefix 泄漏也会命中；密码值只允许经
+  // ProcCall.stdin（上面已断言）出现。
+  let outputs = list.map(fn(r) {
+    match r {
+      types.ToolResult(_, _, output) -> output
+    }
+  }, cons(r1, cons(r2, cons(r3, nil))))
+  let n3 = bool_check(n2, "sudo/runtime no secret in full argv",
+    list.foldl(fn(clean, text) {
+      clean && str.index_of(text, "basepw") < 0 && str.index_of(text, "npw") < 0
+    }, true, argv_text(calls)))
+  let n4 = bool_check(n3, "sudo/runtime no secret in output",
+    list.foldl(fn(clean, text) {
+      clean && str.index_of(text, "basepw") < 0 && str.index_of(text, "npw") < 0
+    }, true, outputs))
+  n4
+}
+
+fn run_sudo_checks() {
+  // 决策树（原版 transformSudoCommand）：
+  let n1 = eq_check(0, "sudo/transform empty command",
+    sudo_result_command(sudo.transform("", "pw")), "")
+  let n2 = eq_check(n1, "sudo/transform empty command no lines",
+    sudo_result_lines(sudo.transform("", "pw")), "")
+  let n3 = bool_check(n2, "sudo/transform no sudo unchanged",
+    sudo_result_command(sudo.transform("echo hello", "pw")) == "echo hello" &&
+    sudo_result_lines(sudo.transform("echo hello", "pw")) == "")
+  let n4 = eq_check(n3, "sudo/transform with password",
+    sudo_result_command(sudo.transform("sudo id", "pw")), "sudo -S -p '' id")
+  let n5 = eq_check(n4, "sudo/transform with password lines",
+    sudo_result_lines(sudo.transform("sudo id", "pw")), "pw\n")
+  let n6 = eq_check(n5, "sudo/transform two sudos lines x2",
+    sudo_result_lines(sudo.transform("sudo id && sudo -k", "pw")), "pw\npw\n")
+  let n7 = eq_check(n6, "sudo/transform two sudos command",
+    sudo_result_command(sudo.transform("sudo id && sudo -k", "pw")),
+    "sudo -S -p '' id && sudo -S -p '' -k")
+  let n8 = eq_check(n7, "sudo/transform no password",
+    sudo_result_command(sudo.transform("sudo id", "")), "sudo -n id")
+  let n9 = bool_check(n8, "sudo/transform no password no stdin",
+    sudo_result_lines(sudo.transform("sudo id", "")) == "")
+  // 边界（原版 readShellToken/rewriteSudoInvocations 逐字语义）：
+  // 引号内不动；afterPipe（紧随单个 |）不动；# 注释吞到串尾；$() 内不动；词一部分不动。
+  let n10 = eq_check(n9, "sudo/boundary quoted sudo untouched",
+    rewrite_command(sudo.rewrite("\"sudo\"; sudo", "sudo -n")),
+    "\"sudo\"; sudo -n")
+  let n11 = eq_check(n10, "sudo/boundary single-quote unterminated",
+    rewrite_command(sudo.rewrite("'sudo", "sudo -n")), "'sudo")
+  let n12 = eq_check(n11, "sudo/boundary afterPipe untouched",
+    rewrite_command(sudo.rewrite("x | sudo id", "sudo -n")), "x | sudo id")
+  let n13 = eq_check(n12, "sudo/boundary comment swallows rest",
+    rewrite_command(sudo.rewrite("# sudo\nsudo id", "sudo -n")), "# sudo\nsudo id")
+  let n14 = eq_check(n13, "sudo/boundary subshell untouched",
+    rewrite_command(sudo.rewrite("$(sudo x)", "sudo -n")), "$(sudo x)")
+  let n15 = eq_check(n14, "sudo/boundary word part untouched",
+    rewrite_command(sudo.rewrite("xsudo; sudo -v", "sudo -n")), "xsudo; sudo -n -v")
+  let n16 = eq_check(n15, "sudo/boundary after parens rewritten",
+    rewrite_command(sudo.rewrite("(sudo id)", "sudo -n")), "(sudo -n id)")
+  let n17 = eq_check(n16, "sudo/boundary after newline rewritten",
+    rewrite_command(sudo.rewrite("echo a\nsudo id", "sudo -n")),
+    "echo a\nsudo -n id")
+  // 失败标记（AC6，原版 hasSudoFailure/SudoHint）：大小写不敏感、命中任一标记。
+  let n18 = bool_check(n17, "sudo/hint on password-required",
+    str.length(sudo.hint("sudo: a password is required")) > 0)
+  let n19 = bool_check(n18, "sudo/hint case-insensitive",
+    str.length(sudo.hint("SUDO: NO TTY PRESENT")) > 0)
+  let n20 = eq_check(n19, "sudo/hint empty on clean output",
+    sudo.hint("id: output"), "")
+  // 有效视图读取顺序：删除表隐藏 > 覆盖表 > 继承底表（原版 envinject.Lookup）。
+  let base = cons(types.EnvPair("SUDO_PASSWORD", "bpw"), nil)
+  let n21 = eq_check(n20, "sudo/lookup falls back to base",
+    sudo.lookup_password(env.new(), base), "bpw")
+  let n22 = eq_check(n21, "sudo/lookup deletion hides base",
+    sudo.lookup_password(env.unset(env.new(), "SUDO_PASSWORD"), base), "")
+  let n23 = eq_check(n22, "sudo/lookup override wins",
+    sudo.lookup_password(env.set(env.new(), "SUDO_PASSWORD", "opw"), base), "opw")
+  n23
+}
+
+// spawn_calls: 每个调用一个 actor，共享同一个 gate；序号用于证明结果没有丢失。
+fn spawn_calls(me, reg, ctx, proc, gate, commands, index) {
+  if null?(commands) {
+    0
+  } else {
+    let command = json.string_value(car(commands))
+    let args_json = str.concat("{\"command\":", str.concat(json.write(json.JStr(command)), "}"))
+    let i = index
+    let _ = spawn(fn {
+      let res = exec.execute(reg, "bash", args_json, ctx, proc, gate)
+      send(me, ToolDone(i, res))
+    })
+    spawn_calls(me, reg, ctx, proc, gate, cdr(commands), i + 1)
+  }
+}
+
+fn collect_tools(v, path, n, acc) {
+  if n <= 0 {
+    acc
+    } else {
+    receive {
+      ToolDone(i, res) -> collect_tools(v, path, n - 1,
+        dict.insert(acc, str.from_int(i), res))
+    }
+  }
+}
+
+fn check_indexed_results(v, path, n, expect_results, results) {
+  if n >= json.array_size(expect_results) {
+    0
+  } else {
+    let want = json.array_get(expect_results, n)
+    let at = str.concat("result ", str.from_int(n))
+    match option.unwrap_or(nil, dict.get(results, str.from_int(n))) {
+      nil -> vec_str(v, path, at, "<missing>", json.write(want))
+      types.ToolResult(_, ok, output) ->
+        vec_bool(v, path, str.concat(at, " ok"), ok,
+          json.bool_value(json.object_get(want, "ok"))) +
+          check_output(v, path, want, output)
+    }
+  }
+}
+
+fn check_gate_counts(v, path, expect, fc) {
+  match fake_concurrency.counts(fc) {
+    fake_concurrency.Counts(a, r, p, q, t) ->
+      vec_int(v, path, "acquire count", a,
+        json.int_value(json.object_get(expect, "acquire"))) +
+      vec_int(v, path, "release count", r,
+        json.int_value(json.object_get(expect, "release"))) +
+      vec_int(v, path, "peak concurrency", p,
+        json.int_value(json.object_get(expect, "peak"))) +
+      vec_int(v, path, "queued count", q,
+        json.int_value(json.object_get(expect, "queued"))) +
+      vec_int(v, path, "timeout count", t,
+        json.int_value(json.object_get(expect, "timeouts")))
+  }
+}
+
+// run_concurrency: 10 个调用峰值/6 个调用排队超时都由记录 actor 与假时钟驱动。
+fn run_concurrency(path) {
+  let v = harness.load_vector(path)
+  print(str.concat("== ", str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, ") ==")))))
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let conc = json.object_get(input, "concurrency")
+  let limit = json.int_value(json.object_get(conc, "maxConcurrentTools"))
+  let fc = fake_concurrency.new(limit,
+    json.int_value(json.object_get(conc, "queueTimeout")))
+  let gate = fake_concurrency.gate(fc)
+  let ff = fake.new_fs(dict.str_new())
+  let ctx = ctx_from(input, ff)
+  let commands = json.array_items(json.object_get(input, "commands"))
+    let total = list.length(commands)
+  let script = list.map(fake.outcome_from, json.array_items(json.object_get(input, "proc")))
+  let bp = fake.new_blocking(script)
+  spawn_calls(self(), registry.new(), ctx, fake.blocking_proc(bp), gate, commands, 0)
+
+  let peak_case = harness.vector_id(v) == "tools/concurrency/peak"
+  let _ = require(v, path, "first wave started", fake.wait_started(bp, limit))
+  if peak_case {
+    let _ = require(v, path, "first wave released", fake.release_all(bp))
+    let _ = require(v, path, "second wave started", fake.wait_started(bp, limit))
+  } else {
+    let _ = require(v, path, "sixth queued", fake_concurrency.wait_queued(fc, 1))
+    let _ = concurrency.tick(gate)
+    let _ = concurrency.tick(gate)
+    require(v, path, "no proc call for queued tool",
+      list.length(fake.blocking_calls(bp)) == limit)
+  }
+  let _ = require(v, path, "last wave released", fake.release_all(bp))
+  let results = collect_tools(v, path, total, dict.str_new())
+  let expect_results = json.object_get(expect, "results")
+  let result_fails = list.foldl(fn(n, i) {
+    n + check_indexed_results(v, path, i, expect_results, results)
+  }, 0, list.range(0, total))
+  let calls = fake.blocking_calls(bp)
+  result_fails + check_calls_unordered(v, path, expect, calls) + check_gate_counts(v, path, expect, fc)
+}
+
+// ---------- W5-3：find_skill 7 级 rank 与 usage 记账 ----------
+// 每个 case 用新的假 Fs 与 stats，避免用例之间互相污染；stats 只经 W5-2 的纯函数 API。
+fn run_rank_case(v, path, input, clock, stats_path, c) {
+  let here = str.concat(path, str.concat(" [", str.concat(jstr(c, "name", "?"), "]")))
+  let ff = fake.new_fs(string_dict(json.object_get(input, "files")))
+  let st = stats_from(c, stats_path)
+  let outcome = skills.find_skill_with_stats(json.object_get(c, "args"),
+    ctx_from(input, ff), st, clock)
+  match outcome {
+        skills.FindOutcome(result, st2) -> {
+      let expect = json.object_get(c, "expect")
+      check_result(v, here, expect, result) +
+        check_fs(v, here, expect, ff) +
+        expect_int_map(v, here, "usage count", expect, "counts",
+          fn(name) { skill_stats.count_of(st2, name) })
+    }
+  }
+}
+
+fn run_rank_vector(path) {
+  let v = harness.load_vector(path)
+  print(str.concat("== ", str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, ") ==")))))
+  let input = json.object_get(v, "input")
+  let home = jstr(input, "home", "")
+  let stats_path = str.concat(home, "/.ai/skill-stats.json")
+  let clock = json.int_value(json.object_get(input, "clock"))
+  list.foldl(fn(n, c) { n + run_rank_case(v, path, input, clock, stats_path, c) }, 0,
+    json.array_items(json.object_get(input, "cases")))
+}
+
+// ---------- W5-2：skill stats 衰减与候选集选择 ----------
+// StatsIo 的全部读写都由下面这个假 actor 记账；测试不碰真实 ~/.ai 文件。
+type StatsRead { StatsRead(path : String, reply : Pid) }
+type StatsWrite { StatsWrite(path : String, text : String) }
+type StatsRename { StatsRename(from : String, to : String) }
+type StatsAsk { StatsAsk(reply : Pid) }
+type IoState { IoState(files : dict.Dict, calls : List(String)) }
+
+fn io_files(st) { match st { IoState(files, _) -> files } }
+fn io_calls(st) { match st { IoState(_, calls) -> calls } }
+
+fn stats_io_actor(state) {
+  receive {
+    StatsRead(path, reply) -> {
+      match state {
+        IoState(files, calls) -> {
+          let _ = send(reply, dict.get(files, path))
+          stats_io_actor(IoState(files: files,
+            calls: list.append(calls, cons(str.concat("read:", path), nil))))
+        }
+      }
+    }
+    StatsWrite(path, text) -> {
+      match state {
+        IoState(files, calls) -> stats_io_actor(IoState(
+          files: dict.insert(files, path, text),
+          calls: list.append(calls, cons(str.concat("write:", path), nil))))
+      }
+    }
+    StatsRename(from, to) -> {
+      match state {
+        IoState(files, calls) -> {
+          let content = dict.get(files, from)
+          let files2 = match content {
+            option.Some(text) -> dict.insert(files, to, text)
+            option.None -> files
+          }
+          stats_io_actor(IoState(files: files2,
+            calls: list.append(calls, cons(
+              str.concat("rename:", str.concat(from, str.concat(":", to))), nil))))
+        }
+      }
+    }
+    StatsAsk(reply) -> {
+      let _ = send(reply, state)
+      stats_io_actor(state)
+    }
+  }
+}
+
+fn stats_io(pid) {
+  skill_stats.StatsIo(
+    fn(path) {
+      let _ = send(pid, StatsRead(path, self()))
+      receive {
+        option.Some(text) -> option.Some(text)
+        option.None -> option.None
+      }
+    },
+    fn(path, text) {
+      let _ = send(pid, StatsWrite(path, text))
+      true
+    },
+    fn(from, to) {
+      let _ = send(pid, StatsRename(from, to))
+      true
+    })
+}
+
+fn ask_io(pid) {
+  let _ = send(pid, StatsAsk(self()))
+  receive { st -> st }
+}
+
+fn jstr(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jbool(v, key) { json.bool_value(json.object_get(v, key)) == true }
+
+fn stats_from(v, path) {
+  let raw = json.object_get(v, "stats")
+  if null?(raw) {
+    skill_stats.with_path(skill_stats.empty(), path)
+  } else {
+    skill_stats.with_path(skill_stats.decode(raw), path)
+  }
+}
+
+fn config_skills(input) {
+  match config.load(string_dict(json.object_get(input, "env")),
+    string_dict(json.object_get(input, "files"))) {
+    result.Err(_) -> nil
+    result.Ok(cfg) -> match cfg {
+      config.Config(_, _, _, _, _, _, _, skills, _, _, _, _) -> skills
+    }
+  }
+}
+
+fn decay_n(st, io, times) {
+  if times <= 0 { st } else { decay_n(skill_stats.decay_session(st, io), io, times - 1) }
+}
+
+fn apply_ops(st, io, ops, clock) {
+  match ops {
+    nil -> st
+    cons(op, rest) -> {
+      let kind = jstr(op, "op", "")
+      let next = if kind == "decay" {
+        decay_n(st, io, json.int_value(json.object_get(op, "times")))
+      } else if kind == "usage" {
+        skill_stats.record_usage(st, jstr(op, "name", ""), clock)
+      } else if kind == "shown" {
+        skill_stats.record_shown(st, strings(json.object_get(op, "names")), clock)
+      } else if kind == "save" {
+        skill_stats.save(st, io)
+      } else {
+        st
+      }
+      apply_ops(next, io, rest, clock)
+    }
+  }
+}
+
+fn expect_names(v, path, what, got, expect, key) {
+  let want = json.object_get(expect, key)
+  if null?(want) { 0 } else { vec_list(v, path, what, got, strings(want)) }
+}
+
+fn jnum(v) {
+  match v {
+    json.JInt(n) -> int.to_float(n)
+    json.JFloat(f) -> f
+    other -> 0.0
+  }
+}
+
+fn num_diff(a : Float, b : Float) -> Float { if a > b { a - b } else { b - a } }
+
+fn check_num(v, path, what, got : Float, want : Float) {
+  let detail = str.concat(what, str.concat(" got ", str.concat(str.from_float(got),
+    str.concat(" want ", str.from_float(want)))))
+  vec_ok(v, path, detail, num_diff(got, want) < 0.0001)
+}
+
+fn expect_num_map(v, path, what, expect, key, getter) {
+  let m = json.object_get(expect, key)
+  if null?(m) {
+    0
+  } else {
+    list.foldl(fn(n, name) {
+      n + check_num(v, path, str.concat(what, str.concat(" ", name)),
+        getter(name), jnum(json.object_get(m, name)))
+    }, 0, object_keys(m))
+  }
+}
+
+fn expect_int_map(v, path, what, expect, key, getter) {
+  let m = json.object_get(expect, key)
+  if null?(m) {
+    0
+  } else {
+    list.foldl(fn(n, name) {
+      n + vec_int(v, path, str.concat(what, str.concat(" ", name)),
+        getter(name), json.int_value(json.object_get(m, name)))
+    }, 0, object_keys(m))
+  }
+}
+
+fn count_prefix(lines, prefix) {
+  list.foldl(fn(n, s) { if str.index_of(s, prefix) == 0 { n + 1 } else { n } },
+    0, lines)
+}
+
+fn sub_stats(s, p) {
+  let marker = "<stats>"
+  let i = str.index_of(s, marker)
+  if i < 0 {
+    s
+  } else {
+    str.concat(str.substr(s, 0, i), str.concat(p,
+      sub_stats(str.substr(s, i + str.length(marker),
+        str.length(s) - i - str.length(marker)), p)))
+  }
+}
+
+fn json_entry_named(entries, name) {
+  list.foldl(fn(found, e) {
+    if found != nil || jstr(e, "name", "") != name { found } else { e }
+  }, nil, json.array_items(json.object_get(entries, "entries")))
+}
+
+fn expect_file(v, path, st, payload, expect) {
+  let want = json.object_get(expect, "file")
+  if null?(want) {
+    0
+  } else {
+    let text = match dict.get(io_files(payload), skill_stats.path_of(st)) {
+      option.Some(t) -> t
+      option.None -> "<missing>"
+    }
+    let parsed = json.parse(text)
+    let saved = skill_stats.decode(parsed)
+    let step_fails = vec_int(v, path, "file decayStep",
+      skill_stats.decay_step(saved), json.int_value(json.object_get(want, "decay_step")))
+    let entries_want = json.object_get(want, "entries")
+    let entry_fails = list.foldl(fn(n, name) {
+      let e = json_entry_named(parsed, name)
+      let want_e = json.object_get(entries_want, name)
+      if e == nil {
+        n + vec_str(v, path, str.concat("file entry ", name), "<missing>", json.write(want_e))
+      } else {
+        n + check_num(v, path, str.concat("file score ", name),
+          jnum(json.object_get(e, "score")),
+          jnum(json.object_get(want_e, "score"))) +
+          vec_int(v, path, str.concat("file count ", name),
+            json.int_value(json.object_get(e, "count")),
+            json.int_value(json.object_get(want_e, "count"))) +
+          vec_int(v, path, str.concat("file lastDecay ", name),
+            json.int_value(json.object_get(e, "lastDecay")),
+            json.int_value(json.object_get(want_e, "lastDecay"))) +
+          vec_int(v, path, str.concat("file lastUsed ", name),
+            json.int_value(json.object_get(e, "lastUsed")),
+            json.int_value(json.object_get(want_e, "lastUsed"))) +
+          vec_int(v, path, str.concat("file lastShown ", name),
+            json.int_value(json.object_get(e, "lastShown")),
+            json.int_value(json.object_get(want_e, "lastShown")))
+      }
+    }, 0, object_keys(entries_want))
+    step_fails + entry_fails
+  }
+}
+
+fn run_stats_case(v, path, input, c) {
+  let case_name = jstr(c, "name", "?")
+  let here = str.concat(path, str.concat(" [", str.concat(case_name, "]")))
+  let home = jstr(input, "home", "")
+  let stats_path = str.concat(home, "/.ai/skill-stats.json")
+  let skills = if jbool(c, "config") {
+    config_skills(input)
+  } else {
+    skills_from(json.object_get(c, "skills"))
+  }
+  let disk = json.object_get(c, "disk")
+  let files = if null?(disk) {
+    dict.str_new()
+  } else {
+    dict.insert(dict.str_new(), stats_path, json.write(disk))
+  }
+  let io_pid = spawn(fn { stats_io_actor(IoState(files: files, calls: nil)) })
+  let io = stats_io(io_pid)
+  let clock = json.int_value(json.object_get(input, "clock"))
+  let st = apply_ops(stats_from(c, stats_path), io,
+    json.array_items(json.object_get(c, "ops")), clock)
+  let sel = skill_stats.select(skills, st)
+  let payload = ask_io(io_pid)
+  let calls = io_calls(payload)
+  let expect = json.object_get(c, "expect")
+  let selected = match sel {
+    skill_stats.Selection(names, _) -> names
+  }
+  let omitted = match sel {
+    skill_stats.Selection(_, names) -> names
+  }
+  let want_names = json.object_get(expect, "calls")
+  let call_fails = if null?(want_names) {
+    0
+  } else {
+    vec_list(v, here, "stats IO calls", calls,
+      list.map(fn(s) { sub_stats(s, stats_path) }, strings(want_names)))
+  }
+  let count_fails = list.foldl(fn(n, pair) {
+    let colon = str.index_of(pair, ":")
+    let prefix = str.substr(pair, 0, colon)
+    let key = str.concat(str.substr(pair, 0, colon), "s")
+    n + vec_int(v, here, str.concat("stats IO ", key), count_prefix(calls, pair),
+      json.int_value(json.object_get(expect, key)))
+  }, 0, ["read:", "write:", "rename:"])
+  let step_expect = json.object_get(expect, "decay_step")
+  let step_fails = if null?(step_expect) {
+    0
+  } else {
+    vec_int(v, here, "decayStep", skill_stats.decay_step(st),
+      json.int_value(step_expect))
+  }
+  expect_names(v, here, "selected", selected, expect, "selected") +
+    expect_names(v, here, "omitted", omitted, expect, "omitted") +
+    expect_num_map(v, here, "score", expect, "scores",
+      fn(name) { skill_stats.score_of(st, name) }) +
+    expect_int_map(v, here, "count", expect, "counts",
+      fn(name) { skill_stats.count_of(st, name) }) +
+    expect_int_map(v, here, "lastUsed", expect, "last_used",
+      fn(name) { skill_stats.last_used_of(st, name) }) +
+    expect_int_map(v, here, "lastShown", expect, "last_shown",
+      fn(name) { skill_stats.last_shown_of(st, name) }) +
+    step_fails + count_fails + call_fails +
+    expect_file(v, here, st, payload, expect)
+}
+
+fn run_stats_vector(path) {
+  let v = harness.load_vector(path)
+  print(str.concat("== ", str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, ") ==")))))
+  let input = json.object_get(v, "input")
+  list.foldl(fn(n, c) { n + run_stats_case(v, path, input, c) }, 0,
+    json.array_items(json.object_get(input, "cases")))
+}
+
+fn run_vector(path) {
+  let v = harness.load_vector(path)
+  print(str.concat("== ", str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, ") ==")))))
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let ff = fake.new_fs(string_dict(json.object_get(input, "files")))
+  let ctx = ctx_from(input, ff)
+  let script = cons(fake.outcome_from(json.object_get(input, "proc")), nil)
+  let fp = fake.new(script)
+  let reg = registry.new()
+
+  if harness.vector_id(v) == "tools/skill-stats-selection" {
+    run_stats_vector(path)
+  } else if harness.vector_id(v) == "tools/find-skill/rank" {
+    run_rank_vector(path)
+  } else if harness.vector_id(v) == "tools/concurrency/peak" ||
+     harness.vector_id(v) == "tools/concurrency/queue-timeout" {
+    run_concurrency(path)
+  } else if harness.vector_id(v) == "tools/specs-sorted" {
+    let helper = spec_from(json.object_get(input, "register_helper"))
+    let reg2 = registry.register(reg, "zeta_helper", helper,
+      fn(args, exec_ctx, proc) { types.ToolResult(id: "", ok: true, output: "helper") })
+        let filtered_ctx = match ctx {
+      types.ExecCtx(cwd, timeout_sec, max_chars, _, _, _, _, _, _, _) ->
+      types.ExecCtx(cwd: cwd, timeoutSec: timeout_sec, maxChars: max_chars,
+        roleTools: strings(json.object_get(input, "filtered_role_tools")),
+        allowedRoots: cons(cwd, nil), homeDir: cwd, fs: fake.fs(ff), skills: nil,
+        env: types.EnvView(fn() { types.EnvTable(nil, nil) }), envBase: nil)
+    }
+    check_specs(v, path, expect, reg2, filtered_ctx, ctx)
+  } else {
+    let steps = json.object_get(input, "steps")
+    let step_list = if json.is_array(steps) { json.array_items(steps) } else { cons(input, nil) }
+    let results = json.object_get(expect, "results")
+    let result_list = if json.is_array(results) { json.array_items(results) } else { cons(expect, nil) }
+    run_steps(v, path, reg, ctx, fake.proc(fp), ff, step_list, result_list) +
+      check_calls(v, path, expect, fake.calls(fp))
+  }
+}
+
+fn main() {
+  let paths = cons("tests/vectors/tools/bash/ok.json",
+    cons("tests/vectors/tools/bash/nonzero.json",
+                cons("tests/vectors/tools/bash/timeout.json",
+    cons("tests/vectors/tools/bash/timeout-string.json",
+    cons("tests/vectors/tools/bash/timeout-clamp.json",
+        cons("tests/vectors/tools/bash/guard.json",
+        cons("tests/vectors/tools/env/override.json",
+    cons("tests/vectors/tools/env/delete.json",
+    cons("tests/vectors/tools/env/quote.json",
+    cons("tests/vectors/tools/env/multi.json",
+    cons("tests/vectors/tools/sudo/password.json",
+    cons("tests/vectors/tools/sudo/nopassword.json",
+    cons("tests/vectors/tools/sudo/boundaries.json",
+    cons("tests/vectors/tools/sudo/failure-hint.json",
+    cons("tests/vectors/tools/output/truncate.json",
+    cons("tests/vectors/tools/output/truncate-utf8.json",
+    cons("tests/vectors/tools/unknown.json",
+    cons("tests/vectors/tools/specs-sorted.json",
+    cons("tests/vectors/tools/read/range.json",
+    cons("tests/vectors/tools/write/write-then-read.json",
+    cons("tests/vectors/tools/edit/ambiguous.json",
+    cons("tests/vectors/tools/edit/multiedit-atomic.json",
+    cons("tests/vectors/tools/grep/literal.json",
+    cons("tests/vectors/tools/path/escape.json",
+    cons("tests/vectors/tools/find/basic.json",
+    cons("tests/vectors/tools/change-workspace/basic.json",
+    cons("tests/vectors/tools/concurrency/peak.json",
+    cons("tests/vectors/tools/concurrency/queue-timeout.json",
+    cons("tests/vectors/tools/find-skill/rank.json",
+    cons("tests/vectors/tools/skill-stats-selection.json",
+      nil))))))))))))))))))))))))))))))
+    let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths) +
+    run_env_checks() + run_sudo_checks() + run_sudo_runtime_checks(0)
+  if failures == 0 {
+    print("tools: PASS (30 vectors)")
+    0
+  } else {
+    print(str.concat("tools: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("tools", failures)
+  }
+}

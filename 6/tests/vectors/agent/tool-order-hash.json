@@ -1,0 +1,48 @@
+{
+  "id": "agent/tool-order-hash",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/llm_stream.go:85-88（tools 顶层数组）、pkg/tools/registry.go:24-30（All 遍历 map，顺序不稳）；设计契约 docs/design/prompt-injection.md:26,45-49,184,202-220（P4/C5/O5）；/tmp/w5-audit.md §1.12/§2 G5.10；.pge/w5-decisions.md W5-D7",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-tool-order",
+      "text": "read a",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "known_tools": ["write", "read", "bash", "grep"],
+    "tools": [
+      {"name": "write", "ok": true, "output": ""},
+      {"name": "read", "ok": true, "output": "file-body"},
+      {"name": "bash", "ok": true, "output": ""},
+      {"name": "grep", "ok": true, "output": ""}
+    ],
+    "expected_concurrency": 1,
+    "release_order": [0],
+    "llm_script": [
+      ["start", "tool_call_delta:c1|read|{}", "done:1:1"],
+      ["start", "text_delta:final", "done:2:2"]
+    ]
+  },
+  "expect": {
+    "events": ["TurnStart", "ToolStart", "ToolEnd", "TokenUsage", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "event_details": ["TurnStart", "ToolStart:c1|read", "ToolEnd:c1|true|file-body", "TokenUsage:1|1", "TextDelta:final", "TokenUsage:2|2", "TurnEnd:done"],
+    "wal_messages": ["user", "assistant", "toolResult", "assistant"],
+    "wal_details": ["user|read a||", "assistant|||c1:read:{}", "toolResult|file-body|c1|", "assistant|final||"],
+    "llm_calls": 2,
+    "llm_requests": [
+      ["system|sys||", "user|read a||"],
+      ["system|sys||", "user|read a||", "assistant|||c1:read:{}", "toolResult|file-body|c1|"]
+    ],
+    "tool_calls": ["read|{}"],
+    "turn_end_reasons": ["done"],
+    "wire_tool_request_count": 2,
+        "wire_tools": ["[{\"function\":{\"description\":\"fake tool\",\"name\":\"write\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"fake tool\",\"name\":\"read\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"fake tool\",\"name\":\"bash\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"fake tool\",\"name\":\"grep\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"}]", "[{\"function\":{\"description\":\"fake tool\",\"name\":\"write\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"fake tool\",\"name\":\"read\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"fake tool\",\"name\":\"bash\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"},{\"function\":{\"description\":\"fake tool\",\"name\":\"grep\",\"parameters\":{\"properties\":{},\"type\":\"object\"}},\"type\":\"function\"}]"],
+    "wire_tools_names": ["write,read,bash,grep", "write,read,bash,grep"]
+  }
+}

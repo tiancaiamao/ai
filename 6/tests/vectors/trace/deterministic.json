@@ -1,0 +1,51 @@
+{
+  "id": "trace/deterministic",
+  "module": "trace",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/perfetto.go:36-47（JSON 编码结构）；规格推导：docs/modules/08-trace.md §3「to_perfetto 纯函数」、§6「时间戳乱序按接收顺序写，不排序」；任务约束「100 次哈希相同」",
+  "normalize": [
+    "replace:ts=quote (TA 48-bit Int: JSON 解析前把微秒整数加引号)"
+  ],
+  "input": {
+    "events": [
+      {
+        "ts": "2026-11-21T00:00:00.020Z",
+        "name": "later-ts-first",
+        "phase": "I",
+        "traceId": "tr-5",
+        "spanId": "s-a",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "seq": 1
+        }
+      },
+      {
+        "ts": "2026-11-21T00:00:00.000Z",
+        "name": "earlier-ts-second",
+        "phase": "I",
+        "traceId": "tr-5",
+        "spanId": "s-b",
+        "parentSpanId": "",
+        "category": "log",
+        "fields": {
+          "seq": 2
+        }
+      }
+    ],
+    "repeat": 100
+  },
+  "expect": {
+    "names": [
+      "later-ts-first",
+      "earlier-ts-second"
+    ],
+    "ts": [
+      "1795219200020000",
+      "1795219200000000"
+    ],
+    "repeat": 100,
+    "hash_same": true,
+    "hash": "ce8121e1d371bc2b6f27ba8018d77cd4ac572235b3e1e764ad6f4e04d0f45ed8",
+    "output": "{\"traceEvents\":[{\"name\":\"later-ts-first\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":1}},{\"name\":\"earlier-ts-second\",\"cat\":\"log\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":2}}],\"displayTimeUnit\":\"ms\"}"
+  }
+}

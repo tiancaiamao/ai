@@ -1,0 +1,267 @@
+// modules/trace/config.ta — trace 事件目录与开关状态（W11-3a T1/T2 纯函数层）。
+// 语义锚点：原版 /Users/genius/project/ai/pkg/traceevent/config.go:33-117
+// （EnableEvent/DisableEvent/IsEventEnabled/ResetToDefaultEvents）、
+// config.go:121-178（ExpandEventSelectors，all/none/组选择器/动态 log:*）、
+// config.go:184-312（事件表/默认集/selector 组）、rpc_config_handlers.go:304-370
+// （on/off/all/default/enable/disable，unknown selector 报错）。
+// ai6 事件集按生产实际 emit 裁剪（偏离登记 tests/ORIGIN.md）；
+// 每条事件 emit 前由 src/deps.ta 的生产 emit 闭包按 IsEnabled 语义过滤。
+
+import "ai6:modules/trace/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+// 目录：ai6 生产路径实际会 emit 的事件名；canonical 名即 ai6 事件名字面
+// （原版 lower-case 归一化不做：ai6 名含大写与点号，trim 后精确匹配，见 ORIGIN）。
+pub fn known_events() {
+  cons("turn",
+    cons("turn_start", cons("turn_end",
+      cons("tool_execution", cons("tool_execution_start", cons("tool_execution_end",
+        cons("tool.cancel", cons("tool_call_invalid_args", cons("tool_call_unresolved",
+          cons("error", cons("compaction", cons("compaction_start", cons("compaction_end",
+            cons("llm_call", cons("llm_prefix_cache_check",
+              cons("text_delta", cons("thinking_delta", cons("tool_call_delta",
+                cons("llm_request_json", cons("llm_response_json",
+                  cons("log:info", cons("log:warn", cons("log:error", nil)))))))))))))))))))))))
+}
+
+
+// selector 组按 ai6 事件集裁剪（原版组名保留：llm/tool/event/log；metrics 已划掉）。
+fn group_members(group) {
+  if group == "llm" {
+    cons("llm_call", cons("llm_request_json", cons("llm_prefix_cache_check",
+      cons("llm_response_json", cons("text_delta", cons("thinking_delta",
+        cons("tool_call_delta", nil)))))))
+  } else {
+    if group == "tool" {
+      cons("tool_execution", cons("tool.cancel", cons("tool_call_invalid_args",
+        cons("tool_call_unresolved", nil))))
+    } else {
+      if group == "event" {
+        cons("turn", cons("turn_start", cons("turn_end",
+          cons("tool_execution_start", cons("tool_execution_end", cons("error",
+            cons("compaction", cons("compaction_start", cons("compaction_end",
+              nil)))))))))
+      } else {
+        if group == "log" {
+          cons("log:info", cons("log:warn", cons("log:error", nil)))
+        } else { nil }
+      }
+    }
+  }
+}
+
+pub fn is_known(name) { list.member(name, known_events()) }
+
+// 动态事件名：任意 log: 前缀可单独开关（config.go:338-340 isDynamicEventName）。
+pub fn is_dynamic(name) {
+  str.length(name) >= 4 && str.substr(name, 0, 4) == "log:"
+}
+
+// 开关状态：canonical/dynamic 名 -> true。默认全开（ai6 目录内全部事件都属于
+// 原版默认启用集的对齐范围；TextDelta 为 ai6 自有粗粒度事件，默认开，见 ORIGIN）。
+pub fn default_state() {
+  list.foldl(fn(acc, n) { dict.insert(acc, n, json.JBool(true)) },
+    dict.str_new(), known_events())
+}
+
+pub fn empty_state() { dict.str_new() }
+
+fn state_has(d, k) {
+  match dict.get(d, k) {
+    option.Some(_) -> true
+    option.None -> false
+  }
+}
+
+// IsEventEnabled 语义：canonical 名查表；动态 log:* 名按全名查；其余恒 false。
+pub fn is_enabled(state, name) {
+  let n = str.trim(name)
+  if is_known(n) {
+    state_has(state, n)
+  } else {
+    if is_dynamic(n) { state_has(state, n) } else { false }
+  }
+}
+
+// EnableEvent：未知且非动态名静默忽略（config.go:58-67 同构）。
+pub fn enable(state, name) {
+  let n = str.trim(name)
+  if is_known(n) {
+    dict.insert(state, n, json.JBool(true))
+  } else {
+    if is_dynamic(n) { dict.insert(state, n, json.JBool(true)) } else { state }
+  }
+}
+
+pub fn disable(state, name) {
+  let n = str.trim(name)
+  if is_known(n) {
+    dict.remove(state, n)
+  } else {
+    if is_dynamic(n) { dict.remove(state, n) } else { state }
+  }
+}
+
+pub type Expanded { Expanded(expanded : List(String), unknown : List(String)) }
+
+fn add_name(acc, name) {
+  match acc {
+    Expanded(es, unk) -> {
+      if list.member(name, es) {
+        acc
+      } else {
+        Expanded(list.append(es, cons(name, nil)), unk)
+      }
+    }
+  }
+}
+
+fn add_names(acc, names) {
+  list.foldl(fn(a, n) { add_name(a, n) }, acc, names)
+}
+
+// ExpandEventSelectors：all→全部目录名；none→空；组→成员；已知/动态名→自身；
+// 其余进 unknown（调用方据此报 unknown trace events/selectors）。
+pub fn expand(selectors) {
+  list.foldl(fn(acc, raw) {
+    let key = str.trim(raw)
+    if str.length(key) == 0 {
+      acc
+    } else {
+      if key == "all" {
+        add_names(acc, known_events())
+      } else {
+        if key == "none" {
+          acc
+        } else {
+          let members = group_members(key)
+          if null?(members) == false {
+            add_names(acc, members)
+          } else {
+            if is_known(key) || is_dynamic(key) {
+              add_name(acc, key)
+            } else {
+              match acc {
+                Expanded(es, unk) -> Expanded(es, list.append(unk, cons(key, nil)))
+              }
+            }
+          }
+        }
+      }
+    }
+  }, Expanded(nil, nil), selectors)
+}
+
+pub type ApplyOutcome {
+  Applied(state : dict.Dict, msg : String)
+  Bad(msg : String)
+}
+
+// TA 没有“函数返回 union 后再分支”的便捷写法，这里用结果类型直接建模。
+type ExpandResult { OkList(names : List(String)) UnknownList(unknown : List(String)) }
+
+fn expand_check(selectors) {
+  match expand(selectors) {
+    Expanded(es, unk) -> {
+      if null?(unk) == false { UnknownList(unk) } else { OkList(es) }
+    }
+  }
+}
+
+// apply：`/set trace-events <value>` 的完整语义（rpc_config_handlers.go:304-370）。
+// input 已 trim 且非空（空值在 deps 层先走“显示当前启用集”分支）。
+pub fn apply(state, input) {
+  let raw_tokens = list.filter(fn(t) { str.length(t) > 0 },
+    list.map(str.trim, str.split(str.trim(input), " ")))
+  match raw_tokens {
+    cons(head, rest) -> {
+      let op = str.lower(head)
+      if op == "on" || op == "default" {
+        let s = default_state()
+        Applied(s, str.concat("events: ", enabled_csv(s)))
+      } else {
+        if op == "all" {
+          // all = 全目录启用（原版 ExpandEventSelectors(["all"]) + replace）。
+          let s = list.foldl(fn(acc, n) { enable(acc, n) }, empty_state(),
+            known_events())
+          Applied(s, str.concat("events: ", enabled_csv(s)))
+        } else {
+          if op == "off" || op == "none" {
+            Applied(empty_state(), "events: ")
+          } else {
+            if op == "enable" {
+              if null?(rest) {
+                Bad("trace-events enable requires at least one selector")
+              } else {
+                match expand_check(rest) {
+                  UnknownList(unk) -> Bad(str.concat(
+                    "unknown trace events/selectors: ", str.join(unk, ", ")))
+                  OkList(es) -> {
+                    let s = list.foldl(fn(acc, n) { enable(acc, n) }, state, es)
+                    Applied(s, str.concat("events: ", enabled_csv(s)))
+                  }
+                }
+              }
+            } else {
+              if op == "disable" {
+                if null?(rest) {
+                  Bad("trace-events disable requires at least one selector")
+                } else {
+                  match expand_check(rest) {
+                    UnknownList(unk) -> Bad(str.concat(
+                      "unknown trace events/selectors: ", str.join(unk, ", ")))
+                    OkList(es) -> {
+                      let s = list.foldl(fn(acc, n) { disable(acc, n) }, state, es)
+                      Applied(s, str.concat("events: ", enabled_csv(s)))
+                    }
+                  }
+                }
+              } else {
+                // 默认分支：全部 token 当选择器，replace 语义（原版 applyExpanded(_, true)）。
+                match expand_check(raw_tokens) {
+                  UnknownList(unk) -> Bad(str.concat(
+                    "unknown trace events/selectors: ", str.join(unk, ", ")))
+                  OkList(es) -> {
+                    let s = list.foldl(fn(acc, n) { enable(acc, n) }, empty_state(), es)
+                    Applied(s, str.concat("events: ", enabled_csv(s)))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    nil -> Applied(state, str.concat("events: ", enabled_csv(state)))
+  }
+}
+
+// GetEnabledEvents：目录序 + 目录外动态名；逗号 CSV（ai6 settings 是字符串值）。
+pub fn enabled_csv(state) {
+  let known = list.filter(fn(n) { state_has(state, n) }, known_events())
+  let extras = list.filter(fn(n) { list.member(n, known_events()) == false },
+    dict.keys(state))
+  str.join(list.append(known, extras), ",")
+}
+
+// state_from_csv：settings 里存的是 enabled_csv 的字符串，读回状态。
+pub fn state_from_csv(csv) {
+  list.foldl(fn(acc, n) {
+    if str.length(n) > 0 { dict.insert(acc, n, json.JBool(true)) } else { acc }
+  }, dict.str_new(), str.split(csv, ","))
+}
+
+// log_event：warn sink 镜像的 log 类事件（slog_bridge.go:36-38：
+// name=log:<level>、category=log、fields level/source/message）。
+pub fn log_event(level, source, message, ts, traceId) {
+  types.event(ts, str.concat("log:", level), "I", traceId, "", "", "log",
+    dict.str_from_list([
+      dict.Entry("level", json.JStr(level)),
+      dict.Entry("source", json.JStr(source)),
+      dict.Entry("message", json.JStr(message))
+    ]))
+}

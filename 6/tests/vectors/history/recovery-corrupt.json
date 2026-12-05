@@ -1,0 +1,49 @@
+{
+  "id": "history/recovery-corrupt",
+  "module": "history",
+  "source": "原源码 + 设计契约：原版 pkg/session/history.go:417-425（snapshotItemsLocked：snapshot 缺失/损坏只 slog.Warn + 跳过该 snapshot，其余结果照常；SnapshotRef 为空的 legacy compaction 不 warn）、entries.go:264-282（一行坏即整份 err）、pkg/compact/compact.go:592-635（archived 页写入）；契约 docs/design/history-cli.md H8/O13/O20、.pge/w8-decisions.md D6 附（归档页损坏降级为 warn+跳过是 ai6 契约推导，ORIGIN 登记）",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-history",
+    "gitRoot": "/repo",
+    "sessionId": "sess-c",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"sess-c\",\"timestamp\":\"2026-12-02T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+      "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":\"sess-c\",\"timestamp\":\"2026-12-02T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-0\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-02T00:00:02Z\",\"seq\":2,\"summary\":\"legacy compact\",\"tokensBefore\":10}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"c-0\",\"timestamp\":\"2026-12-02T00:00:03Z\",\"seq\":3,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"first compact\",\"tokensBefore\":1000}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-2\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-02T00:00:04Z\",\"seq\":4,\"snapshotRef\":\"compactions/compaction_c-2.jsonl\",\"summary\":\"second compact\",\"tokensBefore\":2000}\n",
+      "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"c-2\",\"timestamp\":\"2026-12-02T00:00:05Z\",\"seq\":5,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after-1\"}],\"timestamp\":0}}\n"
+    ],
+    "compactions": [
+      {
+        "name": "compaction_c-1.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"snap-good\"}],\"timestamp\":0}\n",
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"te"
+        ]
+      },
+      {
+        "name": "archived_00001.jsonl",
+        "lines": [
+          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"archived-good\"}],\"timestamp\":0}\n"
+        ]
+      },
+      {
+        "name": "archived_00002.jsonl",
+        "lines": [
+          "not-json\n"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "items": ["user|archived-good"],
+    "warns": [
+      "snapshot-corrupt: compactions/compaction_c-1.jsonl",
+      "snapshot-missing: compactions/compaction_c-2.jsonl",
+      "archive-corrupt: archived_00002.jsonl"
+    ],
+    "wal_missing_kind": "wal-missing"
+  }
+}

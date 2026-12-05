@@ -1,0 +1,149 @@
+// modules/trace/types.ta — trace 纯函数层的 TraceEvent 与 JSONL 编码（P3-T3a）。
+// 不 import 任何业务模块；不读时钟/文件/网络，不打印；时间与 ID 都由调用方注入。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/str" as str
+
+// 字段顺序即 R8.1 的字节契约：ts,name,phase,traceId,spanId,parentSpanId,category,fields。
+// phase 取 B/E/X/I/C；category 取 llm/tool/event/log（metrics 降级留 T3b）。
+pub type TraceEvent {
+  TraceEvent(ts : String, name : String, phase : String, traceId : String,
+        spanId : String, parentSpanId : String, category : String,
+    fields : dict.Dict)
+}
+
+const max_field_chars = 10000
+
+pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
+  TraceEvent(ts: ts, name: name, phase: phase, traceId: traceId, spanId: spanId,
+    parentSpanId: parentSpanId, category: category, fields: fields)
+}
+
+pub fn ts(e) {
+  match e { TraceEvent(t, _, _, _, _, _, _, _) -> t }
+}
+
+pub fn name(e) {
+  match e { TraceEvent(_, n, _, _, _, _, _, _) -> n }
+}
+
+pub fn phase(e) {
+  match e { TraceEvent(_, _, p, _, _, _, _, _) -> p }
+}
+
+pub fn trace_id(e) {
+  match e { TraceEvent(_, _, _, t, _, _, _, _) -> t }
+}
+
+pub fn span_id(e) {
+  match e { TraceEvent(_, _, _, _, s, _, _, _) -> s }
+}
+
+pub fn parent_span_id(e) {
+  match e { TraceEvent(_, _, _, _, _, p, _, _) -> p }
+}
+
+pub fn category(e) {
+  match e { TraceEvent(_, _, _, _, _, _, c, _) -> c }
+}
+
+pub fn fields(e) {
+  match e { TraceEvent(_, _, _, _, _, _, _, f) -> f }
+}
+
+// field_value: 构造边界把非 JSON 值转成字符串；合法 json.Json 值原样保留。
+pub fn field_value(v) {
+  if string?(v) { json.JStr(v) }
+  else {
+    if int?(v) { json.JStr(str.from_int(v)) }
+    else {
+      if json.is_string(v) || json.is_int(v) || json.is_float(v) ||
+         json.is_bool(v) || json.is_null(v) || json.is_array(v) || json.is_object(v) {
+        v
+      } else {
+        json.JStr("<non-json>")
+      }
+    }
+  }
+}
+
+fn str_field(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { "" }
+}
+
+fn fields_of(value) {
+  match value {
+    json.JObj(d) -> d
+    _ -> dict.str_new()
+  }
+}
+
+// from_json: 向量输入到 TraceEvent；缺失字符串字段用空串，fields 非对象时为空。
+pub fn from_json(v) {
+  event(str_field(v, "ts"), str_field(v, "name"), str_field(v, "phase"),
+    str_field(v, "traceId"), str_field(v, "spanId"), str_field(v, "parentSpanId"),
+    str_field(v, "category"), fields_of(json.object_get(v, "fields")))
+}
+
+// delta: R8.4 的 C 事件，fields.chars 是片段长度。
+pub fn delta(name, text, ts, traceId, spanId, parentSpanId, category) {
+  let f = dict.str_from_list([dict.Entry("chars", json.JInt(str.length(text)))])
+  event(ts, name, "C", traceId, spanId, parentSpanId, category, f)
+}
+
+pub fn text_delta(text, ts, traceId, spanId, parentSpanId, category) {
+  delta("TextDelta", text, ts, traceId, spanId, parentSpanId, category)
+}
+
+pub fn thinking_delta(text, ts, traceId, spanId, parentSpanId, category) {
+  delta("ThinkingDelta", text, ts, traceId, spanId, parentSpanId, category)
+}
+
+fn is_oversize(v) {
+  match v {
+    json.JStr(s) -> str.length(s) > max_field_chars
+    _ -> false
+  }
+}
+
+fn clip(v) {
+  match v {
+    json.JStr(s) -> if str.length(s) > max_field_chars {
+      json.JStr(str.substr(s, 0, max_field_chars))
+    } else {
+      json.JStr(s)
+    }
+    _ -> v
+  }
+}
+
+// normalize_fields: §6 的边界。任一字符串字段超长则全部超长值截断并加 truncated:true。
+pub fn normalize_fields(f) {
+  let clipped = dict.fold(f,
+    fn(acc, k, v) { dict.insert(acc, k, clip(field_value(v))) }, dict.str_new())
+  let any = dict.fold(f, fn(flag, k, v) { flag || is_oversize(v) }, false)
+  if any { dict.insert(clipped, "truncated", json.JBool(true)) } else { clipped }
+}
+
+fn pair(key, value) {
+  str.concat("\"", str.concat(key, str.concat("\":", value)))
+}
+
+// to_jsonl: 固定字段顺序，末尾带 \n；json.write 的对象键按字典序，fields 因此是规范化的。
+pub fn to_jsonl(e) {
+  // json.write(JStr) 的小包装函数会被 TA 推成 Symbol；按 modules/session/format.ta
+  // 的既有做法在此内联，保证 pair 的参数都是 String。
+  let parts = [
+    pair("ts", json.write(json.JStr(ts(e)))),
+    pair("name", json.write(json.JStr(name(e)))),
+    pair("phase", json.write(json.JStr(phase(e)))),
+    pair("traceId", json.write(json.JStr(trace_id(e)))),
+    pair("spanId", json.write(json.JStr(span_id(e)))),
+    pair("parentSpanId", json.write(json.JStr(parent_span_id(e)))),
+    pair("category", json.write(json.JStr(category(e)))),
+    pair("fields", json.write(json.JObj(normalize_fields(fields(e)))))
+  ]
+  str.concat(str.concat("{", str.join(parts, ",")), "}\n")
+}

@@ -1,0 +1,97 @@
+{
+  "id": "ctl/r5-busy-follow-up",
+  "module": "ctl",
+  "source": "原源码 pkg/app/rpc_app.go:373-381（followUp/follow_up 排队，one-at-a-time 队列守卫），pkg/agent/agent.go:547-555；ACP pkg/protocol/acp.go:502 空 streamingBehavior 走 busyMode",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5-follow-cli",
+    "config": {
+      "busy-mode": "follow-up",
+      "steering-mode": "all",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "request": {
+          "id": 1,
+          "method": "prompt",
+          "params": {
+            "text": "work"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 2,
+          "method": "prompt",
+          "params": {
+            "text": "follow-A",
+            "streamingBehavior": "followUp"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 3,
+          "method": "prompt",
+          "params": {
+            "text": "follow-B",
+            "streamingBehavior": "follow_up"
+          }
+        }
+      },
+      {
+        "request": {
+          "id": 4,
+          "method": "prompt",
+          "params": {
+            "text": "acp-default"
+          }
+        }
+      },
+      {
+        "event": "TurnEnd",
+        "reason": "done"
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 2,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 3,
+        "result": {
+          "queued": true
+        }
+      },
+      {
+        "id": 4,
+        "result": {
+          "queued": true
+        }
+      }
+    ],
+    "agent_calls": [
+      "prompt|work|user",
+      "turn",
+      "prompt|follow-A|user",
+      "prompt|follow-B|user",
+      "prompt|acp-default|user"
+    ],
+    "close_calls": 0
+  }
+}

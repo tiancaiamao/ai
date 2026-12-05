@@ -1,0 +1,46 @@
+{
+  "id": "hydrate/text-roundtrip",
+  "module": "agent/hydrate",
+  "source": "原版 /Users/genius/project/ai/pkg/session/entries.go:88-103,163-250；/Users/genius/project/ai/pkg/context/conversion.go:18-113；设计 .pge/w4-decisions.md D7",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "e1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "hello"
+            }
+          ],
+          "timestamp": 1
+        }
+      },
+      {
+        "type": "message",
+        "id": "e2",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": "world",
+          "timestamp": 1,
+          "metadata": {
+            "kind": "assistant"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "user|hello||||stop=|tool=|err=false/false|kind=message|summary=|unknown=0",
+      "assistant|world||||stop=|tool=|err=false/false|kind=message|summary=|unknown=0"
+    ]
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "id": "acp/send-write-failure",
+  "module": "acp",
+  "source": "原版 /Users/genius/project/ai/subcommand/send/send.go:84-87：PromptAsync 写失败时 `fmt.Fprintf(os.Stderr, \"error sending message: %v\\n\", err)` 后 `os.Exit(1)`；/Users/genius/project/ai/pkg/protocol/acp_client.go:280-296#requestAsync 写完帧即返回。ai6 窄 Conn 的 write_line 返回 0/-1（docs/modules/10-acp.md R10.13）；client.ta#send_start 写 session/new/session/prompt 必须同样非零退出且不打印成功 ack。",
+  "normalize": [],
+  "input": {
+    "text": "fix it",
+    "sid": "sid",
+    "run_id": "run-writefail",
+    "cases": [
+      { "name": "nonwait session/new", "wait": false, "fail_on": 0, "stage": "session/new" },
+      { "name": "nonwait session/prompt", "wait": false, "fail_on": 1, "stage": "session/prompt" },
+      { "name": "wait session/new", "wait": true, "fail_on": 0, "stage": "session/new" },
+            { "name": "wait session/prompt", "wait": true, "fail_on": 1, "stage": "session/prompt" },
+            { "name": "watch session/load", "kind": "watch", "fail_on": 0, "stage": "session/load" },
+      { "name": "kill session/cancel", "kind": "cancel", "fail_on": 0, "stage": "session/cancel" }
+
+
+    ]
+  },
+  "expect": {
+    "exit_code": 1,
+        "error_prefix": "error sending message: ",
+    "ack": "message sent to run run-writefail"
+  }
+}

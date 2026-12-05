@@ -1,0 +1,99 @@
+{
+  "id": "agent/tool-call-fragments",
+  "module": "agent",
+  "source": "OpenAI chat completions 流式协议：tool_calls 分片首片带 id+name、后续分片仅 index+arguments（e2e 实测 opencode hy4-flash-free 真流，探针 /tmp/probe_toolcall_sse.py）；原版归并行为 /Users/genius/project/ai/pkg/llm/anthropic.go:226-286（partial.ToolCalls[deltaEvent.Index]）",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-frag",
+      "text": "read task.txt",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "task content"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:0|c1|read|",
+        "tool_call_delta:0|||{\"file_path\": \"task",
+        "tool_call_delta:0|||.txt\"}",
+        "done:1:0"
+      ],
+      [
+        "start",
+        "text_delta:ok",
+        "done:0:1"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|task content",
+      "TokenUsage:1|0",
+      "TextDelta:ok",
+      "TokenUsage:0|1",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|read task.txt||",
+      "assistant|||c1:read:{\"file_path\": \"task.txt\"}",
+      "toolResult|task content|c1|",
+      "assistant|ok||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|read task.txt||"
+      ],
+      [
+        "system|sys||",
+        "user|read task.txt||",
+        "assistant|||c1:read:{\"file_path\": \"task.txt\"}",
+        "toolResult|task content|c1|"
+      ]
+    ],
+    "tool_calls": [
+      "read|{\"file_path\": \"task.txt\"}"
+    ],
+    "tool_concurrency_reached": true,
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

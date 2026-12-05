@@ -1,0 +1,54 @@
+{
+  "id": "trace/counter",
+  "module": "trace",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/types.go:29-34（PhaseCounter）、/Users/genius/project/ai/pkg/llm/types.go:GetEventType() 的 TextDelta/ThinkingDelta；规格推导：docs/modules/08-trace.md §5 R8.4、§7（C 事件 fields.chars = 片段长度）",
+  "normalize": [
+    "replace:ts=quote (TA 48-bit Int: JSON 解析前把微秒整数加引号)"
+  ],
+  "input": {
+    "traceId": "tr-3",
+    "spanId": "s-3",
+    "parentSpanId": "s-1",
+    "category": "event",
+    "deltas": [
+      {
+        "kind": "TextDelta",
+        "ts": "2026-11-21T00:00:00.000Z",
+        "text": "abc"
+      },
+      {
+        "kind": "ThinkingDelta",
+        "ts": "2026-11-21T00:00:00.010Z",
+        "text": "de"
+      },
+      {
+        "kind": "TextDelta",
+        "ts": "2026-11-21T00:00:00.020Z",
+        "text": "fghi"
+      }
+    ]
+  },
+  "expect": {
+    "names": [
+      "TextDelta",
+      "ThinkingDelta",
+      "TextDelta"
+    ],
+    "phases": [
+      "C",
+      "C",
+      "C"
+    ],
+    "chars": [
+      3,
+      2,
+      4
+    ],
+    "ts": [
+      "1795219200000000",
+      "1795219200010000",
+      "1795219200020000"
+    ],
+    "output": "{\"traceEvents\":[{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":3}},{\"name\":\"ThinkingDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":2}},{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":4}}],\"displayTimeUnit\":\"ms\"}"
+  }
+}

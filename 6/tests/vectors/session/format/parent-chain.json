@@ -1,0 +1,30 @@
+{
+  "id": "session/format/parent-chain",
+  "module": "session",
+  "source": "规格推导 docs/design/session-and-resume.md §3.2、O3（parentId 单链）；原源码 /Users/genius/project/ai/pkg/session/entries.go:48-52",
+  "normalize": [],
+  "input": {
+    "lines": [
+      "{\"cwd\":\"/tmp\",\"id\":\"s-1\",\"timestamp\":\"2026-11-27T00:00:00Z\",\"type\":\"session\",\"version\":1}",
+      "{\"id\":\"i-1\",\"name\":\"default\",\"parentId\":null,\"timestamp\":\"2026-11-27T00:00:00Z\",\"title\":\"Default Session\",\"type\":\"session_info\"}",
+      "{\"id\":\"m-1\",\"message\":{\"content\":[{\"text\":\"t1\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":1764192001000},\"parentId\":\"i-1\",\"timestamp\":\"2026-11-27T00:00:01Z\",\"type\":\"message\"}",
+      "{\"id\":\"m-2\",\"message\":{\"content\":[{\"text\":\"t2\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":1764192002000},\"parentId\":\"m-1\",\"timestamp\":\"2026-11-27T00:00:02Z\",\"type\":\"message\"}",
+      "{\"id\":\"m-3\",\"message\":{\"content\":[{\"text\":\"t3\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":1764192003000},\"parentId\":\"m-2\",\"timestamp\":\"2026-11-27T00:00:03Z\",\"type\":\"message\"}"
+    ]
+  },
+  "expect": {
+    "ids": [
+      "i-1",
+      "m-1",
+      "m-2",
+      "m-3"
+    ],
+    "parentIds": [
+      null,
+      "i-1",
+      "m-1",
+      "m-2"
+    ],
+    "lastEntryId": "m-3"
+  }
+}

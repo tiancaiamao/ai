@@ -1,0 +1,11 @@
+{
+  "id": "transport/hub-load-failure-broadcast",
+  "module": "transport",
+  "source": "/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubLoadFailureBroadcastsBufferedUpdates",
+  "normalize": [],
+  "input": {"conn_ids": ["A", "B"], "method": "session/load", "update_session": "s"},
+  "expect": {
+    "update_frame": "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n",
+        "error_frame": "{\"error\":{\"code\":-32600,\"message\":\"busy\"},\"id\":1,\"jsonrpc\":\"2.0\"}\n"
+  }
+}

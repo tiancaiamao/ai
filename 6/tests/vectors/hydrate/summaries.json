@@ -1,0 +1,87 @@
+{
+  "id": "hydrate/summaries",
+  "module": "agent/hydrate",
+  "source": "原版 /Users/genius/project/ai/pkg/session/entries.go:28-31,88-103,192-243；ai6 modules/session/actor.ta:631-655；docs/modules/04-session.md D2",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "compaction",
+        "id": "k1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "snapshotRef": "k1.snap",
+        "summary": "Earlier we did X",
+        "tokensBefore": 10,
+        "firstKeptEntryId": "m1"
+      },
+      {
+        "type": "branch_summary",
+        "id": "k2",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "summary": "Branch Y",
+        "fromId": "m2"
+      },
+      {
+        "type": "message",
+        "id": "k3",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "The conversation history before this point was compacted into the following summary:\n\n<summary>\nInner\n</summary>"
+            }
+          ],
+          "timestamp": 1,
+          "metadata": {
+            "kind": "compactionSummary"
+          }
+        }
+      },
+      {
+        "type": "message",
+        "id": "k4",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "[Previous conversation summary]\n\nLazy inner"
+            }
+          ],
+          "timestamp": 1
+        }
+      },
+      {
+        "type": "compaction",
+        "id": "k5",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "summary": ""
+      },
+      {
+        "type": "branch_summary",
+        "id": "k6",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "summary": ""
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nEarlier we did X\n</summary>||||stop=|tool=|err=false/false|kind=compactionSummary|summary=Earlier we did X|unknown=0",
+      "user|The following is a summary of a branch that this conversation came back from:\n\n<summary>\nBranch Y\n</summary>||||stop=|tool=|err=false/false|kind=branchSummary|summary=Branch Y|unknown=0",
+      "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nInner\n</summary>||||stop=|tool=|err=false/false|kind=compactionSummary|summary=Inner|unknown=0",
+      "user|[Previous conversation summary]\n\nLazy inner||||stop=|tool=|err=false/false|kind=compactionSummary|summary=Lazy inner|unknown=0",
+      "|||||stop=|tool=|err=false/false|kind=compactionSummary|summary=|unknown=0",
+      "|||||stop=|tool=|err=false/false|kind=branchSummary|summary=|unknown=0"
+    ]
+  }
+}

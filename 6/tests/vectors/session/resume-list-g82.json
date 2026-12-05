@@ -1,0 +1,25 @@
+{
+  "id": "session/resume-list-g82",
+  "module": "session",
+  "source": "原源码：/Users/genius/project/ai/pkg/session/manager.go ListSessions（扫会话目录、meta.json 缺失反推 header、按 updatedAt 升序）；设计：docs/design/session-and-resume.md §2/§7、G8.2；裁定：H2 列表列全部但选择须显式 sid",
+  "normalize": ["sort:rows-by-id"],
+  "input": {
+    "root": "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--",
+    "files": {
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-b": "dir",
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-b/meta.json": "{\"workspace\":\"/ws/b\",\"role\":\"coder\",\"updatedAt\":\"2026-11-21T00:00:03Z\"}",
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-old-ts": "dir",
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-old-ts/messages.jsonl": "{\"type\":\"session\",\"cwd\":\"/ws/from-header\",\"timestamp\":\"2026-11-21T00:00:01Z\"}\n{\"type\":\"message\",\"role\":\"user\"}\n",
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-a": "dir",
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-a/meta.json": "{\"workspace\":\"/ws/a\",\"role\":\"reviewer\",\"updatedAt\":\"2026-11-21T00:00:02Z\"}"
+    }
+  },
+  "expect": {
+    "rows": [
+      {"id": "session-old-ts", "workspace": "/ws/from-header", "role": "", "updatedAt": "2026-11-21T00:00:01Z"},
+      {"id": "session-meta-a", "workspace": "/ws/a", "role": "reviewer", "updatedAt": "2026-11-21T00:00:02Z"},
+      {"id": "session-meta-b", "workspace": "/ws/b", "role": "coder", "updatedAt": "2026-11-21T00:00:03Z"}
+    ],
+    "format": "Sessions:\n  session-old-ts  workspace=/ws/from-header  role=  updatedAt=2026-11-21T00:00:01Z\n  session-meta-a  workspace=/ws/a  role=reviewer  updatedAt=2026-11-21T00:00:02Z\n  session-meta-b  workspace=/ws/b  role=coder  updatedAt=2026-11-21T00:00:03Z"
+  }
+}

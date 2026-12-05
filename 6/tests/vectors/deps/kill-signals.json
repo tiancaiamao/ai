@@ -1,0 +1,15 @@
+{
+  "id": "deps/kill-signals",
+  "module": "deps",
+  "source": "原源码 /Users/genius/project/ai/subcommand/kill/kill.go:21,74-105；实测需求 /Users/genius/project/ai6/.pge/w3-decisions.md D23（修 kill_pid 真发 SIGTERM 的 bug；--force 必须 SIGKILL；组杀仅 PID==PGID）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "pid": 54737
+  },
+  "expect": {
+    "term_argv": ["/bin/sh", "-c", "/bin/kill -TERM 54737 2>/dev/null"],
+    "kill_argv": ["/bin/sh", "-c", "/bin/kill -KILL 54737 2>/dev/null"],
+    "pgid_argv": ["/usr/bin/env", "LC_TIME=C", "ps", "-o", "pgid=", "-p", "54737"],
+    "group_kill_argv": ["/bin/sh", "-c", "/bin/kill -KILL -54737 2>/dev/null"]
+  }
+}

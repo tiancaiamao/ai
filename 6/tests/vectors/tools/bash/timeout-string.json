@@ -1,0 +1,31 @@
+{
+  "id": "tools/bash/timeout-string",
+  "module": "tools",
+  "source": "实测（orchestrator 真 CLI 复现 F-R1-reg-1）：模型按 schema 可能给出字符串 \"2\"；WAL argumentsJson 记录 timeout=\"2\"，但原 timeout_value 只认 JSON int，落到 ctx 默认 120s，2s 请求超时从未生效。旧行为以整数 timeout 向量为准，此处锁定模型字符串数字的兼容解析。",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {
+      "command": "sleep 10",
+      "timeout": "2"
+    },
+    "proc": {
+      "code": -1,
+      "stdout": "partial output",
+      "stderr": "",
+      "timedOut": true
+    },
+    "ctx": {
+      "cwd": "/workspace",
+      "timeoutSec": 120,
+      "maxChars": 10000,
+      "roleTools": []
+    }
+  },
+  "expect": {
+    "ok": true,
+    "output_contains": ["timeout", "partial output"],
+    "proc_calls": [["/bin/sh", "-c", "sleep 10"]],
+    "call_timeout_sec": 2
+  }
+}

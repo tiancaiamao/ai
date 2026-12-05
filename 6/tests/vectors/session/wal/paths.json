@@ -1,0 +1,61 @@
+{
+  "id": "session/wal/paths",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/session.go:797-824；实测 linked worktree 各自目录（契约 S3 已按实测修正）；规格推导 docs/design/session-and-resume.md §1 S3、§2",
+  "normalize": [],
+  "input": {
+    "cases": [
+      {
+        "name": "dot-dir",
+        "root": "/Users/x/.ai/roles",
+        "id": "s-dot",
+        "session_dir": "/home/u/.ai/sessions/--Users-x-.ai-roles--/s-dot",
+        "messages_path": "/home/u/.ai/sessions/--Users-x-.ai-roles--/s-dot/messages.jsonl",
+        "meta_path": "/home/u/.ai/sessions/--Users-x-.ai-roles--/s-dot/meta.json",
+        "home": "/home/u"
+      },
+      {
+        "name": "worktree-a",
+        "root": "/repo/main",
+        "id": "s-shared",
+        "session_dir": "/home/u/.ai/sessions/--repo-main--/s-shared",
+        "messages_path": "/home/u/.ai/sessions/--repo-main--/s-shared/messages.jsonl",
+        "meta_path": "/home/u/.ai/sessions/--repo-main--/s-shared/meta.json",
+        "home": "/home/u"
+      },
+      {
+        "name": "worktree-b",
+        "root": "/repo/linked-worktree",
+        "id": "s-shared",
+        "session_dir": "/home/u/.ai/sessions/--repo-linked-worktree--/s-shared",
+        "messages_path": "/home/u/.ai/sessions/--repo-linked-worktree--/s-shared/messages.jsonl",
+        "meta_path": "/home/u/.ai/sessions/--repo-linked-worktree--/s-shared/meta.json",
+        "home": "/home/u"
+      },
+      {
+        "name": "windows-colon",
+        "root": "C:\\Users\\genius\\project",
+        "id": "s-win",
+        "session_dir": "/home/u/.ai/sessions/--C--Users-genius-project--/s-win",
+        "messages_path": "/home/u/.ai/sessions/--C--Users-genius-project--/s-win/messages.jsonl",
+        "meta_path": "/home/u/.ai/sessions/--C--Users-genius-project--/s-win/meta.json",
+        "home": "/home/u"
+      },
+      {
+        "name": "non-git",
+        "root": "/private/tmp/demo",
+        "id": "s-fallback",
+        "session_dir": "/home/u/.ai/sessions/--private-tmp-demo--/s-fallback",
+        "messages_path": "/home/u/.ai/sessions/--private-tmp-demo--/s-fallback/messages.jsonl",
+        "meta_path": "/home/u/.ai/sessions/--private-tmp-demo--/s-fallback/meta.json",
+        "home": "/home/u"
+      }
+    ]
+  },
+  "expect": {
+    "case_count": 5,
+    "worktree_a_dir": "/home/u/.ai/sessions/--repo-main--/s-shared",
+    "worktree_b_dir": "/home/u/.ai/sessions/--repo-linked-worktree--/s-shared",
+    "distinct_worktrees": true
+  }
+}

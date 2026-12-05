@@ -1,0 +1,135 @@
+{
+  "id": "ctl/watch-cold-start",
+  "module": "ctl",
+  "source": "用户 L4 实测 2026-11-22（冷启动 serve 后立刻 watch --follow 被 error{gap} 打断退出）+ docs/modules/07-ctl-subagent.md §5 R7.7 推导（空缓存无缺段，seq ≥ fromSeq 回放为空；from 小于缓存最早 seq 或区间有洞才是真缺段）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home-cold",
+    "now": "2026-11-22T10:00:00Z",
+    "client": "watch-cold-cli",
+    "send_client": "send-cold-cli",
+    "gap_client": "watch-gap-cli",
+    "evicted_client": "watch-evicted-cli",
+    "from_seq": 1,
+    "request_id": 1,
+    "send_text": "COLD-PROMPT",
+    "send_request_id": 31,
+    "gap_request_id": 24,
+    "evicted_request_id": 25,
+    "timeout": "",
+    "events": [],
+    "live_events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "ToolStart",
+          "id": "c1",
+          "name": "read"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "ToolEnd",
+          "id": "c1",
+          "ok": true,
+          "output": "file-body"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "ToolStart",
+          "id": "c2",
+          "name": "edit"
+        }
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "ToolEnd",
+          "id": "c2",
+          "ok": true,
+          "output": "edited"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "TurnEnd",
+          "reason": "done"
+        }
+      }
+    ],
+    "gap_events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "one"
+        }
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "TextDelta",
+          "text": "four"
+        }
+      }
+    ],
+    "evicted_events": [
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "two"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "TurnEnd",
+          "reason": "done"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "replay_update_count": 0,
+    "stay_subscribed": true,
+    "exit_code": 0,
+    "live_seqs": [
+      "1",
+      "2",
+      "3",
+      "4",
+      "5"
+    ],
+    "live_types": [
+      "ToolStart",
+      "ToolEnd",
+      "ToolStart",
+      "ToolEnd",
+      "TurnEnd"
+    ],
+    "live_tool_names": [
+      "read",
+      "edit"
+    ],
+    "send_exit_code": 0,
+    "gap_code": "gap",
+    "gap_request_id": 24,
+    "gap_message": "missing cached events from 1",
+    "evicted_code": "gap",
+    "evicted_request_id": 25
+  }
+}

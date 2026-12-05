@@ -1,0 +1,38 @@
+{
+  "id": "config/skill-discovery-nested",
+  "module": "config",
+  "source": "原项目 pkg/skill/loader.go:165-235 loadFromDir（递归/隐藏与 node_modules 跳过/顶层 md 与嵌套 SKILL.md）；用户 R4 验收 3-6",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "env": {
+      "HOME": "/home/ai6"
+    },
+    "files": {
+      "/home/ai6/.ai/config.json": "{}",
+      "/home/ai6/.ai/models.json": "{\"providers\":{}}",
+      "/home/ai6/.ai/skills/aaa-flat.md": "---\nname: flat\ndescription: Desc flat\n---\nbody\n",
+      "/home/ai6/.ai/skills/patent-root/SKILL.md": "---\nname: patent-root\ndescription: Desc patent-root\n---\nbody\n",
+      "/home/ai6/.ai/skills/patent-root/skills/patent-reader/SKILL.md": "---\nname: patent-reader\ndescription: Desc patent-reader\n---\nbody\n",
+      "/home/ai6/.ai/skills/patent-root/skills/notes.md": "---\nname: should-not-load\ndescription: Desc should-not-load\n---\nbody\n",
+      "/home/ai6/.ai/skills/.hidden/SKILL.md": "---\nname: hidden-skill\ndescription: Desc hidden-skill\n---\nbody\n",
+      "/home/ai6/.ai/skills/node_modules/x/SKILL.md": "---\nname: node-skill\ndescription: Desc node-skill\n---\nbody\n"
+    }
+  },
+  "expect": {
+    "skills.count": 3,
+    "skills.names": [
+      "flat",
+      "patent-root",
+      "patent-reader"
+    ],
+    "skills.paths": [
+      "/home/ai6/.ai/skills/aaa-flat.md",
+      "/home/ai6/.ai/skills/patent-root/SKILL.md",
+      "/home/ai6/.ai/skills/patent-root/skills/patent-reader/SKILL.md"
+    ],
+    "warnings": []
+  }
+}

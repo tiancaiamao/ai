@@ -1,0 +1,39 @@
+{
+  "id": "session/wal/isolation",
+  "module": "session",
+  "source": "A2 更新：base 从 ~/.ai6 切回 ~/.ai；旧 ai6 目录只读隔离。规格推导 docs/design/session-and-resume.md §2；用户验收场景「旧 ~/.ai/sessions 共享、旧 ai6 ~/.ai6/sessions 不迁移」",
+  "normalize": [
+    "drop:dynamic-paths"
+  ],
+  "input": {
+    "home": "/home/ai6-isolation",
+    "sessionId": "s-iso",
+    "now": "2026-11-21T00:00:00Z",
+    "snapshotInterval": -1,
+    "oldPath": "/home/ai6-isolation/.ai6/sessions/legacy/messages.jsonl",
+    "oldContent": "{\"type\":\"message\",\"id\":\"legacy\"}\n",
+    "appends": [
+      {
+        "etype": "msg",
+        "payload": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "new"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expect": {
+    "forbidden_prefix": "/home/ai6-isolation/.ai6/sessions",
+    "allowed_prefix": "/home/ai6-isolation/.ai/sessions/",
+    "forbidden_accesses": 0,
+    "outside_writes": 0,
+    "new_writes": 2,
+    "old_unchanged": true,
+    "lastSeq": 1
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "id": "ctl/ls-pid-reuse-w31",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/ls/ls.go:52-58（写穿 failed）、meta.go:138-173（PidStartTime 差 >1 秒即判 PID 复用）、meta.go:207-220（ps -o lstart=）；裁定 D20（PID 复用检测）；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-w31-reuse",
+    "now": "1763761200",
+    "target": "run-reuse",
+    "alive_pids": [
+      "9101"
+    ],
+    "files": {
+      "/tmp/ai6-w31-reuse/.ai/runs/run-reuse/run.json": "{\"id\":\"run-reuse\",\"pid\":9101,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"running\",\"started_at\":1001,\"finished_at\":0,\"name\":\"run-reuse\",\"pid_start_time\":998,\"createdAt\":\"1001\",\"role\":\"coder\",\"socket\":\"127.0.0.1:47001\"}",
+      "/tmp/ai6-w31-reuse/.ai/runs/run-reuse/status.json": "{\"id\":\"run-reuse\",\"status\":\"running\"}"
+    }
+  },
+  "expect": {
+    "status": "failed",
+    "finished_at": 1763761200,
+    "ls_lines": [
+      "run-reuse failed -"
+    ]
+  }
+}

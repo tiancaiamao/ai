@@ -1,0 +1,3259 @@
+// tests/deps_test.ta — 执行层真进程向量：验证 tool ProcCall 的 timeoutSec
+// 经 src/deps.ta 传到进程组 kill，且 timeout=0 保持不限时语义。
+
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/agent/loop" as agent_loop
+import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/common" as common
+import "ai6:modules/ctl/server" as ctl_server
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/tools/types" as tools
+import "ai6:modules/trace/types" as trace_types
+import "ai6:modules/config" as config
+import "ai6:modules/context/budget" as budget
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/context/messages" as ctx_messages
+import "ai6:modules/context/types" as ctx_types
+import "ai6:modules/llm/providers" as providers
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/trace/actor" as trace_actor
+import "ai6:modules/trace/config" as trace_config
+import "ai6:tests/fake_trace" as fake_trace
+
+import "ai6:modules/commands" as commands
+import "ai6:modules/session/actor" as session_actor
+import "ai6:modules/session/format" as format
+import "ai6:modules/tools/skill_stats" as skill_stats
+import "ai6:src/deps" as deps
+import "ai6:tests/fake_agent" as fake_agent
+import "ai6:tests/fake_session" as fake_session
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/fs" as fs_lib
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+import "tinyactor:lib/strconv" as strconv
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/result" as result
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn want_strings(e, key) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    json.array_items(json.object_get(e, key)))
+}
+
+fn argv_of(command) {
+  cons("/bin/sh", cons("-c", cons(command, nil)))
+}
+
+fn run_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let marker = json.string_value(json.object_get(input, "marker"))
+  let want_timeout = json.bool_value(json.object_get(expect, "timed_out"))
+  let command = str.replace(json.string_value(json.object_get(input, "command")),
+    "@MARKER@", marker)
+  let _ = file.remove(marker)
+  let started = time.monotonic_ms()
+  let outcome = deps.tool_proc_run(tools.ProcCall(
+      argv: argv_of(command), stdin: "", cwd: "/tmp",
+      timeoutSec: json.int_value(json.object_get(input, "timeout_sec")),
+      env: tools.EnvTable(nil, nil)))
+  let elapsed = time.monotonic_ms() - started
+  let failures = match outcome {
+    tools.ProcOutcome(code, out, _, timed_out) ->
+      harness.check(str.concat(harness.vector_id(v), ": timedOut"),
+        timed_out == want_timeout) +
+      harness.check(str.concat(harness.vector_id(v), ": exit code nonzero"),
+        json.bool_value(json.object_get(expect, "code_nonzero")) == (code != 0)) +
+      harness.check(str.concat(harness.vector_id(v), ": partial stdout"),
+        str.index_of(out, json.string_value(json.object_get(expect, "stdout_contains"))) >= 0) +
+      harness.check(str.concat(harness.vector_id(v), ": elapsed >= min_elapsed_ms"),
+        elapsed >= json.int_value(json.object_get(expect, "min_elapsed_ms"))) +
+      harness.check(str.concat(harness.vector_id(v), ": empty stdout"),
+        if json.bool_value(json.object_get(expect, "stdout_empty")) {
+          str.length(out) == 0
+        } else { true })
+  }
+  let _ = time.sleep(json.int_value(json.object_get(input, "wait_ms")))
+  let marker_exists = file.exists(marker) == 1
+  let marker_failures = harness.check(
+    str.concat(harness.vector_id(v), ": grandchild killed with process group"),
+    marker_exists == json.bool_value(json.object_get(expect, "grandchild_marker_exists")))
+  let _ = file.remove(marker)
+  let unlimited_failures = match deps.tool_proc_run(tools.ProcCall(
+      argv: argv_of(json.string_value(json.object_get(input, "unlimited_command"))),
+      stdin: "", cwd: "/tmp", timeoutSec: 0, env: tools.EnvTable(nil, nil))) {
+    tools.ProcOutcome(_, out, _, timed_out) ->
+      harness.check(str.concat(harness.vector_id(v), ": timeout=0 not timedOut"),
+        timed_out == json.bool_value(json.object_get(expect, "unlimited_timed_out"))) +
+      harness.check(str.concat(harness.vector_id(v), ": timeout=0 output"),
+        str.index_of(out,
+          json.string_value(json.object_get(expect, "unlimited_stdout_contains"))) >= 0)
+  }
+  failures + marker_failures + unlimited_failures
+}
+
+// 严格校验生产 session 时钟：YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ。
+// 数字段用 strconv 解析（非数字返回 Err），不是宽松正则。
+fn dec(s) {
+  match strconv.str_to_int(s, 10) {
+    result.Ok(v) -> v
+    result.Err(_) -> -1
+  }
+}
+
+fn stamp_shape_ok(s, fraction_digits) {
+  str.length(s) == 21 + fraction_digits &&
+    str.substr(s, 4, 1) == "-" && str.substr(s, 7, 1) == "-" &&
+    str.substr(s, 10, 1) == "T" && str.substr(s, 13, 1) == ":" &&
+    str.substr(s, 16, 1) == ":" && str.substr(s, 19, 1) == "." &&
+    str.substr(s, 20 + fraction_digits, 1) == "Z" &&
+    dec(str.substr(s, 0, 4)) > 0 &&
+    dec(str.substr(s, 5, 2)) >= 1 && dec(str.substr(s, 5, 2)) <= 12 &&
+    dec(str.substr(s, 8, 2)) >= 1 && dec(str.substr(s, 8, 2)) <= 31 &&
+    dec(str.substr(s, 11, 2)) <= 23 &&
+    dec(str.substr(s, 14, 2)) <= 59 &&
+    dec(str.substr(s, 17, 2)) <= 59 &&
+    dec(str.substr(s, 20, fraction_digits)) >= 0
+}
+
+fn days_from_civil(y, m, d) {
+  let y1 = y - if m <= 2 { 1 } else { 0 }
+  let era = (if y1 >= 0 { y1 } else { y1 - 399 }) / 400
+  let yoe = y1 - era * 400
+  let mp = m + if m > 2 { -3 } else { 9 }
+  let doy = (153 * mp + 2) / 5 + d - 1
+  era * 146097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468
+}
+
+fn stamp_ms(s) {
+  let days = days_from_civil(dec(str.substr(s, 0, 4)), dec(str.substr(s, 5, 2)),
+    dec(str.substr(s, 8, 2)))
+  let secs = days * 86400 + dec(str.substr(s, 11, 2)) * 3600 +
+    dec(str.substr(s, 14, 2)) * 60 + dec(str.substr(s, 17, 2))
+  secs * 1000 + dec(str.substr(s, 20, 3))
+}
+
+fn session_clock_vector(path) {
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let expect = json.object_get(v, "expect")
+  let digits = json.int_value(json.object_get(expect, "fraction_digits"))
+  let input = json.object_get(v, "input")
+  let samples = json.int_value(json.object_get(input, "samples"))
+  let explicit = harness.expect_str(str.concat(id, ": explicit epoch ms -> RFC3339Nano"),
+    deps.session_stamp(js(input, "explicit_ms", "")),
+    js(expect, "explicit_rfc3339", ""))
+  explicit + list.foldl(fn(n, _) {
+    let before = time.now_ms()
+    let ts = deps.session_now()
+    let after = time.now_ms()
+    n + harness.check(str.concat(id, ": strict RFC3339Nano layout"),
+        stamp_shape_ok(ts, digits)) +
+      harness.check(str.concat(id, ": epoch ms inside wall clock window"),
+        stamp_ms(ts) >= before && stamp_ms(ts) <= after)
+  }, 0, list.range(1, samples))
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+}
+
+fn all_distinct(l) {
+  match l {
+    nil -> true
+    cons(x, rest) -> list.member(x, rest) == false && all_distinct(rest)
+  }
+}
+
+fn run_id_unique_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let now = json.int_value(json.object_get(input, "now_ms"))
+  let prefix = json.string_value(json.object_get(expect, "prefix"))
+    let ids = list.map(fn(x) { deps.make_run_id(now, json.int_value(x), 0) },
+    json.array_items(json.object_get(input, "pids")))
+  harness.check(str.concat(harness.vector_id(v), ": ids distinct"), all_distinct(ids)) +
+    list.foldl(fn(n, id) {
+      n + harness.check(str.concat(harness.vector_id(v), str.concat(": prefix ", id)),
+        str.index_of(id, prefix) == 0)
+    }, 0, ids)
+}
+
+fn kill_argv_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let argv = deps.kill_argv(json.int_value(json.object_get(input, "pid")), "TERM")
+    harness.expect_list_str(str.concat(harness.vector_id(v), ": kill argv"), argv,
+    strings(json.object_get(expect, "argv"))) +
+  harness.expect_list_str(str.concat(harness.vector_id(v), ": alive argv"),
+    deps.alive_argv(json.int_value(json.object_get(input, "pid"))),
+    strings(json.object_get(expect, "alive_argv")))
+}
+
+// W3-3：TERM/KILL/pgid 探测/组杀四组命令的形状；组杀以负 pid 为目标。
+fn kill_signals_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let pid = json.int_value(json.object_get(input, "pid"))
+  harness.expect_list_str(str.concat(harness.vector_id(v), ": TERM argv"),
+    deps.kill_argv(pid, "TERM"), strings(json.object_get(expect, "term_argv"))) +
+  harness.expect_list_str(str.concat(harness.vector_id(v), ": KILL argv"),
+    deps.kill_argv(pid, "KILL"), strings(json.object_get(expect, "kill_argv"))) +
+  harness.expect_list_str(str.concat(harness.vector_id(v), ": pgid argv"),
+    deps.pgid_argv(pid), strings(json.object_get(expect, "pgid_argv"))) +
+  harness.expect_list_str(str.concat(harness.vector_id(v), ": group KILL argv"),
+    deps.group_kill_argv(pid, "KILL"),
+    strings(json.object_get(expect, "group_kill_argv")))
+}
+
+
+fn text_block(text) {
+  json.JObj(dict.str_from_list([dict.Entry("type", json.JStr("text")),
+    dict.Entry("text", json.JStr(text))]))
+}
+
+fn wal_message(role, text, tool_call_id, calls) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("content", json.JArr(if str.length(text) == 0 { nil } else { cons(text_block(text), nil) })),
+    dict.Entry("toolCallId", json.JStr(tool_call_id)),
+    dict.Entry("toolCalls", json.JArr(calls))
+  ]))
+}
+
+
+fn model_from_json(v) {
+  config.Model(js(v, "id", ""), js(v, "provider", ""), "", "openai-completions",
+    1000, 100, false, nil, js(v, "name", ""))
+}
+
+fn vector_model_has_key(entries, provider) {
+  list.foldl(fn(found, v) {
+    if js(v, "provider", "") == provider && json.bool_value(json.object_get(v, "hasKey")) {
+      true
+    } else { found }
+  }, false, entries)
+}
+
+fn model_keys_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let entries = json.array_items(json.object_get(input, "models"))
+  let models = list.map(model_from_json, entries)
+  let has_key = fn(provider) { vector_model_has_key(entries, provider) }
+  let specs = deps.command_model_specs(models, "hy4-flash-free", has_key)
+  let labels = list.map(fn(spec) {
+    match spec {
+      commands.ModelInfo(index, ref, name, current) ->
+        str.concat(str.from_int(index), str.concat(": ", str.concat(ref,
+          str.concat(" - ", str.concat(name, if current { " [current]" } else { "" })))))
+    }
+  }, specs)
+  let ok_fails = list.foldl(fn(acc, pair) {
+    let arg = json.string_value(list.nth(json.array_items(pair), 0))
+    let wanted = json.string_value(list.nth(json.array_items(pair), 1))
+    match deps.command_model_arg(models, has_key, arg) {
+      result.Ok(m) -> acc + harness.expect_str(str.concat("deps/model-keys: ok ", arg),
+        match m { config.Model(id, _, _, _, _, _, _, _, _) -> id; _ -> "" }, wanted)
+      result.Err(msg) -> acc + harness.expect_str(str.concat("deps/model-keys: ok ", arg), msg, wanted)
+    }
+  }, 0, json.array_items(json.object_get(e, "arg_ok")))
+  let err_fails = list.foldl(fn(acc, pair) {
+    let arg = json.string_value(list.nth(json.array_items(pair), 0))
+    let wanted = json.string_value(list.nth(json.array_items(pair), 1))
+    match deps.command_model_arg(models, has_key, arg) {
+      result.Err(msg) -> acc + harness.expect_str(str.concat("deps/model-keys: err ", arg), msg, wanted)
+      result.Ok(_) -> acc + harness.expect_str(str.concat("deps/model-keys: err ", arg), "ok", wanted)
+    }
+  }, 0, json.array_items(json.object_get(e, "arg_err")))
+  harness.expect_list_str("deps/model-keys: filtered list", labels,
+    strings(json.object_get(e, "listed"))) + ok_fails + err_fails
+}
+
+fn context_stats_vector() {
+  let call = json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr("c1")), dict.Entry("name", json.JStr("read")),
+    dict.Entry("argumentsJson", json.JStr("{\"n\":1}"))]))
+  let msgs = [wal_message("user", "read the file", "", nil),
+    wal_message("assistant", "", "", [call]),
+    wal_message("tool", "FILE", "c1", nil)]
+    let defs = [ctx_types.ToolDef("read", "read file", json.JNull)]
+
+    let got = deps.command_stats(msgs, 1, "R3 SYSTEM PROBE", defs, 1024, true, false)
+
+  match got {
+    commands.Stats(used, _, system, tools, message_tokens, total, users, assistants,
+      calls, results, compactions, auto, streaming) ->
+      harness.expect_bool("deps/context-stats: token estimates are real",
+        used > 0 && system > 0 && tools > 0 && message_tokens > 0, true) +
+      harness.expect_bool("deps/context-stats: messages token is derived",
+        system + tools + message_tokens == used, true) +
+      harness.expect_int("deps/context-stats: total messages", total, 3) +
+      harness.expect_int("deps/context-stats: user messages", users, 1) +
+      harness.expect_int("deps/context-stats: assistant messages", assistants, 1) +
+      harness.expect_int("deps/context-stats: tool calls", calls, 1) +
+      harness.expect_int("deps/context-stats: tool results", results, 1) +
+      harness.expect_int("deps/context-stats: compactions", compactions, 1) +
+      harness.expect_bool("deps/context-stats: flags from state", auto && streaming == false, true)
+  }
+}
+
+fn setting_result_field(results, key, field) {
+  list.foldl(fn(acc, r) {
+    if json.string_value(json.object_get(r, "key")) == key {
+      json.string_value(json.object_get(r, field))
+    } else { acc }
+  }, "", results)
+}
+
+fn show_set_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let id = harness.vector_id(v)
+  let mv = json.object_get(input, "model")
+  let cv = json.object_get(input, "compactor")
+  let model = config.Model(js(mv, "id", ""), js(mv, "provider", ""), "",
+    "openai-completions", json.int_value(json.object_get(mv, "contextWindow")),
+    json.int_value(json.object_get(mv, "maxTokens")), false, nil, js(mv, "name", ""))
+  let compactor = config.Compactor(json.int_value(json.object_get(cv, "maxTokens")),
+    json.int_value(json.object_get(cv, "keepRecentTokens")),
+    json.int_value(json.object_get(cv, "reserveTokens")), 0, "", 0,
+    json.bool_value(json.object_get(cv, "autoCompact")))
+  let sets = list.map(fn(pair) {
+    let items = json.array_items(pair)
+    dict.Entry(json.string_value(list.nth(items, 0)), json.string_value(list.nth(items, 1)))
+  }, json.array_items(json.object_get(input, "sets")))
+  let got = deps.command_settings_probe(model, js(input, "thinking", "medium"),
+    compactor, sets)
+  let results = json.array_items(json.object_get(got, "sets"))
+  let invalid_fails = list.foldl(fn(acc, pair) {
+    match pair {
+      dict.Entry(key, want) -> acc + harness.expect_str(str.concat(id,
+        str.concat(": invalid ", key)), setting_result_field(results, key, "error"),
+        json.string_value(want))
+    }
+  }, 0, dict.to_list(json.object_get(expect, "invalid")))
+  let accepted = json.object_get(expect, "accepted")
+  let accepted_fails = list.foldl(fn(acc, pair) {
+    match pair {
+      dict.Entry(key, want) -> acc + harness.expect_str(str.concat(id,
+        str.concat(": accepted ", key)), setting_result_field(results, key, "value"),
+        json.string_value(want))
+    }
+  }, 0, dict.to_list(accepted))
+    harness.expect_str(str.concat(id, ": before"),
+    json.string_value(json.object_get(got, "before")),
+    json.string_value(json.object_get(expect, "before"))) +
+  harness.expect_str(str.concat(id, ": after"),
+    json.string_value(json.object_get(got, "after")),
+    json.string_value(json.object_get(expect, "after"))) +
+  invalid_fails + accepted_fails
+}
+
+// W11-3a T1/R8.11：trace-events 在 settings 层的真实语义（有序结果序列，
+// 同 key 多次 set 不被 dict 折叠；无效 set 不改状态）。
+fn trace_events_settings_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let id = harness.vector_id(v)
+  let mv = json.object_get(input, "model")
+  let cv = json.object_get(input, "compactor")
+  let model = config.Model(js(mv, "id", ""), js(mv, "provider", ""), "",
+    "openai-completions", json.int_value(json.object_get(mv, "contextWindow")),
+    json.int_value(json.object_get(mv, "maxTokens")), false, nil, js(mv, "name", ""))
+  let compactor = config.Compactor(json.int_value(json.object_get(cv, "maxTokens")),
+    json.int_value(json.object_get(cv, "keepRecentTokens")),
+    json.int_value(json.object_get(cv, "reserveTokens")), 0, "", 0,
+    json.bool_value(json.object_get(cv, "autoCompact")))
+  let sets = list.map(fn(pair) {
+    let items = json.array_items(pair)
+    dict.Entry(json.string_value(list.nth(items, 0)), json.string_value(list.nth(items, 1)))
+  }, json.array_items(json.object_get(input, "sets")))
+  let got = deps.command_settings_probe(model, js(input, "thinking", "medium"),
+    compactor, sets)
+  let outcomes = list.map(fn(r) {
+    let err = json.string_value(json.object_get(r, "error"))
+    if str.length(err) > 0 {
+      str.concat("err:", err)
+    } else {
+      str.concat("ok:", json.string_value(json.object_get(r, "value")))
+    }
+  }, json.array_items(json.object_get(got, "sets")))
+      harness.expect_str(str.concat(id, ": before"),
+    json.string_value(json.object_get(got, "before")),
+    json.string_value(json.object_get(expect, "before"))) +
+  harness.expect_str(str.concat(id, ": after"),
+    json.string_value(json.object_get(got, "after")),
+    json.string_value(json.object_get(expect, "after"))) +
+    harness.expect_list_str(str.concat(id, ": outcomes"), outcomes,
+    want_strings(expect, "outcomes"))
+}
+
+fn model_info_vector() {
+  let model = config.Model("hy4-flash-free", "opencode", "", "openai-completions",
+    102400, 65536, true, nil, "Hy4 flash Free")
+  let got = deps.cmd_model_info(0, model, true)
+  harness.expect_str("deps/model-info: ref", match got {
+    commands.ModelInfo(_, ref, _, _) -> ref
+    _ -> ""
+  }, "opencode/hy4-flash-free") +
+  harness.expect_str("deps/model-info: name", match got {
+    commands.ModelInfo(_, _, name, _) -> name
+    _ -> ""
+    }, "Hy4 flash Free")
+}
+
+
+fn context_count_vector() {
+  let home = "/home/context-count"
+  let sid = "s-context-count"
+  let wal = session_actor.messages_path(home, home, sid)
+  let header = str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("cwd", json.JStr("/repo/main")),
+    dict.Entry("id", json.JStr(sid)),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z")),
+    dict.Entry("type", json.JStr("session")),
+    dict.Entry("version", json.JInt(1))
+  ]))), "\n")
+  let text = str.concat(str.concat(header, "{\"type\":\"compact\",\"seq\":1}\n"),
+    "{\"type\":\"compaction\",\"seq\":2}\n")
+  let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, text)]), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
+    fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
+    fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let io0 = fake_session.fs_io(ff)
+  let count = session_actor.compaction_count(store)
+  let io1 = fake_session.fs_io(ff)
+    let read_delta = list.nth(io1, 0) - list.nth(io0, 0)
+  print(str.concat("deps/context-count wal_bytes=", str.concat(str.from_int(str.length(text)),
+    str.concat(" read_bytes=", str.from_int(read_delta)))))
+  harness.expect_int("deps/context-count: compactions", count, 2) +
+
+    harness.expect_int("deps/context-count: full reads", read_delta, 0)
+}
+
+
+// W4-6 必修 2：/new /resume / ACP load 共用 switch_session_id，box 与 store 一起切。
+fn switch_wal_header(sid) {
+  match format.encode_header(json.JObj(dict.str_from_list([
+    dict.Entry("cwd", json.JStr("/repo/main")),
+    dict.Entry("id", json.JStr(sid)),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z")),
+    dict.Entry("type", json.JStr("session")),
+    dict.Entry("version", json.JInt(1))
+  ]))) {
+    result.Ok(text) -> text
+    result.Err(_) -> ""
+  }
+}
+
+fn switch_wal_line(id, text) {
+  let msg = json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)), dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(0))
+  ]))
+  let entry = json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("message", msg),
+    dict.Entry("parentId", json.JNull),
+    dict.Entry("seq", json.JInt(1)),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z")),
+    dict.Entry("type", json.JStr("message"))
+  ]))
+  match format.encode_entry(entry) {
+    result.Ok(text) -> text
+    result.Err(_) -> ""
+  }
+}
+
+fn switch_msg_text(msg) {
+  match json.array_items(json.object_get(msg, "content")) {
+    nil -> ""
+    cons(first, _) -> js(first, "text", "")
+  }
+}
+
+fn switch_payload(text) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)), dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z"))
+  ]))
+}
+
+fn text_or_empty(v) {
+  if null?(v) { "" } else { v }
+}
+
+fn switch_session_id_vector() {
+  let home = "/home/deps-switch"
+  let old_sid = "s-deps-old"
+  let next_sid = "s-deps-next"
+  let old_wal = session_actor.messages_path(home, home, old_sid)
+  let next_wal = session_actor.messages_path(home, home, next_sid)
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(old_wal, str.concat(switch_wal_header(old_sid),
+      switch_wal_line("e-deps-old", "OLD-DEPS-SENTINEL"))),
+    dict.Entry(next_wal, str.concat(switch_wal_header(next_sid),
+      switch_wal_line("e-deps-next", "NEXT-DEPS-SENTINEL")))
+  ]), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { old_sid }, fn() { "e-entry" }, fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let box = deps.sid_box_new(old_sid)
+  let texts = fn(s) {
+    str.join(list.map(switch_msg_text,
+      json.array_items(json.object_get(session_actor.replay(s), "messages"))), "|")
+  }
+  let before = texts(store)
+  let _ = deps.switch_session_id(box, store, next_sid)
+  let after = texts(store)
+  let box_after = deps.sid_box_get(box)
+  let _ = session_actor.append_message(store,
+    session_actor.message(switch_payload("APPENDED-DEPS-SENTINEL")))
+  let old_text = text_or_empty(fake_session.fs_content(ff, old_wal))
+  let next_text = text_or_empty(fake_session.fs_content(ff, next_wal))
+  harness.expect_str("deps/switch-session-id: replay before", before, "OLD-DEPS-SENTINEL") +
+    harness.expect_str("deps/switch-session-id: replay after", after, "NEXT-DEPS-SENTINEL") +
+    harness.expect_str("deps/switch-session-id: sid box", box_after, next_sid) +
+    harness.expect_bool("deps/switch-session-id: old WAL unchanged",
+      str.index_of(old_text, "APPENDED-DEPS-SENTINEL") < 0, true) +
+    harness.expect_bool("deps/switch-session-id: target WAL gets append",
+      str.index_of(next_text, "APPENDED-DEPS-SENTINEL") >= 0, true)
+}
+
+// W4-6 必修 3：可见消息 <5 条时 archived 为空，/compact 仍要建 compactions/ 并成功。
+fn compact_small_vector() {
+  let home = "/home/deps-compact-small"
+  let sid = "s-compact-small"
+  let wal = session_actor.messages_path(home, home, sid)
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, str.concat(switch_wal_header(sid),
+      switch_wal_line("e-compact-small", "SMALL-MSG-SENTINEL")))
+  ]), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, fn() { "e-compact-entry" }, fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let result_text = match deps.cmd_compact(store) {
+    result.Ok(text) -> text
+    result.Err(msg) -> msg
+  }
+  let calls = fake_session.fs_calls(ff)
+  let cdir = session_actor.compactions_dir(home, home, sid)
+  let made_dir = list.length(list.filter(fn(c) {
+    c == str.concat("mkdir:", cdir)
+  }, calls)) >= 1
+  harness.expect_str("deps/compact-small: reply", result_text,
+    "Compacted: 1 -> 1 messages") +
+    harness.expect_int("deps/compact-small: compaction entries",
+      session_actor.compaction_count(store), 1) +
+    harness.expect_bool("deps/compact-small: mkdir compactions dir", made_dir, true)
+}
+
+fn legacy_hint_vector() {
+  let home = "/tmp/a6-legacy-home"
+  let legacy_sessions = path.join(path.join(home, ".ai6"), "sessions")
+  let hinted = deps.legacy_base_hint_with(home, fn(p) {
+    if p == legacy_sessions { cons("old", nil) } else { nil }
+  })
+  let quiet = deps.legacy_base_hint_with(home, fn(_) { nil })
+  harness.expect_bool("deps/legacy-hint: warns when old base exists", str.length(hinted) > 0, true) +
+    harness.expect_bool("deps/legacy-hint: mentions no migration",
+      str.index_of(hinted, "not migrated") >= 0, true) +
+    harness.expect_str("deps/legacy-hint: quiet without old base", quiet, "")
+}
+
+// W5-5：启动期 role 恢复 / mismatch 告警的可观测 seam。警告用 actor 收集，
+// 与真实 warn_sink 一样是逐个字符串调用，不检查内部状态。
+type W5WarnAdd { W5WarnAdd(text : String) }
+type W5WarnGet { W5WarnGet(reply : Pid) }
+
+fn w5_warn_loop(lines) {
+  receive {
+    W5WarnAdd(text) -> w5_warn_loop(list.append(lines, cons(text, nil)))
+    W5WarnGet(reply) -> {
+      let _ = send(reply, lines)
+      w5_warn_loop(lines)
+    }
+  }
+}
+
+fn role_restore_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let home = js(input, "home", "")
+  let root = js(input, "gitRoot", "")
+  let cases = json.array_items(json.object_get(input, "cases"))
+  list.foldl(fn(failures, c) {
+    let name = js(c, "name", "")
+    let sid = js(c, "session", "")
+    let argv = list.map(fn(x) { json.string_value(x) },
+      json.array_items(json.object_get(c, "argv")))
+    let has_meta = json.bool_value(json.object_get(c, "hasMeta"))
+    let meta_path = session_actor.meta_path(home, root, sid)
+    let meta_text = json.write(json.object_get(c, "meta"))
+    let read_meta = fn(p) { if has_meta && p == meta_path { meta_text } else { nil } }
+    let warn_box = spawn(fn { w5_warn_loop(nil) })
+    let role = deps.resolve_startup_role(home, root, js(c, "explicitRole", ""),
+      sid, read_meta, fn(msg) { let _ = send(warn_box, W5WarnAdd(msg)); 0 })
+    let _ = send(warn_box, W5WarnGet(self()))
+    let warnings = match recv() { xs -> xs }
+    let want = json.object_get(c, "expect")
+    let meta_ctx = deps.session_meta_context(role, "/work/role-restore", root)
+    let label = str.concat(harness.vector_id(v), str.concat("#", name))
+    failures +
+      harness.expect_str(str.concat(label, ": argv session"),
+        deps.session_id_from_argv(argv), sid) +
+      harness.expect_str(str.concat(label, ": selected role"), role,
+        json.string_value(json.object_get(want, "role"))) +
+      harness.expect_str(str.concat(label, ": warning"), str.join(warnings, "|"),
+        json.string_value(json.object_get(want, "warn"))) +
+      harness.expect_str(str.concat(label, ": meta.role"),
+        json.string_value(json.object_get(meta_ctx, "role")),
+        json.string_value(json.object_get(want, "metaRole")))
+  }, 0, cases)
+}
+
+// ---------- W5-13：skill-stats 路径 seam 的假 IO（不碰真实 ~/.ai） ----------
+type SsExists { SsExists(path : String, reply : Pid) }
+type SsCreate { SsCreate(path : String, text : String, reply : Pid) }
+type SsRead { SsRead(path : String, reply : Pid) }
+type SsWrite { SsWrite(path : String, text : String) }
+type SsRename { SsRename(from : String, to : String) }
+type SsAsk { SsAsk(reply : Pid) }
+type SsFake { SsFake(files : dict.Dict, calls : List(String), failCreate : Bool) }
+
+fn ss_files(st) { match st { SsFake(files, _, _) -> files } }
+fn ss_calls(st) { match st { SsFake(_, calls, _) -> calls } }
+
+fn ss_actor(st) {
+  receive {
+    SsExists(p, reply) -> {
+      match st {
+        SsFake(files, calls, fail) -> {
+          let _ = send(reply, dict.get(files, p))
+          ss_actor(SsFake(files: files,
+            calls: list.append(calls, cons(str.concat("exists:", p), nil)),
+            failCreate: fail))
+        }
+      }
+    }
+    SsCreate(p, text, reply) -> {
+      match st {
+        SsFake(files, calls, fail) -> {
+          let calls2 = list.append(calls, cons(str.concat("create:", p), nil))
+          let next = if fail {
+            let _ = send(reply, option.None)
+            SsFake(files: files, calls: calls2, failCreate: fail)
+          } else {
+            let files2 = dict.insert(files, p, text)
+            let _ = send(reply, option.Some(text))
+            SsFake(files: files2, calls: calls2, failCreate: fail)
+          }
+          ss_actor(next)
+        }
+      }
+    }
+    SsRead(p, reply) -> {
+      match st {
+        SsFake(files, calls, fail) -> {
+          let _ = send(reply, dict.get(files, p))
+          ss_actor(SsFake(files: files,
+            calls: list.append(calls, cons(str.concat("read:", p), nil)),
+            failCreate: fail))
+        }
+      }
+    }
+    SsWrite(p, text) -> {
+      match st {
+        SsFake(files, calls, fail) -> ss_actor(SsFake(
+          files: dict.insert(files, p, text),
+          calls: list.append(calls, cons(str.concat("write:", p), nil)),
+          failCreate: fail))
+      }
+    }
+    SsRename(from, to) -> {
+      match st {
+        SsFake(files, calls, fail) -> {
+          let content = dict.get(files, from)
+          let files2 = match content {
+            option.Some(text) -> dict.insert(files, to, text)
+            option.None -> files
+          }
+          ss_actor(SsFake(files: files2,
+            calls: list.append(calls, cons(
+              str.concat("rename:", str.concat(from, str.concat(":", to))), nil)),
+            failCreate: fail))
+        }
+      }
+    }
+    SsAsk(reply) -> {
+      let _ = send(reply, st)
+      ss_actor(st)
+    }
+  }
+}
+
+fn ss_state(pid) {
+  let _ = send(pid, SsAsk(self()))
+  receive { st -> st }
+}
+
+fn ss_io(pid) {
+  skill_stats.StatsIo(
+    fn(p) {
+      let _ = send(pid, SsRead(p, self()))
+      receive {
+        option.Some(text) -> option.Some(text)
+        option.None -> option.None
+      }
+    },
+    fn(p, text) { let _ = send(pid, SsWrite(p, text)); true },
+    fn(from, to) { let _ = send(pid, SsRename(from, to)); true })
+}
+
+fn ss_setup_io(pid) {
+  deps.SkillStatsSetupIo(
+    fn(p) {
+      let _ = send(pid, SsExists(p, self()))
+      receive {
+        option.Some(_) -> true
+        option.None -> false
+      }
+    },
+    fn(p, text) {
+      let _ = send(pid, SsCreate(p, text, self()))
+      receive {
+        option.Some(_) -> true
+        option.None -> false
+      }
+    })
+}
+
+fn ss_fake(files, fail_create) {
+  SsFake(files: files, calls: nil, failCreate: fail_create)
+}
+
+fn ss_want_calls(c, p) {
+  list.map(fn(s) { str.replace(s, "@PATH@", p) },
+    strings(json.object_get(c, "wantCalls")))
+}
+
+fn ss_empty_fields(label, text, want) {
+  let parsed = json.parse(text)
+  harness.check(str.concat(label, ": parseable empty stats"), parsed != nil) +
+    if parsed == nil { 0 } else {
+      let v = parsed
+      harness.expect_int(str.concat(label, ": version"),
+        json.int_value(json.object_get(v, "version")),
+        json.int_value(json.object_get(want, "wantVersion"))) +
+      harness.expect_int(str.concat(label, ": topN"),
+        json.int_value(json.object_get(v, "topN")),
+        json.int_value(json.object_get(want, "wantTopN"))) +
+      harness.expect_int(str.concat(label, ": decayStep"),
+        json.int_value(json.object_get(v, "decayStep")),
+        json.int_value(json.object_get(want, "wantDecayStep"))) +
+      harness.expect_int(str.concat(label, ": entries"),
+        list.length(json.array_items(json.object_get(v, "entries"))),
+        json.int_value(json.object_get(want, "wantEntries"))) +
+      harness.expect_int(str.concat(label, ": load reads back empty"),
+        skill_stats.decay_step(skill_stats.load("/fake/path", skill_stats.StatsIo(
+          fn(_) { option.Some(text) }, fn(_, _) { true }, fn(_, _) { true }))),
+        json.int_value(json.object_get(want, "wantDecayStep")))
+    }
+}
+
+fn skill_stats_setup_case(v, home, c) {
+  let label = str.concat(harness.vector_id(v), str.concat("#",
+    str.concat(js(c, "name", "?"), ": ")))
+  let role = js(c, "role", "")
+  let p = deps.skill_stats_path(home, role)
+  let files = if json.bool_value(json.object_get(c, "exists")) {
+    dict.insert(dict.str_new(), p, js(c, "file", ""))
+  } else { dict.str_new() }
+  let pid = spawn(fn { ss_actor(ss_fake(files,
+    json.bool_value(json.object_get(c, "failCreate")))) })
+  let warn_box = spawn(fn { w5_warn_loop(nil) })
+  let warn = fn(msg) { let _ = send(warn_box, W5WarnAdd(msg)); 0 }
+  let got_path = deps.ensure_skill_stats_file(p, role, ss_setup_io(pid), warn)
+  let state1 = ss_state(pid)
+  let _ = send(warn_box, W5WarnGet(self()))
+  let warnings = match recv() { xs -> xs }
+  let _ = if json.bool_value(json.object_get(c, "failCreate")) {
+    0
+  } else {
+    let _ = deps.ensure_skill_stats_file(p, role, ss_setup_io(pid), warn)
+    0
+  }
+  let state2 = ss_state(pid)
+  let want_exist = json.bool_value(json.object_get(c, "wantExists"))
+  let bytes_ok = match dict.get(ss_files(state2), p) {
+    option.None -> if want_exist { false } else { true }
+    option.Some(text) -> if want_exist {
+      if json.bool_value(json.object_get(c, "wantKeepBytes")) {
+        text == js(c, "file", "")
+      } else {
+        ss_empty_fields(label, text, c) == 0
+      }
+    } else { false }
+  }
+      let want_second = if str.length(role) == 0 ||
+      json.bool_value(json.object_get(c, "failCreate")) {
+    ss_calls(state1)
+  } else {
+    list.append(ss_calls(state1), cons(str.concat("exists:", p), nil))
+  }
+  harness.expect_str(str.concat(label, "returned path"), got_path, p) +
+    harness.expect_list_str(str.concat(label, "setup IO calls"),
+      ss_calls(state1), ss_want_calls(c, p)) +
+    harness.expect_list_str(str.concat(label, "second init adds no write"),
+      ss_calls(state2), want_second) +
+    harness.expect_str(str.concat(label, "warning"), str.join(warnings, "|"),
+      js(c, "wantWarn", "")) +
+    harness.check(str.concat(label, "file bytes"), bytes_ok)
+}
+
+fn skill_stats_source_case(v, home, root, c) {
+  let label = str.concat(harness.vector_id(v), str.concat("#",
+    str.concat(js(c, "name", "?"), ": ")))
+  let sid = js(c, "session", "")
+  let meta_path = session_actor.meta_path(home, root, sid)
+  let has_meta = json.bool_value(json.object_get(c, "hasMeta"))
+  let meta_text = json.write(json.object_get(c, "meta"))
+  let read_meta = fn(p) { if has_meta && p == meta_path { meta_text } else { nil } }
+  let warn_box = spawn(fn { w5_warn_loop(nil) })
+  let role = deps.resolve_startup_role(home, root, js(c, "explicitRole", ""),
+    sid, read_meta, fn(msg) { let _ = send(warn_box, W5WarnAdd(msg)); 0 })
+  let _ = send(warn_box, W5WarnGet(self()))
+  let warnings = match recv() { xs -> xs }
+  let want = json.object_get(c, "expect")
+  harness.expect_str(str.concat(label, "role from resolve_startup_role"), role,
+    js(want, "role", "")) +
+    harness.expect_str(str.concat(label, "warning"), str.join(warnings, "|"),
+      js(want, "warn", "")) +
+    harness.expect_str(str.concat(label, "final-role stats path"),
+      deps.skill_stats_path(home, role), js(want, "path", ""))
+}
+
+fn stats_skills(names) {
+  list.map(fn(n) { config.Skill(n, "", "", nil, nil, nil, nil, false, "user", false) },
+    names)
+}
+
+fn select_names(skills, stats) {
+  match skill_stats.select(skills, stats) {
+    skill_stats.Selection(names, _) -> names
+  }
+}
+
+fn skill_stats_isolation(v, home) {
+  let label = str.concat(harness.vector_id(v), "#isolation: ")
+  let iso = json.object_get(v, "input")
+  let part = json.object_get(iso, "isolation")
+  let seed = js(part, "seed", "")
+  let path_a = deps.skill_stats_path(home, js(part, "roleA", ""))
+  let path_b = deps.skill_stats_path(home, js(part, "roleB", ""))
+  let path_g = deps.skill_stats_path(home, "")
+  let pid_a = spawn(fn { ss_actor(ss_fake(dict.insert(dict.str_new(), path_a, seed), false)) })
+  let pid_b = spawn(fn { ss_actor(ss_fake(dict.insert(dict.str_new(), path_b, seed), false)) })
+  let pid_g = spawn(fn { ss_actor(ss_fake(dict.insert(dict.str_new(), path_g, seed), false)) })
+  let skills = stats_skills(strings(json.object_get(part, "skills")))
+  let baseline = select_names(skills, skill_stats.load(path_b, ss_io(pid_b)))
+  // usage 由测试直接调纯 API 注入；生产 find_skill 的 Count/LastUsed 接线按 W5-D16 延后。
+  let st_a = skill_stats.load(path_a, ss_io(pid_a))
+  let used = skill_stats.record_usage(st_a, js(part, "usageSkill", ""),
+    json.int_value(json.object_get(part, "usageNow")))
+  let _ = skill_stats.save(used, ss_io(pid_a))
+  let state_a = ss_state(pid_a)
+  let state_b = ss_state(pid_b)
+  let state_g = ss_state(pid_g)
+  let after = select_names(skills, skill_stats.load(path_b, ss_io(pid_b)))
+  let bytes_a = dict.get(ss_files(state_a), path_a)
+  let bytes_b = dict.get(ss_files(state_b), path_b)
+  let bytes_g = dict.get(ss_files(state_g), path_g)
+  harness.expect_int(str.concat(label, "A usage count"),
+    skill_stats.count_of(skill_stats.load(path_a, ss_io(pid_a)),
+      js(part, "usageSkill", "")),
+    json.int_value(json.object_get(part, "wantCount"))) +
+    harness.expect_list_str(str.concat(label, "B selection unchanged"), after, baseline) +
+    harness.check(str.concat(label, "A bytes changed"), match bytes_a {
+      option.Some(text) -> text != seed
+      option.None -> false
+    }) +
+    harness.check(str.concat(label, "B bytes untouched"), match bytes_b {
+      option.Some(text) -> text == seed
+      option.None -> false
+    }) +
+    harness.check(str.concat(label, "global bytes untouched"), match bytes_g {
+      option.Some(text) -> text == seed
+      option.None -> false
+    })
+}
+
+fn skill_stats_freeze(v, home) {
+  let label = str.concat(harness.vector_id(v), "#freeze: ")
+  let f = json.object_get(json.object_get(v, "input"), "freeze")
+  let p = deps.skill_stats_path(home, js(f, "role", ""))
+  let disk = json.write(json.object_get(f, "disk"))
+  let pid = spawn(fn { ss_actor(ss_fake(dict.insert(dict.str_new(), p, disk), false)) })
+  let io = ss_io(pid)
+  let skills = stats_skills(strings(json.object_get(f, "skills")))
+  let cache = deps.prefix_cache_new()
+  let build = fn(_sid, _cwd) {
+    deps.skill_stats_prefix(skills, nil, p, io,
+      json.int_value(json.object_get(f, "step")))
+  }
+  let sid = js(f, "sid", "")
+  let cwd = js(f, "cwd", "")
+  let text1 = deps.frozen_prefix(cache, sid, cwd, "", build)
+  let calls1 = ss_calls(ss_state(pid))
+  let want_calls = list.map(fn(s) { str.replace(s, "@PATH@", p) },
+    strings(json.object_get(f, "wantCalls")))
+  let reloaded = skill_stats.load(p, io)
+  let calls2 = ss_calls(ss_state(pid))
+  let text2 = deps.frozen_prefix(cache, sid, cwd, "", build)
+  let calls3 = ss_calls(ss_state(pid))
+  harness.expect_list_str(str.concat(label, "load -> record_shown -> save"),
+    calls1, want_calls) +
+    harness.expect_int(str.concat(label, "decayStep persisted"),
+      skill_stats.decay_step(reloaded),
+      json.int_value(json.object_get(f, "wantDecayStep"))) +
+    harness.expect_int(str.concat(label, "lastShown persisted"),
+      skill_stats.last_shown_of(reloaded,
+        match skills { cons(config.Skill(n, _, _, _, _, _, _, _, _, _), _) -> n
+          _ -> "" }),
+      json.int_value(json.object_get(f, "wantLastShown"))) +
+    harness.check(str.concat(label, "prefix contains shown skill"),
+      str.index_of(text1, js(f, "wantPrefixSkill", "")) >= 0) +
+    harness.expect_str(str.concat(label, "same key reuses frozen text"), text2, text1) +
+    harness.expect_list_str(str.concat(label, "same key adds no stats IO"),
+      calls3, calls2)
+}
+
+fn skill_stats_per_role_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let home = js(input, "home", "")
+  let root = js(input, "gitRoot", "")
+  let path_fails = list.foldl(fn(n, c) {
+    n + harness.expect_str(str.concat(harness.vector_id(v), str.concat("#",
+            str.concat(js(c, "name", "?"), ": path"))),
+      deps.skill_stats_path(home, js(c, "role", "")), js(c, "want", ""))
+  }, 0, json.array_items(json.object_get(input, "pathCases")))
+  let setup_fails = list.foldl(fn(n, c) {
+    n + skill_stats_setup_case(v, home, c)
+  }, 0, json.array_items(json.object_get(input, "setupCases")))
+  let source_fails = list.foldl(fn(n, c) {
+    n + skill_stats_source_case(v, home, root, c)
+  }, 0, json.array_items(json.object_get(input, "roleSourceCases")))
+  path_fails + setup_fails + source_fails +
+    skill_stats_isolation(v, home) + skill_stats_freeze(v, home)
+}
+
+// ---------- W6-F3a：真 ask/summary + 前缀复用 + 切换重算 ----------
+
+type F3aRec { F3aRec(events : List(llm.LLMEvent), reqs : List(llm.LLMRequest)) }
+type F3aSetAnswer { F3aSetAnswer(events : List(llm.LLMEvent)) }
+type F3aGetAnswer { F3aGetAnswer(reply : Pid) }
+type F3aPushReq { F3aPushReq(req : llm.LLMRequest) }
+type F3aGetReqs { F3aGetReqs(reply : Pid) }
+
+fn f3a_done() { llm.Done(llm.Usage(1, 1, -1)) }
+
+fn f3a_probe_loop(rec) {
+  receive {
+    F3aSetAnswer(evs) -> match rec {
+      F3aRec(_, reqs) -> f3a_probe_loop(F3aRec(evs, reqs))
+    }
+    F3aGetAnswer(reply) -> match rec {
+      F3aRec(evs, _) -> {
+        let _ = send(reply, evs)
+        f3a_probe_loop(rec)
+      }
+    }
+    F3aPushReq(req) -> match rec {
+      F3aRec(evs, reqs) -> f3a_probe_loop(F3aRec(evs, cons(req, reqs)))
+    }
+    F3aGetReqs(reply) -> match rec {
+      F3aRec(_, reqs) -> {
+        let _ = send(reply, list.reverse(reqs))
+        f3a_probe_loop(rec)
+      }
+    }
+  }
+}
+
+fn f3a_probe_new(answer) {
+  spawn(fn { f3a_probe_loop(F3aRec(answer, nil)) })
+}
+
+fn f3a_probe_answer(probe, answer) {
+  let _ = send(probe, F3aSetAnswer(answer))
+  0
+}
+
+fn f3a_probe_stream(probe) {
+  fn(req, target) {
+    let _ = send(probe, F3aPushReq(req))
+    let _ = send(probe, F3aGetAnswer(self()))
+    let events = match recv() { evs -> evs }
+    spawn(fn {
+      f3a_emit(target, events)
+    })
+  }
+}
+
+fn f3a_emit(target, events) {
+  if null?(events) { 0 } else {
+    let _ = send(target, car(events))
+    f3a_emit(target, cdr(events))
+  }
+}
+
+fn f3a_probe_reqs(probe) {
+  let _ = send(probe, F3aGetReqs(self()))
+  match recv() { reqs -> reqs }
+}
+
+fn f3a_stream(events) {
+  fn(_req, target) {
+    spawn(fn { f3a_emit(target, events) })
+  }
+}
+
+fn f3a_tick_stream(target, left) {
+  if left <= 0 { 0 } else {
+    let _ = time.sleep(10)
+    match recv_after(0) {
+      llm.Cancel -> 0
+      _ -> {
+        let _ = send(target, llm.TextDelta("x"))
+        f3a_tick_stream(target, left - 1)
+      }
+    }
+  }
+}
+
+fn f3a_drain() {
+  match recv_after(120) {
+    nil -> 0
+    _ -> f3a_drain()
+  }
+}
+
+fn f3a_req() {
+  llm.LLMRequest(config.Model("m", "p", "", "openai-completions", 1000, 100,
+    false, nil, ""), "SYS", nil, nil, "", "sid")
+}
+
+fn f3a_ok_text(res) {
+  match res {
+    result.Ok(s) -> s
+    result.Err(_) -> "<err>"
+  }
+}
+
+fn f3a_err_kind(res) {
+  match res {
+    result.Err(e) -> e
+    result.Ok(_) -> "<ok>"
+  }
+}
+
+fn f3a_model(id, window, reasoning) {
+  config.Model(id, "fake", "", "openai-completions", window, 100, reasoning, nil, "")
+}
+
+fn f3a_model_id(m) {
+  match m { config.Model(id, _, _, _, _, _, _, _, _) -> id }
+}
+
+fn f3a_tool_defs() { cons(ctx_types.ToolDef("bash", "run", json.JNull), nil) }
+fn f3a_tool_specs() { cons(llm.ToolSpec("bash", "run", json.JNull), nil) }
+fn f3a_tool_names() { cons("bash", nil) }
+
+fn f3a_fs() { tools.Fs(fn(_) { "" }, fn(_, _) { 0 }, fn(_) { 0 }) }
+
+fn f3a_base_deps(model, system, cfg, stream) {
+  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+    fn(_sys, msgs) {
+      cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs)
+    },
+    fn(msgs, _ctx) { compact.CompactResult("", 0, 0, 0, 0, "noop", msgs) },
+    budget.decide, fn(_) { 0 }, fn(_) { 0 }, fn() { "0" }, fn() { "id" },
+    model, system, f3a_tool_names(),
+    tools.ExecCtx("/w", 10, 1000, f3a_tool_names(), ["/w"], "/home", f3a_fs(), nil,
+      tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
+    cfg, fn(_) { 0 },
+    compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
+      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { 0 }, 0),
+    fn() { false }, fn(_, _) { 0 }, nil,
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" })
+}
+
+fn f3a_spec(stream, sid_fn, prefix_cache, ask_ctx, seed) {
+  deps.RecomputeSpec("BASE", "medium", f3a_tool_defs(), f3a_tool_specs(),
+    f3a_tool_names(), sid_fn, fn() { "/w" },
+    fn(sid, _cwd) { str.concat("PREFIX@", sid) },
+    prefix_cache, "/root/session", "run-1", seed, ask_ctx, stream, fn() { time.now_ms() })
+}
+
+fn f3a_budget(window) {
+  match budget.default_budget(window) {
+    cfg -> cfg
+  }
+}
+
+fn f3a_budget_hard(cfg) {
+  match cfg {
+    ctx_types.BudgetCfg(_, hard, _, _, _, _, _, _) -> hard
+  }
+}
+
+fn f3a_repeat(n, msg) {
+  if n <= 0 { nil } else { cons(msg, f3a_repeat(n - 1, msg)) }
+}
+
+fn f3a_old_messages(n) {
+  f3a_repeat(n, ctx_types.Message("user", cons(ctx_types.Text(
+    "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"), nil), true))
+}
+
+fn f3a_last_text(xs) {
+  if null?(xs) { "" } else if null?(cdr(xs)) {
+    match car(xs) { llm.Message(_, text, _, _, _) -> text }
+  } else { f3a_last_text(cdr(xs)) }
+}
+
+fn f3a_request_system(req) {
+  match req { llm.LLMRequest(_, system, _, _, _, _) -> system }
+}
+
+fn f3a_request_session(req) {
+  match req { llm.LLMRequest(_, _, _, _, _, sid) -> sid }
+}
+
+fn f3a_llm_message(sid) {
+  llm.Message("user", str.concat("question@", sid), "", nil, "")
+}
+
+fn f3a_collector_vector() {
+  let good = f3a_stream(cons(llm.Start, cons(llm.TextDelta("confirm"),
+    cons(f3a_done(), nil))))
+  let thinking = f3a_stream(cons(llm.Start, cons(llm.ThinkingDelta("reject"),
+    cons(f3a_done(), nil))))
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", "boom"), nil)))
+  let no_done = f3a_stream(cons(llm.Start, cons(llm.TextDelta("confirm"), nil)))
+  let tick = fn(_req, target) {
+    spawn(fn { f3a_tick_stream(target, 8) })
+  }
+  let clock = fn() { time.now_ms() }
+  let n = harness.expect_str("F3a collector: Done + text", f3a_ok_text(
+    deps.llm_text_once(good, f3a_req(), clock, 100, 400)), "confirm") +
+  harness.expect_str("F3a collector: thinking fallback", f3a_ok_text(
+    deps.llm_text_once(thinking, f3a_req(), clock, 100, 400)), "reject") +
+  harness.expect_str("F3a collector: Error is error", f3a_err_kind(
+    deps.llm_text_once(err, f3a_req(), clock, 100, 400)), "transport") +
+  harness.expect_str("F3a collector: missing Done is error", f3a_err_kind(
+    deps.llm_text_once(no_done, f3a_req(), clock, 100, 400)), "timeout") +
+  harness.expect_str("F3a collector: total deadline is error", f3a_err_kind(
+    deps.llm_text_once(tick, f3a_req(), clock, 60, 45)), "timeout")
+  let _ = f3a_drain()
+  n
+}
+
+fn f3a_ask_verdict_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let sid_box = deps.sid_box_new("s1")
+  let sid_fn = fn() { deps.sid_box_get_safe(sid_box) }
+
+  let ask_ctx = deps.ask_ctx_new()
+  let spec = f3a_spec(stream, sid_fn, deps.prefix_cache_new(), ask_ctx, "seed-1")
+  let m1 = f3a_model("m1", 1000, false)
+  let d = deps.recompute_deps(f3a_base_deps(m1, "BASE", f3a_budget(1000), stream), m1, spec)
+  let ask = deps.deps_ctx_ask(d)
+  let tokens = deps.deps_ctx_tokens(d)
+  let _ = tokens(cons(f3a_llm_message("s1"), nil))
+  let confirm = ask()
+  let reqs1 = f3a_probe_reqs(probe)
+  let _ = f3a_probe_answer(probe, cons(llm.TextDelta("reject"),
+    cons(f3a_done(), nil)))
+  let reject = ask()
+  let expected = compact.canary_value(compact.make_canary("seed-1:s1"))
+  let canary_text = ctx_messages.message_text(compact.canary_message(
+    compact.make_canary("seed-1:s1")))
+  let _ = tokens(cons(llm.Message("user", canary_text, "", nil, ""), nil))
+  let _ = f3a_probe_answer(probe, cons(llm.TextDelta("wrong\nconfirm"),
+    cons(f3a_done(), nil)))
+  let forced = ask()
+  let _ = f3a_probe_answer(probe, cons(llm.Error("transport", "boom"), nil))
+  let fallback = ask()
+  let req = car(f3a_probe_reqs(probe))
+  harness.expect_bool("F3a ask: confirm -> compact", confirm, true) +
+  harness.expect_bool("F3a ask: reject -> no compact", reject, false) +
+  harness.expect_bool("F3a ask: canary mismatch -> forced", forced, true) +
+  harness.expect_bool("F3a ask: error -> fallback compact", fallback, true) +
+  harness.expect_int("F3a ask: one request per call", list.length(reqs1), 1) +
+  harness.check("F3a ask: expected canary derived from shape seed",
+    str.length(expected) > 0) +
+  harness.check("F3a ask: request carries prefix", match req {
+    llm.LLMRequest(_, _, msgs, _, _, _) -> match car(msgs) {
+      llm.Message("user", text, _, _, _) -> text == "PREFIX@s1"
+      _ -> false
+    }
+    _ -> false
+  })
+}
+
+fn f3a_request_shape_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let sid_box = deps.sid_box_new("s1")
+    let spec = f3a_spec(stream, fn() { deps.sid_box_get_safe(sid_box) },
+    deps.prefix_cache_new(), deps.ask_ctx_new(), "seed-1")
+  let m1 = f3a_model("m1", 20000, false)
+  let base = f3a_base_deps(m1, "BASE", f3a_budget(20000), stream)
+
+  let d = deps.recompute_deps(base, m1, spec)
+  let shape = compact.deps_shape(deps.deps_compact_ctx(d))
+  let summary = compact.summary_request_for(shape, nil)
+  let sreq = deps.llm_request_for_summary(summary, shape, m1, f3a_tool_specs())
+  let old = f3a_old_messages(120)
+  let compacted = deps.deps_ctx_compact(d)(old, nil)
+  let reqs = f3a_probe_reqs(probe)
+  let req = car(reqs)
+  harness.expect_str("F3a summary: system from shape", f3a_request_system(sreq),
+    compact.shape_system(shape)) +
+  harness.expect_str("F3a summary: session from shape", f3a_request_session(sreq), "s1") +
+  harness.expect_str("F3a summary: prefix first message", match sreq {
+    llm.LLMRequest(_, _, msgs, _, _, _) -> match car(msgs) {
+      llm.Message(_, text, _, _, _) -> text
+      _ -> ""
+    }
+    _ -> ""
+  }, "PREFIX@s1") +
+  harness.check("F3a summary: template tail", str.index_of(f3a_last_text(match sreq {
+    llm.LLMRequest(_, _, msgs, _, _, _) -> msgs
+    _ -> nil
+  }), "## Current Task") >= 0) +
+  harness.expect_int("F3a summary: one LLM request on split", list.length(reqs), 1) +
+  harness.expect_str("F3a summary: production request system", f3a_request_system(req),
+    compact.shape_system(shape)) +
+  harness.check("F3a summary: production request has prefix and tail", match req {
+    llm.LLMRequest(_, _, msgs, _, _, _) ->
+      list.length(msgs) >= 3 && match car(msgs) {
+        llm.Message(_, text, _, _, _) -> text == "PREFIX@s1"
+        _ -> false
+      }
+    _ -> false
+  }) +
+  harness.check("F3a compact: result non-empty", str.length(
+    match compacted { compact.CompactResult(s, _, _, _, _, _, _) -> s }) > 0)
+}
+
+fn f3a_recompute_vector() {
+  let sid_box = deps.sid_box_new("s1")
+  let sid_fn = fn() { deps.sid_box_get_safe(sid_box) }
+  let ask_ctx = deps.ask_ctx_new()
+  let spec = f3a_spec(f3a_stream(nil), sid_fn, deps.prefix_cache_new(), ask_ctx, "seed-1")
+  let m1 = f3a_model("m1", 1000, false)
+  let m2 = f3a_model("m2", 20000, true)
+  let base = f3a_base_deps(m1, "BASE", f3a_budget(1000), f3a_stream(nil))
+  let d1 = deps.recompute_deps(base, m1, spec)
+  let holder = deps.api_key_holder_new("k1")
+  let wrapper = deps.wrapper_start(d1, holder, fn(d, m) { deps.recompute_deps(d, m, spec) })
+  let _ = send(wrapper, deps.SetAgentModel(m2, "k2"))
+  let _ = send(wrapper, deps.AgentDepsAsk(self()))
+  let d2 = match recv() { d -> d }
+  let shape2 = compact.deps_shape(deps.deps_compact_ctx(d2))
+  let _ = deps.sid_box_set(sid_box, "s2")
+  let _ = send(wrapper, deps.AgentSessionSwitch("s2"))
+  let _ = send(wrapper, deps.AgentDepsAsk(self()))
+  let d3 = match recv() { d -> d }
+  let shape3 = compact.deps_shape(deps.deps_compact_ctx(d3))
+  harness.check("F3a recompute: reasoning model drops thinking instruction",
+    deps.deps_system(d2) == "BASE") +
+  harness.check("F3a recompute: non-reasoning model has thinking instruction",
+    str.index_of(deps.deps_system(d1), "Thinking level is medium") >= 0) +
+  harness.check("F3a recompute: model budget changed", f3a_budget_hard(
+    deps.deps_budget(d2)) != f3a_budget_hard(deps.deps_budget(d1))) +
+  harness.expect_str("F3a recompute: model shape system", compact.shape_system(shape2),
+    "BASE") +
+  harness.expect_str("F3a recompute: session prefix rebuilt", compact.shape_prefix(shape3),
+    "PREFIX@s2") +
+  harness.expect_str("F3a recompute: session id rebuilt", compact.shape_session_id(shape3),
+    "s2") +
+  harness.expect_str("F3a recompute: wrapper model switched", f3a_model_id(deps.deps_model(d2)), "m2")
+}
+
+
+// F3b 的四个 idle.fire 门禁；每个 case 用独立 wrapper，避免 busy/epoch 互相污染。
+fn f3b_gates_vector(exp, spec) {
+  let belowRec = f3b_recorder()
+  let below = f3b_wrapper_cfg(belowRec, "anthropic", f3b_model("anthropic"), spec,
+    f3b_config(belowRec, "success", 0))
+  let _ = send(below, ctl.AgentTurnMsg("done"))
+  let _ = f3b_wait_calls("F3b below arm", belowRec)
+  let _ = send(below, deps.IdleTimerFire(1))
+  let belowCalls = f3b_wait_prefix("F3b below threshold", belowRec, "note|")
+
+  let autoRec = f3b_recorder()
+  let auto = f3b_wrapper_cfg(autoRec, "anthropic", f3b_model("anthropic"), spec,
+    f3b_config(autoRec, "success", 9999))
+  let _ = send(auto, ctl.AgentTurnMsg("done"))
+  let _ = f3b_wait_calls("F3b auto arm", autoRec)
+  let _ = send(auto, ctl.AgentConfigMsg("auto_compaction", false))
+  let _ = f3b_wait_calls("F3b auto off", autoRec)
+  let _ = send(auto, deps.IdleTimerFire(2))
+  let autoCalls = f3b_wait_prefix("F3b auto-off gate", autoRec, "note|")
+
+  let failRec = f3b_recorder()
+  let fail = f3b_wrapper_cfg(failRec, "anthropic", f3b_model("anthropic"), spec,
+    f3b_config(failRec, "failed", 9999))
+  let _ = send(fail, ctl.AgentTurnMsg("done"))
+  let _ = f3b_wait_calls("F3b failure arm", failRec)
+  let _ = send(fail, deps.IdleTimerFire(1))
+  let failCalls = f3b_wait_prefix("F3b failure fire", failRec, "note|idle.failed")
+
+  let okRec = f3b_recorder()
+  let ok = f3b_wrapper_cfg(okRec, "anthropic", f3b_model("anthropic"), spec,
+    f3b_config(okRec, "success", 9999))
+  let _ = send(ok, ctl.AgentTurnMsg("done"))
+  let _ = f3b_wait_calls("F3b success arm", okRec)
+  let _ = send(ok, deps.IdleTimerFire(1))
+  let okCalls = f3b_wait_prefix("F3b success fire", okRec, "run|success")
+
+  harness.check("F3b below-threshold gate",
+    list.member(json.string_value(json.object_get(exp, "below_threshold_note")), belowCalls)) +
+  harness.check("F3b below-threshold never runs",
+    list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, belowCalls)) == 0) +
+  harness.check("F3b auto-off gate",
+    list.member(json.string_value(json.object_get(exp, "auto_off_note")), autoCalls)) +
+  harness.check("F3b auto-off never runs",
+    list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, autoCalls)) == 0) +
+  harness.check("F3b failure logged once",
+    list.length(list.filter(fn(s) {
+      s == json.string_value(json.object_get(exp, "failure_note"))
+    }, failCalls)) == 1) +
+  harness.check("F3b failure never re-arms",
+    list.length(list.filter(fn(s) { common.starts_with(s, "arm|") }, failCalls)) == 1) +
+  harness.check("F3b success runs exactly once",
+    list.length(list.filter(fn(s) { s == "run|success" }, okCalls)) == 1) +
+  harness.check("F3b success has no failure note",
+    list.length(list.filter(fn(s) { common.starts_with(s, "note|idle.failed") }, okCalls)) == 0)
+}
+
+// 新 prompt 取消旧周期；stale fire 不能触发压缩。
+fn f3b_prompt_vector(spec) {
+  let rec = f3b_recorder()
+  let wrapper = f3b_wrapper_cfg(rec, "anthropic", f3b_model("anthropic"), spec,
+    f3b_config(rec, "success", 9999))
+  let _ = send(wrapper, ctl.AgentTurnMsg("done"))
+  let armed = f3b_wait_calls("F3b prompt arm", rec)
+  let p = agent_types.Prompt("s1", "follow up", "user", 0, "user")
+  let _ = send(wrapper, agent_types.EnqueueAgent(p))
+  let cancelled = f3b_wait_prefix("F3b prompt cancel", rec, "cancel|")
+  let released = f3b_wait_prefix("F3b prompt release", rec, "release|")
+  let _ = send(wrapper, deps.IdleTimerFire(1))
+  let fired = f3b_wait_prefix("F3b prompt stale fire", rec, "note|idle.stale")
+
+  harness.expect_int("F3b prompt arms once", list.length(armed), 1) +
+  harness.check("F3b prompt cancels timer", list.member("cancel|now", cancelled)) +
+  harness.check("F3b prompt enqueued", list.length(list.filter(fn(s) {
+    common.starts_with(s, "release|")
+  }, released)) == 1) +
+  harness.check("F3b prompt epoch invalidates timer",
+    list.member("note|idle.stale@1", fired)) +
+  harness.check("F3b prompt never compacts",
+    list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, fired)) == 0)
+}
+
+type F3bRelease { F3bRelease }
+type F3bReleaseAck { F3bReleaseAck }
+type F3bEntered { F3bEntered(reply : Pid) }
+
+fn f3b_gate_loop(released, waiters) {
+  receive {
+    F3bEntered(reply) -> if released {
+      let _ = send(reply, F3bReleaseAck)
+      f3b_gate_loop(released, waiters)
+    } else {
+      f3b_gate_loop(released, cons(reply, waiters))
+    }
+    F3bRelease -> {
+      list.each(fn(p) { let _ = send(p, F3bReleaseAck); 0 }, waiters)
+      f3b_gate_loop(true, nil)
+    }
+  }
+}
+
+// run() 阻塞期间新 prompt 留在 wrapper 邮箱；finish 之后才经 release 回调入队。
+fn f3b_queued_vector(spec) {
+  let rec = f3b_recorder()
+  let gate = spawn(fn { f3b_gate_loop(false, nil) })
+  // 生产 run() 会在压缩后读取 agent pid box；这里同样在邮箱里已有 prompt 时读取，
+  // 确保读取 box 回复不会吞掉排队的 prompt。
+  let box = deps.idle_agent_box_new()
+  let dummy = spawn(fn { receive { _ -> 0 } })
+  let _ = deps.idle_agent_box_set(box, dummy)
+  let cfg = f3b_config_with(rec, "success", 9999, fn(_) {
+    let _ = f3b_note(rec, "run", "start")
+    let _ = send(gate, F3bEntered(self()))
+    receive { F3bReleaseAck -> 0 }
+    let _ = deps.idle_agent_box_get(box)
+    f3b_note(rec, "run", "end")
+    compact.CompactResult("idle-summary", 10, 1, 3, 2, "success", nil)
+  })
+  let wrapper = f3b_wrapper_cfg(rec, "anthropic", f3b_model("anthropic"), spec, cfg)
+  let _ = send(wrapper, ctl.AgentTurnMsg("done"))
+  let _ = f3b_wait_calls("F3b queued arm", rec)
+  let _ = send(wrapper, deps.IdleTimerFire(1))
+  let started = f3b_wait_prefix("F3b queued run starts", rec, "run|start")
+  let p = agent_types.Prompt("s1", "queued", "user", 0, "user")
+  let _ = send(wrapper, agent_types.EnqueueAgent(p))
+  time.sleep(30)
+  let blocked = f3b_calls(rec)
+  let _ = send(gate, F3bRelease)
+  let ended = f3b_wait_prefix("F3b queued run ends", rec, "run|end")
+  let released = f3b_wait_prefix("F3b queued prompt release", rec, "release|")
+
+  harness.check("F3b blocking fire started", list.member("run|start", started)) +
+  harness.check("F3b queued prompt waits for finish",
+    list.length(list.filter(fn(s) { common.starts_with(s, "release|") }, blocked)) == 0) +
+  harness.check("F3b queued prompt enqueued after finish",
+    list.member("run|end", ended) &&
+    list.length(list.filter(fn(s) { common.starts_with(s, "release|") }, released)) == 1)
+}
+
+fn f3b_real_config(rec, msgs) {
+  deps.IdleConfig(
+    fn(epoch, ms) { f3b_note(rec, "arm", str.concat(str.from_int(epoch), str.concat("|", str.from_int(ms)))) },
+    fn() { f3b_note(rec, "cancel", "now") },
+    fn(text) { f3b_note(rec, "note", text) },
+    fn(d) { deps.deps_ctx_tokens(d)(msgs) },
+    fn(d) {
+      deps.idle_compact_with(d, msgs,
+        fn(event) {
+          let fields = json.JObj(trace_types.fields(event))
+          f3b_note(rec, "trace", str.concat(trace_types.name(event), str.concat("|",
+            str.concat(trace_types.phase(event), str.concat("|",
+              json.string_value(json.object_get(fields, "source")))))))
+        },
+        fn(semantic) {
+          f3b_note(rec, "wal", json.string_value(json.object_get(semantic, "op")))
+        })
+    },
+    fn(text) { f3b_note(rec, "release", text) })
+}
+
+// fire 门禁通过后复用 recompute 的 ask/summary/shape 跑真压缩；事件 source=idle，落 WAL。
+fn f3b_real_compact_vector(exp, _spec) {
+  let rec = f3b_recorder()
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let model = config.Model("m", "anthropic", "", "openai-completions", 200, 100, false, nil, "")
+  let sid = deps.sid_box_new("s1")
+  let askCtx = deps.ask_ctx_new()
+  let spec = deps.RecomputeSpec("BASE", "medium", f3a_tool_defs(), f3a_tool_specs(),
+    f3a_tool_names(), fn() { deps.sid_box_get_safe(sid) }, fn() { "/w" },
+    fn(sid, _cwd) { str.concat("PREFIX@", sid) }, deps.prefix_cache_new(),
+    "/root/session", "run-1", "idle-seed", askCtx, stream, fn() { time.now_ms() })
+  let long = str.join(f3a_repeat(10, "0123456789"), "")
+  let msgs = f3a_repeat(60, llm.Message("user", long, "", nil, ""))
+  let wrapper = f3b_wrapper_cfg(rec, "anthropic", model, spec, f3b_real_config(rec, msgs))
+  let _ = send(wrapper, ctl.AgentTurnMsg("done"))
+  let _ = f3b_wait_calls("F3b real arm", rec)
+  let _ = send(wrapper, deps.IdleTimerFire(1))
+  let calls = f3b_wait_prefix("F3b real compaction", rec, "wal|")
+  let traceExpected = strings(json.object_get(exp, "idle_trace"))
+  let walExpected = strings(json.object_get(exp, "wal_compaction"))
+
+  harness.expect_list_str("F3b idle trace source", list.filter(fn(s) {
+    common.starts_with(s, "trace|")
+  }, calls), traceExpected) +
+  harness.expect_list_str("F3b idle WAL entry", list.filter(fn(s) {
+    common.starts_with(s, "wal|")
+  }, calls), walExpected) +
+  harness.check("F3b real compaction requests a summary",
+    list.length(f3a_probe_reqs(probe)) >= 1) +
+  harness.check("F3b real compaction has no skip note",
+    list.length(list.filter(fn(s) { common.starts_with(s, "note|idle.skip") }, calls)) == 0)
+}
+
+// W6-F3c：手工 /compact 三态。queued 只置位，ctx_decide 在下一个工具步边界消费；
+// idle 成功路径复用 F1 compact 真摘要与 F2 hydrate，失败不改上下文、不写 WAL。
+fn f3c_decide_name(v) {
+  match v {
+    ctx_types.None -> "none"
+    ctx_types.Ask -> "ask"
+    ctx_types.Force -> "force"
+  }
+}
+
+fn f3c_trace_detail(event) {
+  let fields = json.JObj(trace_types.fields(event))
+  let source = js(fields, "source", "")
+  let error = js(fields, "error", "")
+  str.concat(trace_types.name(event), str.concat("|", str.concat(trace_types.phase(event),
+    str.concat("|", str.concat(source, if str.length(error) == 0 { "" } else {
+      str.concat("|", error)
+    })))))
+}
+
+fn f3c_reply_text(r) {
+  match r {
+    result.Ok(t) -> t
+    result.Err(msg) -> msg
+  }
+}
+
+fn f3c_output_has(needle, msgs) {
+  list.foldl(fn(acc, m) {
+    acc || str.index_of(ctx_messages.message_text(m), needle) >= 0
+  }, false, msgs)
+}
+
+fn f3c_flag_vector(exp) {
+  let sid = deps.sid_box_new("s1")
+  let askCtx = deps.ask_ctx_new()
+  let spec = f3a_spec(f3a_stream(nil), fn() { deps.sid_box_get_safe(sid) },
+    deps.prefix_cache_new(), askCtx, "manual-seed")
+  let model = f3a_model("m", 10000, false)
+  let base = f3a_base_deps(model, "BASE", f3a_budget(10000), f3a_stream(nil))
+  let flag = deps.compact_flag_new()
+  let d = deps.with_manual_compact_flag(deps.recompute_deps(base, model, spec), flag)
+  let decide = deps.deps_ctx_decide(d)
+  let cfg = deps.deps_budget(d)
+  let before = f3c_decide_name(decide(0, 0, cfg))
+  let _ = deps.compact_flag_set(flag)
+  let boundary = f3c_decide_name(decide(0, 0, cfg))
+  let after = f3c_decide_name(decide(0, 0, cfg))
+  let want = json.object_get(exp, "flag_boundary")
+  let reply = f3c_reply_text(deps.cmd_compact_manual(d, askCtx, fn() { true }, flag, fn(_) { 0 }))
+  // 命令置位后，下一次边界必须强制压缩；不被上一次消费的 flag 影响。
+  let set_by_command = f3c_decide_name(decide(0, 0, cfg))
+  harness.expect_list_str("F3c queued boundary", cons(before,
+    cons(boundary, cons(after, nil))), strings(want)) +
+  harness.expect_str("F3c queued reply", reply, js(exp, "queued_reply", "")) +
+  harness.expect_str("F3c command sets queued flag", set_by_command, "force")
+}
+
+fn f3c_auto_off_vector(exp) {
+  let rec = f3b_recorder()
+  let sid = deps.sid_box_new("s1")
+  let spec = f3a_spec(f3a_stream(nil), fn() { deps.sid_box_get_safe(sid) },
+    deps.prefix_cache_new(), deps.ask_ctx_new(), "manual-seed")
+  let model = f3a_model("m", 10000, false)
+  let flag = deps.compact_flag_new()
+  let wrapper = deps.wrapper_start_idle_with_box(
+    deps.with_manual_compact_flag(
+      deps.recompute_deps(f3a_base_deps(model, "BASE", f3a_budget(10000), f3a_stream(nil)),
+        model, spec), flag),
+    deps.api_key_holder_new(""),
+    fn(cur, next) { deps.with_manual_compact_flag(deps.recompute_deps(cur, next, spec), flag) },
+    f3b_config(rec, "success", 9999),
+    deps.idle_agent_box_new())
+  let _ = send(wrapper, ctl.AgentConfigMsg("auto_compaction", false))
+  let _ = send(wrapper, deps.AgentDepsAsk(self()))
+  let d = match recv() { v -> v }
+  let _ = deps.compact_flag_set(flag)
+  harness.expect_str("F3c manual ignores auto_compaction=false",
+    f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d))), "force") +
+  harness.check("F3c auto-off has no idle compaction",
+    list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, f3b_calls(rec))) == 0)
+}
+
+fn f3c_manual_compact_vector(success, exp) {
+  let f3cVec = json.object_get(json.object_get(
+    harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json"),
+    "production"), "f3c")
+  let rec = f3b_recorder()
+  let answer = if success {
+    cons(llm.TextDelta("MANUAL-SUMMARY"), cons(f3a_done(), nil))
+  } else {
+    cons(llm.Error("llm-error", "boom"), nil)
+  }
+  let probe = f3a_probe_new(answer)
+  let stream = f3a_probe_stream(probe)
+  let sid = deps.sid_box_new("s1")
+  let askCtx = deps.ask_ctx_new()
+  let spec = f3a_spec(stream, fn() { deps.sid_box_get_safe(sid) },
+    deps.prefix_cache_new(), askCtx, "manual-seed")
+  let model = if success {
+    config.Model("m", "anthropic", "", "openai-completions", 1000, 100,
+      false, nil, "")
+  } else {
+    config.Model("m", "anthropic", "", "openai-completions", 200, 100,
+      false, nil, "")
+  }
+  let base = f3a_base_deps(model, "BASE", f3a_budget(if success { 1000 } else { 200 }),
+    stream)
+  let d = deps.recompute_deps(base, model, spec)
+  let msgs = list.map(fn(i) {
+    llm.Message("user", str.concat(if i < 42 { "OLD-MSG-" } else { "RECENT-MSG-" },
+      str.from_int(i)), "", nil, "")
+  }, list.range(0, 60))
+  // tokens_fn 同时把当前消息快照写给 askCtx；手工路径只读这个快照。
+  let _ = deps.deps_ctx_tokens(d)(msgs)
+  let res = deps.manual_compact_with(d, msgs,
+    fn(event) { let _ = f3b_note(rec, "trace", f3c_trace_detail(event)); 0 },
+    fn(_entry) { f3b_note(rec, "wal", "compaction") })
+  let calls = f3b_calls(rec)
+  let traces = list.filter(fn(s) { common.starts_with(s, "trace|") }, calls)
+  let wals = list.filter(fn(s) { common.starts_with(s, "wal|") }, calls)
+  let reply = deps.manual_compact_reply(res)
+  match res {
+    compact.CompactResult(_, before, after, msgBefore, msgAfter, kind, output) -> {
+      let checks = if success {
+        harness.expect_str("F3c manual kind success", kind, "success") +
+        harness.check("F3c manual tokens recorded",
+          before > 0 && after > 0 && msgBefore > msgAfter) +
+        harness.check("F3c manual summary present",
+          f3c_output_has("MANUAL-SUMMARY", output)) +
+        harness.check("F3c manual hint present",
+          f3c_output_has(compact.compaction_hint(), output)) +
+        harness.check("F3c manual old messages absent",
+          f3c_output_has("OLD-MSG", output) == false) +
+        harness.expect_list_str("F3c manual trace", traces,
+          strings(json.object_get(exp, "success_trace"))) +
+        harness.expect_list_str("F3c manual WAL", wals,
+          cons(js(exp, "wal_compaction", ""), nil)) +
+        harness.check("F3c manual reply tokens", match reply {
+          result.Ok(text) -> str.index_of(text, "\"tokensBefore\"") >= 0 &&
+            str.index_of(text, "\"tokensAfter\"") >= 0
+          result.Err(_) -> false
+        })
+      } else {
+        harness.expect_str("F3c manual kind failed", kind, "failed") +
+        harness.check("F3c failure keeps context",
+          f3c_output_has("OLD-MSG", output) && f3c_output_has("MANUAL-SUMMARY", output) == false) +
+        harness.expect_list_str("F3c failure writes no WAL", wals, nil) +
+        harness.check("F3c failure trace error", list.member(
+          js(json.object_get(f3cVec, "expect"), "failure_trace", ""), traces)) +
+        harness.expect_str("F3c failure reply", f3c_reply_text(reply),
+          js(json.object_get(f3cVec, "expect"), "error_reply", ""))
+      }
+      checks + harness.check("F3c manual uses fake LLM summary",
+        list.length(f3a_probe_reqs(probe)) >= 1)
+    }
+  }
+}
+
+
+// ---------- W6-GATEFIX：真实 llm.Message 压缩链的可观察向量 ----------
+// 这些向量直接调用 recompute_deps 产出的 ctx_compact，不再让 fake compact 掩盖
+// ctx_types.Message / llm.Message 两种表示之间的接线错误。
+type W6gTraceMsg { W6gTraceMsg(event : trace_types.TraceEvent) }
+type W6gGetTrace { W6gGetTrace(reply : Pid) }
+type W6gSemanticMsg { W6gSemanticMsg(payload : json.Json) }
+type W6gGetSemantics { W6gGetSemantics(reply : Pid) }
+
+const W6G_PAYLOAD =
+  "W6G-OLD-CONVERSATION-0123456789012345678901234567890123456789012345678901234567890123456789"
+
+fn w6g_trace_loop(events) {
+  receive {
+    W6gTraceMsg(e) -> w6g_trace_loop(cons(e, events))
+    W6gGetTrace(reply) -> {
+      let _ = send(reply, list.reverse(events))
+      w6g_trace_loop(events)
+    }
+  }
+}
+
+fn w6g_trace_new() { spawn(fn { w6g_trace_loop(nil) }) }
+
+fn w6g_trace_events(actor) {
+  let _ = send(actor, W6gGetTrace(self()))
+  match recv() { es -> es }
+}
+
+fn w6g_trace_json(events) {
+  str.join(list.map(trace_types.to_jsonl, events), "\n")
+}
+
+fn w6g_semantic_loop(items) {
+  receive {
+    W6gSemanticMsg(v) -> w6g_semantic_loop(cons(v, items))
+    W6gGetSemantics(reply) -> {
+      let _ = send(reply, list.reverse(items))
+      w6g_semantic_loop(items)
+    }
+  }
+}
+
+fn w6g_semantic_new() { spawn(fn { w6g_semantic_loop(nil) }) }
+
+fn w6g_semantics(actor) {
+  let _ = send(actor, W6gGetSemantics(self()))
+  match recv() { vs -> vs }
+}
+
+// 与 f3a_base_deps 同形，只把 trace sink 换成可观察的 collector。
+fn w6g_base_deps(model, system, cfg, stream, emit) {
+  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+    fn(_sys, msgs) { cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs) },
+    fn(msgs, _ctx) { compact.CompactResult("", 0, 0, 0, 0, "noop", msgs) },
+    budget.decide, fn(_) { 0 }, emit, fn() { "0" }, fn() { "id" },
+    model, system, f3a_tool_names(),
+    tools.ExecCtx("/w", 10, 1000, f3a_tool_names(), ["/w"], "/home", f3a_fs(), nil,
+      tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
+    cfg, fn(_) { 0 },
+    compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
+      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { 0 }, 0),
+    fn() { false }, fn(_, _) { 0 }, nil,
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" })
+}
+
+fn w6g_pair(i) {
+  let id = str.concat("call-", str.from_int(i))
+  let text = str.concat(W6G_PAYLOAD, str.concat("-", str.from_int(i)))
+  let assistant = llm.Message("assistant", "", id,
+    cons(llm.ToolCall(id, "bash", "{\"cmd\":\"pwd\"}"), nil), "")
+  let result = llm.Message("toolResult", text, id, nil, "")
+  cons(assistant, cons(result, nil))
+}
+
+fn w6g_messages(n) {
+  if n <= 0 { nil } else { list.append(w6g_pair(n - 1), w6g_messages(n - 1)) }
+}
+
+fn w6g_add_filler(m) {
+  match m {
+    llm.Message(role, content, id, calls, reasoning) ->
+      llm.Message(role, str.concat(content, str.join(f3a_repeat(10, "FILLER"), "")),
+        id, calls, reasoning)
+  }
+}
+
+
+fn w6g_result_parts(r) {
+
+  match r {
+    compact.CompactResult(_, _, _, _, _, _, _) -> { r }
+  }
+}
+
+fn w6g_kind(r) {
+  match r { compact.CompactResult(_, _, _, _, _, kind, _) -> kind }
+}
+
+fn w6g_before(r) {
+  match r { compact.CompactResult(_, before, _, _, _, _, _) -> before }
+}
+
+fn w6g_after(r) {
+  match r { compact.CompactResult(_, _, after, _, _, _, _) -> after }
+}
+
+fn w6g_output(r) {
+  match r { compact.CompactResult(_, _, _, _, _, _, out) -> out }
+}
+
+fn w6g_hydrate(out) {
+  list.map(agent_loop.to_llm_message, list.filter(ctx_messages.visible, out))
+}
+
+fn w6g_call_ids(msgs) {
+  list.foldl(fn(acc, m) {
+    match m {
+      llm.Message(role, _, _, calls, _) -> {
+        if role == "assistant" {
+          list.append(acc, list.map(fn(c) {
+            match c { llm.ToolCall(id, _, _) -> id }
+          }, calls))
+        } else { acc }
+      }
+    }
+  }, nil, msgs)
+}
+
+fn w6g_result_ids(msgs) {
+  list.foldl(fn(acc, m) {
+    match m {
+      llm.Message(role, _, id, _, _) -> {
+        if role == "toolResult" && str.length(id) > 0 { cons(id, acc) } else { acc }
+      }
+    }
+  }, nil, msgs)
+}
+
+fn w6g_all_paired(callIds, resultIds) {
+  if null?(resultIds) { false } else {
+    list.foldl(fn(ok, id) { ok && list.member(id, callIds) }, true, resultIds)
+  }
+}
+
+fn w6g_no_empty_tool_id(msgs) {
+  list.foldl(fn(ok, m) {
+    match m {
+      llm.Message(role, _, id, calls, _) -> {
+        let callsOk = list.foldl(fn(cOk, c) {
+          match c { llm.ToolCall(cid, _, _) -> cOk && str.length(cid) > 0 }
+        }, true, calls)
+        if role == "toolResult" { ok && str.length(id) > 0 && callsOk }
+        else if role == "assistant" && null?(calls) == false {
+          ok && str.length(id) > 0 && callsOk
+        } else { ok && callsOk }
+      }
+    }
+  }, true, msgs)
+}
+
+fn w6g_same_calls(a, b) {
+  if null?(a) || null?(b) {
+    null?(a) && null?(b)
+  } else {
+    match car(a) {
+      llm.ToolCall(ai, an, aa) -> match car(b) {
+        llm.ToolCall(bi, bn, ba) ->
+          ai == bi && an == bn && aa == ba && w6g_same_calls(cdr(a), cdr(b))
+      }
+    }
+  }
+}
+
+fn w6g_same_msgs(a, b) {
+  if null?(a) || null?(b) {
+    null?(a) && null?(b)
+  } else {
+    match car(a) {
+      llm.Message(ar, ac, aid, acalls, areason) -> match car(b) {
+        llm.Message(br, bc, bid, bcalls, breason) ->
+          ar == br && ac == bc && aid == bid && areason == breason &&
+            w6g_same_calls(acalls, bcalls) && w6g_same_msgs(cdr(a), cdr(b))
+      }
+    }
+  }
+}
+
+fn w6g_encoded(api, hydrated, specs) {
+  let req = llm.LLMRequest(f3a_model("m1", 20000, false), "BASE", hydrated, specs, "", "s1")
+  providers.encode_request(api, req)
+}
+
+fn w6g_prod_deps(probe, stream, window) {
+  let m1 = f3a_model("m1", window, false)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+  deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(window), stream,
+    fn(_) { 0 }), m1, spec)
+}
+
+fn w6g_real_compact_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let d = w6g_prod_deps(probe, stream, 20000)
+  let ctx = deps.deps_compact_ctx(d)
+  let shape = compact.deps_shape(ctx)
+  let msgs = w6g_messages(60)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, msgs)
+  let plan = compact.split_plan(ctxMsgs, budget.keep_recent_budget(compact.shape_limit(shape)))
+  let old = compact.split_old_messages(plan)
+  let r = w6g_result_parts(deps.deps_ctx_compact(d)(ctxMsgs, ctx))
+  let hydrated = w6g_hydrate(w6g_output(r))
+  let callIds = w6g_call_ids(hydrated)
+  let resultIds = w6g_result_ids(hydrated)
+  let openai = w6g_encoded("openai-completions", hydrated, f3a_tool_specs())
+  let anthropic = w6g_encoded("anthropic-messages", hydrated, f3a_tool_specs())
+  let small = w6g_messages(2)
+  let noop = w6g_result_parts(deps.deps_ctx_compact(d)(
+    list.map(agent_loop.llm_to_ctx_message, small), ctx))
+  let noopHydrated = w6g_hydrate(w6g_output(noop))
+  harness.check("W6G A1 tokensBefore>0 on real llm.Message", w6g_before(r) > 0) +
+  harness.expect_int("W6G A1 tokensBefore equals converted message size", w6g_before(r),
+    budget.estimate_tokens(compact.shape_system(shape), compact.shape_tools(shape), ctxMsgs)) +
+  harness.check("W6G A1 old shard non-empty on real llm.Message",
+    list.length(old) > 0) +
+  harness.expect_str("W6G A1 kind", w6g_kind(r), "success") +
+  harness.check("W6G A1 tokensAfter<tokensBefore", w6g_after(r) < w6g_before(r)) +
+  harness.expect_int("W6G A1 exactly one summary request", list.length(f3a_probe_reqs(probe)), 1) +
+  harness.check("W6G A2 tool result id survives hydrate", list.length(resultIds) > 0) +
+  harness.check("W6G A2 assistant tool_calls pair with results",
+    w6g_all_paired(callIds, resultIds)) +
+  harness.check("W6G A2 no empty tool_call_id / tool_call.id",
+    w6g_no_empty_tool_id(hydrated)) +
+  harness.check("W6G A2 openai encoding has no empty tool id",
+    str.index_of(openai, "\"tool_call_id\":\"\"") < 0 &&
+      str.index_of(openai, "\"id\":\"\"") < 0) +
+  harness.check("W6G A2 anthropic encoding has no empty tool id",
+    str.index_of(anthropic, "\"tool_use_id\":\"\"") < 0 &&
+      str.index_of(anthropic, "\"id\":\"\"") < 0) +
+  harness.expect_str("W6G A1 noop under budget", w6g_kind(noop), "noop") +
+  harness.check("W6G A1 noop keeps messages unchanged",
+    w6g_same_msgs(noopHydrated, small))
+}
+
+fn w6g_archive_json(m, idx) {
+  match m {
+    ctx_types.Message(role, blocks, _) -> {
+      let text = str.join(list.map(fn(b) {
+        match b {
+          ctx_types.Text(s) -> s
+          _ -> ""
+        }
+      }, blocks), "")
+      let contentBlock = json.JObj(dict.str_from_list([
+        dict.Entry("text", json.JStr(text)),
+        dict.Entry("type", json.JStr("text"))
+      ]))
+      let content = json.JArr(cons(contentBlock, nil))
+      json.JObj(dict.str_from_list([
+        dict.Entry("content", content),
+        dict.Entry("entryId", json.JStr(str.concat("archived-", str.from_int(idx)))),
+        dict.Entry("role", json.JStr(role)),
+        dict.Entry("toolCallId", json.JStr(ctx_messages.tool_result_id(m)))
+      ]))
+    }
+  }
+}
+
+fn w6g_archive_json_all(msgs, idx) {
+  if null?(msgs) { nil } else {
+    cons(w6g_archive_json(car(msgs), idx), w6g_archive_json_all(cdr(msgs), idx + 1))
+  }
+}
+
+fn w6g_manual_archive_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let d = w6g_prod_deps(probe, stream, 20000)
+  let ctx = deps.deps_compact_ctx(d)
+  let msgs = w6g_messages(60)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, msgs)
+  let shape = compact.deps_shape(ctx)
+  let plan = compact.split_plan(ctxMsgs, budget.keep_recent_budget(compact.shape_limit(shape)))
+  let oldCtx = compact.split_old_messages(plan)
+  let home = "/home/w6g-archive"
+  let sid = "s-w6g-archive"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-22T00:00:00Z" }, fn() { sid },
+    fn() { "e-w6g" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
+    fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let captured = w6g_semantic_new()
+  let r = deps.manual_compact_with(d, msgs, fn(_) { 0 }, fn(semantic) {
+    let _ = session_actor.append_compaction(store, js(semantic, "summary", ""),
+      json.JArr(nil), json.object_get(semantic, "archived"),
+      json.int_value(json.object_get(semantic, "tokensBefore")))
+    let _ = send(captured, W6gSemanticMsg(semantic))
+    0
+  })
+  let semantics = w6g_semantics(captured)
+  let semantic = if null?(semantics) { json.JNull } else { car(semantics) }
+  let walArchived = json.object_get(semantic, "archived")
+  let page = session_actor.archive_path(home, home, sid, 1)
+  let pageText = text_or_empty(fake_session.fs_content(ff, page))
+  harness.expect_str("W6G A3 archive vector kind", w6g_kind(r), "success") +
+  harness.expect_int("W6G A3 WAL archived non-empty", json.array_size(walArchived),
+    list.length(oldCtx)) +
+  harness.check("W6G A3 archive page contains compacted old message",
+    str.index_of(pageText, W6G_PAYLOAD) >= 0) +
+  harness.check("W6G A3 archive page is compactions/archived_NNNNN.jsonl",
+    str.index_of(page, str.concat("compactions/", "archived_00001.jsonl")) >= 0) +
+  harness.check("W6G A3 WAL summary non-empty", str.length(js(semantic, "summary", "")) > 0)
+}
+
+fn w6g_compaction_phases(events, phase) {
+  list.length(list.filter(fn(e) {
+    trace_types.name(e) == "compaction" && trace_types.phase(e) == phase
+  }, events))
+}
+
+fn w6g_failure_trace_vector() {
+
+  let probe = f3a_probe_new(cons(llm.Error("transport", "boom"), nil))
+  let stream = f3a_probe_stream(probe)
+  let collector = w6g_trace_new()
+  let m1 = f3a_model("m1", 20000, false)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(collector, W6gTraceMsg(event)); 0 }), m1, spec)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, w6g_messages(60))
+  let r = w6g_result_parts(deps.deps_ctx_compact(d)(ctxMsgs,
+    deps.deps_compact_ctx(d)))
+  let events = w6g_trace_events(collector)
+  let text = w6g_trace_json(events)
+  harness.expect_str("W6G A4 failure kind", w6g_kind(r), "failed") +
+    harness.check("W6G A4 production sink exposes compact-llm-failed",
+    str.index_of(text, "compact-llm-failed") >= 0) +
+  // W6-FINAL/F6：span B/E 由 loop 独占，deps 只发即时错误事件。
+  harness.expect_int("W6G A4 deps emits no compaction span B",
+    w6g_compaction_phases(events, "B"), 0) +
+  harness.expect_int("W6G A4 deps emits no compaction span E",
+    w6g_compaction_phases(events, "E"), 0) +
+  harness.check("W6G A4 production sink emits instant error",
+    str.index_of(text, "\"phase\":\"I\"") >= 0)
+}
+
+
+// ---------- W11-3b 补充(1)：idle/auto/manual 三路 compaction 即时事件 phase 钉 ----------
+// 设计推导（docs/modules/08-trace.md R8.14：phase 只允许大写 B/E/X/I/C）：
+// 摘要流恒返 retryable 错误 → try_summary 恰发 2 条 summary-retry（attempt 1/2，
+// SummaryPlan(3,..)），第 3 次失败后落终局事件。三路 emit 对 Error/终局事件的
+// phase 契约：auto=I（production_trace_event Error→I）、idle=I（idle_trace_event
+// `_`→I）+B/E（StartSource/EndSource）、manual=I（manual_trace_event `_`→I）+B。
+// 任一路 "I" 变异成 "i" 时对应 expect_int 必 FAIL。
+fn w11_compaction_phase_vector() {
+  let probe = f3a_probe_new(cons(llm.Error("retryable", "boom"), nil))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+
+  // auto 路：recompute_deps 的 compact ctx（production_trace_event）。
+  let autoCol = w6g_trace_new()
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(autoCol, W6gTraceMsg(event)); 0 }), m1, spec)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, w6g_messages(60))
+  let r = w6g_result_parts(deps.deps_ctx_compact(d)(ctxMsgs, deps.deps_compact_ctx(d)))
+  let autoEvents = w6g_trace_events(autoCol)
+
+  // idle 路：idle_compact_with 换发 idle_trace_event（同一 compact ctx）。
+  let idleCol = w6g_trace_new()
+  let ri = w6g_result_parts(deps.idle_compact_with(d, w6g_messages(60),
+    fn(event) { let _ = send(idleCol, W6gTraceMsg(event)); 0 }, fn(_) { 0 }))
+  let idleEvents = w6g_trace_events(idleCol)
+
+  // manual 路：manual_compact_with 换发 manual_trace_event（同一 compact ctx）。
+  let manCol = w6g_trace_new()
+  let rm = w6g_result_parts(deps.manual_compact_with(d, w6g_messages(60),
+    fn(event) { let _ = send(manCol, W6gTraceMsg(event)); 0 }, fn(_) { 0 }))
+  let manEvents = w6g_trace_events(manCol)
+
+      harness.expect_str("W11T3B auto kind", w6g_kind(r), "failed") +
+    harness.expect_str("W11T3B idle kind", w6g_kind(ri), "compact-llm-failed") +
+    harness.expect_str("W11T3B manual kind", w6g_kind(rm), "failed") +
+    harness.expect_int("W11T3B auto instant I count", w6g_compaction_phases(autoEvents, "I"), 3) +
+    harness.expect_int("W11T3B auto lowercase i count", w6g_compaction_phases(autoEvents, "i"), 0) +
+    harness.expect_int("W11T3B idle instant I count", w6g_compaction_phases(idleEvents, "I"), 2) +
+    harness.expect_int("W11T3B idle lowercase i count", w6g_compaction_phases(idleEvents, "i"), 0) +
+    harness.expect_int("W11T3B idle B span count", w6g_compaction_phases(idleEvents, "B"), 1) +
+    harness.expect_int("W11T3B idle E span count", w6g_compaction_phases(idleEvents, "E"), 1) +
+    // manual 路生产只收 Start/End/Error（compact.ta:528 的 CompactionAsk 只走 auto
+    // ctx 的 ask_branch），manual_trace_event 的 Error→E、Start→B；`_`→I 分支生产
+    // 不可达（穷尽兜底），钉当前可观测契约：无 I/i，B=1、E=3（2 retry + 1 终局）。
+    harness.expect_int("W11T3B manual B span count", w6g_compaction_phases(manEvents, "B"), 1) +
+    harness.expect_int("W11T3B manual E span count", w6g_compaction_phases(manEvents, "E"), 3) +
+    harness.expect_int("W11T3B manual instant I count", w6g_compaction_phases(manEvents, "I"), 0) +
+    harness.expect_int("W11T3B manual lowercase i count", w6g_compaction_phases(manEvents, "i"), 0)
+}
+
+// ---------- W11-3b 补充(2)：生产过滤点 prod_emit_step 的 L1 覆盖 ----------
+// prod_emit_step 与 serve 装配的 trace_emit_prod 闭包逐行同源：allowed 事件落
+// trace actor、被过滤事件不落、turn E 触发 flush（R8.9/R8.5）。
+fn w11_prod_filter_vector() {
+  let ff = fake_trace.new(nil, nil, nil)
+  let traceDeps = trace_actor.TraceDeps(fn() { fake_trace.next_time(ff) },
+    fn() { fake_trace.next_id(ff) }, fake_trace.fs(ff),
+    fn(text) { fake_trace.warn(ff, text) })
+  let trace = trace_actor.start("tests/tmp/w11-prod-filter", traceDeps)
+  let filter = deps.trace_filter_box_new()
+
+  let eTurnB = trace_types.event("1", "turn", "B", "t1", "sp-1", "", "event",
+    dict.str_new())
+  let eCancel = trace_types.event("2", "tool.cancel", "X", "t1", "c1", "sp-1", "tool",
+    dict.str_new())
+  let eTurnE = trace_types.event("3", "turn", "E", "t1", "sp-1", "", "event",
+    dict.str_from_list([dict.Entry("reason", json.JStr("done"))]))
+
+  let o1 = match deps.prod_emit_step(filter, trace, eTurnB) {
+    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn B allowed and not flushed",
+      allowed == true && flushed == false)
+  }
+  let _ = match trace_config.apply(trace_config.default_state(), "disable tool.cancel") {
+    trace_config.Applied(next, _) -> deps.trace_filter_box_set(filter, next)
+    trace_config.Bad(_) -> 0
+  }
+  let o2 = match deps.prod_emit_step(filter, trace, eCancel) {
+    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B tool.cancel filtered and not flushed",
+      allowed == false && flushed == false)
+  }
+  let o3 = match deps.prod_emit_step(filter, trace, eTurnE) {
+    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn E allowed and flushes",
+      allowed == true && flushed == true)
+  }
+  let text = fake_trace.content(ff, "tests/tmp/w11-prod-filter/trace.jsonl")
+  o1 + o2 + o3 +
+    harness.check("W11T3B flushed jsonl has turn B",
+      str.index_of(text, "\"name\":\"turn\",\"phase\":\"B\"") >= 0) +
+    harness.check("W11T3B flushed jsonl has turn E",
+      str.index_of(text, "\"phase\":\"E\"") >= 0) +
+    harness.check("W11T3B filtered tool.cancel absent from jsonl",
+      str.index_of(text, "tool.cancel") < 0)
+}
+
+// 失败/no-op 后 sinceCheck 必须按原版 lastAskCount=当前计数语义归零：
+// 下一工具步的 decide 只看到该步新增的 1 次工具调用，而不是 2 次。
+fn w6g_fail_compact_kind(d) {
+  match d {
+    agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup) ->
+      agent_types.Deps(stream, tool, build,
+        fn(msgs, c) {
+          match compactFn(msgs, c) {
+            compact.CompactResult(s, b, a, mb, ma, _, out) ->
+              compact.CompactResult(s, b, a, mb, ma, "failed", out)
+          }
+        },
+        decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
+        ask, mirror, specs, identity, lookup)
+  }
+}
+
+
+// A1 的变异证明入口：真实 agent loop 先把 List(llm.Message) 转成 ctx.Message，
+// 再调用 recompute_deps 产出的真 compact_fn。若把这一步改回直传 llm.Message，
+// 这里写出的 WAL tokensBefore 会变 0、archived 为空，断言即 FAIL。
+fn w6g_with_real_compact(fakeD, realD) {
+  match fakeD {
+    agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup) ->
+      agent_types.Deps(stream, tool,
+        fn(_sys, msgs) { list.append(w6g_messages(60), msgs) },
+        deps.deps_ctx_compact(realD), decide, wal, trace, now, newId,
+        model, system, names, exec, cfg, tokens, deps.deps_compact_ctx(realD),
+        ask, mirror, specs, identity, lookup)
+  }
+}
+
+fn w6g_compaction_wal(entries) {
+  if null?(entries) { json.JNull } else {
+    let e = car(entries)
+    if js(e, "op", "") == "compaction" { e } else { w6g_compaction_wal(cdr(entries)) }
+  }
+}
+
+fn w6g_production_loop_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let realD = w6g_prod_deps(probe, stream, 20000)
+  let input = json.parse("{\"known_tools\":[],\"tools\":[],\"expected_concurrency\":0,\"tokens_by_call\":[100],\"decide_script\":[\"force\",\"none\"],\"ask_answer\":false,\"llm_script\":[[\"start\",\"text_delta:done\",\"done:1:2\"]]}")
+  let ff = fake_agent.new(input)
+  let d = w6g_with_real_compact(fake_agent.deps(ff, input), realD)
+  let sink = fake_agent.sink(ff)
+  let agent = agent_loop.spawn_idle(d, sink)
+  let _ = agent_loop.hydrate(agent, w6g_messages(60), 0)
+  let accepted = agent_loop.try_prompt_if_idle(agent,
+    agent_types.Prompt("s-w6g-prod", "go", "user", 0, "user"))
+  let ready = fake_agent.wait_events(ff, 5, 3000)
+  let wal = w6g_compaction_wal(fake_agent.wal_entries(ff))
+  let expectedMsgs = list.append(w6g_messages(60),
+    cons(llm.Message("user", "go", "", nil, ""), nil))
+  let prodShape = compact.deps_shape(deps.deps_compact_ctx(realD))
+  let expectedBefore = budget.estimate_tokens(compact.shape_system(prodShape),
+    compact.shape_tools(prodShape), list.map(agent_loop.llm_to_ctx_message, expectedMsgs))
+  harness.check("W6G A1 production loop accepted prompt", accepted) +
+  harness.check("W6G A1 production loop completed", ready) +
+  harness.check("W6G A1 production loop writes compaction WAL",
+    js(wal, "op", "") == "compaction") +
+  harness.expect_int("W6G A1 production loop tokensBefore equals converted size",
+    json.int_value(json.object_get(wal, "tokensBefore")), expectedBefore) +
+    harness.check("W6G A1 production loop archived non-empty",
+    json.array_size(json.object_get(wal, "archived")) > 0) +
+  // W6-FINAL/F6：一次压缩只有 loop 的一组 span，不存在 deps 的第二组。
+  harness.expect_int("W6G A1 one compaction span B",
+    w6g_compaction_phases(fake_agent.trace_events(ff), "B"), 1) +
+  harness.expect_int("W6G A1 one compaction span E",
+    w6g_compaction_phases(fake_agent.trace_events(ff), "E"), 1)
+}
+
+
+// W6-REVIEWFIX2：生产形状夹具。loop 构造 assistant turn 时顶层 id 恒为空，
+// 只有压缩往返 to_llm_message 才把它填成首个 call id；w6g_pair 用的是后者形状，
+// 不能用来钉归档判定。这里按生产构造，专测「保留轮次不得进 archived 页」。
+fn w6g_prod_pair(i) {
+  let id = str.concat("call-", str.from_int(i))
+  let text = str.concat(W6G_PAYLOAD, str.concat("-", str.from_int(i)))
+  let assistant = llm.Message("assistant", "", "",
+    cons(llm.ToolCall(id, "bash", "{\"cmd\":\"pwd\"}"), nil), "")
+  let result = llm.Message("toolResult", text, id, nil, "")
+  cons(assistant, cons(result, nil))
+}
+
+fn w6g_prod_messages(n) {
+  if n <= 0 { nil } else { list.append(w6g_prod_pair(n - 1), w6g_prod_messages(n - 1)) }
+}
+
+fn w6g_prod_ids_empty(msgs) {
+  if null?(msgs) { true } else {
+    match car(msgs) {
+      llm.Message(role, _, id, _, _) ->
+        (role != "assistant" || id == "") && w6g_prod_ids_empty(cdr(msgs))
+    }
+  }
+}
+
+fn w6g_call_ids_of(msgs) {
+  if null?(msgs) { nil } else {
+    match car(msgs) {
+      llm.Message(role, _, _, calls, _) ->
+        list.append(if role == "assistant" {
+          list.map(fn(c) { match c { llm.ToolCall(id, _, _) -> id } }, calls)
+        } else { nil }, w6g_call_ids_of(cdr(msgs)))
+    }
+  }
+}
+
+fn w6g_retained_call_ids(reqs) {
+  if null?(reqs) { nil } else {
+    match car(reqs) {
+      llm.LLMRequest(_, _, msgs, _, _, _) -> w6g_call_ids_of(msgs)
+    }
+  }
+}
+
+fn w6g_block_call_id(value) {
+  w6g_block_call_id_items(json.array_items(value))
+}
+
+fn w6g_block_call_id_items(blocks) {
+  if null?(blocks) { "" } else {
+    let b = car(blocks)
+    if js(b, "type", "") == "tool_call" { js(b, "id", "") }
+      else { w6g_block_call_id_items(cdr(blocks)) }
+  }
+}
+
+
+fn w6g_archived_assistant_ids(entries) {
+  if null?(entries) { nil } else {
+    let e = car(entries)
+    let cid = w6g_block_call_id(json.object_get(e, "content"))
+    let rest = w6g_archived_assistant_ids(cdr(entries))
+    if js(json.object_get(e, "metadata"), "kind", "") == "assistant" &&
+       str.length(cid) > 0 { cons(cid, rest) } else { rest }
+  }
+}
+
+fn w6g_ids_overlap(a, b) {
+  if null?(a) { false } else {
+    list.member(car(a), b) || w6g_ids_overlap(cdr(a), b)
+  }
+}
+
+// W6-REVIEWFIX2：生产形状历史经真压缩后，仍驻留内存的 assistant-with-calls
+// 不得出现在 WAL archived 页；archived 只应收录被切掉的旧 assistant。
+fn w6g_archived_kept_assistant_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let realD = w6g_prod_deps(probe, stream, 20000)
+  let input = json.parse("{\"known_tools\":[],\"tools\":[],\"expected_concurrency\":0,\"tokens_by_call\":[100],\"decide_script\":[\"force\",\"none\"],\"ask_answer\":false,\"llm_script\":[[\"start\",\"text_delta:done\",\"done:1:2\"]]}")
+  let ff = fake_agent.new(input)
+  let d = w6g_with_real_compact_no_prefix(fake_agent.deps(ff, input), realD)
+  let sink = fake_agent.sink(ff)
+  let agent = agent_loop.spawn_idle(d, sink)
+  let msgs = w6g_prod_messages(60)
+  let _ = agent_loop.hydrate(agent, msgs, 0)
+  let accepted = agent_loop.try_prompt_if_idle(agent,
+    agent_types.Prompt("s-w6g-kept-assistant", "go", "user", 0, "user"))
+  let ready = fake_agent.wait_events(ff, 5, 3000)
+  let wal = w6g_compaction_wal(fake_agent.wal_entries(ff))
+  let archived = json.array_items(json.object_get(wal, "archived"))
+  let retained = w6g_retained_call_ids(fake_agent.llm_requests(ff))
+  let archivedIds = w6g_archived_assistant_ids(archived)
+  harness.check("W6-REVIEWFIX2 loop completed", accepted && ready) +
+  harness.check("W6-REVIEWFIX2 fixture matches production assistant shape",
+    w6g_prod_ids_empty(msgs)) +
+  harness.check("W6-REVIEWFIX2 compact wrote archived entries",
+    list.length(archived) > 0) +
+  harness.check("W6-REVIEWFIX2 retained assistant-with-calls exists",
+    list.length(retained) > 0) +
+  harness.check("W6-REVIEWFIX2 archived has old assistant entries",
+    list.length(archivedIds) > 0) +
+  harness.check("W6-REVIEWFIX2 retained assistant not archived",
+    w6g_ids_overlap(retained, archivedIds) == false)
+}
+
+
+fn w6g_reset_vector() {
+  let input = json.parse("{\"known_tools\":[\"bash\"],\"tools\":[{\"name\":\"bash\",\"ok\":true,\"output\":\"ok\"}],\"expected_concurrency\":1,\"release_order\":[0],\"tokens_by_call\":[100,100,100],\"decide_script\":[\"ask\",\"none\",\"none\"],\"ask_answer\":\"yes\",\"llm_script\":[[\"start\",\"tool_call_delta:c1|bash|{\\\"cmd\\\":\\\"pwd\\\"}\",\"done:1:2\"],[\"start\",\"text_delta:done\",\"done:3:4\"]]}")
+  let ff = fake_agent.new(input)
+  let d = w6g_fail_compact_kind(fake_agent.deps(ff, input))
+  let sink = fake_agent.sink(ff)
+  let req = agent_types.Prompt("s-w6g-reset", "go", "user", 0, "user")
+  let _ = agent_loop.run_turn(req, d, sink)
+  let ready = fake_agent.wait_events(ff, 7, 3000)
+  let obs = fake_agent.observations(ff)
+  harness.check("W6G A4 loop completed", ready) +
+  harness.expect_int("W6G A4 ask called once", list.length(list.filter(fn(s) {
+    s == "ask|called"
+  }, obs)), 1) +
+  harness.check("W6G A4 first decide since=0", list.member("decide|100|0", obs)) +
+  harness.check("W6G A4 next tool step since=1 not 2",
+    list.member("decide|100|1", obs)) +
+    harness.check("W6G A4 no repeated ask decision",
+    (list.member("decide|100|2", obs)) == false) +
+  harness.expect_int("W6G A4 failure span B emitted by loop",
+    w6g_compaction_phases(fake_agent.trace_events(ff), "B"), 1) +
+  harness.expect_int("W6G A4 failure span E closes loop B",
+    w6g_compaction_phases(fake_agent.trace_events(ff), "E"), 1)
+}
+
+
+// W6-FINAL/F1：与 W6-GATEFIX 的 seam 不同，保留生产 build（不向请求重复注入旧消息）。
+fn w6g_with_real_compact_no_prefix(fakeD, realD) {
+  match fakeD {
+    agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup) ->
+      match realD {
+        agent_types.Deps(_, _, build, compactFn, _, _, _, _, _, _, _, _, _, _, _, ctx,
+          _, _, _, _, _) ->
+          agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
+            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup)
+      }
+  }
+}
+
+fn w6g_noop_compact_kind(d) {
+  match d {
+    agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup) ->
+      agent_types.Deps(stream, tool, build,
+        fn(msgs, c) {
+          match compactFn(msgs, c) {
+            compact.CompactResult(s, b, a, mb, ma, _, out) ->
+              compact.CompactResult(s, b, a, mb, ma, "noop", out)
+          }
+        },
+        decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
+        ask, mirror, specs, identity, lookup)
+  }
+}
+
+// ---------- W6-FINAL：五条生产路径补齐向量 ----------
+
+
+fn w6g_hidden_result_ids(output) {
+  list.foldl(fn(acc, m) {
+    let id = ctx_messages.tool_result_id(m)
+    if ctx_messages.visible(m) == false && str.length(id) > 0 { cons(id, acc) } else { acc }
+    }, nil, output)
+
+}
+
+fn w6g_request_text(reqs) {
+  if null?(reqs) { "" } else {
+    match car(reqs) {
+      llm.LLMRequest(_, _, msgs, _, _, _) ->
+        str.join(list.map(fn(m) {
+          match m { llm.Message(role, content, id, _, _) ->
+            str.concat(role, str.concat(":", str.concat(id, content)))
+          }
+        }, msgs), "\n")
+    }
+  }
+}
+
+fn w6g_sink_labels(events) {
+  str.join(list.filter(fn(s) { str.length(s) > 0 }, list.map(fn(e) {
+    match e {
+      agent_types.CompactionStart -> "CompactionStart"
+      agent_types.CompactionEnd(_) -> "CompactionEnd"
+      _ -> ""
+    }
+  }, events)), "\n")
+}
+
+// W6-FINAL/F1：真 compact.compact 切分出隐藏 result 后，生产 auto loop 既不发给 LLM，
+// 也不把它当旧消息归档；外层内存仍保留隐藏标记。
+fn w6g_auto_hidden_visibility_vector() {
+  let probeA = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let streamA = f3a_probe_stream(probeA)
+  let dA = w6g_prod_deps(probeA, streamA, 20000)
+  // 给最旧一条加填充：消息数不变但占更多预算，使切分点落在 tool_call/result 之间。
+  let base = w6g_messages(61)
+  let n = list.length(base)
+  let hydrated = list.append(list.take(n - 1, base),
+    cons(w6g_add_filler(list.nth(base, n - 1)), nil))
+
+
+
+  let compactInput = list.map(agent_loop.llm_to_ctx_message, hydrated)
+  let r = w6g_result_parts(deps.deps_ctx_compact(dA)(compactInput, deps.deps_compact_ctx(dA)))
+  let hidden = w6g_hidden_result_ids(w6g_output(r))
+  let hiddenId = if null?(hidden) { "none" } else { car(hidden) }
+
+  let probeB = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let streamB = f3a_probe_stream(probeB)
+    let realD = w6g_prod_deps(probeB, streamB, 20000)
+  let input = json.parse("{\"known_tools\":[],\"tools\":[],\"expected_concurrency\":0,\"tokens_by_call\":[100],\"decide_script\":[\"force\",\"none\"],\"ask_answer\":false,\"llm_script\":[[\"start\",\"text_delta:done\",\"done:1:2\"]]}")
+  let ff = fake_agent.new(input)
+  let d = w6g_with_real_compact_no_prefix(fake_agent.deps(ff, input), realD)
+
+  let sink = fake_agent.sink(ff)
+  let agent = agent_loop.spawn_idle(d, sink)
+  let _ = agent_loop.hydrate(agent, hydrated, 0)
+      let accepted = agent_loop.try_prompt_if_idle(agent,
+    agent_types.Prompt("s-w6g-hidden", "go", "user", 0, "user"))
+  let ready = fake_agent.wait_events(ff, 5, 3000)
+
+
+  let memory = agent_loop.messages_snapshot(agent)
+  let reqs = fake_agent.llm_requests(ff)
+  let reqText = w6g_request_text(reqs)
+  let walText = str.join(list.map(json.write, fake_agent.wal_entries(ff)), "\n")
+  let hiddenNo = if str.length(hiddenId) > 5 {
+
+    str.substr(hiddenId, 5, str.length(hiddenId) - 5)
+  } else { "" }
+
+  let hiddenPayload = str.concat(W6G_PAYLOAD, str.concat("-", hiddenNo))
+  let orphan = if null?(reqs) { 1 } else {
+    list.length(list.filter(fn(m) {
+      match m { llm.Message(role, _, id, _, _) -> role == "toolResult" && id == hiddenId }
+    }, match car(reqs) { llm.LLMRequest(_, _, msgs, _, _, _) -> msgs }))
+  }
+  harness.expect_str("W6-FINAL/F1 kind", w6g_kind(r), "success") +
+  harness.check("W6-FINAL/F1 split really hides a result", hiddenId != "none") +
+  harness.check("W6-FINAL/F1 auto loop accepted prompt", accepted) +
+  harness.check("W6-FINAL/F1 auto loop completed", ready) +
+    harness.expect_str("W6-FINAL/F1 hidden result stays in outer memory",
+    memory, hiddenId) +
+
+  harness.expect_int("W6-FINAL/F1 no orphan toolResult in LLM request", orphan, 0) +
+  harness.check("W6-FINAL/F1 hidden payload absent from LLM request",
+    str.index_of(reqText, hiddenPayload) < 0) +
+  harness.check("W6-FINAL/F1 hidden result not archived",
+    str.index_of(walText, hiddenPayload) < 0)
+}
+
+// W6-FINAL/F2：生产摘要返回的真实 llm.Error kind（rate_limit）也走 3 次 + 2s/4s 事件。
+fn w6g_production_retry_vector() {
+  let probe = f3a_probe_new(cons(llm.Error("rate_limit", "boom"), nil))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+  let collector = w6g_trace_new()
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(collector, W6gTraceMsg(event)); 0 }), m1, spec)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, w6g_messages(60))
+  let r = w6g_result_parts(deps.deps_ctx_compact(d)(ctxMsgs, deps.deps_compact_ctx(d)))
+  let text = w6g_trace_json(w6g_trace_events(collector))
+  harness.expect_str("W6-FINAL/F2 real rate_limit kind", w6g_kind(r), "failed") +
+  harness.expect_int("W6-FINAL/F2 real rate_limit retried to max 3",
+    list.length(f3a_probe_reqs(probe)), 3) +
+  harness.check("W6-FINAL/F2 real backoff events",
+    str.index_of(text, "summary-retry:1:2000") >= 0 &&
+      str.index_of(text, "summary-retry:2:4000") >= 0)
+}
+
+// W6-FINAL/F3：noop 也有 Start+End 与闭合 span，但不写 WAL / 不换上下文。
+fn w6g_noop_event_vector() {
+  let input = json.parse("{\"known_tools\":[],\"tools\":[],\"expected_concurrency\":0,\"tokens_by_call\":[100,100],\"decide_script\":[\"force\",\"none\"],\"ask_answer\":false,\"llm_script\":[[\"start\",\"text_delta:done\",\"done:1:2\"]]}")
+    let ff = fake_agent.new(input)
+  let d = w6g_noop_compact_kind(fake_agent.deps(ff, input))
+  let sink = fake_agent.sink(ff)
+  let _ = agent_loop.run_turn(
+    agent_types.Prompt("s-w6g-noop", "go", "user", 0, "user"), d, sink)
+
+  let ready = fake_agent.wait_events(ff, 5, 3000)
+  let labels = w6g_sink_labels(fake_agent.events(ff))
+  let trace = fake_agent.trace_events(ff)
+  let wal = w6g_compaction_wal(fake_agent.wal_entries(ff))
+  harness.check("W6-FINAL/F3 noop loop completed", ready) +
+  harness.expect_int("W6-FINAL/F3 noop CompactionStart",
+    list.length(list.filter(fn(s) { s == "CompactionStart" },
+      str.split(labels, "\n"))), 1) +
+  harness.expect_int("W6-FINAL/F3 noop CompactionEnd",
+    list.length(list.filter(fn(s) { s == "CompactionEnd" },
+      str.split(labels, "\n"))), 1) +
+  harness.expect_int("W6-FINAL/F3 noop span B", w6g_compaction_phases(trace, "B"), 1) +
+  harness.expect_int("W6-FINAL/F3 noop span E", w6g_compaction_phases(trace, "E"), 1) +
+  harness.expect_str("W6-FINAL/F3 noop writes no compaction WAL", js(wal, "op", ""), "")
+}
+
+// W6-FINAL/F5：idle/manual 与 loop 共用 128 条归档上限，truncated 元数据进 WAL。
+fn w6g_idle_archive_cap_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let d = w6g_prod_deps(probe, stream, 20000)
+  let sink = w6g_semantic_new()
+    let _ = deps.idle_compact_with(d, w6g_messages(200), fn(_) { 0 },
+
+    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 })
+  let semantics = w6g_semantics(sink)
+  let entry = if null?(semantics) { json.JNull } else { car(semantics) }
+  let archived = json.object_get(entry, "archived")
+  let shard = json.object_get(entry, "archivedShard")
+  let kept = json.array_size(archived)
+  harness.check("W6-FINAL/F5 idle writes compact entry", js(entry, "op", "") == "compaction") +
+  harness.check("W6-FINAL/F5 idle archived capped to 128", kept > 0 && kept <= 128) +
+  harness.check("W6-FINAL/F5 idle shard truncated",
+    json.bool_value(json.object_get(shard, "truncated"))) +
+  harness.check("W6-FINAL/F5 idle shard saw all old entries",
+    json.int_value(json.object_get(shard, "totalEntries")) > 128)
+}
+// H3：/resume 切换成功后刷新 run.json 的 session；无 run_id 的调用不改文件。
+fn w82_refresh_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let home = js(input, "home", "")
+    let run_id = js(input, "run_id", "")
+  let dir = str.concat(home, str.concat("/.ai/runs/", run_id))
+  let file = str.concat(dir, "/run.json")
+  let _ = fs_lib.mkdir_p(dir)
+  let _ = fs_lib.write_sync(file, js(input, "run_json", ""))
+  let _ = deps.refresh_run_session(home, run_id, js(input, "sid", ""))
+
+  let after = text_or_empty(file.read(file))
+  let parsed = json.parse(after)
+  let keep = json.object_get(e, "preserve")
+  let preserve_fails = list.foldl(fn(n, f) {
+    let key = json.string_value(json.field_key(f))
+    n + harness.expect_str(str.concat(harness.vector_id(v),
+      str.concat(": preserved ", key)), js(parsed, key, ""),
+      json.string_value(json.field_value(f)))
+  }, 0, json.object_fields(keep))
+  let _ = deps.refresh_run_session(home, "", "session-must-not-write")
+  let after_empty_run = text_or_empty(file.read(file))
+  harness.expect_str(str.concat(harness.vector_id(v), ": session refreshed"),
+    js(parsed, "session", ""), js(e, "session", "")) +
+  preserve_fails +
+  harness.expect_bool(str.concat(harness.vector_id(v), ": no run_id leaves run.json intact"),
+    after_empty_run == after,
+    json.bool_value(json.object_get(e, "missing_run_id_unchanged")))
+}
+
+pub fn main() {
+
+  let n = run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
+    run_vector("tests/vectors/deps/bash-timeout-no-output.json") +
+    run_vector("tests/vectors/deps/bash-timeout-partial-hang.json") +
+        run_id_unique_vector("tests/vectors/deps/run-id-unique.json") +
+    w82_refresh_vector("tests/vectors/deps/resume-refresh-w82.json") +
+
+    kill_argv_vector("tests/vectors/deps/kill-stderr-redirect.json") +
+    kill_signals_vector("tests/vectors/deps/kill-signals.json") +
+    model_info_vector() +
+    model_keys_vector("tests/vectors/deps/model-keys.json") +
+    model_keys_vector("tests/vectors/deps/model-no-keys.json") +
+    show_set_vector("tests/vectors/deps/show-set-same-source.json") +
+    trace_events_settings_vector("tests/vectors/deps/trace-events-settings.json") +
+    context_stats_vector() +
+        context_count_vector() +
+    switch_session_id_vector() +
+    compact_small_vector() +
+    legacy_hint_vector() +
+        role_restore_vector("tests/vectors/deps/role-restore.json") +
+        skill_stats_per_role_vector("tests/vectors/deps/skill-stats-per-role.json") +
+    session_clock_vector("tests/vectors/deps/session-clock-rfc3339.json") +
+    f3a_collector_vector() +
+    f3a_ask_verdict_vector() +
+    f3a_request_shape_vector() +
+    f3a_recompute_vector() +
+    f3b_prod_idle_vector() +
+    f3c_flag_vector(json.object_get(json.object_get(json.object_get(
+      harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json"),
+      "production"), "f3c"), "expect")) +
+    f3c_auto_off_vector(json.object_get(json.object_get(json.object_get(
+      harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json"),
+      "production"), "f3c"), "expect")) +
+    f3c_manual_compact_vector(true, json.object_get(json.object_get(json.object_get(
+      harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json"),
+      "production"), "f3c"), "expect")) +
+    f3c_manual_compact_vector(false, json.object_get(json.object_get(json.object_get(
+      harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json"),
+      "production"), "f3c"), "expect")) +
+    w6g_real_compact_vector() +
+    w6g_manual_archive_vector() +
+        w6g_failure_trace_vector() +
+    w11_compaction_phase_vector() +
+    w11_prod_filter_vector() +
+    w6g_production_loop_vector() +
+    w6g_archived_kept_assistant_vector() +
+    w6g_reset_vector() +
+    w6g_auto_hidden_visibility_vector() +
+    w6g_production_retry_vector() +
+    w6g_noop_event_vector() +
+    w6g_idle_archive_cap_vector() +
+    w81_resume_happy_vector() +
+    w81_resume_busy_vector() +
+    w82_unknown_sid_unchanged_vector() +
+    w81_resume_cwd_fallback_vector() +
+    w81_resume_tool_cwd_vector() +
+    w81_wrapper_hydrate_full_chain_vector() +
+    w81_wrapper_compacted_vector()
+
+  if n == 0 {
+        print("deps: PASS (8 vectors)")
+    0
+  } else {
+    print(str.concat("deps: FAIL (", str.concat(str.from_int(n), " assertions)")))
+    harness.finish("deps", n)
+  }
+}
+// ---------- W6-F3b：生产 wrapper 的 idle 装配 ----------
+// arm/cancel/note/run 都是注入回调；测试不碰真实 timer / 网络 / 时钟。
+type F3bRecord { F3bRecord(text : String, reply : Pid) }
+type F3bNoteAck { F3bNoteAck(text : String) }
+type F3bSnap { F3bSnap(reply : Pid) }
+type F3bSnapAck { F3bSnapAck(calls : List(String)) }
+
+fn f3b_rec_loop(calls) {
+  receive {
+    F3bRecord(text, reply) -> {
+      let _ = send(reply, F3bNoteAck(text))
+      f3b_rec_loop(cons(text, calls))
+    }
+    F3bSnap(reply) -> {
+      let _ = send(reply, F3bSnapAck(list.reverse(calls)))
+      f3b_rec_loop(calls)
+    }
+  }
+}
+
+fn f3b_recorder() { spawn(fn { f3b_rec_loop(nil) }) }
+
+fn f3b_note(rec, kind, detail) {
+  let _ = send(rec, F3bRecord(str.concat(kind, str.concat("|", detail)), self()))
+  receive { F3bNoteAck(_) -> 0 }
+}
+
+fn f3b_calls(rec) {
+  let _ = send(rec, F3bSnap(self()))
+  receive { F3bSnapAck(calls) -> calls }
+}
+
+fn f3b_wait_calls(what, rec) {
+  let w = harness.wait_call(what, 500, "idle recorder", "", nil, fn() { f3b_calls(rec) })
+  harness.value(w)
+}
+
+// 已有 arm 记录时 wait_calls 会立即返回；等待后续副作用必须按前缀轮询。
+fn f3b_wait_prefix_loop(rec, prefix, left) {
+  if left <= 0 {
+    f3b_calls(rec)
+  } else {
+    let calls = f3b_calls(rec)
+    if list.length(list.filter(fn(s) { common.starts_with(s, prefix) }, calls)) > 0 {
+      calls
+    } else {
+      time.sleep(10)
+      f3b_wait_prefix_loop(rec, prefix, left - 1)
+    }
+  }
+}
+
+fn f3b_wait_prefix(what, rec, prefix) {
+  let w = harness.wait_call(what, 1000, "idle recorder", "", nil,
+    fn() { f3b_wait_prefix_loop(rec, prefix, 80) })
+  harness.value(w)
+}
+
+fn f3b_config_with(rec, kind, tokens, run) {
+  deps.IdleConfig(
+    fn(epoch, ms) { f3b_note(rec, "arm", str.concat(str.from_int(epoch), str.concat("|", str.from_int(ms)))) },
+    fn() { f3b_note(rec, "cancel", "now") },
+    fn(text) { f3b_note(rec, "note", text) },
+    fn(_) { tokens },
+    run,
+    fn(text) { f3b_note(rec, "release", text) })
+}
+
+fn f3b_config(rec, kind, tokens) {
+  f3b_config_with(rec, kind, tokens, fn(_) {
+    let _ = f3b_note(rec, "run", kind)
+    compact.CompactResult("idle-summary", 10, 1, 3, 2, kind, nil)
+  })
+}
+
+fn f3b_model(provider) {
+  config.Model("m", provider, "", "openai-completions", 10000, 100, false, nil, "")
+}
+
+fn f3b_wrapper(rec, provider, kind, tokens, spec) {
+  let model = f3b_model(provider)
+  let base = f3a_base_deps(model, "SYS", f3a_budget(1000), f3a_stream(nil))
+  let d = deps.recompute_deps(base, model, spec)
+  let holder = deps.api_key_holder_new("")
+  deps.wrapper_start_idle(d, holder, fn(cur, next) { deps.recompute_deps(cur, next, spec) },
+    f3b_config(rec, kind, tokens))
+}
+
+fn f3b_wrapper_cfg(rec, provider, model, spec, cfg) {
+  let base = f3a_base_deps(model, "SYS", f3a_budget(1000), f3a_stream(nil))
+  let d = deps.recompute_deps(base, model, spec)
+  deps.wrapper_start_idle(d, deps.api_key_holder_new(""),
+    fn(cur, next) { deps.recompute_deps(cur, next, spec) }, cfg)
+}
+
+fn f3b_prod_idle_vector() {
+  let rec = f3b_recorder()
+  let sid = deps.sid_box_new("s1")
+  let spec = f3a_spec(f3a_stream(nil), fn() { deps.sid_box_get_safe(sid) },
+    deps.prefix_cache_new(), deps.ask_ctx_new(), "idle-seed")
+  let wrapper = f3b_wrapper(rec, "anthropic", "success", 9999, spec)
+  let _ = send(wrapper, ctl.AgentTurnMsg("done"))
+  let armed = f3b_wait_calls("F3b TurnEnd arm", rec)
+  let cancels0 = list.length(list.filter(fn(s) { common.starts_with(s, "cancel|") }, armed))
+
+  let _ = send(wrapper, ctl.AgentConfigMsg("auto_compaction", false))
+  let off = f3b_wait_calls("F3b opt-out cancel", rec)
+  let _ = send(wrapper, deps.IdleTimerFire(1))
+  let stale = f3b_wait_prefix("F3b stale fire", rec, "note|idle.stale")
+
+  let _ = send(wrapper, ctl.AgentConfigMsg("auto_compaction", true))
+  let _ = send(wrapper, ctl.AgentTurnMsg("done"))
+  let again = f3b_wait_calls("F3b re-arm", rec)
+
+  let deepRec = f3b_recorder()
+  let deep = f3b_wrapper(deepRec, "deepseek", "success", 9999, spec)
+  let _ = send(deep, ctl.AgentTurnMsg("done"))
+  let deepCalls = f3b_wait_calls("F3b deepseek no arm", deepRec)
+
+  let vec = harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json")
+  let exp = json.object_get(json.object_get(vec, "production"), "expect")
+
+  harness.expect_list_str("F3b TurnEnd arms provider TTL", armed,
+    strings(json.object_get(exp, "first_arm"))) +
+  harness.expect_int("F3b no cancel on first TurnEnd", cancels0, 0) +
+  harness.check("F3b opt-out cancels in-flight timer",
+    list.member(json.string_value(json.object_get(exp, "opt_out_cancel")), off)) +
+  harness.check("F3b stale epoch skipped",
+    list.member(json.string_value(json.object_get(exp, "stale_note")), stale)) +
+  harness.check("F3b no run after stale fire",
+    list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, stale)) == 0) +
+  harness.check("F3b opt-out fires no arm",
+    list.length(list.filter(fn(s) { common.starts_with(s, "arm|") }, off)) == 1) +
+  harness.check("F3b re-arm only after next TurnEnd",
+    list.length(list.filter(fn(s) { common.starts_with(s, "arm|") }, again)) == 2) +
+  harness.expect_list_str("F3b deepseek disables arm", deepCalls,
+    strings(json.object_get(exp, "deepseek_arms"))) +
+  f3b_gates_vector(exp, spec) +
+    f3b_prompt_vector(spec) +
+  f3b_queued_vector(spec) +
+  f3b_real_compact_vector(exp, spec)
+}
+
+// ---------- W8-1：/resume 四步完整水合（G8.1 / 契约 S5、O4/O5/O11） ----------
+// ①切 session（switch_session_id）→ ②恢复 meta.currentWorkdir（meta_cwd cell 缝）
+// → ③④ wrapper 内 recompute（prefix/compactor 按新 sid+cwd）+ ensure_fully_loaded
+// → decode_history → hydrate_full。busy（turn 在途）拒绝（W8-D3）。
+
+type W81AgentSt { W81AgentSt(switches, hydrates, seqs) }
+type W81AgentGet { W81AgentGet(reply : Pid) }
+
+fn w81_agent_loop(st) {
+  match st {
+    W81AgentSt(switches, hydrates, seqs) -> {
+      receive {
+        deps.AgentSessionSwitch(sid) ->
+          w81_agent_loop(W81AgentSt(cons(sid, switches), hydrates, seqs))
+        deps.AgentResumeHydrated(hs, seq) ->
+          w81_agent_loop(W81AgentSt(switches, cons(hs, hydrates), cons(seq, seqs)))
+        W81AgentGet(reply) -> {
+          let _ = send(reply, W81AgentSt(list.reverse(switches),
+            list.reverse(hydrates), list.reverse(seqs)))
+          w81_agent_loop(st)
+        }
+      }
+    }
+  }
+}
+
+fn w81_agent_new() { spawn(fn { w81_agent_loop(W81AgentSt(nil, nil, nil)) }) }
+
+fn w81_agent_snap(a) {
+  let _ = send(a, W81AgentGet(self()))
+  match recv() { s -> s }
+}
+
+type W81SrvSt { W81SrvSt(ids) }
+type W81SrvGet { W81SrvGet(reply : Pid) }
+
+fn w81_server_loop(st) {
+  match st {
+    W81SrvSt(ids) -> {
+      receive {
+        ctl_server.ServerSession(sid) -> w81_server_loop(W81SrvSt(cons(sid, ids)))
+        W81SrvGet(reply) -> {
+          let _ = send(reply, list.reverse(ids))
+          w81_server_loop(st)
+        }
+      }
+    }
+  }
+}
+
+fn w81_server_new() { spawn(fn { w81_server_loop(W81SrvSt(nil)) }) }
+
+fn w81_server_ids(s) {
+  let _ = send(s, W81SrvGet(self()))
+  match recv() { ids -> ids }
+}
+
+fn w81_hydrate_texts(hs) {
+  str.join(list.map(fn(m) {
+    match m { llm.Message(role, content, _, _, _) ->
+      str.concat(role, str.concat(":", content)) }
+  }, hydrate.llm_messages(hs)), "\n")
+}
+
+fn w81_replay_texts(store) {
+  str.join(list.map(switch_msg_text,
+    json.array_items(json.object_get(session_actor.replay(store), "messages"))), "|")
+}
+
+// cmd_resume 用真实 fs 列 session 目录并读 meta.json；store 走注入 fs（fake）。
+fn w81_real_meta(tag, meta_text) {
+  let home = str.concat("/tmp/ai6-w81-", tag)
+  let dir = path.join(deps.session_root(home), "w81-next")
+  let _ = fs_lib.mkdir_p(dir)
+  if str.length(meta_text) > 0 {
+    let _ = fs_lib.write_sync(path.join(dir, "meta.json"), meta_text)
+  } else { 0 }
+  home
+}
+
+fn w81_meta_json(cwd, workspace) {
+  let base = cons(dict.Entry("createdAt", json.JStr("2026-11-21T00:00:00Z")),
+    cons(dict.Entry("id", json.JStr("w81-next")),
+    cons(dict.Entry("messageCount", json.JInt(2)),
+    cons(dict.Entry("name", json.JStr("w81")),
+    cons(dict.Entry("title", json.JStr("W81")),
+    cons(dict.Entry("updatedAt", json.JStr("2026-11-21T00:00:00Z")), nil))))))
+  let with_cwd = if str.length(cwd) > 0 {
+    list.append(base, cons(dict.Entry("currentWorkdir", json.JStr(cwd)), nil))
+  } else { base }
+  let with_ws = if str.length(workspace) > 0 {
+    list.append(with_cwd, cons(dict.Entry("workspace", json.JStr(workspace)), nil))
+  } else { with_cwd }
+  json.write(json.JObj(dict.str_from_list(with_ws)))
+}
+
+fn w81_make_fs(home) {
+  let old_wal = session_actor.messages_path(home, home, "w81-old")
+  let next_wal = session_actor.messages_path(home, home, "w81-next")
+  fake_session.new_fs(dict.str_from_list([
+    dict.Entry(old_wal, str.concat(switch_wal_header("w81-old"),
+      switch_wal_line("e-old", "OLD-W81-SENTINEL"))),
+    dict.Entry(next_wal, str.concat(switch_wal_header("w81-next"),
+      switch_wal_line("e-next", "NEXT-W81-SENTINEL")))
+  ]), nil)
+}
+
+fn w81_make_store(ff, home, sid) {
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, fn() { "e-entry" }, fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  session_actor.new(sd)
+}
+
+// AC1（缝）：/resume 后 cwd_set 收到 meta.json.currentWorkdir；
+// AC3（缝）：sid_box / store / server 同切；agent 收到 hydrate 消息而非 switch。
+fn w81_resume_happy_vector() {
+  let home = w81_real_meta("happy", w81_meta_json("/tmp/ai6-w81-cwd", "/ws/w81"))
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let box = deps.sid_box_new("w81-old")
+  let agent = w81_agent_new()
+  let srv = w81_server_new()
+  let sref = deps.server_ref_new(srv)
+  let cwd_box = deps.sid_box_new("")
+  let session_box = deps.sid_box_new("")
+  let res = deps.cmd_resume(home, box, store, sref, agent, fn() { false },
+    fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 },
+    fn(sid) { let _ = deps.sid_box_set(session_box, sid); 0 }, "w81-next")
+  let outcome = match res {
+    result.Ok(s) -> s
+    result.Err(e) -> str.concat("ERR:", e)
+  }
+  let snap = w81_agent_snap(agent)
+  let hydrated_text = match snap {
+    W81AgentSt(_, cons(hs, _), _) -> w81_hydrate_texts(hs)
+    _ -> ""
+  }
+  let seq = match snap {
+    W81AgentSt(_, _, cons(s, _)) -> s
+    _ -> -1
+  }
+  harness.expect_str("W8-1/resume: result ok", outcome, "Resumed session: w81-next") +
+  harness.expect_str("W8-1/resume: cwd from meta.currentWorkdir",
+    deps.sid_box_get(cwd_box), "/tmp/ai6-w81-cwd") +
+  harness.expect_str("W8-1/resume: sid box switched", deps.sid_box_get(box), "w81-next") +
+  harness.expect_str("W8-2/resume: session mapping refresh closure called",
+    deps.sid_box_get(session_box), "w81-next") +
+  harness.expect_str("W8-1/resume: replay follows new sid", w81_replay_texts(store),
+    "NEXT-W81-SENTINEL") +
+  harness.expect_list_str("W8-1/resume: server session id switched",
+    w81_server_ids(srv), cons("w81-next", nil)) +
+  harness.expect_int("W8-1/resume: no switch fallback to agent",
+    list.length(match snap { W81AgentSt(sw, _, _) -> sw; _ -> nil }), 0) +
+  harness.expect_int("W8-1/resume: one hydrate message",
+    list.length(match snap { W81AgentSt(_, hy, _) -> hy; _ -> nil }), 1) +
+  harness.expect_int("W8-1/resume: hydrate seq = lastSeq+1", seq, 2) +
+  harness.expect_bool("W8-1/resume: hydrated history is resumed session history",
+    str.index_of(hydrated_text, "NEXT-W81-SENTINEL") >= 0, true) +
+  harness.expect_bool("W8-1/resume: previous session history not carried over",
+    str.index_of(hydrated_text, "OLD-W81-SENTINEL") < 0, true)
+}
+
+// O4：fake 工具记录它拿到的 ExecCtx.cwd；重算 deps 前应仍是启动目录。
+fn w81_tool_cwd_base(rec) {
+  match f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), f3a_stream(nil)) {
+    agent_types.Deps(stream, _, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
+      now, newId, model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx,
+      askBool, eventsMirror, llmSpecs, identity, lookup) ->
+      agent_types.Deps(stream,
+        fn(_name, _args, ctx) {
+          match ctx {
+            tools.ExecCtx(c, _, _, _, _, _, _, _, _, _) -> {
+              let _ = f3b_note(rec, "toolcwd", c)
+              0
+            }
+          }
+          tools.ToolResult("", true, "")
+        }, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit, now, newId,
+        model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx, askBool,
+        eventsMirror, llmSpecs, identity, lookup)
+  }
+}
+
+// AC1/O4：/resume 恢复 cwd cell → recompute 把它写进工具 ExecCtx；fake 工具记录到
+// meta.currentWorkdir，而不是启动目录；同时断言允许根包含恢复后的 cwd。
+fn w81_resume_tool_cwd_vector() {
+  let rec = f3b_recorder()
+  let home = w81_real_meta("toolcwd", w81_meta_json("/tmp/ai6-w81-toolcwd", "/ws/w81"))
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let box = deps.sid_box_new("w81-old")
+  let agent = w81_agent_new()
+  let srv = w81_server_new()
+  let sref = deps.server_ref_new(srv)
+  let cwd_box = deps.sid_box_new("/w")
+  let ok = match deps.cmd_resume(home, box, store, sref, agent, fn() { false },
+    fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 }, fn(_) { 0 }, "w81-next") {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+  let spec = deps.RecomputeSpec("BASE", "medium", f3a_tool_defs(), f3a_tool_specs(),
+    f3a_tool_names(), fn() { "w81-next" }, fn() { deps.sid_box_get(cwd_box) },
+    fn(sid, cwd) { str.concat(sid, str.concat("|", cwd)) }, deps.prefix_cache_new(),
+    "/root/session", "run-1", "seed", deps.ask_ctx_new(), f3a_stream(nil),
+    fn() { time.now_ms() })
+  let next = deps.recompute_deps(w81_tool_cwd_base(rec), f3b_model("anthropic"), spec)
+  match next {
+    agent_types.Deps(_, toolExec, _, _, _, _, _, _, _, _, _, _, ctx,
+      _, _, _, _, _, _, _, _) -> {
+      let _ = toolExec("bash", json.JObj(dict.str_new()), ctx)
+      0
+    }
+  }
+  let calls = f3b_calls(rec)
+  let shape_n = match deps.deps_compact_ctx(next) {
+    compact.ContextDepsWithShape(_, _, _, _, _, _, _, _, shape) ->
+      match shape {
+        compact.RequestShape(_, _, _, prefix, sid, _, dir, _, _) ->
+          harness.expect_str("W8-1/tool-cwd: compactor session id rebuilt",
+            sid, "w81-next") +
+          harness.expect_str("W8-1/tool-cwd: compactor dir rebuilt",
+            dir, "/root/session/w81-next") +
+          harness.expect_str("W8-1/tool-cwd: prefix rebuilt with resumed cwd",
+            prefix, "w81-next|/tmp/ai6-w81-toolcwd")
+        _ -> harness.expect_bool("W8-1/tool-cwd: compactor shape present", false, true)
+      }
+    _ -> harness.expect_bool("W8-1/tool-cwd: compactor shape present", false, true)
+  }
+  shape_n +
+  harness.expect_bool("W8-1/tool-cwd: resume ok", ok, true) +
+  harness.expect_bool("W8-1/tool-cwd: fake tool sees meta.currentWorkdir",
+    list.member("toolcwd|/tmp/ai6-w81-toolcwd", calls), true) +
+  harness.expect_bool("W8-1/tool-cwd: startup cwd not kept",
+    list.member("toolcwd|/w", calls), false)
+}
+
+// AC4/AC5（W8-D3/D4）：busy（turn 在途，含排队 prompt）时 /resume 拒绝；旧 turn
+// 落旧 WAL，新 sid WAL 不被触碰，agent 与 server 都不收到任何切换消息。
+fn w81_resume_busy_vector() {
+  let home = w81_real_meta("busy", w81_meta_json("/tmp/ai6-w81-cwd", ""))
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let box = deps.sid_box_new("w81-old")
+  let agent = w81_agent_new()
+  let srv = w81_server_new()
+  let sref = deps.server_ref_new(srv)
+  let cwd_box = deps.sid_box_new("")
+  let session_box = deps.sid_box_new("")
+  let res = deps.cmd_resume(home, box, store, sref, agent, fn() { true },
+    fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 },
+    fn(sid) { let _ = deps.sid_box_set(session_box, sid); 0 }, "w81-next")
+  let err = match res {
+    result.Err(e) -> e
+    result.Ok(_) -> "<ok>"
+  }
+  let _ = session_actor.append_message(store,
+    session_actor.message(switch_payload("AFTER-BUSY-APPEND")))
+  let old_wal = session_actor.messages_path(home, home, "w81-old")
+  let next_wal = session_actor.messages_path(home, home, "w81-next")
+  let old_text = text_or_empty(fake_session.fs_content(ff, old_wal))
+  let next_text = text_or_empty(fake_session.fs_content(ff, next_wal))
+  let snap = w81_agent_snap(agent)
+  harness.expect_str("W8-1/busy: rejected", err, "agent is busy; /resume rejected") +
+  harness.expect_str("W8-1/busy: sid box unchanged", deps.sid_box_get(box), "w81-old") +
+  harness.expect_str("W8-1/busy: cwd not overwritten", deps.sid_box_get(cwd_box), "") +
+  harness.expect_str("W8-2/busy: session mapping not refreshed",
+    deps.sid_box_get(session_box), "") +
+  harness.expect_int("W8-1/busy: agent untouched",
+    list.length(match snap { W81AgentSt(sw, hy, _) -> list.append(sw, hy); _ -> nil }), 0) +
+  harness.expect_int("W8-1/busy: server untouched", list.length(w81_server_ids(srv)), 0) +
+  harness.expect_bool("W8-1/busy: old prompt completes into old WAL",
+    str.index_of(old_text, "AFTER-BUSY-APPEND") >= 0, true) +
+  harness.expect_bool("W8-1/busy: new WAL untouched",
+    str.index_of(next_text, "AFTER-BUSY-APPEND") < 0, true)
+}
+
+// W8-2/H3：未知 sid 属切换失败——sid_box / 刷新闭包 / run.json 全部不动。
+fn w82_unknown_sid_unchanged_vector() {
+  let home = w81_real_meta("unknown-sid", w81_meta_json("", "/ws/w81"))
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let box = deps.sid_box_new("w81-old")
+  let sref = deps.server_ref_new(w81_server_new())
+  let cwd_box = deps.sid_box_new("")
+  let session_box = deps.sid_box_new("")
+  let run_dir = str.concat(home, "/.ai/runs/w82run")
+  let meta_file = str.concat(run_dir, "/run.json")
+  let meta_before = "{\"id\":\"w82run\",\"session\":\"session-w82-old\"}"
+  let _ = fs_lib.mkdir_p(run_dir)
+  let _ = fs_lib.write_sync(meta_file, meta_before)
+  let res = deps.cmd_resume(home, box, store, sref, w81_agent_new(), fn() { false },
+    fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 },
+    fn(sid) { let _ = deps.sid_box_set(session_box, sid); 0 }, "w81-does-not-exist")
+  let err = match res { result.Err(e) -> e; result.Ok(_) -> "<ok>" }
+  let meta_after = text_or_empty(file.read(meta_file))
+    harness.expect_bool("W8-2/unknown-sid: rejected",
+    str.index_of(err, "not found") >= 0, true) +
+  harness.expect_str("W8-2/unknown-sid: sid box unchanged", deps.sid_box_get(box), "w81-old") +
+  harness.expect_str("W8-2/unknown-sid: cwd not refreshed", deps.sid_box_get(cwd_box), "") +
+  harness.expect_str("W8-2/unknown-sid: session mapping not refreshed",
+    deps.sid_box_get(session_box), "") +
+  harness.expect_str("W8-2/unknown-sid: run.json unchanged", meta_after, meta_before)
+}
+
+// S5② 回退链：currentWorkdir 缺失时回退 workspace（登记偏离：契约第三级
+// header.cwd 不读，避免 resume 常见路径按文件大小扫描 WAL——S12）。
+fn w81_resume_cwd_fallback_vector() {
+  let home = w81_real_meta("fallback", w81_meta_json("", "/ws/from-meta"))
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let box = deps.sid_box_new("w81-old")
+  let agent = w81_agent_new()
+  let sref = deps.server_ref_new(w81_server_new())
+  let cwd_box = deps.sid_box_new("")
+  let session_box = deps.sid_box_new("")
+  let res = deps.cmd_resume(home, box, store, sref, agent, fn() { false },
+    fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 },
+    fn(sid) { let _ = deps.sid_box_set(session_box, sid); 0 }, "w81-next")
+  let ok = match res { result.Ok(_) -> true; result.Err(_) -> false }
+  let home2 = w81_real_meta("nometa", "")
+  let ff2 = w81_make_fs(home2)
+  let store2 = w81_make_store(ff2, home2, "w81-old")
+  let agent2 = w81_agent_new()
+  let cwd_box2 = deps.sid_box_new("")
+  let res2 = deps.cmd_resume(home2, box, store2, sref, agent2, fn() { false },
+    fn(cwd) { let _ = deps.sid_box_set(cwd_box2, cwd); 0 }, fn(_) { 0 }, "w81-next")
+  harness.expect_bool("W8-1/cwd-fallback: resume ok", ok, true) +
+  harness.expect_str("W8-1/cwd-fallback: workspace fallback",
+    deps.sid_box_get(cwd_box), "/ws/from-meta") +
+  harness.expect_bool("W8-1/cwd-fallback: no meta.json keeps cwd", 
+    match res2 { result.Ok(_) -> true; result.Err(_) -> false }, true) +
+  harness.expect_str("W8-1/cwd-fallback: missing meta keeps current cwd",
+    deps.sid_box_get(cwd_box2), "")
+}
+
+// W8-1 wrapper 侧（S5③④/O5）：AgentResumeHydrated 后 wrapper recompute（新 sid 的
+// prefix/compactor shape）、spawn_idle + hydrate_full 换装；换装后第一条 prompt 的
+// 请求体已含旧历史（非空上下文）。
+fn w81_wrapper_spec(rec, stream, sid_fn) {
+  deps.RecomputeSpec("BASE", "medium", f3a_tool_defs(), f3a_tool_specs(),
+    f3a_tool_names(), sid_fn, fn() { "/w" },
+    fn(sid, cwd) {
+      let _ = f3b_note(rec, "prefix", str.concat(sid, str.concat("|", cwd)))
+      str.concat("PREFIX@", sid)
+    },
+    deps.prefix_cache_new(), "/root/session", "run-1", "seed",
+    deps.ask_ctx_new(), stream, fn() { time.now_ms() })
+}
+
+// 生产同形 release：idle 把 prompt 交回 wrapper（build_common 同样发 IdlePromptRelease）。
+// f3b_config 的 release 只记录日志，无法驱动水合后的真实 agent。
+fn w81_wrapper_cfg(rec, wrapperBox) {
+  deps.IdleConfig(
+    fn(epoch, ms) {
+      f3b_note(rec, "arm", str.concat(str.from_int(epoch), str.concat("|", str.from_int(ms))))
+    },
+    fn() { f3b_note(rec, "cancel", "now") },
+    fn(text) { f3b_note(rec, "note", text) },
+    fn(_) { 9999 },
+    fn(_) { compact.CompactResult("idle-summary", 10, 1, 3, 2, "noop", nil) },
+    fn(text) {
+      let _ = f3b_note(rec, "release", text)
+      let _ = send(deps.idle_agent_box_get(wrapperBox), deps.IdlePromptRelease(text))
+      0
+    })
+}
+
+fn w81_first_index(xs, prefix, i) {
+  match xs {
+    nil -> -1
+    cons(h, t) -> if common.starts_with(h, prefix) { i } else { w81_first_index(t, prefix, i + 1) }
+  }
+}
+
+fn w81_wait_active_loop(b, left) {
+  if null?(deps.idle_agent_box_get(b)) && left > 0 {
+    let _ = time.sleep(10)
+    w81_wait_active_loop(b, left - 1)
+  } else { deps.idle_agent_box_get(b) }
+}
+
+fn w81_wait_reqs_loop(probe, left) {
+  let reqs = f3a_probe_reqs(probe)
+  if list.length(reqs) > 0 || left <= 0 { reqs } else {
+    let _ = time.sleep(10)
+    w81_wait_reqs_loop(probe, left - 1)
+  }
+}
+
+fn w81_wrapper_hydrate_full_chain_vector() {
+  let rec = f3b_recorder()
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let box = deps.sid_box_new("w81-old")
+  let spec = w81_wrapper_spec(rec, stream, fn() { deps.sid_box_get_safe(box) })
+  let base = f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), stream)
+  let agentBox = deps.idle_agent_box_new()
+  let wrapperBox = deps.idle_agent_box_new()
+  let wrapper = deps.wrapper_start_idle_with_box(base, deps.api_key_holder_new(""),
+    fn(cur, next) {
+      let _ = f3b_note(rec, "recompute", "resume")
+      deps.recompute_deps(cur, next, spec)
+    }, w81_wrapper_cfg(rec, wrapperBox), agentBox)
+  let _ = deps.idle_agent_box_set(wrapperBox, wrapper)
+  let sink = spawn(fn { receive { _ -> 0 } })
+  let _ = send(wrapper, deps.SetEventHolder(sink))
+  // S5 ②→③④：先切 sid，再用新 store 状态解码历史（cmd_resume 同序）。
+  let home = "/tmp/ai6-w81-wrap"
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let state = session_actor.ensure_fully_loaded(store)
+  let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
+  let hs = match hydrate.decode_history(state) {
+    result.Ok(h) -> h
+    result.Err(_) -> nil
+  }
+  let _ = deps.sid_box_set(box, "w81-next")
+  let _ = send(wrapper, deps.AgentResumeHydrated(hs, seq))
+  let active = w81_wait_active_loop(agentBox, 80)
+  let p = agent_types.Prompt("w81-next", "PROMPT-AFTER-RESUME", "user", 0, "user")
+  let _ = send(wrapper, agent_types.EnqueueAgent(p))
+  let reqs = w81_wait_reqs_loop(probe, 80)
+  let text = w6g_request_text(reqs)
+  let calls = f3b_wait_prefix("W8-1 wrapper prefix rebuilt", rec, "prefix|w81-next|/w")
+  let calls2 = f3b_wait_prefix("W8-1 wrapper prompt released", rec, "release|")
+  let hydrate_at = w81_first_index(calls2, "recompute|resume", 0)
+  let release_at = w81_first_index(calls2, "release|", 0)
+  harness.expect_bool("W8-1/wrapper: active swapped to hydrated actor",
+    null?(active), false) +
+  harness.expect_int("W8-1/wrapper: hydrate seq = lastSeq+1", seq, 2) +
+  harness.expect_bool("W8-1/wrapper: first request carries old history",
+    str.index_of(text, "OLD-W81-SENTINEL") >= 0, true) +
+  harness.expect_bool("W8-1/wrapper: first request carries new prompt",
+    str.index_of(text, "PROMPT-AFTER-RESUME") >= 0, true) +
+  harness.expect_bool("W8-1/wrapper: recompute ran on resume",
+    list.member("recompute|resume", calls), true) +
+  harness.expect_bool("W8-1/wrapper: prefix rebuilt with new sid+cwd",
+    list.length(list.filter(fn(s) { common.starts_with(s, "prefix|w81-next|/w") },
+      calls)) > 0, true) +
+  harness.expect_bool("W8-1/wrapper: queued prompt released after hydration/recompute",
+    hydrate_at >= 0 && release_at > hydrate_at, true)
+}
+
+// AC2 压缩子句：曾压缩的 session（canonical replay 状态形状来源
+// tests/vectors/hydrate/history-summary.json，W4-1）resume 后首请求含压缩摘要，
+// 不含归档早期 sentinel。
+fn w81_compacted_state() {
+  let summary_text = "The conversation history before this point was compacted into the following summary:\n\n<summary>\nW81-SUMMARY-INNER\n</summary>"
+  let summary_msg = json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")), dict.Entry("text", json.JStr(summary_text))
+    ])), nil))),
+    dict.Entry("timestamp", json.JInt(1)),
+    dict.Entry("metadata", json.JObj(dict.str_from_list([
+      dict.Entry("kind", json.JStr("compactionSummary"))])))
+  ]))
+  let recent_msg = json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")), dict.Entry("text", json.JStr("RECENT-W81"))
+    ])), nil))),
+    dict.Entry("timestamp", json.JInt(2))
+  ]))
+  json.JObj(dict.str_from_list([
+    dict.Entry("lastSeq", json.JInt(2)),
+    dict.Entry("messages", json.JArr(cons(summary_msg, cons(recent_msg, nil))))
+  ]))
+}
+
+fn w81_wrapper_compacted_vector() {
+  let rec = f3b_recorder()
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let spec = w81_wrapper_spec(rec, stream, fn() { "w81-next" })
+  let base = f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), stream)
+  let agentBox = deps.idle_agent_box_new()
+  let wrapperBox = deps.idle_agent_box_new()
+  let wrapper = deps.wrapper_start_idle_with_box(base, deps.api_key_holder_new(""),
+    fn(cur, next) { deps.recompute_deps(cur, next, spec) },
+    w81_wrapper_cfg(rec, wrapperBox), agentBox)
+  let _ = deps.idle_agent_box_set(wrapperBox, wrapper)
+  let sink = spawn(fn { receive { _ -> 0 } })
+  let _ = send(wrapper, deps.SetEventHolder(sink))
+  let state = w81_compacted_state()
+  let hs = match hydrate.decode_history(state) {
+    result.Ok(h) -> h
+    result.Err(_) -> nil
+  }
+  let _ = send(wrapper, deps.AgentResumeHydrated(hs, 3))
+  let _ = w81_wait_active_loop(agentBox, 80)
+  let p = agent_types.Prompt("w81-next", "PROMPT-COMPACTED", "user", 0, "user")
+  let _ = send(wrapper, agent_types.EnqueueAgent(p))
+  let text = w6g_request_text(w81_wait_reqs_loop(probe, 80))
+  harness.expect_bool("W8-1/wrapper-compacted: request has compaction summary",
+    str.index_of(text, "W81-SUMMARY-INNER") >= 0, true) +
+  harness.expect_bool("W8-1/wrapper-compacted: request keeps recent message",
+    str.index_of(text, "RECENT-W81") >= 0, true) +
+  harness.expect_bool("W8-1/wrapper-compacted: no archived early sentinel",
+    str.index_of(text, "EARLY-W81-SENTINEL") < 0, true)
+}

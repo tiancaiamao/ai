@@ -1,0 +1,34 @@
+{
+  "id": "llm/transport/head-timeout-shared-budget",
+  "module": "llm",
+    "source": "R2.11-D 第二行；原版 pkg/agent/llm_retry.go:292-296 每次 retry 新建 attemptCtx、pkg/llm/client.go:181-195 client.Timeout=remaining（对同一次 attempt 重新计满）；ai6 有意偏离：整流预算在 stream 入口锚定，重试只取剩余。B2.4 改为注入确定性 fake 时钟（前三次 now=0、此后 now=5000）与立即超时的 read_fn，避免真实等待调度抖动：第一次读预算 chunk=5000，第二次为剩余 4000ms；若重新计满仍为 5000。fake server silent 两次；注入 read_fn 记录每次 ms。",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "",
+    "mode": "silent",
+    "chunkTimeoutMs": 5000,
+    "totalTimeoutMs": 9000
+  },
+  "expect": {
+    "requests": 2,
+    "events": ["start", "error:timeout"],
+    "firstReadMs": 5000,
+    "secondReadMsMin": 3000,
+    "secondReadMsMax": 4800
+  }
+}

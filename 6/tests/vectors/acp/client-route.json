@@ -1,0 +1,80 @@
+{
+  "id": "acp/client-route",
+  "module": "acp",
+  "source": ".pge/tasks/task-W2-4-acp-client.md §目标 2 + .pge/w2-4-investigation.md §4 真值表；docs/modules/07-ctl-subagent.md:193（D15）裁定 session 字段",
+  "normalize": [],
+  "input": {
+    "cases": [
+      {
+        "name": "new serve run uses acp",
+        "meta": {"id": "r1", "pid": 4242, "socket": "127.0.0.1:47001", "role": "coder", "name": "r1", "createdAt": "t0", "acpSocket": "/tmp/r1/control.sock", "session": "session-r1-t0"},
+        "alive": true,
+        "sock_exists": true,
+        "probe": "ok",
+        "want": "acp",
+        "path": "/tmp/r1/control.sock",
+        "sid": "session-r1-t0"
+      },
+      {
+        "name": "handshake failure falls back to legacy TCP",
+        "meta": {"id": "r2", "pid": 4243, "socket": "127.0.0.1:47002", "acpSocket": "/tmp/r2/control.sock", "session": "session-r2-t0"},
+        "alive": true,
+        "sock_exists": true,
+        "probe": "err",
+        "want": "legacy",
+        "addr": "127.0.0.1:47002"
+      },
+      {
+        "name": "handshake failure without legacy addr is unusable",
+        "meta": {"id": "r3", "pid": 4244, "socket": "", "acpSocket": "/tmp/r3/control.sock", "session": "session-r3-t0"},
+        "alive": true,
+        "sock_exists": true,
+        "probe": "err",
+        "want": "unusable",
+        "msg": "acp handshake failed"
+      },
+      {
+        "name": "old run stays legacy",
+        "meta": {"id": "r4", "pid": 4245, "socket": "127.0.0.1:47003", "acpSocket": "", "session": ""},
+        "alive": true,
+        "sock_exists": false,
+        "probe": "ok",
+        "want": "legacy",
+        "addr": "127.0.0.1:47003"
+      },
+            {
+        "name": "dead pid with acp and legacy addr is unusable",
+        "meta": {"id": "r5", "pid": 4246, "socket": "127.0.0.1:47004", "acpSocket": "/tmp/r5/control.sock", "session": "session-r5-t0"},
+        "alive": false,
+        "sock_exists": true,
+        "probe": "ok",
+        "want": "unusable",
+        "msg": "pid not alive"
+      },
+            {
+        "name": "acp run without session field falls back when legacy exists",
+        "meta": {"id": "r6", "pid": 4247, "socket": "127.0.0.1:47005", "acpSocket": "/tmp/r6/control.sock"},
+        "alive": true,
+        "sock_exists": true,
+        "probe": "ok",
+        "want": "legacy",
+        "addr": "127.0.0.1:47005"
+      },
+      {
+        "name": "acp path missing socket file falls back to legacy",
+        "meta": {"id": "r7", "pid": 4248, "socket": "127.0.0.1:47006", "acpSocket": "/tmp/r7/control.sock", "session": "session-r7-t0"},
+        "alive": true,
+        "sock_exists": false,
+        "probe": "ok",
+        "want": "legacy",
+        "addr": "127.0.0.1:47006"
+      }
+    ],
+    "ls_marks": [
+      {"meta": {"id": "r1", "acpSocket": "/tmp/r1/control.sock"}, "has_status": true, "want": " acp"},
+      {"meta": {"id": "r4", "socket": "127.0.0.1:47003"}, "has_status": true, "want": " legacy"},
+      {"meta": {"id": "r4", "socket": "127.0.0.1:47003"}, "has_status": false, "want": ""}
+    ]
+  },
+  "expect": {}
+}

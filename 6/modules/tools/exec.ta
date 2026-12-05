@@ -1,0 +1,286 @@
+// modules/tools/exec.ta — 执行契约：注册表分发、bash、AfterTool guard 与输出截断。
+// 约束：所有子进程只经注入的 Proc；工具层失败（参数/队列）归一为 ToolResult{ok:false}，
+// 不抛异常。bash 非零退出/超时不是工具失败：ok=true，退出码/超时信息作为正文
+// （锚点：原版 pkg/tools/bash.go:498/483 超时与非零退出均返回 (content, nil)，
+// tool_exec.go:258 只有 outcome.err != nil 才 IsError=true）。
+
+import "ai6:modules/tools/concurrency" as concurrency
+import "ai6:modules/tools/env" as env_lib
+import "ai6:modules/tools/registry" as registry
+import "ai6:modules/tools/sudo" as sudo_lib
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const GUARD_WARNING = "\n\n⚠️ WARNING: Destructive command detected in output. Please verify before proceeding."
+const DEFAULT_TIMEOUT = 120
+const MAX_TIMEOUT = 14400
+const STDERR_MAX = 500
+
+fn ceil_div4(n) {
+  if n <= 0 { 0 } else { (n + 3) / 4 }
+}
+
+fn marker(removed_chars) {
+  str.concat("…", str.concat(str.from_int(ceil_div4(removed_chars)),
+    " tokens truncated…"))
+}
+
+// marker 长度依赖 token 数，token 数又依赖留给正文的预算；迭代到长度稳定。
+fn marker_len(text_len, max_chars, guess) {
+  let removed = text_len - max_chars + guess
+  let next = str.length(marker(removed))
+  if next == guess { guess } else { marker_len(text_len, max_chars, next) }
+}
+
+pub fn truncate(s, max_chars) {
+  let n = str.length(s)
+  if max_chars <= 0 || n <= max_chars {
+    s
+  } else {
+    let mlen = marker_len(n, max_chars, 0)
+    if mlen >= max_chars {
+      rune_safe_prefix(marker(n - max_chars + mlen), max_chars)
+    } else {
+      // 字节预算截断，但保证不把多字节字符切成两半（UTF-8 边界安全）
+      let cut = rune_safe_prefix(s, max_chars - mlen)
+      str.concat(cut, marker(n - str.length(cut)))
+    }
+  }
+}
+
+// 取 s 的前 max_len 字节，但若截断点落在 UTF-8 续字节（0x80..0xBF）中间，
+// 向前回退到合法的字符边界。锚点：原版 pkg/truncate/truncate.go:60-105
+// splitString 按 rune 迭代保证 UTF-8 boundary safety；ai6 字节串实现等价做法。
+fn rune_safe_prefix(s, max_len) {
+  let total = str.length(s)
+  let n = if max_len < total { max_len } else { total }
+  str.substr(s, 0, rune_backoff(s, n))
+}
+
+// 截断字节位置 n 合法当且仅当 s[n] 不是 UTF-8 续字节（0x80..0xBF）
+// —— 这同时覆盖「最后包含字节是悬空首字节」与「切在字符中间」两种非法情形。
+fn rune_backoff(s, n) {
+  if n <= 0 { n } else {
+    let b = str.char_at(s, n)
+    if b < 128 || b > 191 { n } else { rune_backoff(s, n - 1) }
+  }
+}
+
+fn collapse_spaces(s) {
+  let compact = str.replace(s, "\t", " ")
+  let compact2 = str.replace(compact, "\n", " ")
+  let compact3 = str.replace(compact2, "\r", " ")
+  if str.index_of(compact3, "  ") >= 0 {
+    collapse_spaces(str.replace(compact3, "  ", " "))
+  } else {
+    compact3
+  }
+}
+
+fn guard_patterns() {
+  cons("rm -rf", cons("rm -fr", cons("rm -r ", cons("kill -9",
+    cons("mkfs", cons("dd if=", cons(":(){ :|:& }", cons(":(){:|:&};:", nil))))))))
+}
+
+pub fn check_guard(tool_name, output) {
+  if tool_name != "bash" {
+    false
+  } else {
+    let normalized = collapse_spaces(output)
+    let found = list.filter(fn(p) { str.index_of(normalized, p) >= 0 }, guard_patterns())
+    null?(found) == false
+  }
+}
+
+fn with_guard(tool_name, output) {
+  if check_guard(tool_name, output) { str.concat(output, GUARD_WARNING) } else { output }
+}
+
+fn result(ok, output, max_chars) {
+  types.ToolResult(id: "", ok: ok, output: truncate(output, max_chars))
+}
+
+// 模型偶尔按 schema 的字符串类型回传 `"2"`；只接受纯十进制字符串，保持 int 语义。
+fn int_from_string(s) {
+  let t = str.trim(s)
+  if str.length(t) == 0 || str.index_of(t, "-") >= 0 {
+    -1
+  } else {
+    let n = str.to_int(t)
+    if str.from_int(n) == t { n } else { -1 }
+  }
+}
+
+fn timeout_value(args, ctx) {
+  let requested = json.object_get(args, "timeout")
+  let from_ctx = match ctx {
+    types.ExecCtx(_, default_timeout, _, _, _, _, _, _, _, _) -> default_timeout
+  }
+  let fallback = if from_ctx <= 0 { DEFAULT_TIMEOUT } else { from_ctx }
+  let raw = if json.is_int(requested) {
+    json.int_value(requested)
+  } else if json.is_string(requested) {
+    let parsed = int_from_string(json.string_value(requested))
+    if parsed >= 0 { parsed } else { fallback }
+  } else {
+    fallback
+  }
+  if raw <= 0 {
+    0
+  } else if raw > MAX_TIMEOUT {
+    MAX_TIMEOUT
+  } else {
+    raw
+  }
+}
+
+fn clamp_warning(args) {
+  let requested = json.object_get(args, "timeout")
+  if json.is_int(requested) && json.int_value(requested) > MAX_TIMEOUT {
+    let head = str.concat("⚠️ bash timeout clamped: requested ",
+      str.concat(str.from_int(json.int_value(requested)), "s exceeds the "))
+    let cap = str.concat(str.from_int(MAX_TIMEOUT),
+      "s cap, using ")
+    str.concat(str.concat(head, str.concat(cap,
+      str.concat(str.from_int(MAX_TIMEOUT), "s.\n"))),
+      "If you meant milliseconds, this tool's timeout is in SECONDS (e.g. 120000 → 33h was clamped; pass 120 for 120s).\n\n")
+  } else { "" }
+}
+
+fn join_with_newline(a, b) {
+  if a == "" { b } else if b == "" { a } else { str.concat(a, str.concat("\n", b)) }
+}
+
+fn stderr_summary(stderr) {
+  if str.length(stderr) > STDERR_MAX { str.substr(stderr, 0, STDERR_MAX) } else { stderr }
+}
+
+// W7-2（W7-D2）：把有效视图前缀拼在命令最前，/bin/sh 在子进程里展开 $NAME；
+// 空表前缀为空串，argv 与既有向量逐字节一致。本函数不解析/替换 $NAME（I6）。
+fn bash_command(table, command) {
+  let pre = env_lib.prefix(table)
+  if str.length(pre) == 0 { command } else { str.concat(pre, command) }
+}
+
+fn bash_output(code, stdout, stderr, timed_out, timeout_sec) {
+  if timed_out {
+            let head0 = str.concat("Command timed out after ", str.from_int(timeout_sec))
+    let head1 = str.concat(head0, "s and was terminated (timeout).\nPartial output (")
+    let head2 = str.concat(head1, str.from_int(str.length(stdout)))
+    let head3 = str.concat(head2, " bytes):\n")
+    let head = str.concat(head3, str.concat(stdout,
+      "\n\nFor long-running tasks, use the /tmux skill for proper background management."))
+    join_with_newline(head, stderr)
+  } else if code != 0 {
+    let exit_text = str.concat("Command exited with error (exit code ",
+      str.concat(str.from_int(code), ")"))
+    let summary = str.concat("stderr: ", stderr_summary(stderr))
+    join_with_newline(join_with_newline(stdout, exit_text), summary)
+  } else {
+    join_with_newline(stdout, stderr)
+  }
+}
+
+pub fn bash(args, ctx, proc) {
+  // 对齐原版 pkg/tools/bash.go:113-118：参数错误文案与空命令检查。
+  let command = json.object_get(args, "command")
+  if json.is_string(command) == false {
+    result(false, "invalid command argument", 0)
+  } else if str.length(str.trim(json.string_value(command))) == 0 {
+    result(false, "invalid command argument: command cannot be empty", 0)
+  } else {
+    let timeout_sec = timeout_value(args, ctx)
+    match ctx {
+      types.ExecCtx(cwd, _, max_chars, _, _, _, _, _, env_view, env_base) -> {
+        // 每次 bash 调用恰好取一次快照：前缀与 ProcCall.env 用同一张表，
+        // 交错写读不会出现「前缀与 child 视图不一致」的半更新（I13）。
+                let table = match env_view {
+          types.EnvView(snapshot) -> snapshot()
+        }
+        // W7-4（I10）：先按有效视图读 SUDO_PASSWORD（覆盖 > 删除隐藏 > 继承底表），
+        // 再对**原始命令**（安全 guard 之后、env 前缀之前，同原版 bash.go:213-219）
+        // 做 sudo rewrite。有密码 → `sudo -S -p ''` 且密码按调用次数重复进
+        // ProcCall.stdin（deps 经 stdin pipe 写入，不进 argv/命令行）；无密码 →
+        // `sudo -n` 快速失败。前缀以 "; " 结尾，rewrite 后的 sudo 仍在命令边界。
+                let password = sudo_lib.lookup_password(table, env_base)
+        match sudo_lib.transform(json.string_value(command), password) {
+          sudo_lib.SudoResult(sudo_command, password_lines) -> {
+            let argv = cons("/bin/sh",
+              cons("-c", cons(bash_command(table, sudo_command), nil)))
+            let call = types.ProcCall(argv: argv, stdin: password_lines, cwd: cwd,
+              timeoutSec: timeout_sec, env: table)
+            match proc {
+              types.Proc(run) -> {
+                let outcome = run(call)
+                match outcome {
+                  types.ProcOutcome(code, stdout, stderr, timed_out) -> {
+                    // ok 语义对齐原版：非零退出/超时仍算 completed（文本携带退出码），
+                    // ACP 才不会误报 error 状态。
+                    let raw = join_with_newline(clamp_warning(args),
+                      bash_output(code, stdout, stderr, timed_out, timeout_sec))
+                    // W7-4（AC6）：输出含 sudo 失败标记时给模型提示（原版
+                    // bash.go:523-528 SudoHint，文案逐字一致）。顺序偏离：原版把 hint
+                    // 插在 exit-code 行之前；ai6 的 bash_output 已重组 stdout/stderr/exit
+                    // 行，统一追加在末尾（检测对象同为 stdout+stderr 合并文本）。
+                    let hinted = str.concat(raw,
+                      sudo_lib.hint(join_with_newline(stdout, stderr)))
+                    result(true, with_guard("bash", hinted), max_chars)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// execute: 并发门失败归一为 ok:false + tool queue full，且不调用 Proc。
+// gate 为 unlimited() 时不启动 actor，保持既有工具向量的同步语义。
+pub fn execute(reg, name, args_json, ctx, proc, gate) {
+  if concurrency.acquire(gate) == false {
+    result(false, "tool queue full", 0)
+  } else {
+    let res = dispatch(reg, name, args_json, ctx, proc)
+    let _ = concurrency.release(gate)
+    res
+  }
+}
+
+fn invoke(entry, args, ctx, proc) {
+  match entry {
+    types.ToolEntry(_, run) -> run(args, ctx, proc)
+  }
+}
+
+// 非 bash runner 返回原文；执行层统一按 maxChars 截断（R3.4）。
+fn finish(res, ctx) {
+  match ctx {
+    types.ExecCtx(_, _, max_chars, _, _, _, _, _, _, _) -> match res {
+      types.ToolResult(id, ok, output) ->
+        types.ToolResult(id: id, ok: ok, output: truncate(output, max_chars))
+    }
+  }
+}
+
+fn dispatch(reg, name, args_json, ctx, proc) {
+  match json.try_parse(args_json) {
+    result.Err(msg) -> result(false, str.concat("invalid arguments JSON: ", msg), 0)
+    result.Ok(args) -> {
+      if name == "bash" {
+        bash(args, ctx, proc)
+      } else {
+        let found = registry.lookup(reg, name)
+        if null?(found) {
+          result(false, str.concat("unknown tool: ", name), 0)
+        } else {
+          finish(invoke(found, args, ctx, proc), ctx)
+        }
+      }
+    }
+  }
+}

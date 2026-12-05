@@ -1,0 +1,20 @@
+{
+  "id": "tools/output/truncate",
+  "module": "tools",
+  "source": "原项目 pkg/truncate/truncate.go:20-60（prefix+marker+suffix、marker 格式）、pkg/truncate/estimate.go:5-23（ceil(chars/4)）；docs/modules/03-tools.md §6 R3.4、§7",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "printf x"},
+    "proc": {"code": 0, "stdout": {"repeat": "x", "times": 20000}, "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": []}
+  },
+  "expect": {
+    "ok": true,
+    "output_length": 10000,
+    "output_prefix": "xxxxxxxxxx",
+    "output_suffix": "…2507 tokens truncated…",
+    "output_contains": ["…2507 tokens truncated…"],
+    "proc_calls": [["/bin/sh", "-c", "printf x"]]
+  }
+}

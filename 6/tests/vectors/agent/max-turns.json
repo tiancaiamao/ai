@@ -1,0 +1,95 @@
+{
+  "id": "agent/max-turns",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/loop.go:66-67 与 /Users/genius/project/ai/pkg/agent/loop_state.go:64-68（MaxTurns>0 上限，0=不限）；规格推导 docs/modules/06-agent.md §5 R6.5/R6.12、§7；docs/design.md §5 P0 Feature 4",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-max",
+      "text": "loop forever",
+      "role": "user",
+      "maxTurns": 2,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "out"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"n\":1}",
+        "done:1:1"
+      ],
+      [
+        "start",
+        "tool_call_delta:c2|read|{\"n\":2}",
+        "done:2:2"
+      ],
+      [
+        "start",
+        "text_delta:never",
+        "done:3:3"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TokenUsage",
+      "TurnEnd(max_turns)"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|loop forever||",
+      "assistant|||c1:read:{\"n\":1}",
+      "toolResult|out|c1|",
+      "assistant|||c2:read:{\"n\":2}",
+      "assistant|max turns reached||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|loop forever||"
+      ],
+      [
+        "system|sys||",
+        "user|loop forever||",
+        "assistant|||c1:read:{\"n\":1}",
+        "toolResult|out|c1|"
+      ]
+    ],
+    "tool_calls": [
+      "read|{\"n\":1}"
+    ],
+    "turn_start_count": 1,
+    "turn_end_reasons": [
+      "max_turns"
+    ]
+  }
+}

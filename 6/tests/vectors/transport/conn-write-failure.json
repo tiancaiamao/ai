@@ -1,0 +1,13 @@
+{
+  "id": "transport/conn-write-failure",
+  "module": "transport",
+  "source": "规格推导：.pge/tasks/task-W2-1-conn.md 行为 3「写失败可见」；窄 Conn 契约 write_line 返回 0/-1，不把失败静默成成功",
+  "normalize": [],
+  "input": {
+    "frame": "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{}}\n"
+  },
+  "expect": {
+    "failed_code": -1,
+    "silent_success": false
+  }
+}

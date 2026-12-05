@@ -1,0 +1,1929 @@
+// modules/agent/loop.ta — P4-T1a/b/c：双层 loop 核心。
+// 外层 actor 独占 prompt 队列、cancel 标志、当前内层 Pid 与 LLM/工具句柄；
+// 内层 run_tool_call_loop 只持有单次工具回合状态，绝不发 TurnEnd。
+// 所有副作用走 Deps；本文件不出现文件/网络/进程调用，也不读时钟。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/agent/prefix_cache" as prefix_cache
+import "ai6:modules/config" as config
+import "ai6:modules/context/types" as context
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/context/messages" as ctxmsg
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/llm/providers" as providers
+import "ai6:modules/prompt" as prompt
+import "ai6:modules/tools/types" as tools
+import "ai6:modules/trace/types" as trace
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+
+type Call { Call(index : Int, id : String, name : String, args : String) }
+type DoneSlot { DoneSlot(index : Int, result : tools.ToolResult) }
+type ToolDoneMsg { ToolDoneMsg(index : Int, result : tools.ToolResult) }
+type ToolPhase { ToolPhase(st : St, messages : List(llm.Message)) }
+type CollectOutcome {
+  CollectDone(dones : List(DoneSlot));
+  CollectCancelled(synthetic : Bool, source : String)
+}
+
+// 内层发给外层 agent actor 的控制消息；LLM/工具句柄由外层登记以便 cancel。
+type AgentControl {
+  InnerCancel(synthetic : Bool, source : String)
+  InnerDone(result : types.LoopResult)
+  StreamReady(pid : Pid)
+  ToolReadyPid(pid : Pid)
+  RecoveryAsk(reply : Pid)
+  RecoveryAnswer(allowed : Bool)
+  MetaAsk(reply : Pid)
+  // W6-FINAL/F1：测试观测点，只读外层持有的消息（隐藏标记保留）。
+  MessagesAsk(reply : Pid)
+  // 每次请求后把当前指纹交还外层；内层只持有副本，外层是唯一状态所有者。
+  FingerprintUpdate(fp : prefix_cache.Fingerprint)
+}
+type MetaReply { MetaReply(snapshot : String) }
+type MessagesReply { MessagesReply(snapshot : String) }
+
+// 旧协议回复：无 token，仅保留给异型消息负对照（陈旧消息不得被当接受）。
+pub type PromptAccepted { PromptAccepted(ok : Bool) }
+// 带 token 的回复：只有 token 与 probe 自带 token 一致才被接受。
+type TimedPromptAccepted { TimedPromptAccepted(token : String, ok : Bool) }
+
+// W4-4：探测结果的四种可观测出口；只有 ProbeAccepted 是接受。
+pub type ProbeOutcome {
+  ProbeAccepted
+  ProbeBusy
+  ProbeTimeout
+  ProbeStale
+}
+type ProbeDone { ProbeDone(result : ProbeOutcome) }
+
+// 恢复许可与 turn span 只由外层持有；new_id/now 仍由 Deps 注入。
+// hydrated 只表示「历史已灌入、尚未启动首个 turn」，不产生任何 WAL/TurnEvent 副作用。
+type OuterState {
+  OuterState(deps, sink, queue : List(types.Prompt), cancelled : Bool,
+    running : Bool, inner : Pid, streams : List(Pid), tools : List(Pid),
+    messages : List(llm.Message), seq : Int, traceId : String,
+    turnSpan : String, recovered : Bool, hydrated : Bool,
+    meta : List(hydrate.Hydrated),
+    fingerprint : option.Option(prefix_cache.Fingerprint))
+}
+
+// St 是内层工具回合状态。seq 由外层传入：user 已用当前 seq 写 WAL。
+type St {
+  St(req : types.Prompt, deps : types.Deps, sink : Pid,
+    messages : List(llm.Message), text : String, calls : List(Call),
+    seq : Int, steps : Int, sinceCheck : Int, turnSpan : String,
+    fingerprint : option.Option(prefix_cache.Fingerprint),
+    verdict : prefix_cache.Verdict, pendingReset : String,
+    llmStart : String)
+}
+
+
+fn emit_to(sink, event) {
+  send(sink, types.TurnEventValue(event))
+}
+
+fn emit(st, event) {
+  // W11-3b E1/A2：镜像先于 sink 转发，保证同一事件先落 trace 再进观察面。
+  emit_event_mirror(st, event)
+  match st {
+    St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _) -> emit_to(sink, event)
+  }
+}
+
+// W11-3b E1/A2：原版 agent.go:277 的事件→trace 镜像（I 相位、category=event）。
+// spanId：turn 边界用 turnSpan 且 parent=""；其余用事件自身 id（工具用 call_id）、
+// parent=turnSpan。fields 只保留原版镜像带的事件字段（agent.go 只挑带 trace tag 的）。
+// agent_start/end、message_start/end/update、TokenUsage/ContextUsage/CompactionAsk
+// 不在 ai6 事件域，登记裁剪（tests/ORIGIN.md W11-3b ③）。
+fn emit_event_mirror(st, event) {
+  let deps = st_deps(st)
+  let mirror = fn(name, spanId, parent, fields) {
+    let now = deps_now(deps)
+    deps_trace_emit(deps)(trace.event(now(), name, "I", session_id(st),
+      spanId, parent, "event", fields))
+  }
+  match event {
+    types.TurnStart ->
+      mirror("turn_start", st_turn_span(st), "", dict.str_new())
+    types.ToolStart(id, name) ->
+      mirror("tool_execution_start", id, st_turn_span(st), dict.str_from_list([
+        dict.Entry("tool_call_id", json.JStr(id)),
+        dict.Entry("tool_name", json.JStr(name))]))
+    types.ToolEnd(id, _, _) ->
+      mirror("tool_execution_end", id, st_turn_span(st), dict.str_from_list([
+        dict.Entry("tool_call_id", json.JStr(id))]))
+    types.Error(msg, stack) ->
+      mirror("error", st_turn_span(st), st_turn_span(st), dict.str_from_list([
+        dict.Entry("error_message", json.JStr(msg)),
+        dict.Entry("error_stack", json.JStr(stack))]))
+    types.CompactionStart ->
+      mirror("compaction_start", st_turn_span(st), st_turn_span(st), dict.str_new())
+    types.CompactionEnd(_) ->
+      mirror("compaction_end", st_turn_span(st), st_turn_span(st), dict.str_new())
+    _ -> 0
+  }
+}
+
+// TinyActor 没有 pid→String 原语；用 form.ta:320 的 car(cons(x,nil)) 同构转换取 Pid 载荷。
+fn pid_text(p) { str.from_int(car(cons(p, nil))) }
+
+fn bool_text(b) { if b { "true" } else { "false" } }
+
+// 所有 trace 事件都经注入的 trace_emit 发出；agent 不决定落盘格式，也不读真实时钟。
+fn emit_trace(deps, traceId, name, phase, spanId, parent, category, fields) {
+  let emit = deps_trace_emit(deps)
+  let now = deps_now(deps)
+  emit(trace.event(now(), name, phase, traceId, spanId, parent, category, fields))
+}
+
+fn emit_turn_trace(deps, traceId, spanId, phase, reason, actorPid) {
+  let fields = if str.length(reason) == 0 { dict.str_new() }
+    else { dict.str_from_list([dict.Entry("reason", json.JStr(reason))]) }
+  emit_trace(deps, traceId, "turn", phase, spanId, "", "event",
+    dict.insert(fields, "actor_pid", json.JStr(actorPid)))
+}
+
+fn session_id(st) {
+  match st_req(st) { types.Prompt(sessionId, _, _, _, _) -> sessionId }
+}
+
+fn emit_tool_trace(st, call, start, ok) {
+  let deps = st_deps(st)
+  let new_id = deps_new_id(deps)
+  let end = deps_now(deps)()
+  let dur = str.to_int(end) - str.to_int(start)
+  let entries = [
+    dict.Entry("name", json.JStr(call_name(call))),
+    dict.Entry("tool_call_id", json.JStr(call_id(call))),
+    dict.Entry("duration_ms", json.JInt(dur))
+  ]
+  let fields = if ok { dict.str_from_list(entries) }
+    else { dict.str_from_list(list.append(entries,
+      cons(dict.Entry("ok", json.JBool(false)), nil))) }
+  // W11-3b E7/A10：改名 tool_execution、dur_ms→duration_ms（原版 tool_exec.go:88-115
+  // 的 tool_start/tool_end 汇成单张 X 事件；并发批次共用一个 span 语义不变）。
+  emit_trace(deps, session_id(st), "tool_execution", "X", new_id(), st_turn_span(st),
+    "tool", fields)
+}
+
+fn emit_cancel_trace(st, call) {
+  // steer 取消已启动工具时发一条 X 事件，让 trace 与合成 toolResult 同源可核。
+  let deps = st_deps(st)
+  let fields = dict.str_from_list([
+    dict.Entry("name", json.JStr(call_name(call))),
+    dict.Entry("tool_call_id", json.JStr(call_id(call)))
+  ])
+  emit_trace(deps, session_id(st), "tool.cancel", "X", call_id(call), st_turn_span(st),
+    "tool", fields)
+}
+
+// W11-3b E3/A5：原版 delta 三兄弟（pkg/agent/llm_stream.go:149/167/186）。
+// category=llm、C 相位；text/thinking 沿用 ai6 chars 契约并补 delta 原文，
+// tool_call_delta 照原版 content_index/tool_call_id/tool_name。
+fn emit_delta_trace(st, name, fields) {
+  let deps = st_deps(st)
+  let now = deps_now(deps)
+  deps_trace_emit(deps)(trace.event(now(), name, "C", session_id(st),
+    st_turn_span(st), st_turn_span(st), "llm", fields))
+}
+
+fn emit_text_delta_trace(st, s) {
+  emit_delta_trace(st, "text_delta", dict.str_from_list([
+    dict.Entry("chars", json.JInt(str.length(s))),
+    dict.Entry("delta", json.JStr(s))]))
+}
+
+fn emit_thinking_delta_trace(st, s) {
+  emit_delta_trace(st, "thinking_delta", dict.str_from_list([
+    dict.Entry("chars", json.JInt(str.length(s))),
+    dict.Entry("delta", json.JStr(s))]))
+}
+
+fn emit_tool_call_delta_trace(st, index, id, name) {
+  emit_delta_trace(st, "tool_call_delta", dict.str_from_list([
+    dict.Entry("content_index", json.JInt(index)),
+    dict.Entry("tool_call_id", json.JStr(id)),
+    dict.Entry("tool_name", json.JStr(name))]))
+}
+
+// W11-3b E2/A4：llm_response_json 非 200 点（原版 pkg/llm/client.go:209-213）。
+// ai6 的 llm 模块只把 HTTP 非 200 分类成 kind+body 透传（status_code 不可观测，
+// 登记偏离）；context_length 也源于非 200 响应头分类，故四类 kind 都落此事件。
+fn emit_response_json_trace(st, kind, body) {
+  if kind == "api" || kind == "rate_limit" || kind == "reasoning_required" ||
+     kind == "context_length" {
+    let deps = st_deps(st)
+    let fields = dict.str_from_list([
+      dict.Entry("error_type", json.JStr(kind)),
+      dict.Entry("http_error", json.JBool(true)),
+      dict.Entry("json", json.JStr(body))])
+    let now = deps_now(deps)
+    deps_trace_emit(deps)(trace.event(now(), "llm_response_json", "I",
+      session_id(st), st_turn_span(st), st_turn_span(st), "llm", fields))
+  } else { 0 }
+}
+
+// W11-3b E4/A6：tool_call_invalid_args（原版 tool_exec.go:97-103：tool/
+// tool_call_id/raw_name/raw_args/error；ai6 raw_name 恒等于 name，省略）。
+fn emit_invalid_args_trace(st, call) {
+  let deps = st_deps(st)
+  let fields = dict.str_from_list([
+    dict.Entry("error", json.JStr("invalid tool args")),
+    dict.Entry("raw_args", json.JStr(call_args(call))),
+    dict.Entry("tool", json.JStr(call_name(call))),
+    dict.Entry("tool_call_id", json.JStr(call_id(call)))])
+  let now = deps_now(deps)
+  deps_trace_emit(deps)(trace.event(now(), "tool_call_invalid_args", "I",
+    session_id(st), call_id(call), st_turn_span(st), "tool", fields))
+}
+
+// W11-3b E4/A6：tool_call_unresolved（原版 tool_exec.go:76-82：raw_name/args/
+// available_tools；ai6 无名字归一化，normalized_name 恒等于 raw_name，省略）。
+fn emit_unresolved_trace(st, call) {
+  let deps = st_deps(st)
+  let fields = dict.str_from_list([
+    dict.Entry("args", json.JStr(call_args(call))),
+    dict.Entry("raw_name", json.JStr(call_name(call))),
+    dict.Entry("available_tools", json.JArr(
+      list.map(fn(n) { json.JStr(n) }, deps_tool_names(deps))))])
+  let now = deps_now(deps)
+  deps_trace_emit(deps)(trace.event(now(), "tool_call_unresolved", "I",
+    session_id(st), call_id(call), st_turn_span(st), "tool", fields))
+}
+
+fn emit_compact_trace(st, source, phase, spanId) {
+  let deps = st_deps(st)
+  let fields = dict.str_from_list([dict.Entry("source", json.JStr(source))])
+  emit_trace(deps, session_id(st), "compaction", phase, spanId,
+    st_turn_span(st), "event", fields)
+}
+
+// G5.9：llm_call span 不新增 deps_new_id，spanId 由 turn span + 内层工具回合序号派生。
+fn llm_span_id(st) {
+  str.concat(st_turn_span(st), str.concat("-llm", str.from_int(st_steps(st))))
+}
+
+fn emit_llm_call(st, phase, fields) {
+  let deps = st_deps(st)
+  emit_trace(deps, session_id(st), "llm_call", phase, llm_span_id(st),
+    st_turn_span(st), "llm", fields)
+}
+
+// W11-3b E6/A8：B 补 model/provider/api（原版 pkg/agent/llm_stream.go:98-108）。
+fn emit_llm_call_begin(st, model) {
+  match model {
+    config.Model(id, provider, _, api, _, _, _, _, _) ->
+      emit_llm_call(st, "B", dict.str_from_list([
+        dict.Entry("api", json.JStr(api)),
+        dict.Entry("model", json.JStr(id)),
+        dict.Entry("provider", json.JStr(provider))]))
+  }
+}
+
+// E 事件写本请求的 verdict；cached = -1（未上报）时不写 cache_read，显式 0 保留。
+// W11-3b E6/A8：E 补 input/output/total_tokens 与 duration_ms（原版
+// llm_stream.go:200-233；attempt/timeout_ms/stop_reason 不可观测，登记偏离）。
+fn emit_llm_call_end(st, usage) {
+  match st_verdict(st) {
+    prefix_cache.Verdict(reason, diverge, hit, _, _, _, _, _, _) -> {
+            let now = deps_now(st_deps(st))()
+      let dur = str.to_int(now) - str.to_int(st_llm_start(st))
+      let entries = [
+        dict.Entry("duration_ms", json.JInt(dur)),
+        dict.Entry("prefix_cache_hit", json.JBool(hit)),
+        dict.Entry("prefix_cache_reason", json.JStr(reason))
+      ]
+      let withDiverge = if diverge >= 0 {
+        list.append(entries, cons(
+          dict.Entry("prefix_diverge_index", json.JInt(diverge)), nil))
+      } else { entries }
+      match usage {
+        llm.Usage(in, out, cached) -> {
+          let counted = list.append(withDiverge, cons(
+            dict.Entry("input_tokens", json.JInt(in)),
+            cons(dict.Entry("output_tokens", json.JInt(out)),
+            cons(dict.Entry("total_tokens", json.JInt(in + out)), nil))))
+          let fields = if cached >= 0 {
+            list.append(counted, cons(dict.Entry("cache_read", json.JInt(cached)), nil))
+          } else { counted }
+          emit_llm_call(st, "E", dict.str_from_list(fields))
+        }
+      }
+    }
+  }
+}
+
+// 命中是常态，只有 miss 才发一张即时事件；九个字段逐字照原版。
+fn emit_cache_check(st) {
+  match st_verdict(st) {
+    prefix_cache.Verdict(reason, diverge, hit, prevCount, currCount,
+        sysChanged, toolsChanged, modelChanged, model) -> {
+      let fields = dict.str_from_list([
+        dict.Entry("curr_messages", json.JInt(currCount)),
+        dict.Entry("diverge_index", json.JInt(diverge)),
+        dict.Entry("hit", json.JBool(hit)),
+        dict.Entry("model", json.JStr(model)),
+        dict.Entry("model_changed", json.JBool(modelChanged)),
+        dict.Entry("prev_messages", json.JInt(prevCount)),
+        dict.Entry("reason", json.JStr(reason)),
+        dict.Entry("system_changed", json.JBool(sysChanged)),
+        dict.Entry("tools_changed", json.JBool(toolsChanged))
+      ])
+      let deps = st_deps(st)
+      emit_trace(deps, session_id(st), "llm_prefix_cache_check", "I",
+        llm_span_id(st), st_turn_span(st), "llm", fields)
+    }
+  }
+}
+
+
+fn deps_llm_stream(d) {
+  match d { types.Deps(a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_tool_execute(d) {
+  match d { types.Deps(_, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_ctx_build(d) {
+  match d { types.Deps(_, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_wal_append(d) {
+  match d { types.Deps(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_trace_emit(d) {
+  match d { types.Deps(_, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_now(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_new_id(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_model(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_system(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_tool_names(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_exec_ctx(d) {
+    match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a }
+}
+
+fn deps_budget(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_decide(d) {
+  match d { types.Deps(_, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_ctx_compact(d) {
+  match d { types.Deps(_, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+}
+
+fn deps_ctx_tokens(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a }
+}
+
+fn deps_ctx_compact_ctx(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _) -> a }
+}
+
+fn deps_ctx_ask(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _) -> a }
+}
+
+fn deps_events_mirror(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _) -> a }
+}
+
+fn deps_tool_specs(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _) -> a }
+}
+
+fn deps_runtime_identity(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _) -> a }
+}
+
+fn deps_runtime_state_lookup(d) {
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a) -> a }
+}
+
+fn st_text(st) {
+  match st { St(_, _, _, _, text, _, _, _, _, _, _, _, _, _) -> text }
+}
+
+fn st_calls(st) {
+  match st { St(_, _, _, _, _, calls, _, _, _, _, _, _, _, _) -> calls }
+}
+
+fn st_messages(st) {
+  match st { St(_, _, _, messages, _, _, _, _, _, _, _, _, _, _) -> messages }
+}
+
+fn st_seq(st) {
+  match st { St(_, _, _, _, _, _, seq, _, _, _, _, _, _, _) -> seq }
+}
+
+fn st_steps(st) {
+  match st { St(_, _, _, _, _, _, _, steps, _, _, _, _, _, _) -> steps }
+}
+
+fn st_since_check(st) {
+  match st { St(_, _, _, _, _, _, _, _, sinceCheck, _, _, _, _, _) -> sinceCheck }
+}
+
+fn st_with_check(st, sinceCheck) {
+  match st {
+    St(req, deps, sink, messages, text, calls, seq, steps, _, turnSpan, fp, v, pr, ls) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+  }
+}
+
+fn st_with_seq(st, seq) {
+  match st {
+    St(req, deps, sink, messages, text, calls, _, steps, sinceCheck, turnSpan, fp, v, pr, ls) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+  }
+}
+
+
+fn st_turn_span(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _) -> turnSpan }
+}
+
+fn st_deps(st) {
+  match st { St(_, deps, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
+}
+
+fn st_sink(st) {
+  match st { St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _) -> sink }
+}
+
+fn st_req(st) {
+  match st { St(req, _, _, _, _, _, _, _, _, _, _, _, _, _) -> req }
+}
+
+fn st_update(st, text, calls, messages, seq, steps) {
+  match st {
+    St(req, deps, sink, _, _, _, _, _, sinceCheck, turnSpan, fp, v, pr, ls) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+  }
+}
+
+fn st_with_messages(st, messages) {
+  match st {
+    St(req, deps, sink, _, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+  }
+}
+
+fn st_fingerprint(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, _, fp, _, _, _) -> fp }
+}
+
+fn st_verdict(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, v, _, _) -> v }
+}
+
+// O20：压缩成功后置位的「下一次请求 reset 原因」标记；消费一次后清空。
+fn st_pending_reset(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, pr, _) -> pr }
+}
+
+fn st_with_pending_reset(st, pendingReset) {
+  match st {
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, _, ls) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pendingReset, ls)
+  }
+}
+
+
+// 请求发出后同时更新「下一请求比较对象」与「本请求 verdict」，供 E span 读取。
+fn st_with_request_mark(st, fp, verdict) {
+  match st {
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, _, _, pr, ls) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        option.Some(fp), verdict, pr, ls)
+  }
+}
+
+// W11-3b E6/A8：llm_call E 的 duration_ms 用本请求起点（send_request 注入）。
+fn st_llm_start(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, _, llmStart) -> llmStart }
+}
+
+fn st_with_llm_start(st, llmStart) {
+  match st {
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, _) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, llmStart)
+  }
+}
+
+fn result_reason(r) {
+  match r { types.LoopResult(reason, _, _, _, _, _) -> reason }
+}
+
+fn result_seq(r) {
+  match r { types.LoopResult(_, _, _, _, seq, _) -> seq }
+}
+
+fn result_messages(r) {
+  match r { types.LoopResult(_, _, _, _, _, messages) -> messages }
+}
+
+fn bump_step(st) {
+  st_update(st, st_text(st), st_calls(st), st_messages(st), st_seq(st), st_steps(st) + 1)
+}
+
+fn os_deps(st) {
+  match st { OuterState(deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
+}
+
+fn os_sink(st) {
+  match st { OuterState(_, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
+}
+
+fn os_queue(st) {
+  match st { OuterState(_, _, queue, _, _, _, _, _, _, _, _, _, _, _, _, _) -> queue }
+}
+
+fn os_running(st) {
+  match st { OuterState(_, _, _, _, running, _, _, _, _, _, _, _, _, _, _, _) -> running }
+}
+
+fn os_cancelled(st) {
+  match st { OuterState(_, _, _, cancelled, _, _, _, _, _, _, _, _, _, _, _, _) -> cancelled }
+}
+
+fn os_inner(st) {
+  match st { OuterState(_, _, _, _, _, inner, _, _, _, _, _, _, _, _, _, _) -> inner }
+}
+
+fn os_streams(st) {
+  match st { OuterState(_, _, _, _, _, _, streams, _, _, _, _, _, _, _, _, _) -> streams }
+}
+
+fn os_tools(st) {
+  match st { OuterState(_, _, _, _, _, _, _, tools, _, _, _, _, _, _, _, _) -> tools }
+}
+
+fn os_messages(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, messages, _, _, _, _, _, _, _) -> messages }
+}
+
+fn os_seq(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, seq, _, _, _, _, _, _) -> seq }
+}
+
+fn os_trace_id(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, traceId, _, _, _, _, _) -> traceId }
+}
+
+fn os_turn_span(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _) -> turnSpan }
+}
+
+fn os_recovered(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, recovered, _, _, _) -> recovered }
+}
+
+fn os_hydrated(st) {
+    match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, hydrated, _, _) -> hydrated }
+}
+
+fn os_meta(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, meta, _) -> meta }
+}
+
+fn os_fingerprint(st) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, fp) -> fp }
+}
+
+fn os_set_fingerprint(st, fp) {
+  match st {
+    OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, _) ->
+      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+  }
+}
+
+// 元数据快照只用于观测；复用 hydrate 的完整签名，确保 toolName/stopReason/isError/
+// 摘要/unknown 都可见。不参与 LLM 编码，也不回写 WAL。
+fn metas_snapshot(ms) { str.join(list.map(hydrate.signature, ms), "\n") }
+
+fn os_update(st, queue, cancelled, running, inner, streams, tools, messages,
+
+    seq, traceId, turnSpan, recovered, hydrated, meta) {
+  match st {
+    OuterState(deps, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, fp) ->
+      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+  }
+}
+
+fn os_set_queue(st, queue) {
+  os_update(st, queue, os_cancelled(st), os_running(st), os_inner(st),
+    os_streams(st), os_tools(st), os_messages(st), os_seq(st),
+    os_trace_id(st), os_turn_span(st), os_recovered(st), os_hydrated(st), os_meta(st))
+}
+
+fn os_set_cancelled(st, cancelled) {
+  os_update(st, os_queue(st), cancelled, os_running(st), os_inner(st),
+    os_streams(st), os_tools(st), os_messages(st), os_seq(st),
+    os_trace_id(st), os_turn_span(st), os_recovered(st), os_hydrated(st), os_meta(st))
+}
+
+fn os_set_streams(st, streams) {
+  os_update(st, os_queue(st), os_cancelled(st), os_running(st), os_inner(st),
+    streams, os_tools(st), os_messages(st), os_seq(st),
+    os_trace_id(st), os_turn_span(st), os_recovered(st), os_hydrated(st), os_meta(st))
+}
+
+fn os_set_tools(st, tools) {
+  os_update(st, os_queue(st), os_cancelled(st), os_running(st), os_inner(st),
+    os_streams(st), tools, os_messages(st), os_seq(st),
+    os_trace_id(st), os_turn_span(st), os_recovered(st), os_hydrated(st), os_meta(st))
+}
+
+fn os_set_recovered(st, recovered) {
+  os_update(st, os_queue(st), os_cancelled(st), os_running(st), os_inner(st),
+    os_streams(st), os_tools(st), os_messages(st), os_seq(st),
+    os_trace_id(st), os_turn_span(st), recovered, os_hydrated(st), os_meta(st))
+}
+
+
+fn os_idle(st, result, seq) {
+  match st {
+    OuterState(deps, sink, _, _, _, inner, _, _, _, _, traceId, turnSpan, recovered, hydrated, meta, fp) ->
+      OuterState(deps, sink, nil, false, false, inner, nil, nil,
+        result_messages(result), seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+  }
+}
+
+fn prompt_text(p) {
+  match p { types.Prompt(_, text, _, _, _) -> text }
+}
+
+
+fn text_block(s) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("text")),
+    dict.Entry("text", json.JStr(s))
+  ]))
+}
+
+fn jcall(c) {
+  match c {
+    Call(_, id, name, args) -> json.JObj(dict.str_from_list([
+      dict.Entry("id", json.JStr(id)),
+      dict.Entry("name", json.JStr(name)),
+      dict.Entry("argumentsJson", json.JStr(args))
+    ]))
+  }
+}
+
+fn append_wal_payload_at(deps, seq, role, text, toolCallId, calls, emptyMeta, metaKind, ts) {
+  let blocks = if text == "" { nil } else { cons(text_block(text), nil) }
+  let assistantStop = if role == "assistant" {
+    if null?(calls) { "stop" } else { "tool_calls" }
+  } else { "" }
+  let base = [
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("content", json.JArr(blocks)),
+    dict.Entry("toolCallId", json.JStr(toolCallId)),
+    dict.Entry("toolCalls", json.JArr(list.map(jcall, calls)))
+  ]
+  let stopped = if role == "assistant" {
+    list.append(base, cons(dict.Entry("stopReason", json.JStr(assistantStop)), nil))
+  } else { base }
+  // meta.empty_response 沿用 canary 语义；meta.kind 是语义 kind 的通用透传（W5-11a）。
+  let meta_entries = if emptyMeta {
+    cons(dict.Entry("empty_response", json.JBool(true)), nil)
+  } else { nil }
+  let meta_all = if metaKind == "" { meta_entries } else {
+    list.append(meta_entries, cons(dict.Entry("kind", json.JStr(metaKind)), nil))
+  }
+  let fields = if list.length(meta_all) == 0 { stopped } else {
+    list.append(stopped, cons(dict.Entry("meta", json.JObj(dict.str_from_list(meta_all))), nil))
+  }
+  let semantic = json.JObj(dict.str_from_list(list.append(fields, [
+    dict.Entry("op", json.JStr("message")),
+    dict.Entry("timestamp", json.JStr(ts))
+  ])))
+  let _ = deps_wal_append(deps)(semantic)
+  seq + 1
+}
+
+fn append_wal_payload(deps, seq, role, text, toolCallId, calls, emptyMeta, metaKind) {
+  append_wal_payload_at(deps, seq, role, text, toolCallId, calls,
+    emptyMeta, metaKind, deps_now(deps)())
+}
+
+fn append_wal_at(st: St, role: String, text, toolCallId, calls,
+  emptyMeta: Bool, metaKind: String, ts) {
+  let nextSeq = append_wal_payload_at(st_deps(st), st_seq(st), role, text,
+    toolCallId, calls, emptyMeta, metaKind, ts)
+  st_update(st, st_text(st), st_calls(st), st_messages(st), nextSeq, st_steps(st))
+}
+
+// 工具结果统一形状：role=toolResult + toolName + toolCallId（R4.11）。
+fn append_tool_result_at(st, name, id, text, ts) {
+  let payload = json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr("toolResult")),
+    dict.Entry("content", json.JArr(cons(text_block(text), nil))),
+    dict.Entry("toolCallId", json.JStr(id)),
+    dict.Entry("toolCalls", json.JArr(nil)),
+    dict.Entry("toolName", json.JStr(name))
+  ]))
+  let semantic = json.JObj(dict.str_from_list(list.append([
+    dict.Entry("op", json.JStr("message")),
+    dict.Entry("timestamp", json.JStr(ts))
+  ], [
+    dict.Entry("role", json.JStr("toolResult")),
+    dict.Entry("content", json.JArr(cons(text_block(text), nil))),
+    dict.Entry("toolCallId", json.JStr(id)),
+    dict.Entry("toolCalls", json.JArr(nil)),
+    dict.Entry("toolName", json.JStr(name))
+  ])))
+  let _ = deps_wal_append(st_deps(st))(semantic)
+  st_with_seq(st, st_seq(st) + 1)
+}
+
+fn append_tool_result(st, name, id, text) {
+  append_tool_result_at(st, name, id, text, deps_now(st_deps(st))())
+}
+
+fn append_wal(st: St, role: String, text, toolCallId, calls, emptyMeta: Bool, metaKind: String) {
+  let nextSeq = append_wal_payload(st_deps(st), st_seq(st), role, text,
+    toolCallId, calls, emptyMeta, metaKind)
+  st_update(st, st_text(st), st_calls(st), st_messages(st), nextSeq, st_steps(st))
+}
+
+// LLM 流结束就写 assistant(toolCalls, stopReason=tool_calls)（R4.12）。
+fn append_wal_assistant_calls(st, calls) {
+  let payload = json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr("assistant")),
+    dict.Entry("content", json.JArr(nil)),
+    dict.Entry("toolCallId", json.JStr("")),
+    dict.Entry("toolCalls", json.JArr(list.map(jcall, calls))),
+    dict.Entry("stopReason", json.JStr("tool_calls"))
+  ]))
+  let semantic = json.JObj(dict.str_from_list(list.append([
+    dict.Entry("op", json.JStr("message")),
+    dict.Entry("timestamp", json.JStr(deps_now(st_deps(st))()))
+  ], [
+    dict.Entry("role", json.JStr("assistant")),
+    dict.Entry("content", json.JArr(nil)),
+    dict.Entry("toolCallId", json.JStr("")),
+    dict.Entry("toolCalls", json.JArr(list.map(jcall, calls))),
+    dict.Entry("stopReason", json.JStr("tool_calls"))
+  ])))
+  let _ = deps_wal_append(st_deps(st))(semantic)
+  let assistant = llm.Message("assistant", "", "", list.map(llm_call, calls), "")
+  st_with_messages(st_with_seq(st, st_seq(st) + 1),
+    list.append(st_messages(st), cons(assistant, nil)))
+}
+
+
+// tool_specs：LLM 请求用的工具定义由 deps 注入的真实 spec 提供
+// （原版 buildTools：name/description/parameters 三件齐全；缺 schema 会让真模型
+// 退化成空参 tool_calls 死循环，见 W3-2 真实门）。
+fn tool_specs(deps) {
+  deps_tool_specs(deps)
+}
+
+fn llm_call(c) {
+  match c { Call(_, id, name, args) -> llm.ToolCall(id, name, args) }
+}
+
+fn call_id(c) {
+  match c { Call(_, id, _, _) -> id }
+}
+
+fn call_name(c) {
+  match c { Call(_, _, name, _) -> name }
+}
+
+fn call_args(c) {
+  match c { Call(_, _, _, args) -> args }
+}
+
+// add_call：tool_call 分片归并，对齐原版 partial.ToolCalls[Index]（anthropic.go:226-286）。
+// index >= 0：按 index 匹配（OpenAI 流式分片——首片带 id+name，后续片仅 index+arguments）；
+// index < 0 且 id 非空：按 id 匹配（无 index 的单片流）；
+// index < 0 且 id 为空：兜底并入列表头部 call（延续分片）。
+fn add_call(calls, index, id, name, delta) {
+  match calls {
+    nil -> cons(Call(index, id, name, delta), nil)
+    cons(c, rest) -> {
+      match c {
+        Call(ci, cid, cname, args) ->
+          if (index >= 0 && ci == index) ||
+             (index < 0 && str.length(id) > 0 && cid == id) ||
+             (index < 0 && str.length(id) == 0) {
+            cons(Call(ci, cid, cname, str.concat(args, delta)), rest)
+          } else {
+            cons(c, add_call(rest, index, id, name, delta))
+          }
+      }
+    }
+  }
+}
+
+fn call_at(calls, i) {
+  let c = list.nth(calls, i)
+  if null?(c) { Call(-1, "", "", "") } else { c }
+}
+
+fn valid_args(s) {
+  match json.try_parse(s) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+}
+
+fn known_tool(deps, name) { list.member(name, deps_tool_names(deps)) }
+
+
+fn tool_worker(deps, index, call, target) {
+  let run = deps_tool_execute(deps)
+  let r = run(call_name(call), call_args(call), deps_exec_ctx(deps))
+  match r {
+    tools.ToolResult(_, ok, output) ->
+      send(target, ToolDoneMsg(index, tools.ToolResult(call_id(call), ok, output)))
+  }
+}
+
+fn emit_usage(st, usage) {
+  match usage {
+    llm.Usage(inputTokens, outputTokens, _) -> emit(st, types.TokenUsage(inputTokens, outputTokens))
+  }
+}
+
+fn send_done(i, result) { let _ = send(self(), ToolDoneMsg(i, result)); 0 }
+
+fn dispatch_tool(st, i, call, owner) {
+  if valid_args(call_args(call)) == false {
+    // W11-3b E4：无效 JSON 参数先落 tool_call_invalid_args，再进错误回喂。
+    emit_invalid_args_trace(st, call)
+    let detail = str.concat("invalid tool args: ", call_args(call))
+    emit(st, types.Error("invalid tool args", call_args(call)))
+    send_done(i, tools.ToolResult(call_id(call), false, detail))
+  } else if known_tool(st_deps(st), call_name(call)) == false {
+    // W11-3b E4：未解析工具名落 tool_call_unresolved（原版 tool_exec.go:76）。
+    emit_unresolved_trace(st, call)
+    let detail = str.concat("unknown tool: ", call_name(call))
+    send_done(i, tools.ToolResult(call_id(call), false, detail))
+  } else {
+    let parent = self()
+    let deps = st_deps(st)
+    let child = spawn(fn { tool_worker(deps, i, call, parent) })
+    let _ = send(owner, ToolReadyPid(child))
+    0
+  }
+}
+
+fn drop_index(idxs, i) {
+  match idxs {
+    nil -> nil
+    cons(x, rest) -> if x == i { rest } else { cons(x, drop_index(rest, i)) }
+  }
+}
+
+fn append_cancel_results(st, calls) {
+  let text = "Command canceled.\n\nOutput:\n"
+  list.foldl(fn(s, call) {
+    let next = append_tool_result_at(s, call_name(call), call_id(call), text,
+      deps_now(st_deps(s))())
+    let msg = llm.Message("toolResult", text, call_id(call), nil, "")
+    st_with_messages(next, list.append(st_messages(next), cons(msg, nil)))
+  }, st, calls)
+}
+
+// 任何「工具已开始 → 取消」都补 tool.cancel + 合成 toolResult；assistant 已在 message_end 落盘。
+fn cancelled_result(st, tools_started : Bool) {
+  let next = if tools_started {
+    let _ = list.each(fn(call) { emit_cancel_trace(st, call) }, st_calls(st))
+    append_cancel_results(st, st_calls(st))
+  } else { st }
+  types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
+    false, false, st_seq(next), st_messages(next))
+}
+
+
+fn collect(dones, remaining, owner, synthetic) {
+  if null?(remaining) {
+    CollectDone(dones)
+  } else {
+    receive {
+      InnerCancel(s, src) -> CollectCancelled(s, src)
+      ToolDoneMsg(i, r) -> collect(cons(DoneSlot(i, r), dones),
+        drop_index(remaining, i), owner, synthetic)
+    }
+  }
+}
+
+fn find_done(dones, i) {
+  match dones {
+    nil -> DoneSlot(-1, tools.ToolResult("", false, ""))
+    cons(d, rest) -> {
+      match d {
+        DoneSlot(j, _) -> if j == i { d } else { find_done(rest, i) }
+      }
+    }
+  }
+}
+
+fn apply_tools(dones, st, idxs, messages, start, calls) {
+  match idxs {
+    nil -> ToolPhase(st, messages)
+    cons(i, rest) -> {
+      match find_done(dones, i) {
+        DoneSlot(_, r) -> {
+          match r {
+            tools.ToolResult(id, ok, output) -> {
+              let call = call_at(calls, i)
+              emit(st, types.ToolEnd(id, ok, output))
+              emit_tool_trace(st, call, start, ok)
+              let st2 = append_tool_result(st, call_name(call), id, output)
+              let msg = llm.Message("toolResult", output, id, nil, "")
+              apply_tools(dones, st2, rest, list.append(messages, cons(msg, nil)),
+                start, calls)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn run_tools(st, calls, usage, owner, synthetic) {
+  let idxs = list.range(0, list.length(calls))
+  // 工具回合开始时刻只用于 tool_execution 的 duration_ms；assistant 已在 message_end 落盘。
+  let tool_started_at = deps_now(st_deps(st))()
+  list.each(fn(i) {
+    let call = call_at(calls, i)
+    emit(st, types.ToolStart(call_id(call), call_name(call)))
+    dispatch_tool(st, i, call, owner)
+  }, idxs)
+  match collect(nil, idxs, owner, synthetic) {
+        CollectCancelled(_, _) -> cancelled_result(st, true)
+    CollectDone(dones) -> {
+      match apply_tools(dones, st, idxs, nil, tool_started_at, calls) {
+        ToolPhase(next, toolMessages) -> {
+          emit_usage(st, usage)
+          let msgs = list.append(st_messages(next), toolMessages)
+          let updated = st_update(next, "", nil, msgs, st_seq(next), st_steps(next))
+          let counted = st_with_check(updated, st_since_check(next) + list.length(calls))
+          await_llm(counted, owner, synthetic)
+        }
+      }
+    }
+  }
+}
+
+
+
+fn error_result(st) {
+  types.LoopResult("error", llm.Message("assistant", "", "", nil, ""),
+    false, false, st_seq(st), st_messages(st))
+}
+
+// context_length：向外层申请一次性恢复许可；外层拒绝则走 R6.7，不再重试。
+fn recover_context(st, owner, kind, message, synthetic) {
+    let _ = send(owner, RecoveryAsk(self()))
+  receive {
+    RecoveryAnswer(allowed) -> {
+      if allowed {
+        compact_history(st, owner, "context_limit_recovery", synthetic)
+      } else {
+        emit(st, types.Error(message, kind))
+        error_result(st)
+      }
+    }
+        InnerCancel(_, _) -> cancelled_result(st, false)
+  }
+}
+
+fn consume(st, streamer, owner, synthetic) {
+  receive {
+    InnerCancel(_, _) -> cancelled_result(st, false)
+    llm.Start -> consume(st, streamer, owner, synthetic)
+    llm.TextDelta(s) -> {
+      emit(st, types.TextDelta(s))
+      emit_text_delta_trace(st, s)
+      consume(st_update(st, str.concat(st_text(st), s), st_calls(st),
+        st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic)
+    }
+    llm.ThinkingDelta(s) -> {
+      emit(st, types.ThinkingDelta(s))
+      emit_thinking_delta_trace(st, s)
+      consume(st, streamer, owner, synthetic)
+    }
+    llm.ToolCallDelta(index, id, name, delta) -> {
+      emit_tool_call_delta_trace(st, index, id, name)
+      consume(st_update(st, st_text(st), add_call(st_calls(st), index, id, name, delta),
+        st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic)
+    }
+    llm.Done(usage) -> finish(st, usage, owner, synthetic)
+    llm.Error(kind, message) -> {
+      emit_response_json_trace(st, kind, message)
+      if kind == "context_length" {
+        recover_context(st, owner, kind, message, synthetic)
+      } else {
+        emit(st, types.Error(message, kind))
+        error_result(st)
+      }
+    }
+  }
+}
+
+fn finish(st, usage, owner, synthetic) {
+  // 流结束点：E span 先于 TokenUsage / TurnEnd，B 已在 send_request 发出。
+  emit_llm_call_end(st, usage)
+  let calls = st_calls(st)
+  let text = st_text(st)
+  let stepped = bump_step(st)
+  if null?(calls) {
+    let assistant = llm.Message("assistant", text, "", nil, "")
+    let withAnswer = st_with_messages(stepped,
+      list.append(st_messages(st), cons(assistant, nil)))
+    let next = append_wal(withAnswer, "assistant", text, "", nil,
+      text == "" && null?(calls), "")
+    emit_usage(st, usage)
+    types.LoopResult("done", assistant, false, false, st_seq(next), st_messages(next))
+  } else {
+    let assistant = llm.Message("assistant", "", "", list.map(llm_call, calls), "")
+    // message_end：拿到 toolCalls 就落 assistant，不等工具结束（R4.12）。
+    let marked = append_wal_assistant_calls(stepped, calls)
+    match st_req(st) {
+      types.Prompt(_, _, _, maxTurns, _) -> {
+        if maxTurns > 0 && st_steps(stepped) >= maxTurns {
+          emit_usage(st, usage)
+          types.LoopResult("max_turns", assistant, true, false,
+            st_seq(marked), st_messages(marked))
+        } else {
+          run_tools(marked, calls, usage, owner, synthetic)
+        }
+      }
+    }
+  }
+}
+
+
+// W6-FINAL/F1：隐藏消息在 agent 内存中用 role 前缀承载，LLM 请求前统一过滤。
+// ctx.Message 的 visible 不能直接塞进 llm.Message 的五个既有字段，也不改五字段
+// 形状（会波及 60+ 构造点）；前缀只在 agent 边界内部可见，provider 永远看不到。
+const HIDDEN_ROLE_PREFIX = "hidden:"
+
+fn role_is_hidden(role) {
+  let n = str.length(HIDDEN_ROLE_PREFIX)
+  str.length(role) >= n && str.substr(role, 0, n) == HIDDEN_ROLE_PREFIX
+}
+
+fn role_unhidden(role) {
+  if role_is_hidden(role) {
+    str.substr(role, str.length(HIDDEN_ROLE_PREFIX),
+      str.length(role) - str.length(HIDDEN_ROLE_PREFIX))
+  } else { role }
+}
+
+pub fn is_hidden_llm_message(m) {
+  match m { llm.Message(role, _, _, _, _) -> role_is_hidden(role) }
+}
+
+pub fn visible_llm_messages(msgs) {
+  list.filter(fn(m) { is_hidden_llm_message(m) == false }, msgs)
+}
+
+// 比较归档时忽略隐藏标记：切分前后同一条 result 不应被误判为「被切掉的旧消息」。
+// llm.Message 是自定义结构，list.member 的 == 不按字段比较，因此用稳定的字符串 key。
+// W6-REVIEWFIX2：assistant 顶层 id 在生产中恒为空（loop 以 "" 构造），压缩往返却被
+// to_llm_message 填成首个 call id；若参与比较，保留的 assistant-with-calls 与原件
+// key 不等，会被误写进 archived 页并吃掉 128 条上限。调用 id 已在 tool_call_key
+// 中体现，assistant 的顶层 id 无语义，比较时统一视为空。toolResult 的 id 是往返
+// 稳定的 toolCallId（隐藏 result 靠去掉 role 前缀比较），必须继续参与比较。
+fn llm_message_key(m) {
+  match m {
+    llm.Message(role, content, id, calls, reasoning) -> {
+      let rawRole = role_unhidden(role)
+      let keyId = if rawRole == "assistant" { "" } else { id }
+      str.concat(rawRole, str.concat("|", str.concat(keyId,
+        str.concat("|", str.concat(content, str.concat("|",
+          str.concat(reasoning, str.concat("|", tool_call_key(calls)))))))))
+    }
+  }
+}
+
+fn tool_call_key(calls) {
+  str.join(list.map(fn(c) {
+    match c {
+      llm.ToolCall(id, name, args) ->
+        str.concat(id, str.concat("|", str.concat(name, str.concat("|", args))))
+    }
+  }, calls), ";")
+}
+
+
+// W6-GATEFIX/P1：ctx.Message ↔ llm.Message 的唯一无损边界。
+
+// id 放在 role 前缀（assistant:<ids> / toolResult:<id>），tool_call 名称/参数放在
+// ctx ToolCall block，thinking 放 Thinking block；这样 compact 的尺寸/切分链能
+// 看见真实 token，回灌时又能恢复 provider 必需的 toolCallId / toolCalls。
+fn call_ids_text(calls) {
+  str.join(list.map(fn(c) {
+    match c { llm.ToolCall(id, _, _) -> id }
+  }, calls), ",")
+}
+
+pub fn llm_to_ctx_message(m) {
+  match m {
+        llm.Message(role, content, toolCallId, calls, reasoning) -> {
+      let visible = role_is_hidden(role) == false
+      let rawRole = role_unhidden(role)
+      let callIds = if null?(calls) { toolCallId } else { call_ids_text(calls) }
+      let encodedRole = if rawRole == "toolResult" && str.length(toolCallId) > 0 {
+        str.concat("toolResult:", toolCallId)
+      } else if rawRole == "assistant" && str.length(callIds) > 0 {
+        str.concat("assistant:", callIds)
+      } else { rawRole }
+
+      let textBlocks = if str.length(reasoning) > 0 {
+        cons(context.Text(reasoning), cons(context.Text(content), nil))
+      } else { cons(context.Text(content), nil) }
+      let callBlocks = list.map(fn(c) {
+        match c {
+          llm.ToolCall(_, name, args) -> context.ToolCall(name, args)
+        }
+      }, calls)
+            context.Message(encodedRole, list.append(textBlocks, callBlocks), visible)
+
+    }
+  }
+}
+
+fn ctx_text_of_block(b) {
+  match b {
+    context.Text(s) -> s
+    _ -> ""
+  }
+}
+
+fn ctx_thinking_of_block(b) {
+  match b {
+    context.Thinking(s) -> s
+    _ -> ""
+  }
+}
+
+fn ctx_is_call_block(b) {
+  match b {
+    context.ToolCall(_, _) -> true
+    _ -> false
+  }
+}
+
+// ids 与 ToolCall block 按出现顺序一一对应（压缩不会重排 block）。
+fn attach_call_ids(ids, calls) {
+  if null?(calls) { nil } else {
+    let id = if null?(ids) { "" } else { car(ids) }
+    let rest = if null?(ids) { nil } else { cdr(ids) }
+    match car(calls) {
+      context.ToolCall(name, args) ->
+        cons(llm.ToolCall(id, name, args), attach_call_ids(rest, cdr(calls)))
+      _ -> attach_call_ids(rest, cdr(calls))
+    }
+  }
+}
+
+pub fn to_llm_message(m) {
+  match m {
+    context.Message(role, blocks, visible) -> {
+
+      let resultId = ctxmsg.tool_result_id(m)
+      let callIdsText = ctxmsg.tool_call_id(m)
+      let callBlocks = list.filter(ctx_is_call_block, blocks)
+      let ids = str.split(callIdsText, ",")
+      let calls = attach_call_ids(ids, callBlocks)
+      let content = str.join(list.map(ctx_text_of_block, blocks), "")
+      let reasoning = str.join(list.map(ctx_thinking_of_block, blocks), "")
+      let canonical = if str.length(resultId) > 0 { "toolResult" }
+        else if null?(calls) == false { "assistant" }
+        else if role == "system" || role == "assistant" || role == "tool" { role }
+        else { "user" }
+      let id = if str.length(resultId) > 0 { resultId }
+        else if null?(calls) == false {
+          if null?(ids) { "" } else { car(ids) }
+        } else { "" }
+            let storedRole = if visible { canonical } else {
+        str.concat(HIDDEN_ROLE_PREFIX, canonical)
+      }
+      llm.Message(storedRole, content, id, calls, reasoning)
+
+    }
+  }
+}
+
+fn from_ctx_message(m) { to_llm_message(m) }
+
+
+
+
+// A6/W6-F2：归档条目按原版 AgentMessage 形状编码：content block 承载 text 与
+// tool_call，timestamp 取注入 now，metadata.kind 由消息形状推导。llm.Message /
+// Deps 都没有 entryId 来源，用稳定占位 archived-<序号>（见结果包 OpenQuestions）。
+fn tool_call_block(c) {
+  match c {
+    llm.ToolCall(id, name, args) -> {
+            let arguments = match json.try_parse(args) {
+        result.Ok(v) -> v
+        result.Err(_) -> json.JStr(args)
+      }
+      json.JObj(dict.str_from_list([
+        dict.Entry("arguments", arguments),
+        dict.Entry("id", json.JStr(id)),
+        dict.Entry("name", json.JStr(name)),
+        dict.Entry("type", json.JStr("tool_call"))
+      ]))
+    }
+  }
+}
+
+fn archived_kind(m) {
+  match m {
+    llm.Message(role, _, toolCallId, calls, _) ->
+      if str.length(toolCallId) > 0 { "tool_result_archived" }
+      else if list.length(calls) > 0 { "assistant" }
+      else { role }
+  }
+}
+
+fn archived_message_json(m, idx, now) {
+  match m {
+    llm.Message(role, content, tool_call_id, tool_calls, _) -> {
+      let blocks = list.append(
+        if content == "" { nil } else { cons(text_block(content), nil) },
+        list.map(tool_call_block, tool_calls))
+      json.JObj(dict.str_from_list([
+        dict.Entry("content", json.JArr(blocks)),
+        dict.Entry("entryId", json.JStr(str.concat("archived-", str.from_int(idx)))),
+        dict.Entry("metadata", json.JObj(dict.str_from_list([
+          dict.Entry("kind", json.JStr(archived_kind(m)))
+        ]))),
+        dict.Entry("role", json.JStr(role)),
+        dict.Entry("timestamp", json.JStr(now)),
+        dict.Entry("toolCallId", json.JStr(tool_call_id))
+      ]))
+    }
+  }
+}
+
+pub fn archived_json_all(msgs, idx, now) {
+  match msgs {
+    nil -> nil
+    cons(m, rest) -> cons(archived_message_json(m, idx, now),
+      archived_json_all(rest, idx + 1, now))
+  }
+}
+
+// G6.14/W6-D5：ai6 自加的 IPC 上限（非原版等价）。语料 median≈0.42MB、
+// p95≈4.85MB；取 128 条 / 256KiB，从尾部保留最新，丢弃更旧的头部，
+// 总数/保留数/字节写进 archivedShard 元数据，避免静默丢语义。
+const ARCHIVED_MAX_ENTRIES = 128
+const ARCHIVED_MAX_BYTES = 262144
+
+type CapState { CapState(entries : List(json.Json), bytes : Int) }
+
+pub type ArchivedShard {
+  ArchivedShard(entries : List(json.Json), meta : json.Json)
+}
+
+fn take_archived_tail(items, maxEntries, maxBytes) {
+  match list.foldr(fn(item, acc) {
+    match acc {
+      CapState(chosen, used) -> {
+        let n = str.length(json.write(item))
+        if list.length(chosen) >= maxEntries || used + n > maxBytes {
+          acc
+        } else { CapState(cons(item, chosen), used + n) }
+      }
+    }
+  }, CapState(nil, 0), items) {
+    CapState(chosen, _) -> chosen
+  }
+}
+
+pub fn shard_archived(items) {
+  let total = list.length(items)
+  let totalBytes = list.foldl(fn(acc, j) { acc + str.length(json.write(j)) }, 0, items)
+  let kept = take_archived_tail(items, ARCHIVED_MAX_ENTRIES, ARCHIVED_MAX_BYTES)
+  let keptBytes = list.foldl(fn(acc, j) { acc + str.length(json.write(j)) }, 0, kept)
+  let truncated = list.length(kept) < total
+  let meta = json.JObj(dict.str_from_list([
+    dict.Entry("keptBytes", json.JInt(keptBytes)),
+    dict.Entry("keptEntries", json.JInt(list.length(kept))),
+    dict.Entry("strategy", json.JStr("keep_recent_tail")),
+    dict.Entry("totalBytes", json.JInt(totalBytes)),
+    dict.Entry("totalEntries", json.JInt(total)),
+    dict.Entry("truncated", json.JBool(truncated))
+  ]))
+  ArchivedShard(kept, meta)
+}
+
+pub fn shard_entries(shard) {
+  match shard { ArchivedShard(entries, _) -> entries }
+}
+
+pub fn shard_meta(shard) {
+  match shard { ArchivedShard(_, meta) -> meta }
+}
+
+fn append_compact_wal(st, summary, tokensBefore, tokensAfter, archived) {
+  let deps = st_deps(st)
+  let seq = st_seq(st)
+  let now = deps_now(deps)()
+  let shard = shard_archived(archived_json_all(archived, 0, now))
+  let fields = dict.str_from_list([
+    dict.Entry("archived", json.JArr(shard_entries(shard))),
+    dict.Entry("op", json.JStr("compaction")),
+    dict.Entry("snapshot", json.JStr(str.concat("snapshot-", str.from_int(tokensBefore)))),
+    dict.Entry("summary", json.JStr(summary)),
+    dict.Entry("timestamp", json.JStr(now)),
+    dict.Entry("tokensAfter", json.JInt(tokensAfter)),
+    dict.Entry("tokensBefore", json.JInt(tokensBefore))
+  ])
+  let withShard = if json.bool_value(json.object_get(shard_meta(shard), "truncated")) {
+    dict.insert(fields, "archivedShard", shard_meta(shard))
+  } else { fields }
+  let _ = deps_wal_append(deps)(json.JObj(withShard))
+  st_with_seq(st, seq + 1)
+}
+
+
+// W6-D2：F1 用 kind 区分成功/失败；fake 的历史 "major" 视作成功别名。
+// "noop" / "failed" / "compact-llm-failed" 一律 no-op，不替换上下文、不写 WAL。
+fn compact_is_success(kind) {
+  kind == "success" || kind == "major"
+}
+
+// O20：reset 原因随触发来源稳定，便于向量钉死且与 cold_start 区分。
+fn compact_reset_reason(source) {
+  str.concat("compaction:", source)
+}
+
+// 内层压缩：只编排注入的 ctx_compact 与 WAL，不实现摘要算法；不发 TurnEnd。
+fn compact_history(st, owner, source, synthetic) {
+  let deps = st_deps(st)
+  let span = deps_new_id(deps)()
+  emit_compact_trace(st, source, "B", span)
+  emit(st, types.CompactionStart)
+  // P0：compact 的尺寸/切分链只认 ctx.Message；在 agent 边界转换真实 llm.Message，
+  // 否则 budget.message_chars 恒 0（预算内 noop / 超预算 old 为空）。
+  let ctxMessages = list.map(llm_to_ctx_message, st_messages(st))
+  match deps_ctx_compact(deps)(ctxMessages, deps_ctx_compact_ctx(deps)) {
+        compact.CompactResult(summary, before, after, _, _, kind, messages) -> {
+      if kind == "noop" {
+        // W6-FINAL/F3：原版 noop 也发 Start+End（tokensAfter==tokensBefore）；
+        // 闭合 span 后仍走原「不换上下文、不写 WAL」分支。
+        emit(st, types.CompactionEnd(""))
+        emit_compact_trace(st, source, "E", span)
+        send_request(st_with_check(st, 0), owner, synthetic)
+      } else if compact_is_success(kind) == false {
+        // 失败：保留原消息、不发成功事件/WAL、不置 reset 标记；流程继续。
+        // 原版每次 Ask 都记 lastAskCount=当前计数；等价地让下一轮的 sinceCheck 从 0 起。
+        // W6-FINAL/F6：B 必须闭合，即使 End 的形状与原版不同（见 ORIGIN）。
+        emit_compact_trace(st, source, "E", span)
+        send_request(st_with_check(st, 0), owner, synthetic)
+      } else {
+        emit(st, types.CompactionEnd(summary))
+        emit_compact_trace(st, source, "E", span)
+        let replaced = st_with_messages(st, list.map(from_ctx_message, messages))
+
+        let kept = st_messages(replaced)
+        // W6-FINAL/F1：隐藏 result 留在内存，但 role 前缀会让它与新值不等；
+        // 归档判定按「去掉隐藏标记」比较，避免隐藏消息被错误写进归档页。
+        let keptKeys = list.map(llm_message_key, kept)
+        let archived = list.filter(fn(m) {
+          list.member(llm_message_key(m), keptKeys) == false
+        }, st_messages(st))
+
+        let withWal = append_compact_wal(replaced, summary, before, after, archived)
+        let marked = st_with_pending_reset(withWal, compact_reset_reason(source))
+        send_request(st_with_check(marked, 0), owner, synthetic)
+      }
+    }
+  }
+}
+
+// 每次新 LLM 请求前都做一次注入式压缩决策；None 不动作，Ask 先询问，Force 直接压缩。
+fn await_llm(st, owner, synthetic) {
+  let deps = st_deps(st)
+  let tokens = deps_ctx_tokens(deps)(st_messages(st))
+  match deps_decide(deps)(tokens, st_since_check(st), deps_budget(deps)) {
+    context.None -> send_request(st, owner, synthetic)
+    context.Force -> compact_history(st, owner, "pre_llm_threshold", synthetic)
+    context.Ask -> {
+      emit(st, types.CompactionAsk)
+      if deps_ctx_ask(deps)() {
+        compact_history(st, owner, "pre_llm_threshold", synthetic)
+      } else {
+        send_request(st_with_check(st, 0), owner, synthetic)
+      }
+    }
+  }
+}
+
+// 原版 fingerprint 的 model 取 model.ID；system 单独入指纹，消息只取非 system 消息。
+fn model_id(m) {
+  match m { config.Model(id, _, _, _, _, _, _, _, _) -> id }
+}
+
+fn non_system_message(m) {
+  match m { llm.Message(role, _, _, _, _) -> role != "system" }
+}
+
+fn send_request(st, owner, synthetic) {
+  let deps = st_deps(st)
+  let system = deps_system(deps)
+  let build = deps_ctx_build(deps)
+  match st_req(st) {
+    types.Prompt(sessionId, _, _, _, _) -> {
+    let model = deps_model(deps)
+      let tools = tool_specs(deps)
+            // W6-FINAL/F1：可见性属于内存状态；provider 请求只取可见消息。
+      let messages = build(system, visible_llm_messages(st_messages(st)))
+
+      let request = llm.LLMRequest(model, system, messages, tools, "", sessionId)
+      let fp = prefix_cache.fingerprint(model_id(model), system, tools,
+        list.filter(non_system_message, messages))
+      let verdict = prefix_cache.compare(st_fingerprint(st), fp, st_pending_reset(st))
+      // O20：标记只消费一次；同一请求的其它判定仍读已清空的状态。
+      let marked = st_with_request_mark(st_with_pending_reset(st, ""), fp, verdict)
+      // W11-3b E6：duration_ms 起点注入（在 B 之后、请求发出之前）。
+      let beginMarked = st_with_llm_start(marked, deps_now(deps)())
+      emit_llm_call_begin(beginMarked, model)
+            // 原版 llm_request_json：trace 逐字保存编码后的请求体，供 system prompt / 技能展开取证。
+      // W11-3a B1：phase 改为 I（instant 快照，非计数器）、category 改为 llm
+      // （原版 pkg/traceevent/client.go:157-163）。
+      let api = match model {
+        config.Model(_, _, _, value, _, _, _, _, _) -> value
+      }
+      let body = providers.encode_request(api, request)
+      let fields = dict.insert(dict.str_new(), "body", body)
+      emit_trace(deps, sessionId, "llm_request_json", "I", st_turn_span(marked),
+        st_turn_span(marked), "llm",
+        dict.insert(fields, "actor_pid", json.JStr(pid_text(owner))))
+      if prefix_cache.hit(verdict) == false { emit_cache_check(beginMarked) }
+      // 外层是 fp 的唯一所有者；内层持有副本供同一 turn 的后续工具回合比较。
+      let _ = send(owner, FingerprintUpdate(fp))
+      let stream = deps_llm_stream(deps)
+      let streamer = stream(request, self())
+      let _ = send(owner, StreamReady(streamer))
+      consume(beginMarked, streamer, owner, synthetic)
+    }
+  }
+}
+
+// 内层入口：调用方（外层）已经写完 user WAL 并发出 TurnStart；本函数绝不发 TurnEnd。
+fn run_loop_state(st, owner, synthetic) {
+    await_llm(st, owner, synthetic)
+}
+
+// 文档签名的公开入口；单独调用时同样假定 user WAL 已由外层写入。
+pub fn run_tool_call_loop(req, deps, sink) -> types.LoopResult {
+  match req {
+    types.Prompt(_, text, _, _, _) -> {
+      let user = llm.Message("user", text, "", nil, "")
+      run_loop_state(St(req, deps, sink, cons(user, nil), "", nil, 2, 0, 0, "",
+        option.None, prefix_cache.empty_verdict(), "", ""), self(), false)
+    }
+  }
+}
+
+// W5-11b：身份快照与去重都只在 turn 边界做；内层工具回合不调用此函数。
+fn runtime_state_snapshot(deps) {
+  match deps_runtime_identity(deps)() {
+    types.RuntimeIdentity(run_id, role, cwd, startup_path) ->
+      prompt.runtime_state_snapshot(run_id, role, cwd, startup_path)
+  }
+}
+
+// 外层 actor：写 user WAL、发 TurnStart、启动内层；内层返回后发唯一 TurnEnd。
+fn outer_start(st: OuterState, p) {
+  let deps = os_deps(st)
+  let sink = os_sink(st)
+  let text = prompt_text(p)
+  let sessionId = match p {
+      types.Prompt(sid, _, _, _, _) -> sid
+  }
+  let snapshot = runtime_state_snapshot(deps)
+  let fresh = str.length(snapshot) > 0 &&
+    snapshot != deps_runtime_state_lookup(deps)()
+  let runtimeMsgs = if fresh { cons(llm.Message("user", snapshot, "", nil, ""), nil) }
+    else { nil }
+  let new_id = deps_new_id(deps)
+  let span = new_id()
+  emit_turn_trace(deps, sessionId, span, "B", "", pid_text(self()))
+  let user = llm.Message("user", text, "", nil, "")
+  let st0 = St(p, deps, sink,
+    list.append(list.append(os_messages(st), runtimeMsgs), cons(user, nil)),
+    "", nil, os_seq(st), 0, 0, span,
+    os_fingerprint(st), prefix_cache.empty_verdict(), "", "")
+  let stR = if fresh { append_wal(st0, "user", snapshot, "", nil, false, "runtimeState") }
+    else { st0 }
+  let st1 = append_wal(stR, "user", text, "", nil, false, "")
+  emit(st1, types.TurnStart)
+  let owner = self()
+  let innerState = st1
+  let inner = spawn(fn {
+    let result = run_loop_state(innerState, owner, false)
+    let _ = send(owner, InnerDone(result))
+    0
+  })
+  os_update(st, os_queue(st), false, true, inner, nil, nil,
+    st_messages(st1), st_seq(st1), sessionId, span, os_recovered(st), os_hydrated(st), os_meta(st))
+}
+
+fn notify_cancel(pid) {
+  let _ = send(pid, types.CancelSignal)
+  0
+}
+
+fn prompt_source(p) {
+  match p { types.Prompt(_, _, _, _, source) -> source }
+}
+
+fn cancel_inner(st, synthetic : Bool, source : String) {
+  if os_running(st) && os_cancelled(st) == false {
+    list.each(notify_cancel, os_streams(st))
+    list.each(notify_cancel, os_tools(st))
+    let _ = send(os_inner(st), InnerCancel(synthetic, source))
+    os_set_cancelled(st, true)
+  } else { st }
+}
+
+fn steer_inner(st, p) {
+  let cancelled = cancel_inner(st, true, prompt_source(p))
+  if os_running(cancelled) {
+    os_set_queue(cancelled, cons(p, os_queue(cancelled)))
+  } else {
+    outer_start(cancelled, p)
+  }
+}
+
+fn outer_loop(st: OuterState) {
+  receive {
+    types.CancelAgent -> outer_loop(cancel_inner(st, false, ""))
+    // W4-4：shutdown / EOF 时停止常驻 actor；先取消在途流/工具再退出。
+    types.StopAgent -> {
+      let _ = cancel_inner(st, false, "")
+      0
+    }
+    // W4-2：空闲 actor 才可水合；running / 已有队列 / 已水合时幂等忽略，零副作用。
+    types.HydrateAgent(messages, seq) -> {
+      if os_running(st) || null?(os_queue(st)) == false || os_hydrated(st) {
+        outer_loop(st)
+      } else {
+        outer_loop(os_update(st, os_queue(st), os_cancelled(st), os_running(st),
+          os_inner(st), os_streams(st), os_tools(st), messages, seq,
+          os_trace_id(st), os_turn_span(st), os_recovered(st), true, os_meta(st)))
+      }
+    }
+    // W4-5：完整 Hydrated 入口；允许覆盖已水合状态（重复 session/load = 覆盖）。
+    // running / 有排队时忽略：ACP 层忙时已在 handle_load 用 -32600 挡住。
+    types.HydrateFullAgent(hydrated, seq) -> {
+      if os_running(st) || null?(os_queue(st)) == false {
+        outer_loop(st)
+      } else {
+        outer_loop(os_update(st, os_queue(st), os_cancelled(st), os_running(st),
+          os_inner(st), os_streams(st), os_tools(st), hydrate.llm_messages(hydrated), seq,
+                    os_trace_id(st), os_turn_span(st), os_recovered(st), true, hydrated))
+      }
+    }
+    types.EnqueueAgent(p) -> {
+      if prompt_source(p) == "steer" {
+        outer_loop(steer_inner(st, p))
+      } else if os_running(st) {
+        outer_loop(os_set_queue(st, list.append(os_queue(st), cons(p, nil))))
+      } else {
+        outer_loop(outer_start(st, p))
+      }
+    }
+        types.SteerAgent(p) -> outer_loop(steer_inner(st, p))
+        // W4-3：空闲且无排队才接受 prompt；忙时拒绝，由调用方排队到同一 actor。
+    types.TryPromptAgent(p, reply, token) -> {
+      if os_running(st) || null?(os_queue(st)) == false {
+        let _ = send(reply, TimedPromptAccepted(token, false))
+        outer_loop(st)
+      } else {
+        let _ = send(reply, TimedPromptAccepted(token, true))
+        outer_loop(outer_start(st, p))
+      }
+    }
+        StreamReady(pid) -> {
+      if os_cancelled(st) { notify_cancel(pid) } else { 0 }
+      outer_loop(os_set_streams(st, list.append(os_streams(st), cons(pid, nil))))
+    }
+    FingerprintUpdate(fp) -> outer_loop(os_set_fingerprint(st, option.Some(fp)))
+    ToolReadyPid(pid) -> {
+      if os_cancelled(st) { notify_cancel(pid) } else { 0 }
+      outer_loop(os_set_tools(st, list.append(os_tools(st), cons(pid, nil))))
+    }
+    RecoveryAsk(reply) -> {
+      // 恢复计数属于外层（每 session 一次），重试不另起 turn。
+      let allowed = os_recovered(st) == false
+      let _ = send(reply, RecoveryAnswer(allowed))
+      if allowed { outer_loop(os_set_recovered(st, true)) } else { outer_loop(st) }
+    }
+    MetaAsk(reply) -> {
+      let _ = send(reply, MetaReply(metas_snapshot(os_meta(st))))
+      outer_loop(st)
+    }
+    MessagesAsk(reply) -> {
+      let hidden = list.foldl(fn(acc, m) {
+        match m {
+          llm.Message(role, _, id, _, _) ->
+                        if role_is_hidden(role) && str.length(id) > 0 { cons(id, acc) } else { acc }
+        }
+      }, nil, os_messages(st))
+      let _ = send(reply, MessagesReply(str.join(hidden, ",")))
+      outer_loop(st)
+    }
+    InnerDone(result) -> {
+      if os_running(st) == false {
+        outer_loop(st)
+      } else {
+        let reason = result_reason(result)
+                let seq = if reason == "max_turns" {
+          append_wal_payload(os_deps(st), result_seq(result), "assistant",
+            "max turns reached", "", nil, false, "")
+        } else { result_seq(result) }
+        // W3-2：events.jsonl 镜像——每 turn 恰一次的单点（原版 mirror 只跟 _turn_end）。
+        let _ = deps_events_mirror(os_deps(st))(mirror_success(reason), mirror_error(reason))
+        // W11-3b E1：TurnEnd 直发 sink 绕过 emit 漏斗，镜像在这里补。
+        // W11-3b-fix FAIL-1：turn_end 镜像必须先于 turn E（flush 触发点）发出，
+        // 才能随本 turn 批次落盘——否则 off 后滞后的 turn_end 会在下一 turn 的
+        // flush 点泄出（破 3a 零增长契约），且末 turn 无后续 flush 时永不落盘
+        // （R8.17 补登记，tests/ORIGIN.md W11-3b-fix）。
+        let turnEndFields = if str.length(reason) == 0 { dict.str_new() }
+          else { dict.str_from_list([dict.Entry("reason", json.JStr(reason))]) }
+        deps_trace_emit(os_deps(st))(trace.event(deps_now(os_deps(st))(),
+          "turn_end", "I", os_trace_id(st), os_turn_span(st), "", "event",
+          turnEndFields))
+        emit_turn_trace(os_deps(st), os_trace_id(st), os_turn_span(st), "E", reason,
+          pid_text(self()))
+        emit_to(os_sink(st), types.TurnEnd(reason))
+        let idle = os_idle(st, result, seq)
+        match os_queue(st) {
+          nil -> outer_loop(idle)
+          cons(p, rest) -> outer_loop(outer_start(os_set_queue(idle, rest), p))
+        }
+      }
+    }
+  }
+}
+
+// W3-2：TurnEnd reason → events.jsonl 镜像 (success, error)。映射推导见
+// tests/ORIGIN.md 的 ctl/events-since-seq 条目（ai6 reason 域四值 → 原版 meta 两字段）。
+pub fn mirror_success(reason) {
+  reason == "done" || reason == "cancelled" || reason == "max_turns"
+}
+
+pub fn mirror_error(reason) {
+  if reason == "error" { "error" } else { "" }
+}
+
+pub fn run_turn(req, deps, sink) -> Pid {
+  spawn(fn {
+    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None)
+    outer_loop(outer_start(base, req))
+  })
+}
+
+// 空闲外层 actor：没有 prompt、没有 WAL/TurnEvent，等待 Hydrate + Enqueue。
+pub fn spawn_idle(deps, sink) -> Pid {
+  spawn(fn {
+    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None)
+    outer_loop(base)
+  })
+}
+
+// 机械保险：一次跑完 OuterState 全部 14 个字段的 getter 与最终值断言。
+// 该 probe 不覆盖每个 setter 路径；逐 setter 覆盖见 outer_state_setters_probe。
+pub fn outer_state_probe(deps, sink) -> String {
+  let other = spawn(fn { 0 })
+  let q0 = cons(types.Prompt("probe-sid", "q", "user", 0, "user"), nil)
+  let base = OuterState(deps, sink, q0, false, false, other, nil, nil, nil,
+    7, "old-trace", "old-span", false, false, nil, option.None)
+  let s1 = os_set_queue(base,
+    cons(types.Prompt("probe-sid", "q2", "user", 0, "user"), nil))
+  let s2 = os_set_cancelled(s1, true)
+  let s3 = os_set_streams(s2, cons(other, nil))
+  let s4 = os_set_tools(s3, cons(other, nil))
+  let s5 = os_set_recovered(s4, true)
+  let s6 = os_update(s5, os_queue(s5), os_cancelled(s5), true, other,
+    os_streams(s5), os_tools(s5),
+    cons(llm.Message("user", "m", "", nil, ""), nil),
+    900, "probe-trace", "probe-span", os_recovered(s5), true, os_meta(s5))
+  let deps_ok = match os_deps(s6) {
+    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> "ok"
+  }
+  let h = match list.nth(os_messages(s6), 0) {
+    llm.Message(role, _, _, _, _) -> role
+  }
+  str.join([
+    str.concat("deps=", deps_ok),
+    str.concat("sink=", if pid_text(os_sink(s6)) == pid_text(sink) { "ok" } else { "bad" }),
+    str.concat("queue=", prompt_text(list.nth(os_queue(s6), 0))),
+    str.concat("cancelled=", bool_text(os_cancelled(s6))),
+    str.concat("running=", bool_text(os_running(s6))),
+    str.concat("inner=", if pid_text(os_inner(s6)) == pid_text(other) { "ok" } else { "bad" }),
+    str.concat("streams=", str.from_int(list.length(os_streams(s6)))),
+    str.concat("tools=", str.from_int(list.length(os_tools(s6)))),
+    str.concat("messages=", h),
+    str.concat("seq=", str.from_int(os_seq(s6))),
+    str.concat("traceId=", os_trace_id(s6)),
+    str.concat("turnSpan=", os_turn_span(s6)),
+    str.concat("recovered=", bool_text(os_recovered(s6))),
+    str.concat("hydrated=", bool_text(os_hydrated(s6)))
+  ], "|")
+}
+
+// W4-4：逐 setter 快照全字段。W4-2 的 probe 只看最终 14 字段值，
+// os_set_queue 漏传 os_seq 仍绿；这里每个 setter 单独构造 base，任一漏改必变。
+fn state_snapshot(st, sink, other) {
+  let deps_ok = match os_deps(st) {
+    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> "ok"
+  }
+  let head = match list.nth(os_messages(st), 0) {
+    llm.Message(role, content, _, _, _) -> str.concat(role, str.concat(":", content))
+  }
+  let inner_ok = if pid_text(os_inner(st)) == pid_text(other) { "ok" } else { "bad" }
+  let sink_ok = if pid_text(os_sink(st)) == pid_text(sink) { "ok" } else { "bad" }
+  str.join([
+    str.concat("deps=", deps_ok),
+    str.concat("sink=", sink_ok),
+    str.concat("queue=", prompt_text(list.nth(os_queue(st), 0))),
+    str.concat("cancelled=", bool_text(os_cancelled(st))),
+    str.concat("running=", bool_text(os_running(st))),
+    str.concat("inner=", inner_ok),
+    str.concat("streams=", str.from_int(list.length(os_streams(st)))),
+    str.concat("tools=", str.from_int(list.length(os_tools(st)))),
+    str.concat("messages=", head),
+    str.concat("seq=", str.from_int(os_seq(st))),
+    str.concat("traceId=", os_trace_id(st)),
+    str.concat("turnSpan=", os_turn_span(st)),
+    str.concat("recovered=", bool_text(os_recovered(st))),
+    str.concat("hydrated=", bool_text(os_hydrated(st))),
+    str.concat("meta=", metas_snapshot(os_meta(st)))
+  ], "|")
+}
+
+pub fn outer_state_setters_probe(deps, sink) -> String {
+  let other = spawn(fn { 0 })
+  let q0 = cons(types.Prompt("setter-q0", "q0", "user", 0, "user"), nil)
+  let q1 = cons(types.Prompt("setter-q1", "q1", "user", 0, "user"), nil)
+  let msg0 = llm.Message("user", "setter-m0", "", nil, "")
+  let msg1 = llm.Message("assistant", "setter-m1", "", nil, "")
+  let meta0 = hydrate.Hydrated(llm.Message("toolResult", "setter-meta", "call-meta", nil, ""),
+    json.JNull, "", "bash", true, true, "message", "", nil, "e-meta")
+  let meta1 = hydrate.Hydrated(llm.Message("user", "setter-summary", "", nil, ""),
+    json.JNull, "", "", false, false, "compactionSummary", "setter-summary", nil, "e-summary")
+  let base = OuterState(deps, sink, q0, false, false, other, cons(other, nil),
+    cons(other, nil), cons(msg0, nil), 31, "setter-t0", "setter-s0", false, false, cons(meta0, nil), option.None)
+  let s_queue = os_set_queue(base, q1)
+  let s_cancelled = os_set_cancelled(base, true)
+  let s_streams = os_set_streams(base, nil)
+  let s_tools = os_set_tools(base, nil)
+  let s_recovered = os_set_recovered(base, true)
+  let result = types.LoopResult("done", msg1, false, false, 47, cons(msg1, nil))
+  let s_idle = os_idle(base, result, 47)
+  let s_update = os_update(base, q1, true, true, other, nil, nil, cons(msg1, nil),
+    59, "setter-t1", "setter-s1", true, true, cons(meta1, nil))
+  str.join([
+    str.concat("queue:", state_snapshot(s_queue, sink, other)),
+    str.concat("cancelled:", state_snapshot(s_cancelled, sink, other)),
+    str.concat("streams:", state_snapshot(s_streams, sink, other)),
+    str.concat("tools:", state_snapshot(s_tools, sink, other)),
+    str.concat("recovered:", state_snapshot(s_recovered, sink, other)),
+    str.concat("idle:", state_snapshot(s_idle, sink, other)),
+    str.concat("update:", state_snapshot(s_update, sink, other))
+  ], "\n")
+}
+
+// 公共控制入口（docs §3）：消息投递给外层 agent actor，由它串行处理。
+pub fn cancel(agent) { let _ = send(agent, types.CancelAgent); 0 }
+
+pub fn enqueue(agent, p) { let _ = send(agent, types.EnqueueAgent(p)); 0 }
+
+// W4-2：旁路水合入口；消息进入外层 actor 的邮箱，与 cancel/enqueue 串行。
+pub fn hydrate(agent, messages, seq) {
+  let _ = send(agent, types.HydrateAgent(messages, seq))
+  0
+}
+
+// W4-5：完整 Hydrated 入口；重复 load 走这里做覆盖，不复用旧幂等入口。
+pub fn hydrate_full(agent, hydrated, seq) {
+  let _ = send(agent, types.HydrateFullAgent(hydrated, seq))
+  0
+}
+
+// W4-5：观测点（仅测试/L2 使用）：读取 actor 内最近一次水合的元数据快照。
+pub fn hydrate_meta_snapshot(agent) -> String {
+  let _ = send(agent, MetaAsk(self()))
+  match recv_after(1000) {
+    MetaReply(snapshot) -> snapshot
+    _ -> "ERR"
+  }
+}
+
+// W6-FINAL/F1：生产自动压缩后读外层内存里的隐藏 toolResult id（仅测试观测）。
+// agent 可能还在处理上一 turn 的收尾消息，单次 recv 会拿到非 MessagesReply；重试若干次。
+pub fn messages_snapshot(agent) -> String {
+  messages_snapshot_attempt(agent, 3)
+}
+
+fn messages_snapshot_attempt(agent, tries) -> String {
+  let _ = send(agent, MessagesAsk(self()))
+  match recv_after(1000) {
+    MessagesReply(snapshot) -> snapshot
+    _ -> if tries > 1 { messages_snapshot_attempt(agent, tries - 1) } else { "ERR" }
+  }
+}
+
+
+// W4-3：只在 agent 空闲且无队列时投递 prompt；忙时返回 false，不改 agent 状态。
+pub fn try_prompt_if_idle(agent, p) {
+  match try_prompt_if_idle_timed(agent, p) {
+    ProbeAccepted -> true
+    _ -> false
+  }
+}
+
+// W4-4：带超时的探测。专用 probe actor 用 recv_after(1000) 等**唯一一次**回复，
+// 1000ms 是单次 reply 的上限：agent actor 正常回复几乎瞬时；超时多半意味着
+// 目标卡在别人的同步 recv 窗口或已退出。超时后调用方显式记 stderr 并把 prompt
+// 排到同一 actor（降级），不重试 probe、不新建 actor。
+// token 由 probe 自带：只有 TimedPromptAccepted(token, _) 才算有效，
+// 陈旧 PromptAccepted / 异型消息 / 超时都返回拒绝类结果。
+pub fn try_prompt_if_idle_timed(agent, p) -> ProbeOutcome {
+  let caller = self()
+  let _ = spawn(fn {
+    let probe = self()
+    let token = pid_text(probe)
+    let _ = send(agent, types.TryPromptAgent(p, probe, token))
+    match recv_after(1000) {
+      TimedPromptAccepted(reply_token, ok) -> {
+        let outcome = if reply_token != token {
+          ProbeStale
+        } else if ok {
+          ProbeAccepted
+        } else {
+          ProbeBusy
+        }
+        let _ = send(caller, ProbeDone(outcome))
+        0
+      }
+      nil -> {
+        let _ = send(caller, ProbeDone(ProbeTimeout))
+        0
+      }
+      _ -> {
+        let _ = send(caller, ProbeDone(ProbeStale))
+        0
+      }
+    }
+  })
+  receive {
+    ProbeDone(result) -> result
+  }
+}
+
+// W4-4：停掉常驻 actor（reap / shutdown）。
+pub fn stop(agent) { let _ = send(agent, types.StopAgent); 0 }
+
+// steer = cancel 当前 in-flight 回合，并把新 prompt 放在队列最前，旧回合 TurnEnd 后立即重启。
+pub fn steer(agent, p) { let _ = send(agent, types.SteerAgent(p)); 0 }

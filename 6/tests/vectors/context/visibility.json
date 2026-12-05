@@ -1,0 +1,91 @@
+{
+  "id": "context/visibility",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/context/message.go:215-229 IsAgentVisible（默认 true，agentVisible=false 不发给模型）；/Users/genius/project/ai/pkg/session/entries.go:91-103 会话日志保留原始消息；docs/modules/05-context.md §2/§5 R5.10、§7",
+  "normalize": [
+    "sort:fields",
+    "script:llm=no-network",
+    "render:llm-message=role|text"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 100,
+      "tierMedium": 50,
+      "tierHigh": 80,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "messages": [
+      {
+        "role": "user",
+        "visible": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "VISIBLE-A"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "visible": false,
+        "content": [
+          {
+            "type": "text",
+            "text": "HIDDEN-MARKER"
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "visible": true,
+        "content": [
+          {
+            "type": "text",
+            "text": "VISIBLE-B"
+          }
+        ]
+      }
+    ],
+    "ask": [],
+    "summary": [],
+    "checks": []
+  },
+  "expect": {
+    "decisions": [],
+    "lastAskCounts": [],
+    "askPrompts": [],
+    "summaryCallCount": 0,
+    "summaryIncludes": [],
+    "summaryExcludes": [],
+    "events": [],
+    "entries": [],
+    "compactKinds": [],
+    "summaryMessages": [],
+    "finalIncludes": [
+      "VISIBLE-A",
+      "VISIBLE-B"
+    ],
+    "finalExcludes": [
+      "HIDDEN-MARKER"
+    ],
+    "builtIncludes": [
+      "VISIBLE-A",
+      "VISIBLE-B"
+    ],
+    "builtExcludes": [
+      "HIDDEN-MARKER"
+    ],
+    "sessionLogIncludes": [
+      "VISIBLE-A",
+      "HIDDEN-MARKER",
+      "VISIBLE-B"
+    ],
+    "errorLeakFree": []
+  },
+  "comment": "visible:false 消息由调用方交给 session 日志（可见），但 build_llm_messages 与下一次 LLM 请求都不含其文本。"
+}

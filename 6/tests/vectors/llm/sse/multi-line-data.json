@@ -1,0 +1,14 @@
+{
+  "id": "llm/sse/multi-line-data",
+  "module": "llm",
+  "source": "原项目 pkg/llm/client.go:264-279（data: 行解析/JSON 解析/[DONE] 终止）；pkg/llm/client_test.go:120-122（usage-only 帧在 [DONE] 前到达）；WHATWG 多行 data 拼接；docs/modules/02-llm.md §5 R2.3-R2.4、§7",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "sse": "data: {\"choices\":[{\"delta\":\ndata: {\"content\":\"multi-line\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "events": ["start", "text_delta:multi-line", "done"],
+    "usage": {"inputTokens": 120, "outputTokens": 5}
+  }
+}

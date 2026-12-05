@@ -1,0 +1,38 @@
+{
+  "id": "hydrate/bad-entry",
+  "module": "agent/hydrate",
+  "source": "规格推导：解码器错误必须显式；format.ta:294-318 的 role/content 校验；原版 /Users/genius/project/ai/pkg/session/entries.go:88-103",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "b1",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "system",
+          "content": [
+            {
+              "type": "text",
+              "text": "x"
+            }
+          ],
+          "timestamp": 1
+        }
+      },
+      {
+        "type": "session",
+        "id": "b2",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "version": 1
+      }
+    ]
+  },
+  "expect": {
+    "errors": [
+      "bad-entry",
+      "bad-entry"
+    ]
+  }
+}

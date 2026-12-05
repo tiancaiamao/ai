@@ -1,0 +1,517 @@
+{
+ "id": "history-cli/contract",
+ "module": "history-cli",
+ "source": "契约 docs/design/history-cli.md H4（limit 20/100、list max-chars 400/2000、read max-chars 20000/50000、摘录≤400、全局 40000+标记）、H6（字面子串/大小写开关/1..1000/0命中 exit 0）、H9（JSONL/单对象/列头仅文本/诊断 stderr/history_truncated）；§5 offset 超界空 content；O1 归档命中、O11/O17 大小写、O12 JSON 形状、O18 --entry 祖先链与 --no-tool。行为锚点 原版 subcommand/history/{output,actions}.go、pkg/session/history.go；ai6 差异（快照/归档进检索与寻址范围、按 entryId 去重、字节口径、毫秒→秒精度 RFC3339、JSON 键序）登记 ORIGIN W8-4b",
+ "normalize": [],
+ "input": {
+  "home": "/home/ai6-contract",
+  "gitRoot": "/repo",
+  "sessionId": "sess-c",
+  "runId": "cbb01",
+  "lines": [
+   "{\"type\":\"session\",\"version\":1,\"id\":\"sess-c\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+   "{\"type\":\"message\",\"id\":\"m-1\",\"parentId\":\"sess-c\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"The AUTH bug is fixed now\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-2\",\"parentId\":\"sess-c\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"auth bug again appears\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-3\",\"parentId\":\"sess-c\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":3,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"kept message three\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"m-3\",\"timestamp\":\"2026-12-01T00:00:04Z\",\"seq\":4,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"post compact\",\"tokensBefore\":500,\"firstKeptEntryId\":\"m-3\"}\n",
+   "{\"type\":\"message\",\"id\":\"m-4\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:05Z\",\"seq\":5,\"message\":{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"tests passed\\nall green\"}],\"timestamp\":0,\"toolName\":\"run_tests\"}}\n",
+   "{\"type\":\"message\",\"id\":\"m-5\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:06Z\",\"seq\":6,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedleyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-6\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:07Z\",\"seq\":7,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g001\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":8,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g002\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":9,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g003\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":10,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g004\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:04Z\",\"seq\":11,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g005\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:05Z\",\"seq\":12,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g006\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:06Z\",\"seq\":13,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g007\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:07Z\",\"seq\":14,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g008\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:08Z\",\"seq\":15,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g009\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:09Z\",\"seq\":16,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g010\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:10Z\",\"seq\":17,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g011\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:11Z\",\"seq\":18,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g012\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:12Z\",\"seq\":19,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g013\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:13Z\",\"seq\":20,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g014\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:14Z\",\"seq\":21,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g015\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:15Z\",\"seq\":22,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g016\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:16Z\",\"seq\":23,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g017\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:17Z\",\"seq\":24,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g018\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:18Z\",\"seq\":25,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g019\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:19Z\",\"seq\":26,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g020\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:20Z\",\"seq\":27,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g021\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:21Z\",\"seq\":28,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g022\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:22Z\",\"seq\":29,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g023\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:23Z\",\"seq\":30,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g024\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:24Z\",\"seq\":31,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g025\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:25Z\",\"seq\":32,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g026\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:26Z\",\"seq\":33,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g027\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:27Z\",\"seq\":34,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g028\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:28Z\",\"seq\":35,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g029\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:29Z\",\"seq\":36,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g030\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:30Z\",\"seq\":37,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g031\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:31Z\",\"seq\":38,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g032\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:32Z\",\"seq\":39,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g033\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:33Z\",\"seq\":40,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g034\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:34Z\",\"seq\":41,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g035\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:35Z\",\"seq\":42,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g036\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:36Z\",\"seq\":43,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g037\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:37Z\",\"seq\":44,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g038\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:38Z\",\"seq\":45,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g039\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:39Z\",\"seq\":46,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g040\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:40Z\",\"seq\":47,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g041\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:41Z\",\"seq\":48,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g042\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:42Z\",\"seq\":49,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g043\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:43Z\",\"seq\":50,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g044\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:44Z\",\"seq\":51,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g045\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:45Z\",\"seq\":52,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g046\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:46Z\",\"seq\":53,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g047\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:47Z\",\"seq\":54,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g048\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:48Z\",\"seq\":55,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g049\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:49Z\",\"seq\":56,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g050\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:50Z\",\"seq\":57,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g051\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:51Z\",\"seq\":58,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g052\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:52Z\",\"seq\":59,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g053\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:53Z\",\"seq\":60,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g054\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:54Z\",\"seq\":61,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g055\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:55Z\",\"seq\":62,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g056\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:56Z\",\"seq\":63,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g057\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:57Z\",\"seq\":64,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g058\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:58Z\",\"seq\":65,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g059\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:59Z\",\"seq\":66,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g060\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:00Z\",\"seq\":67,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g061\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:01Z\",\"seq\":68,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g062\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:02Z\",\"seq\":69,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g063\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:03Z\",\"seq\":70,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g064\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:04Z\",\"seq\":71,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g065\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:05Z\",\"seq\":72,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g066\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:06Z\",\"seq\":73,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g067\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:07Z\",\"seq\":74,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g068\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:08Z\",\"seq\":75,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g069\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:09Z\",\"seq\":76,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g070\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:10Z\",\"seq\":77,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g071\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:11Z\",\"seq\":78,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g072\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:12Z\",\"seq\":79,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g073\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:13Z\",\"seq\":80,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g074\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:14Z\",\"seq\":81,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g075\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:15Z\",\"seq\":82,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g076\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:16Z\",\"seq\":83,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g077\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:17Z\",\"seq\":84,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g078\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:18Z\",\"seq\":85,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g079\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:19Z\",\"seq\":86,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g080\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:20Z\",\"seq\":87,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g081\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:21Z\",\"seq\":88,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g082\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:22Z\",\"seq\":89,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g083\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:23Z\",\"seq\":90,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g084\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:24Z\",\"seq\":91,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g085\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:25Z\",\"seq\":92,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g086\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:26Z\",\"seq\":93,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g087\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:27Z\",\"seq\":94,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g088\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:28Z\",\"seq\":95,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g089\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:29Z\",\"seq\":96,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g090\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:30Z\",\"seq\":97,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g091\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:31Z\",\"seq\":98,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g092\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:32Z\",\"seq\":99,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g093\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:33Z\",\"seq\":100,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g094\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:34Z\",\"seq\":101,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g095\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:35Z\",\"seq\":102,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g096\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:36Z\",\"seq\":103,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g097\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:37Z\",\"seq\":104,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g098\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:38Z\",\"seq\":105,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g099\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:39Z\",\"seq\":106,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g100\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:40Z\",\"seq\":107,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g101\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:41Z\",\"seq\":108,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g102\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:42Z\",\"seq\":109,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g103\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:43Z\",\"seq\":110,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g104\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:44Z\",\"seq\":111,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g105\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:45Z\",\"seq\":112,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g106\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:46Z\",\"seq\":113,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g107\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:47Z\",\"seq\":114,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g108\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:48Z\",\"seq\":115,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g109\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:49Z\",\"seq\":116,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g110\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:50Z\",\"seq\":117,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g111\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:51Z\",\"seq\":118,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g112\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:52Z\",\"seq\":119,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g113\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:53Z\",\"seq\":120,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g114\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:54Z\",\"seq\":121,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g115\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:55Z\",\"seq\":122,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g116\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:56Z\",\"seq\":123,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g117\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:57Z\",\"seq\":124,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g118\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:58Z\",\"seq\":125,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g119\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:01:59Z\",\"seq\":126,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"message\",\"id\":\"m-g120\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:02:00Z\",\"seq\":127,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}],\"timestamp\":0}}\n"
+  ],
+  "files": [
+   {
+    "path": "compactions/compaction_c-1.jsonl",
+    "lines": [
+     "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"kept message three\"}],\"timestamp\":1796083230000,\"entryId\":\"m-3\"}\n"
+    ]
+   },
+   {
+    "path": "compactions/archived_00001.jsonl",
+    "lines": [
+     "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"archived auth bug note\"}],\"timestamp\":1796083200000}\n"
+    ]
+   }
+  ],
+  "actions": [
+   {
+    "case": "list-default-limit-20",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01"
+    ],
+    "exit": 0,
+    "out_contains": "showing 20 of 100+ item(s)"
+   },
+   {
+    "case": "list-limit-clamp-200-global-truncated",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--limit",
+     "200",
+     "--max-chars",
+     "2000"
+    ],
+    "exit": 0,
+    "out_last": "…[output truncated at 40000 chars, refine your query]",
+    "out_not_contains": "showing "
+   },
+   {
+    "case": "list-json-global-truncated",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--limit",
+     "200",
+     "--max-chars",
+     "2000",
+     "--json"
+    ],
+    "exit": 0,
+    "out_last": "{\"history_truncated\":true,\"notice\":\"…[output truncated at 40000 chars, refine your query]\"}",
+    "out_not_contains": "ENTRY_ID"
+   },
+   {
+    "case": "list-maxchars-default-400",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--limit",
+     "200",
+     "--oldest-first"
+    ],
+    "exit": 0,
+    "out_contains": "m-6\tuser\t2026-12-01T00:00:07Z\tchars=2500\n    LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL…[truncated, 2500 chars total]\n"
+   },
+   {
+    "case": "list-maxchars-clamp-2000",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--limit",
+     "200",
+     "--oldest-first",
+     "--max-chars",
+     "3000"
+    ],
+    "exit": 0,
+    "out_contains": "m-6\tuser\t2026-12-01T00:00:07Z\tchars=2500\n    LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL…[truncated, 2500 chars total]\n"
+   },
+   {
+    "case": "search-excerpt-400",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "needle"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "m-5\tuser\twindow=c-1\t2026-12-01T00:00:06Z\n    …xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedleyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…\n\n",
+     "1 match(s)\n"
+    ]
+   },
+   {
+    "case": "search-case-insensitive",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "auth bug"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "m-1\tuser\twindow=sess-c\t2026-12-01T00:00:01Z\n    The AUTH bug is fixed now\n\n",
+     "m-2\tassistant\twindow=sess-c\t2026-12-01T00:00:02Z\n    auth bug again appears\n\n",
+     "archived_00001.jsonl:0\tuser\twindow=\t2026-12-01T00:00:00Z\n    archived auth bug note\n\n",
+     "3 match(s)\n"
+    ]
+   },
+   {
+    "case": "search-case-sensitive-upper",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "AUTH bug",
+     "--case-sensitive"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "m-1\tuser\twindow=sess-c\t2026-12-01T00:00:01Z\n    The AUTH bug is fixed now\n\n",
+     "1 match(s)\n"
+    ]
+   },
+   {
+    "case": "search-case-sensitive-lower",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "auth bug",
+     "--case-sensitive"
+    ],
+    "exit": 0,
+    "out_contains": "2 match(s)\n",
+    "out_not_contains": "AUTH"
+   },
+   {
+    "case": "search-zero-hit",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "zzz"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "0 match(s)\n"
+    ]
+   },
+   {
+    "case": "search-zero-hit-json",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "zzz",
+     "--json"
+    ],
+    "exit": 0,
+    "out": []
+   },
+   {
+    "case": "search-query-1000-ok",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "0 match(s)\n"
+    ]
+   },
+   {
+    "case": "search-query-1001-rejected",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+    ],
+    "exit": 1,
+    "err_contains": "search query exceeds 1000 characters"
+   },
+   {
+    "case": "search-limit-2-of-120",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "gg",
+     "--limit",
+     "2"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "m-g001\tuser\twindow=c-1\t2026-12-01T00:00:01Z\n    ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg…\n\n",
+     "m-g002\tuser\twindow=c-1\t2026-12-01T00:00:02Z\n    ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg…\n\n",
+     "showing 2 of 120 match(s)\n"
+    ]
+   },
+   {
+    "case": "read-archive-item",
+    "action": "read",
+    "args": [
+     "--id",
+     "cbb01",
+     "--entry",
+     "archived_00001.jsonl:0"
+    ],
+    "exit": 0,
+    "out": [
+     "entry_id: archived_00001.jsonl:0\nrole: user\ntimestamp: 2026-12-01T00:00:00Z\ntotal_chars: 22\n\narchived auth bug note\n"
+    ]
+   },
+   {
+    "case": "read-json-single-object",
+    "action": "read",
+    "args": [
+     "--id",
+     "cbb01",
+     "--entry",
+     "m-1",
+     "--json"
+    ],
+    "exit": 0,
+    "out": [
+     "{\"content\":\"The AUTH bug is fixed now\",\"entry_id\":\"m-1\",\"role\":\"user\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"total_chars\":25,\"window_id\":\"sess-c\"}"
+    ]
+   },
+   {
+    "case": "read-offset-beyond-end",
+    "action": "read",
+    "args": [
+     "--id",
+     "cbb01",
+     "--entry",
+     "m-1",
+     "--offset-chars",
+     "99999"
+    ],
+    "exit": 0,
+    "out": [
+     "entry_id: m-1\nrole: user\ntimestamp: 2026-12-01T00:00:01Z\ntotal_chars: 25\n\n"
+    ]
+   },
+   {
+    "case": "read-offset-negative",
+    "action": "read",
+    "args": [
+     "--id",
+     "cbb01",
+     "--entry",
+     "m-1",
+     "--offset-chars",
+     "-1"
+    ],
+    "exit": 1,
+    "err_contains": "--offset-chars must not be negative"
+   },
+   {
+    "case": "read-maxchars-default-20000",
+    "action": "read",
+    "args": [
+     "--id",
+     "cbb01",
+     "--entry",
+     "m-6"
+    ],
+    "exit": 0,
+    "out_contains": "total_chars: 2500\n\nLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL"
+   },
+   {
+    "case": "list-entry-chain",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--entry",
+     "m-2"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tTIMESTAMP(UTC)\tCHARS\n",
+     "m-2\tassistant\t2026-12-01T00:00:02Z\tchars=22\n    auth bug again appears\n\n",
+     "m-1\tuser\t2026-12-01T00:00:01Z\tchars=25\n    The AUTH bug is fixed now\n\n",
+     "2 item(s)\n"
+    ]
+   },
+   {
+    "case": "search-no-tool",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "tests passed"
+    ],
+    "exit": 0,
+    "out_contains": "m-4\ttool\twindow=c-1\t2026-12-01T00:00:05Z"
+   },
+   {
+    "case": "search-no-tool-filtered",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "tests passed",
+     "--no-tool"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tWINDOW_ID\tTIMESTAMP(UTC)\n",
+     "0 match(s)\n"
+    ]
+   },
+   {
+    "case": "list-window-c1-oldest-first",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--window",
+     "c-1",
+     "--oldest-first",
+     "--limit",
+     "3"
+    ],
+    "exit": 0,
+    "out": [
+     "ENTRY_ID\tROLE\tTIMESTAMP(UTC)\tCHARS\n",
+     "m-3\tuser\t2026-12-01T00:00:03Z\tchars=18\n    kept message three\n\n",
+     "m-4\ttool\t2026-12-01T00:00:05Z\tchars=22\n    tool: run_tests\n    tests passed\n    all green\n\n",
+     "m-5\tuser\t2026-12-01T00:00:06Z\tchars=600\n    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedleyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy…[truncated, 600 chars total]\n\n",
+     "showing 3 of 100+ item(s)\n"
+    ]
+   },
+   {
+    "case": "list-window-unknown",
+    "action": "list",
+    "args": [
+     "--id",
+     "cbb01",
+     "--window",
+     "c-9"
+    ],
+    "exit": 1,
+    "err_contains": "history window c-9 not found"
+   },
+   {
+    "case": "search-multiword-literal",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb01",
+     "AUTH bug is"
+    ],
+    "exit": 0,
+    "out_contains": "The AUTH bug is fixed now",
+    "out_not_contains": "again appears"
+   }
+  ]
+ },
+ "expect": {}
+}

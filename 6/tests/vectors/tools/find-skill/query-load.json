@@ -1,0 +1,44 @@
+{
+  "id": "tools/find-skill/query-load",
+  "module": "tools",
+  "source": "原项目 pkg/tools/find_skill.go:102-176（分词、name/description/aliases/keywords/useWhen/categories 不区分大小写子串）、315-327（load 返回 SKILL.md）；docs/modules/03-tools.md §5、§6 R3.10；skill 字段来自 modules/config.ta:21-24",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {
+      "/skills/tmux/SKILL.md": "# tmux skill\n\nUse tmux for long running jobs.\n",
+      "/skills/review/SKILL.md": "# review skill\n"
+    },
+    "skills": [
+      {"name": "tmux", "description": "Skill for orchestration of terminal sessions", "path": "/skills/tmux/SKILL.md", "aliases": ["session-management"], "keywords": ["worktree"], "useWhen": ["long running tasks"], "categories": ["terminal"]},
+      {"name": "review", "description": "Review code changes", "path": "/skills/review/SKILL.md", "aliases": ["code-review"], "keywords": ["audit"], "useWhen": ["tmux work"], "categories": ["quality"]}
+    ],
+    "steps": [
+      {"tool": "find_skill", "args": {"query": "tmux"}},
+      {"tool": "find_skill", "args": {"query": "orchestration"}},
+      {"tool": "find_skill", "args": {"query": "code-review"}},
+      {"tool": "find_skill", "args": {"query": "audit"}},
+      {"tool": "find_skill", "args": {"query": "long"}},
+      {"tool": "find_skill", "args": {"query": "quality"}},
+      {"tool": "find_skill", "args": {"query": "tmux", "load": true, "name": "tmux"}}
+    ]
+  },
+  "expect": {
+    "results": [
+            {"ok": true, "output_contains": ["- tmux:", "- review:", "Use find_skill with name=<skill_name> and load=true to read the full skill."]},
+      {"ok": true, "output_contains": ["- tmux:", "Path: /skills/tmux/SKILL.md"]},
+      {"ok": true, "output_contains": ["review:"]},
+      {"ok": true, "output_contains": ["review:"]},
+      {"ok": true, "output_contains": ["tmux:"]},
+      {"ok": true, "output_contains": ["review:"]},
+      {"ok": true, "output": "# tmux skill\n\nUse tmux for long running jobs.\n"}
+    ],
+    "proc_calls": [],
+    "fs_calls": ["read:/skills/tmux/SKILL.md"]
+  }
+}

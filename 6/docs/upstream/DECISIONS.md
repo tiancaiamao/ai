@@ -1,0 +1,159 @@
+# DECISIONS —— 原版设计 × ai6 现状：需要用户拍板的取舍
+
+> **状态：20 篇全部核实完毕**（16 篇顶层 + 4 篇 ADR；`evolve-*` 5 篇按用户指示跳过，`archive/` 4 篇留待最后）。
+> 事实标准：原版代码 @ `ae5b307`。逐篇证据：`docs/upstream/analysis/<doc>.md`（A 声明 / B 判定 / C 文档漏写 / D 与 ai6 差异 / E 建议 / F 问题）。
+> 判定分布（20 篇合计）：约 100+ 条声明中约 55% 准确、28% 部分准确、6% 与代码冲突、11% 未实现/过时。
+>
+> 本节按「**P0 必须你定** / **P1 我按建议默认（可否决）** / **P2 明确不做** / **P2 仅记录**」分级。
+
+---
+
+## ✅ 用户已拍板（2026-11-27，以此为准）
+
+| # | 决定 | 备注 |
+|---|---|---|
+| Q1 | **按原版**：每进程一个 `App` + 一个长寿命 `Agent`，turn 只是消息驱动、状态不随 turn 销毁 | 结构性根因，先改 |
+| Q2 | **收敛**：只保留 ACP 单协议，`Conn` 抽象 stdio / Unix socket；`ls/send/watch/kill` 变成 ACP client | ctl JSONL 退场 |
+| Q3 | **做**：`session/load` 真水合（CWD → prompt/prefix → 历史 → compactor） | 失忆主症 |
+| Q4 | **(c) 折中**：线性 WAL + 原版兼容外壳（header、`meta.json`、git 根 sanitize 目录、快照按 entryID 命名） | 见下「fork/rewind」 |
+| Q5 | **接受**：git 根 sanitize 目录 + resume 恢复 CWD | |
+| Q6 | **严格按原版设计**：真 ask-LLM（超时/失败兜底）、canary、官方摘要模板、3 次重试、archived 分页、`compaction_hint`、`toolout/`、`/compact` 三态、按 token 切分（`KeepRecentTokens=20000`、强制 30%） | 上下文管理是核心功能，不简化 |
+| Q7 | **确认按原版**：前缀冻结 + skills 先于 instructions + 真实实现 `ctx_build` | |
+
+**附加硬约束（用户强调）**
+
+1. **`/resume` 必须完整支持**（实际使用中最重要的一条）；目录行为按原版（git 根 sanitize + `meta.json` cwd 恢复）。
+2. **fork / rewind 不做**（用户实际几乎不碰）→ 因此 entry **树**、`branch_summary`、`leafID`、`ForkSessionFrom` 可明确跳过；Q4(c) 范围因此缩小为「线性 + 兼容外壳 + 一个可选 `parentId` 字段预留」。`/fork` 返回明确 unsupported 并写入 `tests/ORIGIN.md`。
+3. **前缀缓存友好性是硬指标**：命中与不命中价格天差地别。设计必须写成可检查的不变量（前缀每 session 冻结一次、消息只追加、压缩 ask 的请求前缀与正常 turn 逐字相同、不在 turn 中途重排任何 system/前缀内容）。
+
+---
+
+## ✅ 第二轮问答（2026-11-27，覆盖之前所有「待确认」）
+
+| # | 问题 | 用户答复 | 落到哪里 |
+|---|---|---|---|
+| 1 | base 目录 | **用 `~/.ai`**（与原版共用）。理由：对外接口不变时，文件格式属内部实现 | `session-and-resume.md` S11/S12、A6；`agent-control.md` A6；`history-cli.md` A5；`prompt-injection.md` A8 |
+| 2 | AGENTS.md 查找范围 | **按原版**：仅 `<cwd>/.ai/AGENTS.md` + `<cwd>/AGENTS.md` 两级，不递归父目录、不截断 | `prompt-injection.md` §5 |
+| 3 | canary 强制压缩失败 | **按代码事实**：不重试、不二次压缩；canary 留历史，下次 ask 再触发；idle 路径不重试 | `context-management.md` §3 |
+| 4 | 安全面 | **可以不做 hooks**（含 `destructive_guard` 的 ai6 版本）；`allowedRoots` 收紧保留，登记 ORIGIN | `security-and-simplification.md` §4 |
+| 5 | role 目录 | **不内建**：role 全部来自 `~/.ai/roles/<name>/`，其中 `example`/`orchestrator`/`validator` 是指向项目 `roles/*` 的符号链接，`claw`/`coder`/`reviewer` 是实目录；用户可自建 | `role-and-instructions.md` §2.2 |
+| 6 | session 大文件 | **必须 lazy 加载**（自上次 compaction 点加载），不得全量读；`EnsureFullyLoaded` 仅用于需要全量的路径 | `session-and-resume.md` S12 + §5.1 |
+| 7 | 测试覆盖率 | **后续要补，可延后但不放弃**：先以来源追踪为主门，覆盖率门按原版 `pkg/` 82% 排 P1 | `test-strategy.md` A2 |
+
+> 附带结论：共用 `~/.ai` 使「ai6 写出的会话必须能被原版 `ai` 读取」成为硬约束（S11）；这条同时是格式正确性的最好验收向量（O13 交叉加载）。
+
+---
+
+## P0 —— 阻塞架构整改（已定，保留原分析供溯源）
+
+### Q1 内核形态：单进程单 `App` + 长寿命 `Agent`（原版）还是每 turn 新 actor（ai6 现状）
+
+原版（代码事实）：
+- `serve` 每进程只有一个 `App` 与一个**长寿命** `Agent`；多客户端经 `Hub` 接到同一 ACP server；turn 结束进程不退出（`pkg/app/protocol.go:26-45`、`pkg/transport/hub.go:61-72`、`subcommand/run/run.go:383-390`）。
+- `ai acp` **不是裸 stdio 管道**：它同时注册 run meta、events 镜像与 Unix control socket，所以能被 `ai ls/send/watch` 看见（`subcommand/acp/acp.go:5-8`、`subcommand/run/run.go:113-130`）。
+- `Agent` 持有 messages/queue/cancel 是**进程级状态**；turn 只是它的一个执行片段。
+
+ai6 现状：`serve` 用 wrapper actor，每 turn `agent_loop.run_turn` 新建 actor（`src/deps.ta:733-755`、`modules/agent/loop.ta:959-963`）；ACP `start_turn` 亦然（`src/main.ta:718-722`）——**这是「失忆」类问题的结构性根源**。
+
+**建议：按原版改成进程级长寿命 agent actor**（turn 只是消息驱动，状态不随 turn 销毁）。风险：`modules/agent/loop.ta` 与 `src/deps.ta`/`src/main.ta` 都要改，ctl 与 acp 两条路径同时受影响。
+
+### Q2 协议与传输：收敛到 ACP + 可替换 `Conn`，还是保留 ctl JSONL 双前端
+
+原版：**唯一 public protocol 是 ACP**；transport 可替换（stdio / Unix socket / hub）；`serve/watch/send/kill` 都是「ACP over Unix socket」的本地 client（`pkg/protocol/acp.go:231-252`、`pkg/transport/unixsocket.go:26`、`subcommand/send/send.go:71-84`）。ctl 不是独立协议。旧 `pkg/rpc` 已移除（`subcommand/run` 取代）。
+
+ai6 现状：ACP 只有 stdio（`src/acp_io.ta:1-4`）；`serve/watch/send/kill` 走**自建 TCP loopback JSONL**（`src/transport.ta:1-3`、`modules/ctl/protocol.ta:1-2`）；两套协议两套语义。
+
+**建议：收敛为单协议**——ACP 为唯一协议，`Conn` 抽象出 stdio / Unix socket 两种；ctl 控制面（kill/ls/subscribe）也走 ACP（原版用 `_turn_end`、`__seq`、`run.json` 扫描实现）。**这是 D1/D2 的根因，也是「ACP 前端失忆」的一半原因。**
+影响：`modules/ctl/*` 大半重写或降级为薄 client；`ai ls/send/watch/kill` 的 CLI 语义要按原版重核。
+
+### Q3 `session/load` 是否 P0 做「真水合」
+
+原版（`pkg/app/rpc_session_handlers.go`、`rpc_helpers.go:99-140`）：`session/load` 会
+① 恢复 CWD → ② 重建 system prompt / agent-context prefix → ③ 把历史灌进 `RecentMessages` → ④ 按新 session 目录**重建 compactor**；然后才回放 UI 历史。
+ai6 现状：只回放 WAL 给前端（`modules/acp/server.ta:151-175`），agent 上下文**没有装载**→ ACP 客户端 resume 后表现为「失忆」。
+
+**建议：P0 必做**（这是用户最初报告的核心症状）。
+
+### Q4 会话存储：entry 树还是线性 WAL
+
+| 维度 | 原版 | ai6 |
+|---|---|---|
+| 结构 | **entry 树**：`parentId` + `leafID`，entry 类型 `session/message/compaction/branch_summary/session_info` | 线性 WAL `seq/type/ts/payload`，3 种 type |
+| 目录 | `~/.ai/sessions/--<git 根 sanitize>--/<uuid>/`（跨 worktree 共享）+ `meta.json` | `~/.ai6/sessions/<uuid>/`（UUID 平铺） |
+| 装载 | lazy 尾部扫描 + synthetic entry + `EnsureFullyLoaded` | `Init` 全量读 |
+| 快照 | `compactions/compaction_<entryID>.jsonl` | `snapshot-<seq>.json` |
+| 派生 | fork（`ForkSessionFrom`）/ rewind / 树回溯 / `branch_summary` | 全缺（`/fork` 返回 unsupported，`src/deps.ta:1504`） |
+
+**选项**：(a) 完整移植树；(b) 保持线性、永久放弃 fork/rewind；(c) **折中**：线性 WAL + 原版兼容外壳（header、`meta.json` 含 role/cwd、git 根 sanitize 目录、快照按 entryID 命名），树列为后续。
+**建议：(c)**。理由：直接解决 resume CWD 与 ACP 前端按目录取历史，不动内核；树模型与 fork 待 ACP 水合稳定后再评估。
+
+### Q5 session 根目录 + resume 是否恢复 CWD
+
+**建议：两者都按原版**（git 根 sanitize 目录；`meta.json.currentWorkdir` 恢复 CWD）。若拒绝 sanitize，需接受「同一仓库不同 worktree 互相看不见 session」。
+
+### Q6 压缩链路的完整性（「失忆」体感的主要来源之一）
+
+| 项 | 原版 | ai6 现状 | 建议 |
+|---|---|---|---|
+| ask-LLM 决策 | 真问 LLM：10min/2min 超时、Done 校验、ask 失败则直接压缩兜底 | `ask` 注入 `fn(){true}`（`src/deps.ta:1667`）——**从不真问** | **P0 补齐** |
+| 摘要调用 | 3 次重试 + thinking 兜底 + cache-friendly 前缀 + 官方 64 行模板 | 单次调用 + 一句话 prompt（`modules/context/compact.ta:13`） | **P0 补模板与重试** |
+| canary 退化检测 | 每次压缩后种 canary，recall 失败强制再压缩 | 全仓无 canary | **P0 补** |
+| 归档与召回 | `archived_NNNNN.jsonl` 分页、`compaction_hint` 尾消息、`toolout/` 完整输出落盘、`ai history` 分页 | 全缺（压缩后历史不可召回） | hint + toolout + archived **P0**；`ai history` 见 Q12 |
+| `/compact` 三态 | 空闲同步 / streaming 返回 `{"status":"queued"}` / 失败 error | 只有同步 | P1 |
+| 切分策略 | 按 token（`KeepRecentTokens=20000`，强制 30% 切分） | 固定保留最近 5 条 | P1，建议先按 token |
+
+### Q7 Prompt 前缀：冻结 + 顺序 + 真实实现
+
+代码事实（`pkg/app/rpc_helpers.go:37-75`、`builder.go:133-164`）：
+- `<agent:skills>` + `<agent:instructions>` 拼成**一条 user 消息前缀**，按 `sessionID + cwd` **冻结**；注释明确：重建会丢供应商前缀缓存、并让压缩 ask 与正常 turn 发散。
+- 顺序 **skills 先、instructions 后**；ai6 设计写反（`docs/modules/06-agent.md`）。
+- ai6 真实 deps 的 `ctx_build` 是**恒等函数**（`src/deps.ta:1655`），只有 fake 产出前缀（`tests/fake_agent.ta:588-594`）→ **实现缺口**，不只是设计分歧。
+
+**建议：P0** —— 前缀冻结 + skills 先 + 真实实现 `ctx_build`，三处一起改。
+
+---
+
+## P1 —— 我按下面默认执行，你不反对就不用回
+
+| # | 项 | 我的默认 |
+|---|---|---|
+| Q8 | `/find_skill` 排序与统计 | 移植原版：topN=10、7 级 relevance rank、usage 统计 + `0.5^(1/4)` 衰减（现为字典序、无统计）；文档里的 7/24 是错的 |
+| Q9 | `AGENTS.md` loader / role 装配 | 按原版补 instructions loader 与 `--role` → system prompt 装配；`middlewares`/hooks **不做** |
+| Q10 | `/env` | 补：bash 子进程作用域、不写进程环境、secret 只回请求方且**不入会话历史**。注意 ai6 现在「命令回复进 replay entries 并广播」，**必须同时改掉**，否则 secret 落历史 |
+| Q11 | `ai history` / `session-history` skill | 先延后（依赖 Q4 的存储外壳）；在 `tests/ORIGIN.md` 记为 deferred，而非「等价」 |
+| Q12 | 补 `models` / `login-codex` 子命令 | 补 `models`（小成本）；`login-codex` 按原版 OAuth 流程，**refresh + 代理不做**（写 ORIGIN） |
+| Q13 | fork / rewind | 跟随 Q4 选 (c) 时延后；`/fork` 继续返回明确 unsupported |
+| Q14 | 契约确认 | 接受原版「catalog 放 `result`、不 emit `config_option_update`」与「`_turn_end` 是统一 turn 边界」为正式契约 |
+| Q15 | `watch --since` | 承认它是读 `events.jsonl` 的文件旁路（原版事实），不强行并入 ACP |
+
+---
+
+## P2 —— 建议明确「不做」（写进 ORIGIN 作有意偏离）
+
+| 项 | 依据 |
+|---|---|
+| planner / evolve 全套 | 原版只是 `scripts/evolve_loop.sh` 的输入；用户已定 evolve 不做 |
+| workflow engine（ADR002 全部） | 原版与 ai6 都无实现，纯计划 |
+| tmux 自动清理 / `start_subagent` / `wait_all_sessions` / stale kill（ADR003 主体） | 原版无实现证据；ai6 ctl 不创建 tmux |
+| middleware / hooks（role-design 的扩展点） | 与 ai6 `Deps` 注入模型重叠，收益低 |
+| Codex OAuth refresh + 代理支持 | 可写 ORIGIN 作有意简化 |
+| `.ag/` 存储、pluggable backend registry、performance 表 | 原版无可实现证据 |
+
+---
+
+## P2 —— 原版文档自身错误（仅记录：说明「文档不能照抄」）
+
+| 文档 | 与代码冲突/过时之处 |
+|---|---|
+| `session-format.md` | `parentSession` 是**路径**不是 UUID；role 为 `user/assistant/toolResult` 且 tool call 是 content block（`arguments` 为 map）；`AgentState` 不持久化；`lastCompactionId`/`branch_summary`/`firstKeptEntryId`/`tokensBefore` **无生产写入者** |
+| `context-management.md` | 阈值并非不可配置（`Config.LLMDecide` 可覆盖）；无 `llmDecideAnswer` 缓存；`EstimateTokens` 纯 `chars/4`（无 usage 回灌）；summary 并非总在 recent；`checkpoint_manager.go` **不存在** |
+| `skill-progressive-disclosure.md` | topN 实为 10（非 7）；冷启动上限 10（非 24）；`<agent:skills>` 是**冻结**前缀（非每轮重排） |
+| `test-strategy.md` | 文件表大面积过时；`make test` 实为 `go test ./pkg/... -timeout 30s`；E2E 默认 provider 与文档写法冲突 |
+| `review-async-behavior-steer-events-autobg.md` | 主体机制**已回退**：无 `DrainEvent`/`eventQueue`/`popEvent`/`detach`；HEAD 的 steer = cancel + 新 prompt |
+| `design-history-cli.md` | run ID 注入是 `<agent:runtime_state/>` 内 `run_id:`；skill 手册 144 行（非 ~50）；`--local`/`origin` 未实现 |
+| `planner-system-prompt.md` | 5 级容错兜底（非严格拒绝）；多目标仅 WARN；8KB 预算只在 prompt 无代码校验 |
+| `README.md`（upstream） | ADR002/003 在本表标 Superseded，但 ADR 文件本体仍写 Accepted |
+| `role-design.md` | `--role` 由 run 解析后转发 serve（非 acp）；`/resume` 不重载 role；缺 system_prompt 只告警回退 |
+| `ai-agent-control.md` | `watch --follow` 是 ACP stream 而非文件 poll；slash 走 `app.commands.Register` allow-list |
+| `architecture.md` | `pkg/rpc`/`pkg/run` 目录不存在；ExecutorPool 无 per-tool timeout（工具自理）；system prompt/prefix 建一次不重建；entry 无 `truncate` 类型 |
+| `rpc-protocol.md` | `config_option_update` 无 emit；catalog 在 result 里三种拼写；`send --wait` 实际等 `_turn_end` |

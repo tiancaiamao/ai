@@ -1,0 +1,84 @@
+// tests/system_prompt_test.ta — R3 附加 A：--system-prompt 解析向量（L1）。
+import "ai6:modules/ctl/flags" as flags
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+type WarnRec { WarnRec(text : String) }
+type WarnAsk { WarnAsk(reply : Pid) }
+
+fn warn_recorder(lines) {
+  receive {
+    WarnRec(text) -> warn_recorder(list.append(lines, [text]))
+    WarnAsk(reply) -> {
+      let _ = send(reply, lines)
+      warn_recorder(lines)
+    }
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn repeat(text, n) {
+  list.foldl(fn(acc, _) { str.concat(acc, text) }, "", list.range(0, n))
+}
+
+fn read_from(files, path) {
+  let x = json.object_get(files, path)
+  if json.is_string(x) { json.string_value(x) }
+  else if path == "/large.txt" { repeat("x", 70000) }
+  else { nil }
+}
+
+fn run_case(v, files, role, c) {
+  let rec = spawn(fn { warn_recorder(nil) })
+  let flag = js(c, "flag", "")
+  let warn = fn(msg) { let _ = send(rec, WarnRec(msg)); 0 }
+  let got = flags.resolve_system_prompt(flag, role, fn(path) { read_from(files, path) }, warn)
+  let _ = send(rec, WarnAsk(self()))
+  let warnings = receive { xs -> xs }
+  let label = str.concat(harness.vector_id(v), str.concat(" (", str.concat(js(c, "name", "?"), "): ")))
+  let err = js(c, "error", "")
+  if str.length(err) > 0 {
+    match got {
+      result.Ok(text) -> harness.check(str.concat(label, "error"), false)
+      result.Err(msg) -> harness.check(str.concat(label, "error"),
+        str.index_of(msg, err) == 0)
+    }
+  } else {
+    match got {
+      result.Err(_) -> harness.check(str.concat(label, "value"), false)
+      result.Ok(text) -> {
+        let expect = js(c, "expect", "")
+        let n = ji(c, "expect_length", 0)
+        let ok = if n > 0 { str.length(text) == n } else { text == expect }
+        let a = harness.check(str.concat(label, "value"), ok)
+        let want_warn = js(c, "warn", "")
+        let seen = list.foldl(fn(acc, w) { acc || str.index_of(w, want_warn) >= 0 },
+          false, warnings)
+        a + harness.check(str.concat(label, "warn"),
+          str.length(want_warn) == 0 || seen)
+      }
+    }
+  }
+}
+
+pub fn main() {
+  let v = harness.load_vector("tests/vectors/ctl/system-prompt.json")
+  let input = json.object_get(v, "input")
+  let files = json.object_get(input, "files")
+  let role = js(input, "role", "")
+  let failures = list.foldl(fn(n, c) { n + run_case(v, files, role, c) }, 0,
+    json.array_items(json.object_get(input, "cases")))
+  harness.finish("system prompt", failures)
+}

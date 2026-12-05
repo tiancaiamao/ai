@@ -1,0 +1,27 @@
+{
+  "id": "acp/send-wait-turn-end",
+  "module": "acp",
+  "source": "原源码 /Users/genius/project/ai/pkg/protocol/acp.go:350-410（_turn_end 才清 pending）+ /Users/genius/project/ai/subcommand/send/send.go:99-165；任务书 W3-3 目标 4：证明 ACP send --wait 的完成由 _turn_end 驱动，JSON-RPC result 与 ctl TurnEnd 帧都不参与",
+  "normalize": [],
+  "input": {
+    "session_id": "sid",
+    "text": "fix it",
+    "run_id": "run-1",
+    "result_stop_reason": "end_turn"
+  },
+  "expect": {
+    "pending_after_prompt_result": true,
+    "done_after_turn_end": true,
+    "exit_code": 0,
+    "reason": "done",
+    "turn_end_output": [
+      "{\"method\":\"update\",\"params\":{\"event\":{\"reason\":\"done\",\"type\":\"TurnEnd\"},\"seq\":1}}"
+    ],
+    "forbidden_ctl_methods": [
+      "subscribe",
+      "prompt",
+      "shutdown",
+      "cancel"
+    ]
+  }
+}

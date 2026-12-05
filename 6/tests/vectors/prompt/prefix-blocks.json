@@ -1,0 +1,42 @@
+{
+  "id": "prompt/prefix-blocks",
+  "module": "prompt",
+  "source": "契约 docs/design/prompt-injection.md:24,105-113 P1/§4.1；docs/design/role-and-instructions.md:34,163-192 I10/§4.3-4.4；/tmp/w5-audit.md §2 G5.1/G5.2/G5.4；.pge/w5-decisions.md W5-D1/D2/D11；任务书 W5-7",
+  "normalize": [],
+  "input": {
+    "first_user": "第一条真实输入",
+    "cases": [
+      {
+        "name": "both-blocks-one-user-message",
+        "skills": "- alpha: first\n- beta: second",
+        "instructions": "RULE-LINE\n\tsecond",
+        "expect": "<agent:skills>\n- alpha: first\n- beta: second\n</agent:skills>\n\n<agent:instructions>\nRULE-LINE\n\tsecond\n</agent:instructions>",
+        "expect_messages": 2
+      },
+      {
+        "name": "skills-only",
+        "skills": "- alpha: first",
+        "instructions": "",
+        "expect": "<agent:skills>\n- alpha: first\n</agent:skills>",
+        "expect_messages": 2
+      },
+      {
+        "name": "instructions-only",
+        "skills": "",
+        "instructions": "RULE-LINE",
+        "expect": "<agent:instructions>\nRULE-LINE\n</agent:instructions>",
+        "expect_messages": 2
+      },
+      {
+        "name": "both-empty-omitted",
+        "skills": "",
+        "instructions": "",
+        "expect": "",
+        "expect_messages": 1
+      }
+    ]
+  },
+  "expect": {
+    "note": "expect/expect_messages 均在 input.cases；每条 case 由 tests/prompt_test.ta 逐项断言 prefix_text 与 ctx_build 的字节序/消息数"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "id": "config/default-path",
+  "module": "config",
+  "source": "原项目 pkg/config/config.go:183-196 ResolveConfigPath/GetDefaultConfigPath；docs/modules/01-config.md §7",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6"},
+    "files": {
+      "/home/ai6/.ai/config.json": "{\"thinkingLevel\":\"high\"}"
+    }
+  },
+  "expect": {
+    "config_path": "/home/ai6/.ai/config.json",
+    "path_source": "default",
+    "thinking": "high"
+  }
+}

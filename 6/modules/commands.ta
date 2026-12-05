@@ -1,0 +1,607 @@
+// modules/commands.ta — 斜杠命令面 parity：命令目录、纯渲染与 dispatch。
+// 只做解析/渲染/路由；所有需要状态与 IO 的能力由 Deps 的窄接口注入，测试用 fake。
+
+import "ai6:modules/common" as common
+import "ai6:modules/tools/env" as env_lib
+import "tinyactor:lib/cmp" as cmp
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type CommandInfo {
+  CommandInfo(name : String, description : String, source : String)
+}
+
+pub type ModelInfo {
+  ModelInfo(index : Int, ref : String, name : String, current : Bool)
+}
+
+pub type SkillInfo {
+  SkillInfo(name : String, description : String)
+}
+
+pub type MessageInfo {
+  MessageInfo(index : Int, role : String, preview : String)
+}
+
+pub type SessionInfo {
+  SessionInfo(id : String, name : String, role : String, file : String,
+    ai_pid : String, ai_log : String, ai_cwd : String, model : String,
+    context_window : Int, compaction_limit : Int, compaction_reserve : Int,
+    compaction_keep_recent : Int, thinking_level : String,
+    auto_compaction : Bool, messages : Int, pending : Int,
+    streaming : Bool, compacting : Bool)
+}
+
+pub type Stats {
+  Stats(tokensUsed : Int, tokensMax : Int, systemTokens : Int, toolsTokens : Int,
+    messagesTokens : Int, totalMessages : Int, userMessages : Int, assistantMessages : Int,
+    toolCalls : Int, toolResults : Int, compactions : Int,
+    autoCompaction : Bool, streaming : Bool)
+}
+
+// 函数字段不标类型（沿用 agent/types.ta 的 Deps 风格）。
+pub type Read {
+  Read(models, skills, session, messages, stats, sessions)
+}
+
+pub type Effects {
+  Effects(set_model, compact, set, show, toggle, thinking, trace,
+    new_session, resume, rewind, fork, steer, follow_up, abort,
+    export_html, quit, skill_expand, busy, get_config,
+    // W7-3：fn(op : EnvOp) -> result.Json；表操作在 deps（box actor），本模块只解析。
+    env)
+}
+
+pub type Deps { Deps(read : Read, effects : Effects) }
+
+pub type Outcome {
+  Reply(text : String)
+  // W7-3：带结构化结果的命令回复（/env）。text 为人读 chunk（空串=无 chunk），
+  // value 作为 ACP/ctl 的 commandResult JSON；明文只回请求方，不进 ring/广播。
+  ReplyValue(text : String, value : json.Json)
+  Prompt(text : String)
+  Fail(reason : String)
+  Quit
+}
+
+fn ci(name, description) { CommandInfo(name, description, "slash") }
+
+// W7-3：/env 的表操作请求（Effects.env 的入参）。commands 只认识这对窄类型，
+// 由 deps 负责与 tools/types.EnvPair 的转换（见 src/deps.ta）。
+pub type EnvPair {
+  EnvPair(name : String, value : String)
+}
+
+pub type EnvOp {
+  EnvSet(name : String, value : String)
+  EnvGet(name : String)
+  EnvList
+  EnvUnset(name : String)
+}
+
+// 描述逐字取自原版 register*/Handlers 的 Register 调用（见 tests/ORIGIN.md）。
+pub fn catalog() {
+  [ci("abort", "Abort the current agent execution"),
+   ci("compact", "Compact conversation history to reduce context size"),
+   ci("context", "Show current state, session stats, and available models"),
+   ci("env", "Set or inspect environment variables injected into bash"),
+   ci("export_html", "Export the current session as HTML"),
+   ci("follow-up", "Add a follow-up message when agent is busy"),
+   ci("fork", "Fork the conversation at a specific entry point"),
+   ci("help", "Show available slash commands"),
+   ci("messages", "Get formatted message summaries for the current session"),
+   ci("model", "List models or set the active model"),
+   ci("new", "Create a new session and switch to it"),
+   ci("quit", "Exit the application"),
+   ci("resume", "List sessions or resume a session by ID/name"),
+   ci("rewind", "Resume generation on a specific branch"),
+   ci("session", "Get the current agent state (model, session, streaming status)"),
+   ci("set", "Configure agent settings"),
+   ci("show", "Show agent settings or pipeline info"),
+   ci("skills", "List available skills"),
+   ci("steer", "Inject mid-conversation guidance"),
+   ci("thinking", "Set thinking level (off/low/medium/high)"),
+   ci("toggle", "Toggle display settings (thinking, prefix, tools)"),
+   ci("trace-events", "Configure trace events")]
+}
+
+pub fn command_name(cmd) {
+  match cmd { CommandInfo(n, _, _) -> n }
+}
+
+// availableCommands = slash 命令列表 + 每条技能一条 /skill:<name>（带 description）。
+pub fn available(skills) {
+  list.append(catalog(), list.map(fn(sk) {
+    match sk {
+      SkillInfo(name, description) ->
+        CommandInfo(str.concat("skill:", name), description, "skill")
+    }
+  }, skills))
+}
+
+fn render_command(cmd) {
+    match cmd {
+    CommandInfo(name, description, source) ->
+      if source == "skill" && common.starts_with(name, "skill:") {
+        let plain = str.substr(name, 6, str.length(name) - 6)
+        str.concat("  [slash] /skill:", str.concat(plain,
+          if str.length(description) == 0 { "" } else {
+            str.concat(" - ", description)
+          }))
+      } else if str.length(description) == 0 {
+        str.concat("  [", str.concat(source, str.concat("] ", name)))
+      } else {
+        str.concat("  [", str.concat(source, str.concat("] ", str.concat(name,
+          str.concat(" - ", description)))))
+      }
+  }
+}
+
+fn render_commands(cmds) {
+  if null?(cmds) { "no commands available" } else {
+    str.concat("Commands:\n", str.join(list.map(render_command, cmds), "\n"))
+  }
+}
+
+// skills_then_commands: /skills 与原版一致：先按名字排序的技能，再列真实命令。
+fn skills_then_commands(skills) {
+  let sorted = list.keysort(str.cmp, fn(sk) {
+    match sk { SkillInfo(n, _) -> n }
+  }, skills)
+  list.append(list.map(fn(sk) {
+    match sk { SkillInfo(n, d) -> CommandInfo(str.concat("skill:", n), d, "skill") }
+  }, sorted), catalog())
+}
+
+fn read_models(deps) {
+  match deps { Deps(Read(models, _, _, _, _, _), _) -> models() }
+}
+
+fn read_skills(deps) {
+  match deps { Deps(Read(_, skills, _, _, _, _), _) -> skills() }
+}
+
+fn read_session(deps) {
+  match deps { Deps(Read(_, _, session, _, _, _), _) -> session() }
+}
+
+fn read_messages(deps) {
+  match deps { Deps(Read(_, _, _, messages, _, _), _) -> messages() }
+}
+
+fn read_stats(deps) {
+  match deps { Deps(Read(_, _, _, _, stats, _), _) -> stats() }
+}
+
+fn effect_expand(deps, name, args) {
+  match deps {
+    Deps(_, Effects(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, expand, _, _, _)) ->
+      expand(name, args)
+  }
+}
+
+// ACP busy prompt 缺省行为读取同一份 settings actor（/set 后立即生效）。
+pub fn effect_get_config(deps, key, default) {
+  match deps {
+    Deps(_, Effects(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, get, _)) ->
+      get(key, default)
+  }
+}
+
+fn on_off(b) { if b { "on" } else { "off" } }
+
+fn repeat(text, n) {
+  list.foldl(fn(acc, _) { str.concat(acc, text) }, "", list.range(0, n))
+}
+
+fn k_tokens(n) { str.concat(str.from_int(n / 1024), "k") }
+
+fn percent(part, whole) {
+  let max = if whole <= 0 { 1 } else { whole }
+  str.from_int(part * 100 / max)
+}
+
+// 原版 breakdown 行用 %.1f：这里用整数千分比拼出一位小数。
+fn percent1(part, whole) {
+  let max = if whole <= 0 { 1 } else { whole }
+  let scaled = part * 1000 / max
+  str.concat(str.from_int(scaled / 10), str.concat(".", str.from_int(scaled % 10)))
+}
+
+fn model_display_name(ref, name) {
+  if str.length(name) > 0 {
+    name
+  } else {
+    let slash = str.index_of(ref, "/")
+    if slash < 0 { ref } else { str.substr(ref, slash + 1, str.length(ref) - slash - 1) }
+  }
+}
+
+fn render_models(models) {
+  if null?(models) { "no models available" } else {
+    let max_id = list.foldl(fn(n, m) {
+      match m {
+        ModelInfo(_, ref, _, _) -> if str.length(ref) > n { str.length(ref) } else { n }
+      }
+    }, 0, models)
+    str.concat("Available Models\n", str.concat(
+      str.join(list.map(fn(m) {
+        match m {
+          ModelInfo(index, ref, name, current) ->
+            str.concat(str.from_int(index), str.concat(": ", str.concat(
+              str.pad_end(ref, max_id, 32), str.concat(" - ", str.concat(
+                model_display_name(ref, name), if current { " [current]" } else { "" })))))
+        }
+      }, models), "\n"), "\nUsage: /model <index>"))
+  }
+}
+
+fn session_model(info) {
+  match info {
+    SessionInfo(_, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _) -> m
+  }
+}
+
+fn session_streaming(info) {
+  match info {
+    SessionInfo(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, st, _) -> st
+  }
+}
+
+fn render_session(info) {
+  match info {
+    SessionInfo(id, name, role, file, ai_pid, ai_log, ai_cwd, model, cw, limit,
+      reserve, keep_recent, thinking, auto, messages, pending, streaming, compacting) ->
+      str.join([
+        "Session:",
+        str.concat("  id: ", id),
+        str.concat("  name: ", if str.length(name) == 0 { "unknown" } else { name }),
+        str.concat("  role: ", role),
+        str.concat("  file: ", file),
+        str.concat("  ai-pid: ", ai_pid),
+        str.concat("  ai-log: ", ai_log),
+        str.concat("  ai-cwd: ", ai_cwd),
+        str.concat("  model: ", model),
+        str.concat("  context-window: ", str.from_int(cw)),
+        str.concat("  compaction-limit: ", str.from_int(limit)),
+        str.concat("  compaction-reserve: ", str.from_int(reserve)),
+        str.concat("  compaction-keep-recent-tokens: ", str.from_int(keep_recent)),
+        str.concat("  thinking-level: ", thinking),
+        str.concat("  auto-compaction: ", on_off(auto)),
+        str.concat("  messages: ", str.from_int(messages)),
+        str.concat("  pending: ", str.from_int(pending)),
+        str.concat("  streaming: ", on_off(streaming)),
+        str.concat("  compacting: ", on_off(compacting))], "\n")
+  }
+}
+
+fn render_messages(messages) {
+  if null?(messages) { "no messages" } else {
+    str.concat("Messages (", str.concat(str.from_int(list.length(messages)),
+      str.concat("):\n", str.join(list.map(fn(m) {
+        match m {
+          MessageInfo(index, role, preview) ->
+            str.concat("  [", str.concat(str.from_int(index), str.concat("] ",
+              str.concat(role, str.concat(": ", preview)))))
+        }
+      }, messages), "\n"))))
+  }
+}
+
+fn render_context(stats, info, models) {
+  match stats {
+    Stats(used, max, system_tokens, tools_tokens, message_tokens, total, users, assistants,
+      calls, results, compactions, auto, streaming) -> {
+      let limit = if max <= 0 { 200000 } else { max }
+      let bars_used = if used * 30 / limit > 30 { 30 } else { used * 30 / limit }
+      let bar = str.concat(repeat("⛁", bars_used), repeat("⛶", 30 - bars_used))
+      let model = session_model(info)
+      let streaming_state = session_streaming(info)
+      let usage = str.concat(bar, str.concat("  ", str.concat(model, str.concat(" - ",
+        str.concat(k_tokens(used), str.concat("/", str.concat(k_tokens(limit),
+                    str.concat(" tokens (", str.concat(percent(used, limit), "%)")))))))))
+            let system_line = str.concat("     System prompt: ~", str.concat(k_tokens(system_tokens),
+        str.concat(" tokens (", str.concat(percent1(system_tokens, limit), "%)"))))
+      let tools_line = str.concat("     System tools: ~", str.concat(k_tokens(tools_tokens),
+        str.concat(" tokens (", str.concat(percent1(tools_tokens, limit), "%)"))))
+      let message_line = str.concat("     Messages: ~", str.concat(k_tokens(message_tokens),
+        str.concat(" tokens (", str.concat(percent1(message_tokens, limit), "%)"))))
+      let free_line = str.concat("     Free space: ", str.concat(k_tokens(limit - used),
+        str.concat(" (", str.concat(percent1(limit - used, limit), "%)"))))
+      let stats_line = str.concat(" Messages: ", str.concat(str.from_int(total),
+        str.concat(" total (user ", str.concat(str.from_int(users),
+          str.concat(", assistant ", str.concat(str.from_int(assistants), ")"))))))
+      let tools_stats = str.concat(" Tools: ", str.concat(str.from_int(calls),
+        str.concat(" calls, ", str.concat(str.from_int(results), " results"))))
+      str.join([
+        "  Context Usage", usage, system_line, tools_line, message_line, free_line,
+        "     (Breakdowns are estimates based on string length)", "",
+        " Session Stats", stats_line, tools_stats,
+        str.concat(" Compactions: ", str.from_int(compactions)),
+        " Cost: $0.0000",
+        str.concat(" Auto-compaction: ", on_off(auto)),
+        "", str.concat(" Model: ", model),
+        str.concat(" Context window: ", str.concat(k_tokens(limit), " tokens")),
+        str.concat(" Session total: ", str.concat(k_tokens(used),
+          " tokens (all turns)")),
+        str.concat(" Streaming: ", on_off(streaming || streaming_state))], "\n")
+    }
+  }
+}
+
+fn has_command(name) {
+  list.foldl(fn(found, cmd) {
+    found || command_name(cmd) == name
+  }, false, catalog())
+}
+
+fn split_slash(t) {
+  let sp = str.index_of(t, " ")
+  let tab = str.index_of(t, "\t")
+  let cut = if sp < 0 { tab } else if tab < 0 { sp } else if sp < tab { sp } else { tab }
+  if cut < 0 {
+    [str.substr(t, 1, str.length(t) - 1), ""]
+  } else {
+    [str.substr(t, 1, cut - 1), str.trim(str.substr(t, cut, str.length(t) - cut))]
+  }
+}
+
+fn finish(r) {
+  match r {
+    result.Ok(text) -> Reply(text)
+    result.Err(msg) -> Fail(msg)
+  }
+}
+
+// 状态变更类命令只在此经注入的 Effects 执行；commands 本身不碰 IO/状态。
+fn run_effect(deps, name, args) {
+  match deps {
+    Deps(_, Effects(set_model, compact, set, show, toggle, thinking, trace,
+      new_session, resume, rewind, fork, steer, follow_up, abort,
+      export_html, quit, _, _, _, _)) -> {
+      let f = if name == "model" { set_model
+      } else if name == "compact" { compact
+      } else if name == "set" { set
+      } else if name == "show" { show
+      } else if name == "toggle" { toggle
+      } else if name == "thinking" { thinking
+      } else if name == "trace-events" { trace
+      } else if name == "new" { new_session
+      } else if name == "resume" { resume
+      } else if name == "rewind" { rewind
+      } else if name == "fork" { fork
+      } else if name == "steer" { steer
+      } else if name == "follow-up" { follow_up
+      } else if name == "abort" { abort
+      } else if name == "export_html" { export_html
+      } else if name == "quit" { quit
+      } else { fn(_) { result.Err("unreachable") } }
+      if name == "quit" {
+        match f(args) {
+          result.Ok(_) -> Quit
+          result.Err(msg) -> Fail(str.concat("/quit failed: ", msg))
+        }
+      } else {
+        match f(args) {
+          result.Ok(text) -> Reply(text)
+          result.Err(msg) -> Fail(str.concat("/", str.concat(name,
+            str.concat(" failed: ", msg))))
+        }
+      }
+    }
+  }
+}
+
+// ---- /env（W7-3：契约 env-and-slash.md §4 与 I4/I7/I9/I11）----
+// 解析与渲染在本模块（纯），表操作经 Effects.env 注入 deps（box actor，W7-2）。
+// 用法/错误文案逐字取自原版 pkg/app/rpc_env_handlers.go。
+
+fn env_usage() {
+  "usage: /env set NAME value | get NAME | list | unset NAME"
+}
+
+// 日志只记名字不记值（§4.3：原版 slog 只带 name；get/list 的明文永不落日志）。
+pub fn env_log_line(op) {
+  match op {
+    EnvSet(name, _) -> str.concat("env set ", name)
+    EnvUnset(name) -> str.concat("env unset ", name)
+    _ -> ""
+  }
+}
+
+// 按第一个空格切两段（§4.1 解析规则，rpc_env_handlers.go:28-35）。
+fn cut1(t) {
+  let i = str.index_of(t, " ")
+  if i < 0 {
+    [t, ""]
+  } else {
+    [str.substr(t, 0, i), str.substr(t, i + 1, str.length(t) - i - 1)]
+  }
+}
+
+fn env_call(deps, op) {
+  match deps {
+    Deps(_, Effects(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, env)) ->
+      env(op)
+  }
+}
+
+fn env_jstr(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { "" }
+}
+
+fn env_pairs_of(v) {
+  list.map(fn(item) { EnvPair(env_jstr(item, "name"), env_jstr(item, "value")) },
+    json.array_items(v))
+}
+
+fn env_pair_obj(p) {
+  match p {
+    EnvPair(n, v) ->
+      json.JObj(dict.str_from_list([dict.Entry("name", json.JStr(n)),
+        dict.Entry("value", json.JStr(v))]))
+  }
+}
+
+fn env_action_obj(action, name, value) {
+  json.JObj(dict.str_from_list([dict.Entry("action", json.JStr(action)),
+    dict.Entry("name", json.JStr(name)), dict.Entry("value", json.JStr(value))]))
+}
+
+fn env_list_text(pairs) {
+  str.join(list.map(fn(p) {
+    match p { EnvPair(n, v) -> str.concat(n, str.concat("=", v)) }
+  }, pairs), "\n")
+}
+
+fn env_list_obj(pairs) {
+  json.JObj(dict.str_from_list([dict.Entry("action", json.JStr("list")),
+    dict.Entry("vars", json.JArr(list.map(env_pair_obj, pairs)))]))
+}
+
+// /env handler：非法名字/空 value 只报错不改表（I11），list 忽略多余参数，
+// get 未命中回空串且无 error（契约 §4.1；有意偏离原版 "NAME is not set" 文本，
+// 登记 tests/ORIGIN.md）。
+fn run_env(deps, args) {
+  let parts = cut1(args)
+  let action = car(parts)
+  let rest = car(cdr(parts))
+  if action == "set" {
+    let nv = cut1(rest)
+    let name = car(nv)
+    let value = car(cdr(nv))
+    if str.length(value) == 0 {
+      Fail("usage: /env set NAME value")
+    } else if env_lib.valid_name(name) == false {
+      Fail(str.concat("invalid environment variable name \"", str.concat(name, "\"")))
+    } else {
+      match env_call(deps, EnvSet(name, value)) {
+        result.Ok(_) ->
+          ReplyValue(str.concat("set ", name), env_action_obj("set", name, ""))
+        result.Err(msg) -> Fail(msg)
+      }
+    }
+  } else if action == "get" {
+    let name = str.trim(rest)
+    if env_lib.valid_name(name) == false {
+      Fail("usage: /env get NAME")
+    } else {
+      match env_call(deps, EnvGet(name)) {
+        result.Ok(v) -> {
+          // deps 回 JStr（查不到=空串），不是对象；直接取 string_value。
+          let value = if json.is_string(v) { json.string_value(v) } else { "" }
+          ReplyValue(value, env_action_obj("get", name, value))
+        }
+        result.Err(msg) -> Fail(msg)
+      }
+    }
+  } else if action == "list" {
+    match env_call(deps, EnvList) {
+      result.Ok(v) -> {
+        let pairs = env_pairs_of(v)
+        ReplyValue(env_list_text(pairs), env_list_obj(pairs))
+      }
+      result.Err(msg) -> Fail(msg)
+    }
+  } else if action == "unset" {
+    let name = str.trim(rest)
+    if env_lib.valid_name(name) == false {
+      Fail("usage: /env unset NAME")
+    } else {
+      match env_call(deps, EnvUnset(name)) {
+        result.Ok(_) ->
+          ReplyValue(str.concat("unset ", name), env_action_obj("unset", name, ""))
+        result.Err(msg) -> Fail(msg)
+      }
+    }
+  } else {
+    Fail(env_usage())
+  }
+}
+
+// ---- 有效视图合成（§4.5 / 原版 envinject.go Environ 的可观察等价）----
+// base（启动继承）+ overrides − deletions，按名字排序；被 unset 的名字不出现
+//（不是降级回继承值）。override 值经 /env set 进入、恒非空，故空串即未命中。
+
+fn env_pair_name(p) {
+  match p { EnvPair(n, _) -> n }
+}
+
+fn env_drop_named(pairs, name) {
+  list.filter(fn(p) {
+    match p { EnvPair(n, _) -> n != name }
+  }, pairs)
+}
+
+fn env_find(pairs, name) {
+  match pairs {
+    nil -> ""
+    cons(head, rest) ->
+      match head {
+        EnvPair(n, v) -> if n == name { v } else { env_find(rest, name) }
+      }
+  }
+}
+
+pub fn env_view(base, overrides, deletions) {
+  let kept = list.foldl(fn(acc, n) { env_drop_named(acc, n) }, base, deletions)
+  let merged = list.foldl(fn(acc, p) {
+    match p { EnvPair(n, v) -> cons(EnvPair(n, v), env_drop_named(acc, n)) }
+  }, kept, overrides)
+  list.keysort(cmp.str_cmp, env_pair_name, merged)
+}
+
+pub fn env_lookup(base, overrides, deletions, name) {
+  if list.member(name, deletions) {
+    ""
+  } else {
+    let overridden = env_find(overrides, name)
+    if str.length(overridden) > 0 { overridden } else { env_find(base, name) }
+  }
+}
+
+pub fn run(deps, line) {
+  let t = str.trim(line)
+  if str.length(t) == 0 {
+    Fail("empty prompt message")
+  } else if str.char_at(t, 0) != 47 {
+    Prompt(t)
+  } else {
+    let parts = split_slash(t)
+    let name = car(parts)
+    let args = car(cdr(parts))
+    if str.length(name) == 0 {
+      // 原版 ParseSlashCommand 失败（裸 /、空名字）不是命令，落回普通 prompt。
+      Prompt(t)
+    } else if common.starts_with(name, "skill:") {
+      let skill_name = str.substr(name, 6, str.length(name) - 6)
+      match effect_expand(deps, skill_name, args) {
+        result.Ok(text) -> Prompt(text)
+        result.Err(msg) -> Fail(msg)
+      }
+        } else if name == "help" {
+      Reply(render_commands(catalog()))
+        } else if name == "skills" {
+      Reply(render_commands(skills_then_commands(read_skills(deps))))
+    } else if name == "model" && str.length(args) == 0 {
+      Reply(render_models(read_models(deps)))
+    } else if name == "session" {
+      Reply(render_session(read_session(deps)))
+    } else if name == "messages" {
+      Reply(render_messages(read_messages(deps)))
+    } else if name == "context" {
+      Reply(render_context(read_stats(deps), read_session(deps), read_models(deps)))
+    } else if name == "env" {
+      run_env(deps, args)
+    } else if has_command(name) {
+      run_effect(deps, name, args)
+    } else {
+      // 未注册名字不是命令（原版 ACP allow-list 语义），原样交给 LLM。
+      Prompt(t)
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "id": "agent/outer-state-accessors",
+  "module": "agent",
+  "source": "规格推导：TinyActor 无 record update（/Users/genius/project/tinyactor/docs/ux-log.md #2），OuterState 13→14 字段后所有位置式 match 访问器/os_update 必须同步；.pge/tasks/task-W4-2-hydrate-entry.md 的机械保险要求",
+  "normalize": [],
+  "input": {},
+  "expect": {
+    "probe": "deps=ok|sink=ok|queue=q2|cancelled=true|running=true|inner=ok|streams=1|tools=1|messages=user|seq=900|traceId=probe-trace|turnSpan=probe-span|recovered=true|hydrated=true"
+  }
+}

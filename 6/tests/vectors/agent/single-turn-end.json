@@ -1,0 +1,133 @@
+{
+  "id": "agent/single-turn-end",
+  "module": "agent",
+  "source": "规格推导 /Users/genius/project/ai/pkg/agent/loop.go:207-305（原版每工具回合发 TurnEnd，ai6 改为双层）；docs/modules/06-agent.md §3 不变量、§5 R6.12、§7；docs/design.md §5 P0 Feature 4(1)",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-single",
+      "text": "three rounds",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "out"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"n\":1}",
+        "done:1:1"
+      ],
+      [
+        "start",
+        "tool_call_delta:c2|read|{\"n\":2}",
+        "done:2:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c3|read|{\"n\":3}",
+        "done:3:3"
+      ],
+      [
+        "start",
+        "text_delta:final",
+        "done:4:4"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|three rounds||",
+      "assistant|||c1:read:{\"n\":1}",
+      "toolResult|out|c1|",
+      "assistant|||c2:read:{\"n\":2}",
+      "toolResult|out|c2|",
+      "assistant|||c3:read:{\"n\":3}",
+      "toolResult|out|c3|",
+      "assistant|final||"
+    ],
+    "llm_calls": 4,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|three rounds||"
+      ],
+      [
+        "system|sys||",
+        "user|three rounds||",
+        "assistant|||c1:read:{\"n\":1}",
+        "toolResult|out|c1|"
+      ],
+      [
+        "system|sys||",
+        "user|three rounds||",
+        "assistant|||c1:read:{\"n\":1}",
+        "toolResult|out|c1|",
+        "assistant|||c2:read:{\"n\":2}",
+        "toolResult|out|c2|"
+      ],
+      [
+        "system|sys||",
+        "user|three rounds||",
+        "assistant|||c1:read:{\"n\":1}",
+        "toolResult|out|c1|",
+        "assistant|||c2:read:{\"n\":2}",
+        "toolResult|out|c2|",
+        "assistant|||c3:read:{\"n\":3}",
+        "toolResult|out|c3|"
+      ]
+    ],
+    "tool_calls": [
+      "read|{\"n\":1}",
+      "read|{\"n\":2}",
+      "read|{\"n\":3}"
+    ],
+    "turn_start_count": 1,
+    "turn_end_reasons": [
+      "done"
+    ]
+  }
+}

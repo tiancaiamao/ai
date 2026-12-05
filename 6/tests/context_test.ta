@@ -1,0 +1,713 @@
+// tests/context_test.ta — L1：context 21 个 golden 向量（P3-T2a/B/C/D）。
+// R5.1-R5.15；只读向量输入，LLM/事件/session 副作用全部经 fake 注入，不读时钟、文件、网络。
+// 断言失败时 label 携带 vector id + path + got/want（复用 tests/harness.ta）。
+
+import "ai6:modules/context/budget" as budget
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/context/idle" as idle
+import "ai6:modules/context/messages" as ctx_messages
+import "ai6:modules/context/types" as types
+import "ai6:tests/fake_context" as fake
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+
+fn js(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+fn ji(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_int(v) { json.int_value(v) } else { default }
+}
+
+fn jb(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_bool(v) { json.bool_value(v) } else { default }
+}
+
+fn strings(v) {
+  list.map(json.string_value, json.array_items(v))
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_list_str(label(v, path, what), got, want)
+}
+
+fn input_of(v) { json.object_get(v, "input") }
+fn expect_of(v) { json.object_get(v, "expect") }
+fn cases_of(v) { json.array_items(json.object_get(input_of(v), "cases")) }
+
+fn messages_of(v) {
+  list.map(types.message_from_json, json.array_items(json.object_get(input_of(v), "messages")))
+}
+
+fn tools_of(v) {
+  list.map(types.tool_from_json, json.array_items(json.object_get(input_of(v), "tools")))
+}
+
+fn estimate_of(v) {
+  budget.estimate_tokens(js(input_of(v), "system", ""), tools_of(v), messages_of(v))
+}
+
+fn cfg_of(v) {
+  budget.default_budget(ji(input_of(v), "contextWindow", 0))
+}
+
+fn cfg_values(cfg) {
+  match cfg {
+    types.BudgetCfg(s, h, tm, th, il, im, ih, k) ->
+      list.map(str.from_int, [s, h, tm, th, il, im, ih, k])
+  }
+}
+
+fn want_cfg_values(e) {
+  list.map(str.from_int, [ji(e, "soft", 0), ji(e, "hard", 0), ji(e, "tierMedium", 0),
+    ji(e, "tierHigh", 0), ji(e, "intervalLow", 0), ji(e, "intervalMedium", 0),
+    ji(e, "intervalHigh", 0), ji(e, "keepRecent", 0)])
+}
+
+fn decision_name(d) {
+  match d {
+    types.None -> "None"
+    types.Ask -> "Ask"
+    types.Force -> "Force"
+  }
+}
+
+fn case_decision(cfg, c) {
+  let forced = jb(c, "canaryForced", false)
+  decision_name(budget.decide_with_canary(ji(c, "tokens", 0),
+    ji(c, "toolCallsSinceCheck", 0), cfg, forced))
+}
+
+fn repeat_stable_estimate(v, first) {
+  list.foldl(fn(ok, i) { ok && estimate_of(v) == first }, true, list.range(0, 100))
+}
+
+fn repeat_stable_decision(cfg, c, first) {
+  list.foldl(fn(ok, i) { ok && case_decision(cfg, c) == first }, true, list.range(0, 100))
+}
+
+fn run_tokens(v, path) {
+  let e = expect_of(v)
+  let first = estimate_of(v)
+  let fails = vec_int(v, path, "estimate", first, ji(e, "estimate", -1)) +
+    vec_bool(v, path, "repeat_100_hash_same",
+      repeat_stable_estimate(v, first), jb(e, "repeat_100_hash_same", false))
+  if null?(json.object_get(e, "tools_json")) {
+    fails
+  } else {
+    let tools = tools_of(v)
+    let tj = budget.tools_json(tools)
+    let message_chars = list.foldl(fn(n, m) { n + budget.message_chars(m) }, 0, messages_of(v))
+    fails +
+      vec_str(v, path, "tools_json", tj, js(e, "tools_json", "")) +
+      vec_int(v, path, "system_chars", str.length(js(input_of(v), "system", "")),
+        ji(e, "system_chars", -1)) +
+      vec_int(v, path, "tools_json_chars", str.length(tj), ji(e, "tools_json_chars", -1)) +
+      vec_int(v, path, "tools_tokens", budget.estimate_tools_tokens(tools),
+        ji(e, "tools_tokens", -1)) +
+      vec_int(v, path, "message_chars", message_chars, ji(e, "message_chars", -1))
+  }
+}
+
+fn run_decide(v, path) {
+  let e = expect_of(v)
+  let cfg = cfg_of(v)
+  let cases = cases_of(v)
+  let got = list.map(fn(c) { case_decision(cfg, c) }, cases)
+  let want = strings(json.object_get(e, "decisions"))
+  let first_case = car(cases)
+  vec_list(v, path, "budget", cfg_values(cfg), want_cfg_values(e)) +
+    vec_list(v, path, "decisions", got, want) +
+    vec_bool(v, path, "repeat_100_hash_same",
+      repeat_stable_decision(cfg, first_case, car(want)),
+      jb(e, "repeat_100_hash_same", false))
+}
+
+// ---- P3-T2b：ask / compact / 可见性的可观察渲染助手 ----
+
+type FlowState {
+  FlowState(state : compact.AskState, decisions : List(String), counts : List(String),
+    kinds : List(String), msgs : List(types.Message))
+}
+
+fn flow_cfg_of(v) {
+  let b = json.object_get(input_of(v), "budget")
+  types.BudgetCfg(ji(b, "softThreshold", 0), ji(b, "hardLimit", 0),
+    ji(b, "tierMedium", 0), ji(b, "tierHigh", 0), ji(b, "intervalLow", 15),
+    ji(b, "intervalMedium", 10), ji(b, "intervalHigh", 7), ji(b, "keepRecent", 5))
+}
+
+fn script_of(v, key) {
+  list.map(fn(x) {
+    if json.is_string(x) { result.Ok(json.string_value(x)) }
+    else { result.Err(js(x, "err", "empty")) }
+  }, json.array_items(json.object_get(input_of(v), key)))
+}
+
+fn block_text(b) {
+  match b {
+    types.Text(s) -> s
+    types.Thinking(s) -> s
+    types.ToolCall(name, args) -> str.concat(name, args)
+    types.Image -> "[image]"
+  }
+}
+
+fn message_text(m) {
+  match m {
+    types.Message(_, blocks, _) -> str.join(list.map(block_text, blocks), "")
+  }
+}
+
+fn render_message(m) {
+  match m {
+    types.Message(role, _, _) -> str.concat(role, str.concat("|", message_text(m)))
+  }
+}
+
+fn summary_messages(msgs) {
+  list.filter(fn(m) { str.index_of(message_text(m), "<summary>\n") >= 0 }, msgs)
+}
+
+fn expect_strings(v, path, what, got, e, key) {
+  vec_list(v, path, what, got, strings(json.object_get(e, key)))
+}
+
+// 新向量的可选断言：旧向量没有 compactVisibility 字段时跳过。
+fn check_strings(v, path, what, got, e, key) {
+  if null?(json.object_get(e, key)) { 0 } else { expect_strings(v, path, what, got, e, key) }
+}
+
+fn expect_count(v, path, what, got, e, key) {
+  vec_int(v, path, what, got, ji(e, key, -1))
+}
+
+// 只报告「实际命中/未命中的 needle」，失败时 got/want 即具体标记列表。
+fn expect_needles(v, path, what, hay, needles, present) {
+  let hits = list.filter(fn(n) { (str.index_of(hay, n) >= 0) == present }, needles)
+  vec_list(v, path, what, hits, needles)
+}
+
+fn check_strings_exist(v, path, what, hay, e, key, present) {
+  let needles = strings(json.object_get(e, key))
+  if null?(needles) {
+    0
+  } else {
+    expect_needles(v, path, what, hay, needles, present)
+  }
+}
+
+fn run_checks(checks, deps, msgs, st) {
+  if null?(checks) {
+    st
+  } else {
+    match st {
+      FlowState(state, decisions, counts, kinds, _) -> {
+        let c = car(checks)
+        let o = compact.check(msgs, ji(c, "tokens", 0), ji(c, "toolCalls", 0), state, deps)
+        let next = FlowState(compact.outcome_state(o),
+          list.append(decisions, cons(compact.outcome_decision(o), nil)),
+          list.append(counts, cons(str.from_int(compact.outcome_last_count(o)), nil)),
+          list.append(kinds, cons(compact.outcome_kind(o), nil)),
+          compact.outcome_messages(o))
+        run_checks(cdr(checks), deps, msgs, next)
+      }
+    }
+  }
+}
+
+fn run_flow(v, path) {
+  let input = input_of(v)
+  let msgs = messages_of(v)
+  let fc = fake.new(script_of(v, "ask"), script_of(v, "summary"))
+  let deps = fake.deps(fc, flow_cfg_of(v), js(input, "system", ""), tools_of(v),
+    ji(input, "toolResultChars", 10000))
+  let _ = fake.log_messages(fc, msgs)
+  let st = run_checks(json.array_items(json.object_get(input, "checks")), deps, msgs,
+    FlowState(compact.new_state(), nil, nil, nil, msgs))
+  match st {
+    FlowState(_, st_decisions, st_counts, st_kinds, st_messages) -> {
+  let built = ctx_messages.build_llm_messages(st_messages, js(input, "system", ""))
+  let built_text = ctx_messages.render(built)
+  let _ = fake.record_compacted(fc, st_messages)
+  let _ = fake.record_next_request(fc, built_text)
+  let e = expect_of(v)
+  let summary_text = str.join(fake.summary_requests(fc), "\n")
+  let next_text = str.join(fake.next_requests(fc), "\n")
+  let session_text = str.join(fake.session_logs(fc), "\n")
+  let e0 = expect_strings(v, path, "decisions", st_decisions, e, "decisions")
+  let e1 = expect_strings(v, path, "lastAskCounts", st_counts, e, "lastAskCounts")
+  let e2 = expect_strings(v, path, "askPrompts", fake.ask_prompts(fc), e, "askPrompts")
+  let e3 = expect_count(v, path, "summaryCallCount", fake.summary_call_count(fc), e, "summaryCallCount")
+  let e4 = check_strings_exist(v, path, "summaryIncludes", summary_text, e, "summaryIncludes", true)
+  let e5 = check_strings_exist(v, path, "summaryExcludes", summary_text, e, "summaryExcludes", false)
+  let e6 = expect_strings(v, path, "events", fake.events(fc), e, "events")
+  let e7 = expect_strings(v, path, "entries", fake.entries(fc), e, "entries")
+  let e8 = expect_strings(v, path, "compactKinds", st_kinds, e, "compactKinds")
+  let e9 = expect_strings(v, path, "summaryMessages",
+    list.map(render_message, summary_messages(st_messages)), e, "summaryMessages")
+  let e10 = check_strings_exist(v, path, "finalIncludes", next_text, e, "finalIncludes", true)
+  let e11 = check_strings_exist(v, path, "finalExcludes", next_text, e, "finalExcludes", false)
+  let e12 = check_strings_exist(v, path, "builtIncludes", built_text, e, "builtIncludes", true)
+  let e13 = check_strings_exist(v, path, "builtExcludes", built_text, e, "builtExcludes", false)
+  let e14 = check_strings_exist(v, path, "sessionLogIncludes", session_text, e, "sessionLogIncludes", true)
+  let e15 = check_strings_exist(v, path, "errorLeakFree",
+    str.concat(summary_text, next_text), e, "errorLeakFree", false)
+    e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7 + e8 + e9 + e10 + e11 + e12 + e13 + e14 + e15 +
+      check_strings(v, path, "compactVisibility", fake.compact_views(fc), e, "compactVisibility")
+  }
+  }
+}
+
+
+// ---- P3-T2d：idle compaction 的注入 driver（fake clock / timer / epoch） ----
+
+type IdleStage {
+  IdleStage(state : idle.IdleState, msgs : List(types.Message), delay : Int, tokens : Int, busy : Bool)
+}
+
+fn stage_messages(v, s) {
+  let msgs = json.object_get(s, "messages")
+  if null?(msgs) { messages_of(v) } else { list.map(types.message_from_json, json.array_items(msgs)) }
+}
+
+fn current_model_of(v, s) {
+  let m = json.object_get(s, "currentModel")
+  if null?(m) { json.object_get(input_of(v), "currentModel") } else { m }
+}
+
+fn delay_of(v, s) { idle.idle_delay_ms(idle.provider_of(current_model_of(v, s))) }
+
+fn result_messages(r) {
+  match r {
+    compact.CompactResult(_, _, _, _, _, _, msgs) -> msgs
+  }
+}
+
+fn run_action(v, fc, fi, deps, ideps, action, st) {
+  let parts = str.split(action, ":")
+  let cmd = car(parts)
+  let arg = if null?(cdr(parts)) { "" } else { car(cdr(parts)) }
+  match st {
+    IdleStage(state, msgs, delay, tokens, busy) -> {
+      if cmd == "turn_end" {
+        IdleStage(idle.turn_end(state, delay, ideps), msgs, delay, tokens, busy)
+      } else if cmd == "advance" {
+        let _ = fake.advance(fi, str.to_int(arg))
+        IdleStage(state, msgs, delay, tokens, busy)
+      } else if cmd == "fire_due" {
+        let epoch = fake.fire_due(fi)
+        let next = if epoch >= 0 {
+          idle.fire(state, epoch, tokens, busy, deps, ideps)
+        } else { state }
+        IdleStage(next, msgs, delay, tokens, busy)
+      } else if cmd == "fire_stale" {
+        IdleStage(idle.fire(state, idle.epoch_of(state) - 1, tokens,
+          busy, deps, ideps), msgs, delay, tokens, busy)
+      } else if cmd == "prompt" {
+        IdleStage(idle.prompt(state, arg, ideps), msgs, delay, tokens, busy)
+      } else if cmd == "set_auto" {
+        IdleStage(idle.set_config(state, arg == "true", ideps), msgs, delay, tokens, busy)
+      } else if cmd == "begin" {
+        IdleStage(idle.begin(state, ideps), msgs, delay, tokens, busy)
+      } else if cmd == "finish" {
+        IdleStage(idle.finish(state, ideps), msgs, delay, tokens, busy)
+      } else {
+        st
+      }
+    }
+  }
+}
+
+fn run_actions(actions, v, fc, fi, deps, ideps, st) {
+  if null?(actions) {
+    st
+  } else {
+    run_actions(cdr(actions), v, fc, fi, deps, ideps,
+      run_action(v, fc, fi, deps, ideps, json.string_value(car(actions)), st))
+  }
+}
+
+fn run_stage(v, path, s, e, index) {
+  let msgs = stage_messages(v, s)
+  let fc = fake.new(nil, script_of(v, "summary"))
+  let fi = fake.new_idle()
+  let deps = fake.deps(fc, flow_cfg_of(v), js(input_of(v), "system", ""), tools_of(v),
+    ji(input_of(v), "toolResultChars", 10000))
+  let run = fn() {
+    let r = compact.idle_compact(msgs, deps)
+    let _ = fake.record_result(fi, result_messages(r))
+    r
+  }
+  let ideps = idle.IdleDeps(fn(epoch, delay) { fake.arm(fi, epoch, delay) },
+    fn() { fake.cancel(fi) }, fn(note) { fake.note(fi, note) },
+    fn(text) { fake.prompt(fi, text) }, run)
+  let state = idle.new_state(jb(s, "auto", true))
+  let final = run_actions(json.array_items(json.object_get(s, "actions")), v, fc, fi,
+    deps, ideps, IdleStage(state, msgs, delay_of(v, s), ji(s, "tokens", 0), jb(s, "busy", false)))
+  let recorded = fake.result_texts(fi)
+  let next_text = if null?(recorded) {
+    str.join(list.map(message_text, msgs), "\n")
+  } else {
+    str.join(recorded, "\n")
+  }
+  let p = str.concat(path, str.concat(".stages[", str.concat(str.from_int(index), str.concat("].", js(s, "name", "")))))
+  let f0 = vec_list(v, p, "trace", fake.trace(fi), strings(json.object_get(e, "trace")))
+  let f1 = vec_list(v, p, "events", fake.events(fc), strings(json.object_get(e, "events")))
+  let f2 = vec_list(v, p, "entries", fake.entries(fc), strings(json.object_get(e, "entries")))
+  let f3 = vec_list(v, p, "prompts", fake.prompts(fi), strings(json.object_get(e, "prompts")))
+  let f4 = vec_int(v, p, "summaryCallCount", fake.summary_call_count(fc), ji(e, "summaryCallCount", -1))
+  let f5 = check_strings_exist(v, p, "finalIncludes", next_text, e, "finalIncludes", true)
+  let f6 = check_strings_exist(v, p, "finalExcludes", next_text, e, "finalExcludes", false)
+  f0 + f1 + f2 + f3 + f4 + f5 + f6
+}
+
+fn run_stages(v, path, stages, expects, index, failures) {
+  if null?(stages) {
+    failures
+  } else {
+    run_stages(v, path, cdr(stages), cdr(expects), index + 1,
+      failures + run_stage(v, path, car(stages), car(expects), index))
+  }
+}
+
+fn run_idle(v, path) {
+  let stages = json.array_items(json.object_get(input_of(v), "stages"))
+  let expects = json.array_items(json.object_get(expect_of(v), "stages"))
+  let got_delays = list.map(fn(s) { str.from_int(delay_of(v, s)) }, stages)
+  vec_list(v, path, "delays", got_delays,
+    list.map(str.from_int, list.map(json.int_value, json.array_items(json.object_get(expect_of(v), "delays"))))) +
+    run_stages(v, path, stages, expects, 0, 0)
+}
+
+fn run_vector(path, run) {
+  let v = harness.load_vector(path)
+  let shape = json.is_object(input_of(v)) && json.is_object(expect_of(v)) &&
+    json.is_array(json.object_get(v, "normalize"))
+  let shape_fails = harness.expect_bool(label(v, path, "vector has input/expect/normalize"), shape, true)
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  shape_fails + run(v, path)
+}
+
+// ---- W6-F1：压缩策略核心的内联向量（不新增 JSON vector id） ----
+
+fn w6_label(what) { str.concat("context/W6-F1 ", what) }
+fn w6_str(what, got, want) { harness.expect_str(w6_label(what), got, want) }
+fn w6_int(what, got, want) { harness.expect_int(w6_label(what), got, want) }
+fn w6_bool(what, got, want) { harness.expect_bool(w6_label(what), got, want) }
+
+fn w6_contains(what, hay, needles) {
+  let hits = list.filter(fn(n) { str.index_of(hay, n) >= 0 }, needles)
+  harness.expect_list_str(w6_label(what), hits, needles)
+}
+
+fn w6_messages(n, text) {
+  if n <= 0 { nil } else {
+    cons(types.Message("user", cons(types.Text(text), nil), true), w6_messages(n - 1, text))
+  }
+}
+
+// 可区分消息 ID：8 chars/条 → 2 tokens，老→新顺序 m00-0000 … m59-0000。
+fn w6_id_text(i) {
+  str.concat("m", str.concat(str.pad_start(str.from_int(i), 2, 48), "-0000"))
+}
+
+fn w6_id_messages_from(n, i) {
+  if i >= n { nil } else {
+    cons(types.Message("user", cons(types.Text(w6_id_text(i)), nil), true),
+      w6_id_messages_from(n, i + 1))
+  }
+}
+
+fn w6_id_messages(n) { w6_id_messages_from(n, 0) }
+
+fn w6_id_texts(from, count) {
+  if count <= 0 { nil } else {
+    cons(w6_id_text(from), w6_id_texts(from + 1, count - 1))
+  }
+}
+
+fn w6_ids_of(msgs) { list.map(message_text, msgs) }
+
+fn w6_no_overlap(what, old, recent) {
+  let oldIds = w6_ids_of(old)
+  let shared = list.filter(fn(id) { list.member(id, oldIds) }, w6_ids_of(recent))
+  harness.expect_list_str(w6_label(str.concat(what, " old∩recent")), shared, nil)
+}
+
+fn w6_cfg() { types.BudgetCfg(10, 100, 50, 80, 15, 10, 7, 5) }
+fn w6_big_cfg() { types.BudgetCfg(10, 100000, 50, 80, 15, 10, 7, 5) }
+
+fn w6_decision(d) {
+  match d {
+    types.None -> "None"
+    types.Ask -> "Ask"
+    types.Force -> "Force"
+  }
+}
+
+fn w6_soft(cfg) {
+  match cfg { types.BudgetCfg(s, _, _, _, _, _, _, _) -> s }
+}
+
+fn w6_kind(r) {
+  match r { compact.CompactResult(_, _, _, _, _, kind, _) -> kind }
+}
+
+fn w6_result_messages(r) {
+  match r { compact.CompactResult(_, _, _, _, _, _, msgs) -> msgs }
+}
+
+fn w6_shape() {
+  let tools = cons(types.ToolDef("bash", "run", json.JNull), nil)
+  compact.make_shape("SYS-SHAPE", tools, "THINKING", "PREFIX-SHAPE", "sess-1",
+    "run-1", "/tmp/a b", "seed-1", budget.LimitCfg(100000, 16384, 8000, 0, 0))
+}
+
+fn w6_template() {
+  let t = compact.summary_template()
+  let lines = str.split(t, "\n")
+  w6_int("template line count", list.length(lines), 65) +
+    w6_contains("template sections", t, [
+      "<agent:compact comment=\"DON'T ASK!",
+      "## Current Task (MOST IMPORTANT)",
+      "## Skills Loaded",
+      "## Behavioral Constraints",
+      "<critical>",
+      "Keep under 800 tokens total",
+      "Do not use any tools. Respond with text only, not tool calls.",
+      "</agent:compact>"]) +
+    match compact.summary_plan() {
+      compact.SummaryPlan(attempts, b1, b2) ->
+        w6_int("max attempts", attempts, 3) + w6_int("backoff 1", b1, 2000) +
+          w6_int("backoff 2", b2, 4000)
+    }
+}
+
+fn w6_canary() {
+  let c = compact.make_canary("abc123")
+  let value = compact.canary_value(c)
+  w6_int("canary length", str.length(value), 12) +
+    w6_str("canary deterministic", compact.canary_value(compact.make_canary("abc123")), value) +
+    w6_str("canary readback", ctx_messages.canary_value(compact.canary_message(c)), value) +
+    w6_str("canary fallback", compact.canary_value(compact.make_canary("")), "deadbeefcafe") +
+    w6_str("canary wrong → forced",
+      match compact.canary_verdict("deadbeef\nconfirm", value) {
+        compact.CanaryVerdict(kind, _) -> kind
+      }, "forced") +
+    w6_str("canary ok + confirm",
+      match compact.canary_verdict(str.concat("\"", str.concat(value, "\"\nconfirm")), value) {
+        compact.CanaryVerdict(kind, _) -> kind
+      }, "yes") +
+    w6_str("canary ok + reject",
+      match compact.canary_verdict(str.concat("`", str.concat(value, "`\nreject")), value) {
+        compact.CanaryVerdict(kind, _) -> kind
+      }, "no") +
+    w6_contains("canary ask instruction", compact.ask_canary_instruction(value),
+      ["Report the <agent:canary>", "Line 1:", "Line 2:", value])
+}
+
+fn w6_split() {
+  let noop = compact.split_plan(w6_messages(5, "ABCD"), 1000)
+  let forced = compact.split_plan(w6_messages(60, "ABCD"), 18)
+  let tight = compact.split_plan(w6_messages(20, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), 4)
+  w6_bool("split noop", compact.split_noop(noop), true) +
+    w6_int("split noop recent", list.length(compact.split_recent_messages(noop)), 5) +
+    w6_bool("split >50 forced", compact.split_noop(forced), false) +
+    w6_int("split >50 recent", list.length(compact.split_recent_messages(forced)), 18) +
+    w6_int("split >50 old", list.length(compact.split_old_messages(forced)), 42) +
+    w6_int("split token cap", list.length(compact.split_recent_messages(tight)), 1) +
+    w6_int("token rounding floor", budget.message_chars(car(w6_messages(1, "ABCDEFG"))) / 4, 1)
+}
+
+// W6-F1-fix 向量：可区分 ID，证明 recent 是最新后缀且原序、old 是剩余最旧前缀。
+fn w6_split_tail_small20() {
+  let p = compact.split_plan(w6_id_messages(20), 18)
+  let old = w6_ids_of(compact.split_old_messages(p))
+  w6_bool("split/tail-small20 forced", compact.split_noop(p), false) +
+    harness.expect_list_str(w6_label("split/tail-small20 recent"),
+      w6_ids_of(compact.split_recent_messages(p)), w6_id_texts(11, 9)) +
+    harness.expect_list_str(w6_label("split/tail-small20 old"), old, w6_id_texts(0, 11)) +
+    w6_no_overlap("split/tail-small20", compact.split_old_messages(p),
+      compact.split_recent_messages(p)) +
+    w6_bool("split/tail-small20 latest not in old", list.member(w6_id_text(19), old), false)
+}
+
+fn w6_split_tail_cap100() {
+  let p = compact.split_plan(w6_id_messages(60), 100)
+  let old = w6_ids_of(compact.split_old_messages(p))
+  w6_bool("split/tail-cap100 forced", compact.split_noop(p), false) +
+    harness.expect_list_str(w6_label("split/tail-cap100 recent"),
+      w6_ids_of(compact.split_recent_messages(p)), w6_id_texts(10, 50)) +
+    harness.expect_list_str(w6_label("split/tail-cap100 old"), old, w6_id_texts(0, 10)) +
+    w6_no_overlap("split/tail-cap100", compact.split_old_messages(p),
+      compact.split_recent_messages(p)) +
+    w6_bool("split/tail-cap100 latest not in old", list.member(w6_id_text(59), old), false)
+}
+
+fn w6_thresholds() {
+  let cfg = budget.LimitCfg(100000, 16384, 8000, 1000, 2000)
+  let overridden = budget.apply_overrides(w6_cfg(), budget.DecideOverrides(17, 0, 0, 0, 0, 0, 0, 0))
+  w6_int("effective token limit",
+    match budget.effective_token_limit(cfg) {
+      budget.TokenLimit(limit, _) -> limit
+    }, 83616) +
+    w6_str("effective token source",
+      match budget.effective_token_limit(cfg) {
+        budget.TokenLimit(_, source) -> source
+      }, "context_window") +
+    w6_int("dynamic threshold", budget.dynamic_threshold(cfg), 60462) +
+    w6_int("keep recent budget", budget.keep_recent_budget(cfg), 18138) +
+    w6_int("LLMDecideConfig override", w6_soft(overridden), 17) +
+    w6_str("canary_forced decision",
+      w6_decision(budget.decide_with_canary(10, 0, w6_cfg(), true)), "Force")
+}
+
+fn w6_request_shape() {
+  let shape = w6_shape()
+  let req = compact.summary_request_for(shape, w6_messages(3, "OLD"))
+  let rendered = ctx_messages.render(compact.request_messages(req))
+  w6_str("shape thinking", compact.shape_thinking(shape), "THINKING") +
+    w6_str("shape sessionID", compact.shape_session_id(shape), "sess-1") +
+    w6_int("shape tools", list.length(compact.shape_tools(shape)), 1) +
+    w6_str("summary prompt is template", compact.request_prompt(req), compact.summary_template()) +
+    w6_bool("request system first",
+      str.index_of(rendered, "system|SYS-SHAPE") >= 0 &&
+        str.index_of(rendered, "system|SYS-SHAPE") < str.index_of(rendered, "user|PREFIX-SHAPE"), true) +
+    w6_bool("request prefix before old",
+      str.index_of(rendered, "user|PREFIX-SHAPE") < str.index_of(rendered, "user|OLD"), true) +
+    w6_bool("request instruction last",
+      str.index_of(rendered, "user|<agent:compact comment=") > str.index_of(rendered, "user|OLD"), true)
+}
+
+fn w6_hint() {
+  let note = compact.archive_note("run-1", "/tmp/a b")
+  let hint = ctx_messages.hint_message(compact.compaction_hint())
+  w6_str("archive note without ids", compact.archive_note("", ""), "") +
+    w6_contains("archive history guidance", note, [
+      "ai history windows --id run-1",
+      "ai history search \"<keyword>\" --id run-1",
+      "Never read or grep the raw JSONL files under compactions/ directly"]) +
+    w6_contains("compaction hint text", compact.compaction_hint(), [
+      "**Check \"Skills Loaded\"**",
+      "**Check \"Behavioral Constraints\"**",
+      "find_skill(name=\"<name>\", load=true)",
+      "queryable via the `ai history` CLI",
+      "Do NOT skip these steps"]) +
+    w6_str("hint role", ctx_messages.role(hint), "user") +
+    w6_str("hint kind", ctx_messages.kind(hint), "compaction_hint") +
+    w6_bool("hint agent-only", ctx_messages.agent_only(hint), true)
+}
+
+fn w6_full_flow() {
+  let fc = fake.new(nil, cons(result.Ok("SUMMARY-SHAPED"), nil))
+  let deps = compact.with_shape(fake.deps(fc, w6_big_cfg(), "SYS-SHAPE", nil, 10000), w6_shape())
+  let old = compact.make_canary("old-seed")
+  let msgs = list.append(w6_messages(60, "ABCD"), cons(compact.canary_message(old), nil))
+  let r = compact.compact(msgs, deps)
+  let out = w6_result_messages(r)
+  let noteText = str.join(list.map(message_text, summary_messages(out)), "\n")
+  w6_str("full kind", w6_kind(r), "success") +
+    w6_int("old canary removed", list.length(list.filter(ctx_messages.is_canary, out)), 1) +
+    w6_str("canary replanted", compact.find_canary(out),
+      compact.canary_value(compact.make_canary("seed-1"))) +
+    w6_bool("canary differs from old", compact.find_canary(out) != compact.canary_value(old), true) +
+    w6_int("hint appended", list.length(list.filter(ctx_messages.is_hint, out)), 1) +
+    w6_contains("summary request carries prefix", str.join(fake.summary_requests(fc), "\n"),
+      ["system|SYS-SHAPE", "user|PREFIX-SHAPE", "<agent:compact comment="]) +
+    w6_contains("archive note in summary", noteText,
+      ["ai history windows --id run-1", "Never read or grep the raw JSONL"]) +
+    w6_str("full events", str.join(fake.events(fc), "|"), "CompactionStart|CompactionEnd")
+}
+
+fn w6_noop_flow() {
+  let fc = fake.new(nil, nil)
+  let deps = compact.with_shape(fake.deps(fc, w6_big_cfg(), "SYS", nil, 10000), w6_shape())
+  let r = compact.compact(w6_messages(5, "ABCD"), deps)
+  w6_str("noop kind", w6_kind(r), "noop") +
+    w6_int("noop events", list.length(fake.events(fc)), 0) +
+    w6_int("noop entries", list.length(fake.entries(fc)), 0) +
+    w6_int("noop summary calls", fake.summary_call_count(fc), 0)
+}
+
+fn w6_forced_flow() {
+  let expected = compact.canary_value(compact.make_canary("seed-9"))
+  let msgs = list.append(w6_messages(20, "ABCD"), cons(ctx_messages.canary_message(expected), nil))
+  let fc = fake.new(cons(result.Ok("wrong-value\nconfirm"), nil),
+    cons(result.Ok("SUMMARY-FORCED"), nil))
+  let deps = fake.deps(fc, w6_cfg(), "SYS", nil, 10000)
+  let o = compact.check(msgs, 95, 15, compact.new_state(), deps)
+  let o2 = compact.check(compact.outcome_messages(o), 5, 15, compact.outcome_state(o), deps)
+  w6_str("forced kind", compact.outcome_decision(o), "canary_forced") +
+    w6_int("forced summary once", fake.summary_call_count(fc), 1) +
+    w6_contains("forced ask prompt", str.join(fake.ask_prompts(fc), "\n"),
+      ["Report the <agent:canary>", expected]) +
+    w6_str("forced events", str.join(fake.events(fc), "|"),
+      "CompactionAsk|CompactionStart|CompactionEnd") +
+    w6_str("forced is once", compact.outcome_kind(o2), "none") +
+    w6_int("no second compaction", fake.summary_call_count(fc), 1)
+}
+
+fn run_w6() {
+  w6_template() + w6_canary() + w6_split() + w6_split_tail_small20() +
+    w6_split_tail_cap100() + w6_thresholds() + w6_request_shape() +
+    w6_hint() + w6_full_flow() + w6_noop_flow() + w6_forced_flow()
+}
+
+fn main() {
+  let failures =
+    run_vector("tests/vectors/context/tokens/deterministic.json", run_tokens) +
+    run_vector("tests/vectors/context/tokens/tools-and-image.json", run_tokens) +
+    run_vector("tests/vectors/context/decide/below-soft.json", run_decide) +
+    run_vector("tests/vectors/context/decide/soft-boundary.json", run_decide) +
+    run_vector("tests/vectors/context/decide/hard-force.json", run_decide) +
+    run_vector("tests/vectors/context/decide/tiers.json", run_decide) +
+            run_vector("tests/vectors/context/thresholds/small-window.json", run_decide) +
+    run_vector("tests/vectors/context/ask/no.json", run_flow) +
+    run_vector("tests/vectors/context/ask/yes.json", run_flow) +
+    run_vector("tests/vectors/context/ask/failed.json", run_flow) +
+    run_vector("tests/vectors/context/compact/history-not-recalled.json", run_flow) +
+    run_vector("tests/vectors/context/compact/failure.json", run_flow) +
+    run_vector("tests/vectors/context/compact/pairing.json", run_flow) +
+    run_vector("tests/vectors/context/compact/large-tool-result.json", run_flow) +
+    run_vector("tests/vectors/context/visibility.json", run_flow) +
+    run_vector("tests/vectors/context/summary-twice.json", run_flow) +
+    run_vector("tests/vectors/context/idle/warm-cache.json", run_idle) +
+    run_vector("tests/vectors/context/idle/prompt-cancels.json", run_idle) +
+    run_vector("tests/vectors/context/idle/opt-out.json", run_idle) +
+    run_vector("tests/vectors/context/idle/provider-ttl.json", run_idle) +
+    run_vector("tests/vectors/context/idle/failure.json", run_idle) +
+    run_w6()
+  if failures == 0 {
+    print("context: PASS (21 vectors)")
+    0
+  } else {
+    print(str.concat("context: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("context", failures)
+  }
+}

@@ -1,0 +1,1229 @@
+// tests/agent_test.ta — L1：agent 单 turn 核心的 10 个 golden 向量（P4-T1a 5 + P4-T1b 5）。
+// 通过注入 fake 观察 TurnEvent / WAL / LLM 请求 / tool_execute 调用；
+// 测试不接触真实时钟、文件、网络，也不 sleep。失败 label 含 id/path/got/want。
+
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/agent/loop" as loop
+import "ai6:modules/agent/prefix_cache" as prefix_cache
+import "ai6:modules/agent/types" as types
+import "ai6:modules/context/compact" as compact
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/trace/types" as trace
+import "ai6:modules/session/format" as sformat
+import "ai6:tests/fake_agent" as fake_agent
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn has(v, key) {
+  let x = json.object_get(v, key)
+  null?(x) == false && json.is_null(x) == false
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_list_str(label(v, path, what), got, want)
+}
+
+fn want_strings(e, key) {
+  if has(e, key) {
+    list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+      json.array_items(json.object_get(e, key)))
+  } else { nil }
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    json.array_items(v))
+}
+
+fn prompt_of(input) {
+  let nested = json.object_get(input, "prompt")
+  let p = if null?(nested) { input } else { nested }
+  if json.is_string(p) {
+    types.Prompt("s-text", json.string_value(p), "user", 0, "user")
+  } else {
+    types.Prompt(js(p, "sessionId", ""), js(p, "text", ""), js(p, "role", "user"),
+      ji(p, "maxTurns", 0), js(p, "source", "user"))
+  }
+}
+
+fn bool_text(ok) { if ok { "true" } else { "false" } }
+
+fn event_label(event) {
+  match event {
+    types.TurnStart -> "TurnStart"
+    types.TurnEnd(reason) -> str.concat("TurnEnd(", str.concat(reason, ")"))
+    types.TextDelta(_) -> "TextDelta"
+    types.ThinkingDelta(_) -> "ThinkingDelta"
+    types.ToolStart(_, _) -> "ToolStart"
+    types.ToolEnd(_, _, _) -> "ToolEnd"
+        types.TokenUsage(_, _) -> "TokenUsage"
+    types.ContextUsage(_, _) -> "ContextUsage"
+    types.CompactionAsk -> "CompactionAsk"
+    types.CompactionStart -> "CompactionStart"
+    types.CompactionEnd(_) -> "CompactionEnd"
+    types.Error(_, _) -> "Error"
+  }
+}
+
+fn event_detail(event) {
+  match event {
+    types.TurnStart -> "TurnStart"
+    types.TurnEnd(reason) -> str.concat("TurnEnd:", reason)
+    types.TextDelta(s) -> str.concat("TextDelta:", s)
+    types.ThinkingDelta(s) -> str.concat("ThinkingDelta:", s)
+    types.ToolStart(id, name) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
+    types.ToolEnd(id, ok, output) ->
+      str.concat("ToolEnd:", str.concat(id, str.concat("|", str.concat(bool_text(ok), str.concat("|", output)))))
+        types.TokenUsage(i, o) ->
+      str.concat("TokenUsage:", str.concat(str.from_int(i), str.concat("|", str.from_int(o))))
+    types.ContextUsage(u, s) ->
+      str.concat("ContextUsage:", str.concat(str.from_int(u), str.concat("|", str.from_int(s))))
+    types.CompactionAsk -> "CompactionAsk"
+    types.CompactionStart -> "CompactionStart"
+    types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
+    types.Error(msg, stack) -> str.concat("Error:", str.concat(msg, str.concat("|", stack)))
+  }
+}
+
+fn count_label(events, want) {
+  list.foldl(fn(n, w) {
+    n + list.foldl(fn(k, e) { if event_label(e) == w { k + 1 } else { k } }, 0, events)
+  }, 0, want)
+}
+
+fn end_reasons(event) {
+  match event {
+    types.TurnEnd(reason) -> cons(reason, nil)
+    _ -> nil
+  }
+}
+
+fn turn_end_reasons(events) { list.flat_map(end_reasons, events) }
+
+fn is_turn_end(event) {
+  match event {
+    types.TurnEnd(_) -> true
+    _ -> false
+  }
+}
+
+fn turn_marker(event) {
+  match event {
+    types.TurnStart -> cons("TurnStart", nil)
+    types.TurnEnd(reason) -> cons(str.concat("TurnEnd(", str.concat(reason, ")")), nil)
+    _ -> nil
+  }
+}
+
+fn turn_markers(events) { list.flat_map(turn_marker, events) }
+
+fn expected_markers(reasons) {
+  match reasons {
+    nil -> nil
+    cons(r, rest) ->
+      cons("TurnStart",
+        cons(str.concat("TurnEnd(", str.concat(r, ")")), expected_markers(rest)))
+  }
+}
+
+fn trace_field_detail(e) {
+  let f = json.JObj(trace.fields(e))
+  let chars = json.object_get(f, "chars")
+  if json.is_int(chars) {
+    str.concat("chars=", str.from_int(json.int_value(chars)))
+  } else { "" }
+}
+
+// trace 标签：name|phase|spanId|parentSpanId|chars，顺序即因果顺序。
+// 旧 trace_events 向量只钉死既有事件子序列；W5-12 新增的 llm_call / check 事件
+// 由 prefix_trace_events 等专用键独立断言，避免旧向量因新增事件而改动。
+fn all_trace_label(e) {
+  str.join([trace.name(e), trace.phase(e), trace.span_id(e),
+    trace.parent_span_id(e), trace_field_detail(e)], "|")
+}
+
+fn trace_label(e) {
+  let name = trace.name(e)
+  if name == "llm_call" || name == "llm_prefix_cache_check" {
+    ""
+  } else { all_trace_label(e) }
+}
+
+
+fn actor_pid_of(e) {
+  let f = json.JObj(trace.fields(e))
+  let v = json.object_get(f, "actor_pid")
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn expect_actor_pid(v, path, e, ff) {
+  if has(e, "actor_pid_same") {
+    let ps = list.filter(fn(p) { str.length(p) > 0 },
+      list.map(actor_pid_of, fake_agent.trace_events(ff)))
+    let first = if null?(ps) { "" } else { list.nth(ps, 0) }
+    let same = list.foldl(fn(ok, p) { ok && p == first }, true, ps)
+    vec_bool(v, path, "actor_pid present and equal on turn/llm events",
+      list.length(ps) >= 3 && same, true)
+  } else { 0 }
+}
+
+fn expect_if_trace(v, path, e, ff) {
+  if has(e, "trace_events") {
+    vec_list(v, path, "trace_events",
+      list.filter(fn(s) { str.length(s) > 0 }, list.map(trace_label, fake_agent.trace_events(ff))),
+      want_strings(e, "trace_events")) +
+    expect_request_contains(v, path, e, ff) +
+    expect_trace_event_shapes(v, path, e, ff)
+  } else { 0 }
+}
+
+// W11-3a B1/R8.13/R8.14：llm_request_json 必须 I/category=llm；
+// 这里对全部 trace 事件（含 llm_call）钉 name|phase|category 序列。
+fn shape_label(ev) {
+  str.join([trace.name(ev), trace.phase(ev), trace.category(ev)], "|")
+}
+
+fn expect_trace_event_shapes(v, path, e, ff) {
+  if has(e, "trace_event_shapes") {
+    vec_list(v, path, "trace_event_shapes",
+      list.map(shape_label, fake_agent.trace_events(ff)),
+      want_strings(e, "trace_event_shapes"))
+  } else { 0 }
+}
+
+
+fn expect_if_trace_fields(v, path, e, ff) {
+  let events = fake_agent.trace_events(ff)
+  let a = if has(e, "tool_exec_fields") {
+    // W11-3b E7：tool.exec 改名 tool_execution，字段 dur_ms → duration_ms。
+    vec_list(v, path, "tool_exec_fields", named_trace_fields(events, "tool_execution"),
+      want_strings(e, "tool_exec_fields"))
+  } else { 0 }
+    let b = if has(e, "turn_end_fields") {
+    vec_list(v, path, "turn_end_fields", named_trace_fields(events, "turn"),
+      want_strings(e, "turn_end_fields"))
+  } else { 0 }
+  let c = if has(e, "check_events") {
+    vec_list(v, path, "llm_prefix_cache_check events",
+      named_events(events, "llm_prefix_cache_check", check_summary),
+      want_strings(e, "check_events"))
+  } else { 0 }
+  let d = if has(e, "llm_call_events") {
+    vec_list(v, path, "llm_call events",
+      named_events(events, "llm_call", llm_call_summary),
+      want_strings(e, "llm_call_events"))
+  } else { 0 }
+  // W11-3b：新 emit 点逐事件钉 fields（name|phase|fields-json 形制，同 trace_fields_label）。
+  let f1 = if has(e, "text_delta_fields") {
+    vec_list(v, path, "text_delta fields", named_trace_fields(events, "text_delta"),
+      want_strings(e, "text_delta_fields"))
+  } else { 0 }
+  let f2 = if has(e, "thinking_delta_fields") {
+    vec_list(v, path, "thinking_delta fields", named_trace_fields(events, "thinking_delta"),
+      want_strings(e, "thinking_delta_fields"))
+  } else { 0 }
+  let f3 = if has(e, "tool_call_delta_fields") {
+    vec_list(v, path, "tool_call_delta fields", named_trace_fields(events, "tool_call_delta"),
+      want_strings(e, "tool_call_delta_fields"))
+  } else { 0 }
+  let f4 = if has(e, "tool_call_invalid_args_fields") {
+    vec_list(v, path, "tool_call_invalid_args fields",
+      named_trace_fields(events, "tool_call_invalid_args"),
+      want_strings(e, "tool_call_invalid_args_fields"))
+  } else { 0 }
+  let f5 = if has(e, "tool_call_unresolved_fields") {
+    vec_list(v, path, "tool_call_unresolved fields",
+      named_trace_fields(events, "tool_call_unresolved"),
+      want_strings(e, "tool_call_unresolved_fields"))
+  } else { 0 }
+  let f6 = if has(e, "llm_response_json_fields") {
+    vec_list(v, path, "llm_response_json fields",
+      named_trace_fields(events, "llm_response_json"),
+      want_strings(e, "llm_response_json_fields"))
+  } else { 0 }
+  let f7 = if has(e, "tool_execution_start_fields") {
+    vec_list(v, path, "tool_execution_start fields",
+      named_trace_fields(events, "tool_execution_start"),
+      want_strings(e, "tool_execution_start_fields"))
+  } else { 0 }
+  let f8 = if has(e, "tool_execution_end_fields") {
+    vec_list(v, path, "tool_execution_end fields",
+      named_trace_fields(events, "tool_execution_end"),
+      want_strings(e, "tool_execution_end_fields"))
+  } else { 0 }
+  let f9 = if has(e, "error_mirror_fields") {
+    vec_list(v, path, "error mirror fields", named_trace_fields(events, "error"),
+      want_strings(e, "error_mirror_fields"))
+  } else { 0 }
+  let f10 = if has(e, "turn_start_mirror_fields") {
+    vec_list(v, path, "turn_start mirror fields", named_trace_fields(events, "turn_start"),
+      want_strings(e, "turn_start_mirror_fields"))
+  } else { 0 }
+  let f11 = if has(e, "turn_end_mirror_fields") {
+    vec_list(v, path, "turn_end mirror fields", named_trace_fields(events, "turn_end"),
+      want_strings(e, "turn_end_mirror_fields"))
+  } else { 0 }
+  a + b + c + d + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11
+}
+
+fn turn_invariants(v, path, events, ff, reasons) {
+  let markers = if null?(reasons) { expected_markers(turn_end_reasons(events)) } else { expected_markers(reasons) }
+  vec_bool(v, path, "first event is TurnStart", event_label(list.nth(events, 0)) == "TurnStart", true) +
+    vec_bool(v, path, "last event is TurnEnd", is_turn_end(list.nth(events, list.length(events) - 1)), true) +
+    vec_int(v, path, "TurnEnd count", list.length(turn_end_reasons(events)),
+      if null?(reasons) { 1 } else { list.length(reasons) }) +
+    vec_list(v, path, "turn boundaries", turn_markers(events), markers) +
+    vec_bool(v, path, "WAL payloads are semantic (no seq/type/ts/payload)",
+      wal_semantic_ok(fake_agent.wal_entries(ff)), true)
+}
+
+fn invariant_fails(v, path, events, ff) {
+  turn_invariants(v, path, events, ff,
+    want_strings(json.object_get(v, "expect"), "turn_end_reasons"))
+}
+
+fn call_text(c) {
+  match c {
+    llm.ToolCall(id, name, args) ->
+      str.concat(id, str.concat(":", str.concat(name, str.concat(":", args))))
+  }
+}
+
+fn message_detail(m) {
+  match m {
+    llm.Message(role, content, toolCallId, calls, _) ->
+      str.join([role, content, toolCallId, str.join(list.map(call_text, calls), ",")], "|")
+  }
+}
+
+fn request_messages(r) {
+  match r {
+    llm.LLMRequest(_, _, messages, _, _, _) -> list.map(message_detail, messages)
+  }
+}
+
+// W5-7：injection-order 的显式形状断言——prefix 必须是首条 user 消息内的一段字节。
+fn request_prefix(r) {
+  match r {
+    llm.LLMRequest(_, _, messages, _, _, _) -> match messages {
+      nil -> ""
+      cons(m, _) -> match m {
+        llm.Message(role, content, _, _, _) -> if role == "user" { content } else { "" }
+      }
+    }
+  }
+}
+
+fn injection_prefix_fails(v, path, requests) {
+  if list.length(requests) == 0 {
+    vec_bool(v, path, "injection prefix: request observed", false, true)
+  } else {
+    let prefix = request_prefix(car(requests))
+    let skills_at = str.index_of(prefix, "<agent:skills>")
+    let instructions_at = str.index_of(prefix, "<agent:instructions>")
+        vec_str(v, path, "injection prefix: exact bytes", prefix,
+      str.concat("<agent:skills>\n- alpha: first\n- beta: second\n</agent:skills>\n\n",
+        "<agent:instructions>\nAGENTS-RULE\n</agent:instructions>")) +
+      vec_bool(v, path, "injection prefix: skills before instructions",
+        skills_at >= 0 && instructions_at > skills_at, true) +
+      vec_bool(v, path, "injection prefix: one message joined by blank line",
+        str.index_of(prefix, "</agent:skills>\n\n<agent:instructions>") >= 0, true) +
+      vec_bool(v, path, "injection prefix: system stays clean",
+        str.index_of(request_system(car(requests)), "<agent:") < 0, true)
+  }
+}
+
+
+fn request_details(requests) { list.flat_map(request_messages, requests) }
+
+fn block_text(payload) {
+  let blocks = json.array_items(json.object_get(payload, "content"))
+  match blocks {
+    nil -> ""
+    cons(b, _) -> js(b, "text", "")
+  }
+}
+
+fn calls_text(payload) {
+  let calls = json.array_items(json.object_get(payload, "toolCalls"))
+  str.join(list.map(fn(c) {
+    str.concat(js(c, "id", ""), str.concat(":", str.concat(js(c, "name", ""),
+      str.concat(":", js(c, "argumentsJson", "")))))
+  }, calls), ",")
+}
+
+fn wal_detail(payload) {
+  str.join([js(payload, "role", ""), block_text(payload),
+    js(payload, "toolCallId", ""), calls_text(payload)], "|")
+}
+
+fn wal_meta(payload) {
+  let meta = json.object_get(payload, "meta")
+  if json.is_object(meta) && jb(meta, "empty_response", false) { "empty_response" } else { "" }
+}
+
+// W5-11b：kind 只在语义 payload 的 meta.kind；hydrate 必须认同一条落盘消息。
+fn wal_kinds(entries) {
+  list.map(fn(payload) { js(json.object_get(payload, "meta"), "kind", "") }, entries)
+}
+
+fn hydrate_kind_checks(v, path, entries) {
+  list.foldl(fn(n, payload) {
+    let kind = js(json.object_get(payload, "meta"), "kind", "")
+    if kind == "" { n } else {
+      let semantic = json.JObj(dict.insert(json.object_dict(payload),
+        "timestamp", json.JInt(0)))
+      let canonical = match sformat.decode_message(semantic) {
+        result.Err(_) -> payload
+        result.Ok(m) -> json.JObj(dict.insert(json.object_dict(m), "metadata",
+          json.JObj(dict.str_from_list([dict.Entry("kind", json.JStr(kind))]))))
+      }
+      let entry = json.JObj(dict.str_from_list([
+        dict.Entry("type", json.JStr("message")),
+        dict.Entry("message", canonical)
+      ]))
+      n + match hydrate.decode_entry(entry) {
+        result.Err(err) -> vec_str(v, path, "runtime entry hydrate", err, "ok")
+        result.Ok(h) -> vec_str(v, path, "runtime hydrate kind", hydrate.kind(h), kind)
+      }
+    }
+  }, 0, entries)
+}
+
+// seq 由 session 侧分配；agent 只发语义 payload，不得夹带磁盘行字段。
+fn wal_semantic_ok(entries) {
+  list.foldl(fn(ok, payload) {
+    let op = js(payload, "op", "")
+    ok && (op == "message" || op == "compaction") &&
+      has(payload, "timestamp") && bool.not(has(payload, "seq")) &&
+      bool.not(has(payload, "type")) && bool.not(has(payload, "ts")) &&
+      bool.not(has(payload, "payload"))
+  }, true, entries)
+}
+
+fn wal_roles(entries) {
+  list.map(fn(payload) { js(payload, "role", "") }, entries)
+}
+
+// 工具结果/assistant 消息的键集合，用来断言 D3「同一语义只有一种形状」。
+fn object_keys(v) {
+  if json.is_object(v) { str.join(dict.keys(json.object_dict(v)), ",") } else { "" }
+}
+
+fn wal_key_sets(entries) {
+  list.map(object_keys, entries)
+}
+
+fn wal_field_values(entries, key) {
+  list.map(fn(payload) { js(payload, key, "") }, entries)
+}
+
+// actor_pid 是运行时 Pid，旧向量不把它当 golden；新向量走 expect_actor_pid 单独断言。
+fn trace_fields_label(e) {
+  let fields = dict.remove(trace.normalize_fields(trace.fields(e)), "actor_pid")
+  str.concat(trace.name(e), str.concat("|", str.concat(trace.phase(e),
+    str.concat("|", json.write(json.JObj(fields))))))
+}
+
+fn named_trace_fields(events, name) {
+  list.flat_map(fn(e) {
+    if trace.name(e) == name { cons(trace_fields_label(e), nil) } else { nil }
+  }, events)
+}
+
+fn entry_type(payload) {
+  match js(payload, "op", "") {
+    "message" -> "msg"
+    "compaction" -> "compact"
+    _ -> "unknown"
+  }
+}
+
+fn wal_types(entries) { list.map(entry_type, entries) }
+
+fn compact_summaries(entries) {
+  list.flat_map(fn(payload) {
+    if js(payload, "op", "") == "compaction" {
+      cons(js(payload, "summary", ""), nil)
+    } else { nil }
+  }, entries)
+}
+
+// A6/W6-F2：agent 只发语义；archived 条目按原版 AgentMessage 形状编码，
+// tool_call 位于 content block 内，timestamp/entryId/metadata.kind 可从注入数据推导。
+fn compact_archived_entries(entries) {
+  list.flat_map(fn(payload) {
+    if js(payload, "op", "") == "compaction" {
+      json.array_items(json.object_get(payload, "archived"))
+    } else { nil }
+  }, entries)
+}
+
+fn compact_archived(entries) {
+  list.map(fn(m) { block_text(m) }, compact_archived_entries(entries))
+}
+
+fn compact_archived_roles(entries) {
+  list.map(fn(m) { js(m, "role", "") }, compact_archived_entries(entries))
+}
+
+fn compact_archived_call_ids(entries) {
+  list.map(fn(m) { js(m, "toolCallId", "") }, compact_archived_entries(entries))
+}
+
+// tool_call 从 content block 读回（不再放顶层 toolCalls）。
+fn archived_calls_text(payload) {
+  let blocks = json.array_items(json.object_get(payload, "content"))
+  str.join(list.flat_map(fn(b) {
+        if js(b, "type", "") == "tool_call" {
+      let args = json.object_get(b, "arguments")
+      let argText = if json.is_string(args) { json.string_value(args) } else { json.write(args) }
+      cons(str.concat(js(b, "id", ""), str.concat(":", str.concat(js(b, "name", ""),
+        str.concat(":", argText)))), nil)
+    } else { nil }
+  }, blocks), ",")
+}
+
+fn compact_archived_calls(entries) {
+  list.map(archived_calls_text, compact_archived_entries(entries))
+}
+
+fn compact_archived_block_types(entries) {
+  list.map(fn(m) {
+    str.join(list.map(fn(b) { js(b, "type", "") },
+      json.array_items(json.object_get(m, "content"))), ",")
+  }, compact_archived_entries(entries))
+}
+
+fn compact_archived_timestamps(entries) {
+  list.map(fn(m) { js(m, "timestamp", "") }, compact_archived_entries(entries))
+}
+
+fn compact_archived_entry_ids(entries) {
+  list.map(fn(m) { js(m, "entryId", "") }, compact_archived_entries(entries))
+}
+
+fn compact_archived_kinds(entries) {
+  list.map(fn(m) { js(json.object_get(m, "metadata"), "kind", "") },
+    compact_archived_entries(entries))
+}
+
+
+fn request_system(r) {
+  match r {
+    llm.LLMRequest(_, system, _, _, _, _) -> system
+  }
+}
+
+fn system_texts(requests) { list.map(request_system, requests) }
+
+fn observation_values(items, prefix) {
+  let n = str.length(prefix)
+  list.flat_map(fn(s) {
+    if str.substr(s, 0, n) == prefix {
+      cons(str.substr(s, n, str.length(s) - n), nil)
+    } else { nil }
+  }, items)
+}
+
+fn expect_if_list(v, path, e, key, got) {
+  if has(e, key) { vec_list(v, path, key, got, want_strings(e, key)) } else { 0 }
+}
+
+fn flatten_json_strings(v) {
+  list.flat_map(fn(x) {
+    if json.is_array(x) {
+      strings(x)
+    } else {
+      cons(if json.is_string(x) { json.string_value(x) } else { "" }, nil)
+    }
+  }, json.array_items(v))
+}
+
+fn expect_if_requests(v, path, e, key, got) {
+  if has(e, key) {
+    vec_list(v, path, key, got, flatten_json_strings(json.object_get(e, key)))
+  } else { 0 }
+}
+
+fn expect_if_str(v, path, e, key, got) {
+  if has(e, key) { vec_str(v, path, key, got, js(e, key, "")) } else { 0 }
+}
+
+fn expect_if_int(v, path, e, key, got) {
+  if has(e, key) { vec_int(v, path, key, got, ji(e, key, -1)) } else { 0 }
+}
+
+fn expect_if_bool(v, path, e, key, got) {
+  if has(e, key) { vec_bool(v, path, key, got, jb(e, key, false)) } else { 0 }
+}
+
+// llm_request_json trace 事件的 body 字段逐字包含 system prompt 与技能全文。
+fn request_bodies(xs) {
+  list.foldl(fn(acc, e) {
+    if trace.name(e) == "llm_request_json" {
+      match dict.get(trace.fields(e), "body") {
+        option.Some(body) -> list.append(acc, [body])
+        option.None -> acc
+      }
+    } else { acc }
+  }, nil, xs)
+}
+
+fn expect_request_contains(v, path, e, ff) {
+  if has(e, "trace_request_contains") {
+    let bodies = request_bodies(fake_agent.trace_events(ff))
+    let want = strings(json.object_get(e, "trace_request_contains"))
+    let ok = list.foldl(fn(acc, needle) {
+      acc && list.foldl(fn(hit, body) { hit || str.index_of(body, needle) >= 0 },
+        false, bodies)
+    }, true, want)
+    vec_bool(v, path, "trace_request_contains", ok, true)
+  } else { 0 }
+}
+
+// W5-10：tools 顺序的 wire 级证据只取 llm_request_json body 的顶层 tools 数组。
+// json.write 后的数组文本是逐字比较对象；名字列表额外钉死集合与顺序。
+fn wire_tools_json(body) {
+  let parsed = json.parse(body)
+  if json.is_object(parsed) {
+    let tools = json.object_get(parsed, "tools")
+    if json.is_array(tools) { json.write(tools) } else { "<no-tools>" }
+  } else { "<no-body>" }
+}
+
+fn wire_tool_names(body) {
+  let parsed = json.parse(body)
+  let tools = if json.is_object(parsed) { json.object_get(parsed, "tools") } else { nil }
+      str.join(list.map(fn(t) { js(json.object_get(t, "function"), "name", "") }, json.array_items(tools)), ",")
+}
+
+fn expect_if_wire_tools(v, path, e, ff) {
+  if has(e, "wire_tools") {
+    let bodies = request_bodies(fake_agent.trace_events(ff))
+    let arrays = list.map(wire_tools_json, bodies)
+    let names = list.map(wire_tool_names, bodies)
+    let stable = if null?(arrays) { false } else {
+      list.foldl(fn(ok, a) { ok && a == car(arrays) }, true, arrays)
+    }
+    vec_int(v, path, "wire tools request count", list.length(arrays),
+      ji(e, "wire_tool_request_count", 0)) +
+      vec_list(v, path, "wire tools arrays byte-exact", arrays, want_strings(e, "wire_tools")) +
+      vec_list(v, path, "wire tools names per request", names,
+        want_strings(e, "wire_tools_names")) +
+      vec_bool(v, path, "wire tools stable within session", stable, true)
+  } else { 0 }
+}
+
+fn decode_hydrated(entries) {
+  list.foldl(fn(acc, entry) {
+    match acc {
+      result.Err(x) -> result.Err(x)
+      result.Ok(accHs) -> match hydrate.decode_entry(entry) {
+        result.Err(x) -> result.Err(x)
+        result.Ok(h) -> result.Ok(list.append(accHs, cons(h, nil)))
+      }
+    }
+  }, result.Ok(nil), entries)
+}
+
+fn expected_meta_snapshot(entries) {
+  match decode_hydrated(entries) {
+    result.Ok(hs) -> str.join(list.map(hydrate.signature, hs), "\n")
+    result.Err(_) -> "ERR"
+  }
+}
+
+fn run_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let shape = json.is_object(input) && json.is_object(e) &&
+    json.is_array(json.object_get(v, "normalize"))
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  let shape_fails = vec_bool(v, path, "vector has input/expect/normalize", shape, true)
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = if has(input, "hydrate_full_entries") {
+    // W4-5：完整 Hydrated（含 toolName/stopReason/isError/摘要/unknown）进入外层 actor。
+    let idle = loop.spawn_idle(deps, fake_agent.sink(ff))
+    let hs = decode_hydrated(json.array_items(json.object_get(input, "hydrate_full_entries")))
+    let full = match hs { result.Err(_) -> nil; result.Ok(decoded) -> decoded }
+    loop.hydrate_full(idle, full, ji(input, "hydrate_seq", 1))
+    loop.enqueue(idle, prompt_of(input))
+    idle
+  } else if has(input, "hydrate_entries") {
+    // 空闲外层 actor：先灌入 W4-1 解码出的历史，再让真实 prompt 走既有 turn 路径。
+    let idle = loop.spawn_idle(deps, fake_agent.sink(ff))
+    let hs = decode_hydrated(json.array_items(json.object_get(input, "hydrate_entries")))
+    let messages = match hs {
+      result.Err(_) -> nil
+      result.Ok(decoded) -> hydrate.llm_messages(decoded)
+    }
+    loop.hydrate(idle, messages, ji(input, "hydrate_seq", 1))
+    loop.enqueue(idle, prompt_of(input))
+    idle
+  } else {
+    loop.run_turn(prompt_of(input), deps, fake_agent.sink(ff))
+  }
+  let cancel_at = ji(input, "cancel_after_events", 0)
+  if cancel_at > 0 {
+    let _ = vec_bool(v, path, "observed events before cancel",
+      fake_agent.wait_events(ff, cancel_at, 3000), true)
+    loop.cancel(agent)
+    if jb(input, "cancel_twice", false) { loop.cancel(agent) } else { 0 }
+  } else { 0 }
+  let enqueue_at = ji(input, "enqueue_after_events", 0)
+  if enqueue_at > 0 {
+    let _ = vec_bool(v, path, "observed events before enqueue",
+      fake_agent.wait_events(ff, enqueue_at, 3000), true)
+    let extras = json.object_get(input, "enqueue_prompts")
+    if json.is_array(extras) && list.length(json.array_items(extras)) > 0 {
+      let _ = list.each(fn(p) { loop.enqueue(agent, prompt_of(p)) }, json.array_items(extras))
+      0
+    } else {
+      loop.enqueue(agent, prompt_of(json.object_get(input, "enqueue_prompt")))
+    }
+
+    if jb(input, "release_after_enqueue", false) { fake_agent.release_stream(ff) } else { 0 }
+  } else { 0 }
+
+  let want_cancel_records = want_strings(e, "cancel_records")
+  let cancel_ready = if has(e, "cancel_records") {
+    fake_agent.wait_cancels(ff, list.length(want_cancel_records), 3000)
+  } else { true }
+  let want_events = want_strings(e, "events")
+  let ready = fake_agent.wait_events(ff, list.length(want_events), 3000)
+    let events = fake_agent.events(ff)
+  let entries = fake_agent.wal_entries(ff)
+  let requests = fake_agent.llm_requests(ff)
+  let observations = fake_agent.observations(ff)
+  let fails = shape_fails +
+    vec_bool(v, path, "sink received expected event count", ready, true) +
+    expect_if_list(v, path, e, "events", list.map(event_label, events)) +
+    expect_if_list(v, path, e, "event_details", list.map(event_detail, events)) +
+        expect_if_list(v, path, e, "wal_messages", wal_roles(entries)) +
+    expect_if_list(v, path, e, "wal_types", wal_types(entries)) +
+    expect_if_list(v, path, e, "compact_summaries", compact_summaries(entries)) +
+    expect_if_list(v, path, e, "compact_archived", compact_archived(entries)) +
+    expect_if_list(v, path, e, "compact_archived_roles", compact_archived_roles(entries)) +
+        expect_if_list(v, path, e, "compact_archived_call_ids", compact_archived_call_ids(entries)) +
+    expect_if_list(v, path, e, "compact_archived_calls", compact_archived_calls(entries)) +
+    expect_if_list(v, path, e, "compact_archived_block_types", compact_archived_block_types(entries)) +
+    expect_if_list(v, path, e, "compact_archived_timestamps", compact_archived_timestamps(entries)) +
+    expect_if_list(v, path, e, "compact_archived_entry_ids", compact_archived_entry_ids(entries)) +
+        expect_if_list(v, path, e, "compact_archived_kinds", compact_archived_kinds(entries)) +
+
+
+    expect_if_list(v, path, e, "wal_details", list.map(wal_detail, entries)) +
+    expect_if_list(v, path, e, "wal_meta", list.map(wal_meta, entries)) +
+    expect_if_list(v, path, e, "wal_kinds", wal_kinds(entries)) +
+    hydrate_kind_checks(v, path, entries) +
+    expect_if_int(v, path, e, "llm_calls", list.length(requests)) +
+    expect_if_requests(v, path, e, "llm_requests", request_details(requests)) +
+    expect_if_list(v, path, e, "system_texts", system_texts(requests)) +
+    expect_if_list(v, path, e, "decide_calls", observation_values(observations, "decide|")) +
+    expect_if_list(v, path, e, "decide_cfg", observation_values(observations, "cfg|")) +
+    expect_if_list(v, path, e, "compact_calls", observation_values(observations, "compact|")) +
+    expect_if_list(v, path, e, "ask_calls", observation_values(observations, "ask|")) +
+    expect_if_list(v, path, e, "tool_calls", fake_agent.tool_calls(ff)) +
+    expect_if_bool(v, path, e, "tool_concurrency_reached", fake_agent.tool_concurrent(ff)) +
+    vec_bool(v, path, "cancel records observed", cancel_ready, true) +
+        expect_if_list(v, path, e, "cancel_records", fake_agent.cancel_records(ff)) +
+    expect_if_list(v, path, e, "wal_key_sets", wal_key_sets(entries)) +
+    expect_if_list(v, path, e, "wal_stop_reasons", wal_field_values(entries, "stopReason")) +
+    expect_if_list(v, path, e, "wal_tool_names", wal_field_values(entries, "toolName")) +
+    expect_if_trace(v, path, e, ff) +
+    expect_if_wire_tools(v, path, e, ff) +
+    expect_if_trace_fields(v, path, e, ff) +
+    expect_actor_pid(v, path, e, ff) +
+    expect_if_int(v, path, e, "turn_start_count", count_label(events, ["TurnStart"])) +
+        expect_if_int(v, path, e, "turn_end_count", list.length(turn_end_reasons(events))) +
+    expect_if_list(v, path, e, "turn_end_reasons", turn_end_reasons(events)) +
+    // W3-2：events.jsonl 镜像恰好每次 TurnEnd 调一次（"success:error" 形制）。
+    expect_if_list(v, path, e, "events_mirror_calls", observation_values(observations, "mirror|"))
+  let meta_fails = if has(e, "meta_check") {
+    let want = expected_meta_snapshot(
+      json.array_items(json.object_get(input, "hydrate_full_entries")))
+    vec_str(v, path, "Hydrated 元数据进入 actor",
+      loop.hydrate_meta_snapshot(agent), want)
+  } else { 0 }
+    let shape_fails = if str.index_of(path, "injection-order") >= 0 {
+    injection_prefix_fails(v, path, requests)
+  } else { 0 }
+  fails + meta_fails + shape_fails + invariant_fails(v, path, events, ff)
+}
+
+
+fn run_runtime_state_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let steps = list.length(json.array_items(json.object_get(input, "runtime_identity_steps")))
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  let shape_fails = vec_bool(v, path, "runtime identity steps provided", steps > 1, true)
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = loop.run_turn(prompt_of(input), deps, fake_agent.sink(ff))
+  let extras = json.array_items(json.object_get(input, "enqueue_prompts"))
+  let enqueued = list.length(extras) > 0
+  let _ = vec_bool(v, path, "observed events before enqueue",
+    fake_agent.wait_events(ff, ji(input, "enqueue_after_events", 1), 3000), true)
+  list.each(fn(p) { loop.enqueue(agent, prompt_of(p)) }, extras)
+  fake_agent.release_stream(ff)
+  let want_events = want_strings(e, "events")
+  let ready = fake_agent.wait_events(ff, list.length(want_events), 3000)
+
+  let events = fake_agent.events(ff)
+  let requests = fake_agent.llm_requests(ff)
+  let entries = fake_agent.wal_entries(ff)
+  shape_fails +
+    vec_bool(v, path, "sink received expected event count", ready, true) +
+    vec_int(v, path, "runtime identity steps consumed", fake_agent.identity_steps_used(ff), steps) +
+    expect_if_list(v, path, e, "events", list.map(event_label, events)) +
+    expect_if_list(v, path, e, "event_details", list.map(event_detail, events)) +
+    expect_if_list(v, path, e, "wal_messages", wal_roles(entries)) +
+    expect_if_list(v, path, e, "wal_details", list.map(wal_detail, entries)) +
+    expect_if_list(v, path, e, "wal_kinds", wal_kinds(entries)) +
+    hydrate_kind_checks(v, path, entries) +
+    expect_if_int(v, path, e, "llm_calls", list.length(requests)) +
+    expect_if_requests(v, path, e, "llm_requests", request_details(requests)) +
+    expect_if_int(v, path, e, "turn_start_count", count_label(events, ["TurnStart"])) +
+    expect_if_int(v, path, e, "turn_end_count", list.length(turn_end_reasons(events))) +
+    expect_if_list(v, path, e, "turn_end_reasons", turn_end_reasons(events)) +
+    vec_bool(v, path, "follow-up prompts enqueued", enqueued, true) +
+    invariant_fails(v, path, events, ff)
+}
+
+// 多 case 向量：每个 case 独立 fake/agent，验证每 session 恢复上限的三条路径。
+
+fn run_recovery_case(v, path, input, e) {
+  let here = str.concat(path, str.concat("#", js(e, "name", "?")))
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = loop.run_turn(prompt_of(input), deps, fake_agent.sink(ff))
+  let want_events = want_strings(e, "events")
+  let ready = fake_agent.wait_events(ff, list.length(want_events), 3000)
+  let events = fake_agent.events(ff)
+  let entries = fake_agent.wal_entries(ff)
+  let requests = fake_agent.llm_requests(ff)
+  let observations = fake_agent.observations(ff)
+  expect_if_list(v, here, e, "events", list.map(event_label, events)) +
+    expect_if_list(v, here, e, "event_details", list.map(event_detail, events)) +
+    expect_if_list(v, here, e, "wal_messages", wal_roles(entries)) +
+    expect_if_list(v, here, e, "wal_types", wal_types(entries)) +
+    expect_if_list(v, here, e, "compact_summaries", compact_summaries(entries)) +
+    expect_if_trace(v, here, e, ff) +
+    expect_if_int(v, here, e, "llm_calls", list.length(requests)) +
+    expect_if_requests(v, here, e, "llm_requests", request_details(requests)) +
+    expect_if_list(v, here, e, "compact_calls", observation_values(observations, "compact|")) +
+    expect_if_int(v, here, e, "turn_start_count", count_label(events, ["TurnStart"])) +
+    expect_if_int(v, here, e, "turn_end_count", list.length(turn_end_reasons(events))) +
+    expect_if_list(v, here, e, "turn_end_reasons", turn_end_reasons(events)) +
+    vec_bool(v, here, "sink received expected event count", ready, true) +
+    turn_invariants(v, here, events, ff, want_strings(e, "turn_end_reasons"))
+}
+
+fn run_recovery_cases(v, path, inputs, expects, acc) {
+  match inputs {
+    nil -> acc
+    cons(input, rest) -> {
+      match expects {
+        nil -> acc + 1
+        cons(e, xs) -> run_recovery_cases(v, path, rest, xs,
+          acc + run_recovery_case(v, path, input, e))
+      }
+    }
+  }
+}
+
+// W5-12：纯规则指纹 + trace 事件化 span 的逐字投影。字段用 dict 读取，
+// 不依赖字段插入顺序（trace.normalize_fields 负责排序）。
+fn rule_fingerprint(c) {
+  prefix_cache.from_parts(js(c, "model", ""), js(c, "system", ""),
+    js(c, "tools", ""), strings(json.object_get(c, "messages")))
+}
+
+fn rule_case_fails(v, path, c, e) {
+  let here = str.concat(path, str.concat("#", js(e, "name", "?")))
+  if has(c, "text") {
+    vec_str(v, here, "FNV-1a 64 offset", prefix_cache.hash_text(js(c, "text", "")),
+      js(e, "hash", ""))
+  } else {
+    let prev = if null?(json.object_get(c, "prev")) || json.is_null(json.object_get(c, "prev")) {
+      option.None
+    } else { option.Some(rule_fingerprint(json.object_get(c, "prev"))) }
+    vec_str(v, here, "compare verdict",
+      prefix_cache.verdict_text(prefix_cache.compare(prev,
+        rule_fingerprint(json.object_get(c, "curr")), js(c, "reset", ""))),
+      js(e, "verdict", ""))
+  }
+}
+
+fn dstr(d, key) {
+  match dict.get(d, key) {
+    option.Some(v) -> if json.is_string(v) { json.string_value(v) } else { "" }
+    option.None -> ""
+  }
+}
+
+
+
+fn dint_text(d, key) {
+  match dict.get(d, key) {
+    option.Some(v) -> if json.is_int(v) { str.from_int(json.int_value(v)) } else { "" }
+    option.None -> ""
+  }
+}
+
+fn dbool_text(d, key) {
+  match dict.get(d, key) {
+    option.Some(v) -> if json.is_bool(v) {
+      if json.bool_value(v) { "true" } else { "false" }
+    } else { "" }
+    option.None -> ""
+  }
+}
+
+fn field_or(d, key) {
+  let s = dstr(d, key)
+  if s == "" { "-" } else { s }
+}
+
+fn llm_call_summary(e) {
+  let f = trace.fields(e)
+  // W11-3b E6：补 model（B）/input/output/total_tokens/duration_ms（E），
+  // 锚 pkg/agent/llm_stream.go:98-108（B）与 :200-233（E）。
+  str.join([trace.phase(e), trace.span_id(e), trace.parent_span_id(e),
+            field_num_or(f, "prefix_cache_hit", dbool_text), field_or(f, "prefix_cache_reason"),
+    field_num_or(f, "prefix_diverge_index", dint_text), field_num_or(f, "cache_read", dint_text),
+    field_or(f, "model"), field_num_or(f, "input_tokens", dint_text),
+    field_num_or(f, "output_tokens", dint_text), field_num_or(f, "total_tokens", dint_text),
+    field_num_or(f, "duration_ms", dint_text)], "|")
+}
+
+// 缺失的非字符串字段用 "-"，与 field_or 的字符串缺省保持一致。
+fn field_num_or(d, key, f) { let s = f(d, key); if s == "" { "-" } else { s } }
+
+fn check_summary(e) {
+  let f = trace.fields(e)
+  str.join([field_num_or(f, "hit", dbool_text), field_or(f, "reason"),
+    field_num_or(f, "diverge_index", dint_text), field_num_or(f, "prev_messages", dint_text),
+    field_num_or(f, "curr_messages", dint_text), field_num_or(f, "system_changed", dbool_text),
+    field_num_or(f, "tools_changed", dbool_text), field_num_or(f, "model_changed", dbool_text),
+    dstr(f, "model")], "|")
+}
+
+fn named_events(events, name, project) {
+  list.map(project, list.filter(fn(e) { trace.name(e) == name }, events))
+}
+
+fn run_prefix_trace_case(v, path, input, e) {
+  let here = str.concat(path, "#trace")
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = loop.spawn_idle(deps, fake_agent.sink(ff))
+    let prompts = json.array_items(json.object_get(input, "prompts"))
+  let want_events = want_strings(e, "events")
+  // 逐 turn 等待完成后再 enqueue：recv() 取 id / ctx_build 序号时不能被后续 prompt 抢占邮箱。
+  let _ = list.foldl(fn(i, p) {
+    let _ = loop.enqueue(agent, prompt_of(p))
+    let _ = fake_agent.wait_events(ff,
+      ((list.length(want_events) / list.length(prompts)) * (i + 1)), 3000)
+    i + 1
+  }, 0, prompts)
+  let events = fake_agent.events(ff)
+  let ready = fake_agent.wait_events(ff, list.length(want_events), 3000)
+  let traces = fake_agent.trace_events(ff)
+  vec_bool(v, here, "sink received expected event count", ready, true) +
+    expect_if_list(v, here, e, "events", list.map(event_label, events)) +
+    expect_if_list(v, here, e, "event_details", list.map(event_detail, events)) +
+    expect_if_int(v, here, e, "llm_calls", list.length(fake_agent.llm_requests(ff))) +
+    expect_if_requests(v, here, e, "llm_requests", request_details(fake_agent.llm_requests(ff))) +
+    vec_list(v, here, "turn boundaries", turn_markers(events),
+      expected_markers(want_strings(e, "turn_end_reasons"))) +
+    vec_list(v, here, "all trace events", list.map(all_trace_label, traces),
+      want_strings(e, "prefix_trace_events")) +
+    vec_list(v, here, "llm_call B/E fields",
+      named_events(traces, "llm_call", llm_call_summary), want_strings(e, "llm_call_events")) +
+    vec_list(v, here, "llm_prefix_cache_check fields",
+      named_events(traces, "llm_prefix_cache_check", check_summary),
+      want_strings(e, "check_events"))
+}
+
+fn run_prefix_cache_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  let inputs = json.array_items(json.object_get(input, "rule_cases"))
+  let expects = json.array_items(json.object_get(e, "rule_cases"))
+  let shape = json.is_array(json.object_get(input, "rule_cases")) &&
+    json.is_array(json.object_get(e, "rule_cases")) &&
+    list.length(inputs) == list.length(expects)
+  vec_bool(v, path, "paired rule cases", shape, true) +
+    list.foldl(fn(n, pair) {
+      match pair {
+        list.Zip(c, want) -> n + rule_case_fails(v, path, c, want)
+      }
+    }, 0, list.zip(inputs, expects)) +
+    run_prefix_trace_case(v, path, json.object_get(input, "trace_case"),
+      json.object_get(e, "trace_case"))
+}
+
+fn run_outer_state_probe(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let got = loop.outer_state_probe(deps, fake_agent.sink(ff))
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  vec_str(v, path, "outer state accessors", got,
+    js(json.object_get(v, "expect"), "probe", ""))
+}
+
+fn run_setter_probe(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let got = loop.outer_state_setters_probe(deps, fake_agent.sink(ff))
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  vec_str(v, path, "outer state setter probe", got,
+    js(json.object_get(v, "expect"), "probe", ""))
+}
+
+fn run_recovery_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let inputs = json.array_items(json.object_get(input, "cases"))
+  let expects = json.array_items(json.object_get(e, "cases"))
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  let shape = json.is_object(input) && json.is_object(e) &&
+    json.is_array(json.object_get(v, "normalize")) &&
+    json.is_array(json.object_get(input, "cases")) &&
+    json.is_array(json.object_get(e, "cases")) && list.length(inputs) == list.length(expects)
+  vec_bool(v, path, "vector has input/expect/normalize and paired cases", shape, true) +
+    run_recovery_cases(v, path, inputs, expects, 0)
+}
+
+// W6-D2：底层压缩失败时 agent 侧 no-op。注入替换 ctx_compact 的 kind，
+// 不改 fake_agent（越出本 task Write 列表）；observer 不记 compact|，故不断言它。
+fn failing_compact(messages, _ctx) {
+  compact.CompactResult("", 90000, 90000, list.length(messages), list.length(messages),
+    "failed", messages)
+}
+
+fn deps_with_failing_compact(ff, input) {
+  match fake_agent.deps(ff, input) {
+    types.Deps(llmS, toolE, ctxB, _, decideF, walA, traceE, nowF, idF,
+      model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
+      toolSpecs, identF, lookupF) ->
+      types.Deps(llmS, toolE, ctxB, failing_compact, decideF, walA, traceE, nowF, idF,
+        model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
+        toolSpecs, identF, lookupF)
+  }
+}
+
+fn run_compaction_failure_case(path) {
+  let v = harness.load_vector(path)
+  let case = json.object_get(v, "failure_case")
+  let input = json.object_get(case, "input")
+  let e = json.object_get(case, "expect")
+  let here = str.concat(path, "#failure")
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(here, ") ==")))))
+  let ff = fake_agent.new(input)
+  let agent = loop.run_turn(prompt_of(input), deps_with_failing_compact(ff, input),
+    fake_agent.sink(ff))
+  let want_events = want_strings(e, "events")
+  let ready = fake_agent.wait_events(ff, list.length(want_events), 3000)
+  let events = fake_agent.events(ff)
+  let entries = fake_agent.wal_entries(ff)
+  let traces = fake_agent.trace_events(ff)
+  vec_bool(v, here, "sink received expected event count", ready, true) +
+    expect_if_list(v, here, e, "events", list.map(event_label, events)) +
+    expect_if_list(v, here, e, "event_details", list.map(event_detail, events)) +
+    expect_if_list(v, here, e, "wal_types", wal_types(entries)) +
+    expect_if_list(v, here, e, "compact_summaries", compact_summaries(entries)) +
+    expect_if_int(v, here, e, "llm_calls", list.length(fake_agent.llm_requests(ff))) +
+    expect_if_requests(v, here, e, "llm_requests",
+      request_details(fake_agent.llm_requests(ff))) +
+    vec_list(v, here, "llm_prefix_cache_check events",
+      named_events(traces, "llm_prefix_cache_check", check_summary),
+      want_strings(e, "check_events")) +
+    expect_if_int(v, here, e, "turn_start_count", count_label(events, ["TurnStart"])) +
+    expect_if_int(v, here, e, "turn_end_count", list.length(turn_end_reasons(events))) +
+    expect_if_list(v, here, e, "turn_end_reasons", turn_end_reasons(events)) +
+    turn_invariants(v, here, events, ff, want_strings(e, "turn_end_reasons"))
+}
+
+// G6.14：producer 侧 archived 上限与分片策略。造 N 条带序号的归档 JSON，
+// 直接钉死 shard_archived 的条数/字节上限、保留尾部与元数据。
+fn repeat_text(text, n, acc) {
+  if n <= 0 { acc } else { repeat_text(text, n - 1, str.concat(acc, text)) }
+}
+
+fn indexed_texts(prefix, n, i, acc) {
+  if i >= n { list.reverse(acc) } else {
+    indexed_texts(prefix, n, i + 1,
+      cons(str.concat(prefix, str.from_int(i)), acc))
+  }
+}
+
+
+fn archived_json_at(text, i) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)),
+      dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("entryId", json.JStr(str.concat("archived-", str.from_int(i)))),
+    dict.Entry("metadata", json.JObj(dict.str_from_list([
+      dict.Entry("kind", json.JStr("user"))
+    ]))),
+    dict.Entry("role", json.JStr("user"))
+  ]))
+}
+
+fn archived_json_all(texts, i, acc) {
+  match texts {
+    nil -> list.reverse(acc)
+    cons(t, rest) -> archived_json_all(rest, i + 1, cons(archived_json_at(t, i), acc))
+  }
+}
+
+fn shard_field_label(j) {
+  str.join([js(j, "role", ""), js(json.object_get(j, "metadata"), "kind", ""),
+    js(j, "entryId", "")], "|")
+}
+
+fn run_archived_cap_case(path) {
+  let v = harness.load_vector(path)
+  let case = json.object_get(v, "cap_case")
+  let input = json.object_get(case, "input")
+  let e = json.object_get(case, "expect")
+  let here = str.concat(path, "#cap")
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(here, ") ==")))))
+    let base = repeat_text(js(input, "prefix", ""), ji(input, "repeat", 1), "")
+  let texts = indexed_texts(base, ji(input, "count", 0), 0, nil)
+
+  let items = archived_json_all(texts, 0, nil)
+  let shard = loop.shard_archived(items)
+  let kept = loop.shard_entries(shard)
+  let meta = loop.shard_meta(shard)
+  let bytes = list.foldl(fn(acc, j) { acc + str.length(json.write(j)) }, 0, kept)
+    let lastText = str.concat(base, str.from_int(ji(input, "count", 0) - 1))
+
+  let first = if null?(kept) { json.JStr("") } else { car(kept) }
+  let last = if null?(kept) { json.JStr("") } else { list.nth(kept, list.length(kept) - 1) }
+  vec_bool(v, here, "archived entries capped by count",
+    list.length(kept) <= ji(e, "max_entries", -1), true) +
+  vec_bool(v, here, "archived entries capped by bytes",
+    bytes <= ji(e, "max_bytes", -1), true) +
+  vec_bool(v, here, "shard truncated", jb(meta, "truncated", false), true) +
+  vec_int(v, here, "shard total entries", ji(meta, "totalEntries", -1),
+    ji(input, "count", 0)) +
+  vec_int(v, here, "shard kept entries", ji(meta, "keptEntries", -1), list.length(kept)) +
+  vec_int(v, here, "shard kept bytes", ji(meta, "keptBytes", -1), bytes) +
+  vec_str(v, here, "shard strategy", js(meta, "strategy", ""), js(e, "strategy", "")) +
+  vec_str(v, here, "shard kept most recent tail", block_text(last), lastText) +
+    vec_bool(v, here, "shard dropped oldest head", block_text(first) != base, true) +
+    vec_bool(v, here, "kept entry keeps semantic fields",
+    str.index_of(shard_field_label(first), "user|user|archived-") >= 0, true)
+}
+
+fn main() {
+
+
+  let failures =
+    run_vector("tests/vectors/agent/text-only.json") +
+    run_vector("tests/vectors/agent/tool-loop.json") +
+    run_vector("tests/vectors/agent/tool-call-fragments.json") +
+    run_vector("tests/vectors/agent/tool-call-fragments-multi.json") +
+    run_vector("tests/vectors/agent/tool-concurrent.json") +
+    run_vector("tests/vectors/agent/malformed-tool-args.json") +
+    run_vector("tests/vectors/agent/unknown-tool.json") +
+        run_vector("tests/vectors/agent/single-turn-end.json") +
+    run_vector("tests/vectors/agent/events-mirror.json") +
+    run_vector("tests/vectors/agent/max-turns.json") +
+    run_vector("tests/vectors/agent/max-turns-unlimited.json") +
+    run_vector("tests/vectors/agent/llm-error.json") +
+    run_vector("tests/vectors/agent/empty-response.json") +
+    run_vector("tests/vectors/agent/cancel-stream.json") +
+    run_vector("tests/vectors/agent/cancel-tool.json") +
+    run_vector("tests/vectors/agent/queue.json") +
+        run_vector("tests/vectors/agent/compaction.json") +
+    run_compaction_failure_case("tests/vectors/agent/compaction.json") +
+    run_archived_cap_case("tests/vectors/agent/compaction.json") +
+    run_vector("tests/vectors/agent/injection-order.json") +
+    run_runtime_state_vector("tests/vectors/agent/runtime-state.json") +
+    run_vector("tests/vectors/agent/runtime-state-tool-round.json") +
+    run_runtime_state_vector("tests/vectors/agent/runtime-state-snapshot-edge.json") +
+    run_vector("tests/vectors/agent/trace-order.json") +
+        run_vector("tests/vectors/agent/llm-request-trace.json") +
+            run_vector("tests/vectors/agent/tool-order-hash.json") +
+    run_vector("tests/vectors/agent/trace-event-catalog.json") +
+    run_vector("tests/vectors/agent/llm-call-fields.json") +
+    run_vector("tests/vectors/agent/llm-response-json.json") +
+    run_prefix_cache_vector("tests/vectors/agent/prefix-cache-fingerprint.json") +
+    run_vector("tests/vectors/agent/r5c-tool-shape.json") +
+    run_vector("tests/vectors/agent/r5c-abort-tool-wal.json") +
+    run_vector("tests/vectors/agent/hydrate-entry.json") +
+    run_vector("tests/vectors/agent/hydrate-metadata.json") +
+    run_outer_state_probe("tests/vectors/agent/outer-state-accessors.json") +
+    run_setter_probe("tests/vectors/agent/outer-state-setters.json") +
+    run_recovery_vector("tests/vectors/agent/context-limit-recovery.json")
+  if failures == 0 {
+    print("agent: PASS (29 vectors)")
+    0
+  } else {
+    print(str.concat("agent: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("agent", failures)
+  }
+}

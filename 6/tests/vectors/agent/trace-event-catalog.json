@@ -1,0 +1,210 @@
+{
+ "id": "trace/event-catalog",
+ "module": "agent",
+ "source": "W11-3b E1/E3/E4 事件目录向量：原版事件镜像（pkg/agent/agent.go:277，I/event：turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_*）、delta 三兄弟（pkg/agent/llm_stream.go:149/167/186，C/llm：text_delta/thinking_delta/tool_call_delta）、工具诊断（pkg/agent/tool_exec.go:76/97，I/tool：tool_call_invalid_args/tool_call_unresolved）；规则 docs/modules/08-trace.md R8.2/R8.4/R8.10/R8.16/R8.17/R8.18",
+ "normalize": [
+  "drop:ts",
+  "sort:fields"
+ ],
+ "input": {
+  "prompt": {
+   "sessionId": "s-catalog",
+   "text": "catalog run",
+   "role": "user",
+   "maxTurns": 0,
+   "source": "user"
+  },
+  "system": "sys",
+  "now": "2026-11-21T00:00:00Z",
+  "known_tools": [
+   "read",
+   "write"
+  ],
+  "tools": [
+   {
+    "name": "read",
+    "ok": true,
+    "output": "FILE"
+   }
+  ],
+  "expected_concurrency": 1,
+  "release_order": [
+   0
+  ],
+  "llm_script": [
+   [
+    "start",
+    "thinking_delta:plan",
+    "text_delta:hi",
+    "tool_call_delta:0|t1|read|{\"path\":\"a\"}",
+    "done:1:1"
+   ],
+   [
+    "start",
+    "tool_call_delta:0|t2|write|not-json",
+    "done:1:0"
+   ],
+   [
+    "start",
+    "tool_call_delta:0|t3|nope|{}",
+    "done:1:0"
+   ],
+   [
+    "start",
+    "text_delta:ok",
+    "done:0:1"
+   ]
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "ThinkingDelta",
+   "TextDelta",
+   "ToolStart",
+   "ToolEnd",
+   "TokenUsage",
+   "ToolStart",
+   "Error",
+   "ToolEnd",
+   "TokenUsage",
+   "ToolStart",
+   "ToolEnd",
+   "TokenUsage",
+   "TextDelta",
+   "TokenUsage",
+   "TurnEnd(done)"
+  ],
+  "event_details": [
+   "TurnStart",
+   "ThinkingDelta:plan",
+   "TextDelta:hi",
+   "ToolStart:t1|read",
+   "ToolEnd:t1|true|FILE",
+   "TokenUsage:1|1",
+   "ToolStart:t2|write",
+   "Error:invalid tool args|not-json",
+   "ToolEnd:t2|false|invalid tool args: not-json",
+   "TokenUsage:1|0",
+   "ToolStart:t3|nope",
+   "ToolEnd:t3|false|unknown tool: nope",
+   "TokenUsage:1|0",
+   "TextDelta:ok",
+   "TokenUsage:0|1",
+   "TurnEnd:done"
+  ],
+  "turn_end_reasons": [
+   "done"
+  ],
+  "tool_calls": [
+   "read|{\"path\":\"a\"}"
+  ],
+  "trace_events": [
+   "turn|B|id-1||",
+   "turn_start|I|id-1||",
+   "llm_request_json|I|id-1|id-1|",
+   "thinking_delta|C|id-1|id-1|chars=4",
+   "text_delta|C|id-1|id-1|chars=2",
+   "tool_call_delta|C|id-1|id-1|",
+   "tool_execution_start|I|t1|id-1|",
+   "tool_execution_end|I|t1|id-1|",
+   "tool_execution|X|id-2|id-1|",
+   "llm_request_json|I|id-1|id-1|",
+   "tool_call_delta|C|id-1|id-1|",
+   "tool_execution_start|I|t2|id-1|",
+   "tool_call_invalid_args|I|t2|id-1|",
+   "error|I|id-1|id-1|",
+   "tool_execution_end|I|t2|id-1|",
+   "tool_execution|X|id-3|id-1|",
+   "llm_request_json|I|id-1|id-1|",
+   "tool_call_delta|C|id-1|id-1|",
+   "tool_execution_start|I|t3|id-1|",
+   "tool_call_unresolved|I|t3|id-1|",
+   "tool_execution_end|I|t3|id-1|",
+   "tool_execution|X|id-4|id-1|",
+   "llm_request_json|I|id-1|id-1|",
+   "text_delta|C|id-1|id-1|chars=2",
+   "turn_end|I|id-1||",
+   "turn|E|id-1||"
+  ],
+  "trace_event_shapes": [
+   "turn|B|event",
+   "turn_start|I|event",
+   "llm_call|B|llm",
+   "llm_request_json|I|llm",
+   "llm_prefix_cache_check|I|llm",
+   "thinking_delta|C|llm",
+   "text_delta|C|llm",
+   "tool_call_delta|C|llm",
+   "llm_call|E|llm",
+   "tool_execution_start|I|event",
+   "tool_execution_end|I|event",
+   "tool_execution|X|tool",
+   "llm_call|B|llm",
+   "llm_request_json|I|llm",
+   "tool_call_delta|C|llm",
+   "llm_call|E|llm",
+   "tool_execution_start|I|event",
+   "tool_call_invalid_args|I|tool",
+   "error|I|event",
+   "tool_execution_end|I|event",
+   "tool_execution|X|tool",
+   "llm_call|B|llm",
+   "llm_request_json|I|llm",
+   "tool_call_delta|C|llm",
+   "llm_call|E|llm",
+   "tool_execution_start|I|event",
+   "tool_call_unresolved|I|tool",
+   "tool_execution_end|I|event",
+   "tool_execution|X|tool",
+   "llm_call|B|llm",
+   "llm_request_json|I|llm",
+   "text_delta|C|llm",
+   "llm_call|E|llm",
+   "turn_end|I|event",
+   "turn|E|event"
+  ],
+  "thinking_delta_fields": [
+   "thinking_delta|C|{\"chars\":4,\"delta\":\"plan\"}"
+  ],
+  "text_delta_fields": [
+   "text_delta|C|{\"chars\":2,\"delta\":\"hi\"}",
+   "text_delta|C|{\"chars\":2,\"delta\":\"ok\"}"
+  ],
+  "tool_call_delta_fields": [
+   "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}",
+   "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t2\",\"tool_name\":\"write\"}",
+   "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t3\",\"tool_name\":\"nope\"}"
+  ],
+  "tool_exec_fields": [
+   "tool_execution|X|{\"duration_ms\":0,\"name\":\"read\",\"tool_call_id\":\"t1\"}",
+   "tool_execution|X|{\"duration_ms\":0,\"name\":\"write\",\"ok\":false,\"tool_call_id\":\"t2\"}",
+   "tool_execution|X|{\"duration_ms\":0,\"name\":\"nope\",\"ok\":false,\"tool_call_id\":\"t3\"}"
+  ],
+  "tool_call_invalid_args_fields": [
+   "tool_call_invalid_args|I|{\"error\":\"invalid tool args\",\"raw_args\":\"not-json\",\"tool\":\"write\",\"tool_call_id\":\"t2\"}"
+  ],
+  "tool_call_unresolved_fields": [
+   "tool_call_unresolved|I|{\"args\":\"{}\",\"available_tools\":[\"read\",\"write\"],\"raw_name\":\"nope\"}"
+  ],
+  "tool_execution_start_fields": [
+   "tool_execution_start|I|{\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}",
+   "tool_execution_start|I|{\"tool_call_id\":\"t2\",\"tool_name\":\"write\"}",
+   "tool_execution_start|I|{\"tool_call_id\":\"t3\",\"tool_name\":\"nope\"}"
+  ],
+  "tool_execution_end_fields": [
+   "tool_execution_end|I|{\"tool_call_id\":\"t1\"}",
+   "tool_execution_end|I|{\"tool_call_id\":\"t2\"}",
+   "tool_execution_end|I|{\"tool_call_id\":\"t3\"}"
+  ],
+  "error_mirror_fields": [
+   "error|I|{\"error_message\":\"invalid tool args\",\"error_stack\":\"not-json\"}"
+  ],
+  "turn_start_mirror_fields": [
+   "turn_start|I|{}"
+  ],
+  "turn_end_mirror_fields": [
+   "turn_end|I|{\"reason\":\"done\"}"
+  ]
+ }
+}

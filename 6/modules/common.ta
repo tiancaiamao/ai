@@ -1,0 +1,130 @@
+// modules/common.ta — config 层的纯函数工具：字典读取、字符串切分、JSON 字段降级。
+// 不读真实文件、不写文件、不启动进程；假 FS 只是 path -> content 的 Dict。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+pub fn dict_str(d, key, default) {
+  match dict.get(d, key) {
+    option.Some(v) -> v
+    option.None -> default
+  }
+}
+
+pub fn dict_bool(d, key, default) {
+  match dict.get(d, key) {
+    option.Some(v) -> v
+    option.None -> default
+  }
+}
+
+// string_dict: JSON 对象 -> 字符串字典，供 env / 假 FS 使用；非字符串值降级为空串。
+pub fn string_dict(v) {
+  dict.str_from_list(list.map(fn(f) {
+    let value = json.field_value(f)
+    dict.Entry(json.string_value(json.field_key(f)),
+      if json.is_string(value) { json.string_value(value) } else { "" })
+  }, json.object_fields(v)))
+}
+
+pub fn starts_with(s, prefix) {
+  str.length(prefix) <= str.length(s) &&
+    str.substr(s, 0, str.length(prefix)) == prefix
+}
+
+pub fn ends_with(s, suffix) {
+  let n = str.length(s)
+  let m = str.length(suffix)
+  m <= n && str.substr(s, n - m, m) == suffix
+}
+
+pub fn strip_prefix(s, prefix) {
+  if starts_with(s, prefix) {
+    str.substr(s, str.length(prefix), str.length(s) - str.length(prefix))
+  } else {
+    s
+  }
+}
+
+pub fn first_segment(s) {
+  let i = str.index_of(s, "/")
+  if i < 0 { s } else { str.substr(s, 0, i) }
+}
+
+
+
+// strip_quotes: 去掉成对的 YAML 引号；原版 parser.go 对单双引号都做同样处理。
+pub fn strip_quotes(s) {
+  let t = str.trim(s)
+  let n = str.length(t)
+  if n >= 2 {
+    let first = str.char_at(t, 0)
+    let last = str.char_at(t, n - 1)
+    if (first == 34 && last == 34) || (first == 39 && last == 39) {
+      str.substr(t, 1, n - 2)
+    } else {
+      t
+    }
+  } else {
+    t
+  }
+}
+
+pub fn after_colon(line) {
+  let i = str.index_of(line, ":")
+  if i < 0 { "" } else { strip_quotes(str.substr(line, i + 1, str.length(line) - i - 1)) }
+}
+
+pub fn key_is(line, key) {
+  let i = str.index_of(line, ":")
+  i == str.length(key) && str.substr(line, 0, i) == key
+}
+
+fn split_list_parts(s, acc) {
+  let i = str.index_of(s, ",")
+  if i < 0 {
+    let v = strip_quotes(s)
+    if str.length(v) == 0 { list.reverse(acc) } else { list.reverse(cons(v, acc)) }
+  } else {
+    let part = strip_quotes(str.substr(s, 0, i))
+    let rest = str.substr(s, i + 1, str.length(s) - i - 1)
+    split_list_parts(rest, if str.length(part) == 0 { acc } else { cons(part, acc) })
+  }
+}
+
+// list_value: YAML 的 "a, b" / "[a, b]" 统一成 List(String)。
+pub fn list_value(v) {
+  let t = str.trim(v)
+  let inner = if starts_with(t, "[") && ends_with(t, "]") {
+    str.substr(t, 1, str.length(t) - 2)
+  } else {
+    t
+  }
+  split_list_parts(inner, nil)
+}
+
+pub fn json_str(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+pub fn json_int(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_int(v) { json.int_value(v) } else { default }
+}
+
+pub fn json_bool(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_bool(v) { json.bool_value(v) } else { default }
+}
+
+pub fn json_strings(v) {
+  if json.is_array(v) {
+    list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+  } else {
+    nil
+  }
+}

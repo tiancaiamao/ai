@@ -1,0 +1,60 @@
+{
+ "id": "history-cli/warns",
+ "module": "history-cli",
+ "source": "契约 docs/design/history-cli.md H8（snapshot 缺失/损坏只 warn+跳过，其余结果照常，history.go:417-425）、O13（损坏 snapshot 仍返回其他命中，stderr 有 warn）、O20（归档页损坏非零退出不是唯一合法结果）、H9（诊断走 stderr，stdout 仍合法输出）",
+ "normalize": [],
+ "input": {
+  "home": "/home/ai6-warns",
+  "gitRoot": "/repo",
+  "sessionId": "sess-w",
+  "runId": "cbb02",
+  "lines": [
+   "{\"type\":\"session\",\"version\":1,\"id\":\"sess-w\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+   "{\"type\":\"message\",\"id\":\"w-1\",\"parentId\":\"sess-w\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"recover me from WAL\"}],\"timestamp\":0}}\n",
+   "{\"type\":\"compaction\",\"id\":\"c-9\",\"parentId\":\"w-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-9.jsonl\",\"summary\":\"broken\",\"tokensBefore\":10}\n"
+  ],
+  "files": [
+   {
+    "path": "compactions/compaction_c-9.jsonl",
+    "lines": [
+     "not-json{\n\n"
+    ]
+   },
+   {
+    "path": "compactions/archived_00001.jsonl",
+    "lines": [
+     "bad{\n\n"
+    ]
+   }
+  ],
+  "actions": [
+   {
+    "case": "search-with-corrupt-snapshot",
+    "action": "search",
+    "args": [
+     "--id",
+     "cbb02",
+     "recover"
+    ],
+    "exit": 0,
+    "out_contains": "w-1\tuser\twindow=sess-w\t2026-12-01T00:00:01Z",
+    "err_contains": "snapshot-corrupt: compactions/compaction_c-9.jsonl",
+    "err_contains2": "archive-corrupt: archived_00001.jsonl",
+    "out_not_contains": "snapshot-corrupt"
+   },
+   {
+    "case": "windows-with-corrupt-snapshot",
+    "action": "windows",
+    "args": [
+     "--id",
+     "cbb02"
+    ],
+    "exit": 0,
+    "out_contains": "items=1",
+    "err_contains": "snapshot-corrupt",
+    "out_not_contains": "corrupt"
+   }
+  ]
+ },
+ "expect": {}
+}

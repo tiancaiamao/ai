@@ -1,0 +1,8 @@
+{
+  "id": "transport/hub-close-unblocks-read",
+  "module": "transport",
+  "source": "/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubCloseUnblocksRead",
+  "normalize": [],
+  "input": {"conn_ids": ["A"], "blocked": "ReadMessage"},
+  "expect": {"tag": "eof"}
+}

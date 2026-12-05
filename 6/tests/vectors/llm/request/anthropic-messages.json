@@ -1,0 +1,138 @@
+{
+  "id": "llm/request/anthropic-messages",
+  "module": "llm",
+  "source": "原源码 /Users/genius/project/ai/pkg/llm/client.go:103-155（OpenAI 兼容请求体）；/Users/genius/project/ai/pkg/llm/anthropic.go:366-525（Anthropic 请求体）；/Users/genius/project/ai/pkg/llm/thinking.go:16-70（reasoning/thinking 注入）；docs/modules/02-llm.md §5 R2.1-R2.2、§7；别名映射见 docs/modules/02-llm.md §5 R2.1",
+  "normalize": [
+    "sort:fields",
+    "drop:sessionId",
+    "trim:trailing"
+  ],
+  "input": {
+    "api": "anthropic-messages",
+    "apiKey": "DO-NOT-LEAK-123",
+    "model": {
+      "id": "claude-3-5-sonnet",
+      "provider": "anthropic",
+      "baseUrl": "https://example.invalid/v1",
+      "api": "anthropic-messages",
+      "contextWindow": 128000,
+      "maxTokens": 4096,
+      "reasoning": true,
+      "input": []
+    },
+    "system": "be concise",
+    "messages": [
+      {
+        "role": "user",
+        "content": "hello"
+      },
+      {
+        "role": "assistant",
+        "content": "working",
+        "tool_calls": [
+          {
+            "id": "call1",
+            "name": "read",
+            "arguments": "{\"path\":\"a.txt\"}"
+          }
+        ],
+        "reasoning_content": "plan"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call1",
+        "content": "file body"
+      }
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "description": "read file",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    ],
+    "thinking": "medium",
+    "sessionId": "s-1"
+  },
+  "expect": {
+    "body": {
+      "model": "claude-3-5-sonnet",
+      "system": [
+        {
+          "type": "text",
+          "text": "be concise"
+        }
+      ],
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "working"
+            },
+            {
+              "type": "tool_use",
+              "id": "call1",
+              "name": "read",
+              "input": {
+                "path": "a.txt"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "tool_use_id": "call1",
+              "content": "file body",
+              "is_error": false
+            }
+          ]
+        }
+      ],
+      "max_tokens": 4096,
+      "stream": true,
+      "thinking": {
+        "type": "enabled"
+      },
+      "tools": [
+        {
+          "name": "read",
+          "description": "read file",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ],
+      "tool_choice": {
+        "type": "auto"
+      }
+    },
+    "warnings": []
+  }
+}

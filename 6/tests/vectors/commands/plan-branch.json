@@ -1,0 +1,88 @@
+{
+  "id": "commands/plan-branch",
+  "module": "commands",
+  "source": "原项目 pkg/app/rpc_message_handlers.go:158-170（/export_html）、pkg/app/rpc_session_handlers.go:441-465（/rewind、/fork）、pkg/app/rpc_concurrency_handlers.go（steer/follow-up/abort 三模式）、pkg/app/rpc_app.go:358-390（quit 关闭当前 run）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "effects": {
+      "steer:do this instead": {
+        "ok": "steer: do this instead"
+      },
+      "follow-up:also check X": {
+        "ok": "follow-up: also check X"
+      },
+      "abort:": {
+        "ok": "aborted"
+      },
+      "rewind:3": {
+        "err": "rewind is not supported by ai6 session model"
+      },
+      "fork:3": {
+        "err": "fork is not supported by ai6 session model"
+      },
+      "export_html:": {
+        "ok": "Exported: /tmp/export.html"
+      },
+      "quit:": {
+        "ok": "quit"
+      }
+    },
+    "steps": [
+      {
+        "line": "/steer do this instead",
+        "outcome": "Reply",
+        "contains": [
+          "steer: do this instead"
+        ]
+      },
+      {
+        "line": "/follow-up also check X",
+        "outcome": "Reply",
+        "contains": [
+          "follow-up: also check X"
+        ]
+      },
+      {
+        "line": "/abort",
+        "outcome": "Reply",
+        "contains": [
+          "aborted"
+        ]
+      },
+      {
+        "line": "/rewind 3",
+        "outcome": "Fail",
+        "contains": [
+          "/rewind failed: rewind is not supported by ai6 session model"
+        ]
+      },
+      {
+        "line": "/fork 3",
+        "outcome": "Fail",
+        "contains": [
+          "/fork failed: fork is not supported by ai6 session model"
+        ]
+      },
+      {
+        "line": "/export_html",
+        "outcome": "Reply",
+        "contains": [
+          "Exported: /tmp/export.html"
+        ]
+      },
+      {
+        "line": "/quit",
+        "outcome": "Quit",
+        "contains": [
+          "quit"
+        ]
+      }
+    ]
+  },
+  "expect": {
+    "catalog_names": [],
+    "available_last": ""
+  }
+}

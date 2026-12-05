@@ -1,0 +1,214 @@
+// modules/llm/sse.ta — P2-T1：SSE 增量解码 + 统一事件映射（纯函数层）。
+// 帧切分复用 tinyactor:lib/sse（含注释、多行 data、CRLF 跨分片处理）；
+// 本层只负责 R2.3-R2.6 的增量性、终止、坏帧容错、usage 累积与事件映射。
+
+import "ai6:modules/common" as common
+import "ai6:modules/llm/types" as types
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/sse" as sse
+import "tinyactor:lib/str" as str
+
+
+// 单帧上限：超过后按坏帧处理（R2.5 / §6）。
+const MAX_FRAME_BYTES = 1048576
+const MAX_BAD_FRAMES = 3
+
+type Step {
+  Step(frames : List(types.LlmFrame), st : types.SseState)
+}
+
+pub fn state_new() -> types.SseState {
+  types.SseState(sse.state_new(), 0, false, types.Usage(0, 0, -1))
+}
+
+fn merge_usage(u, j) {
+  match u {
+    types.Usage(input0, output0, cached0) -> {
+      let obj = json.object_get(j, "usage")
+      let details = json.object_get(obj, "prompt_tokens_details")
+      let detail = json.object_get(details, "cached_tokens")
+      let cached = if json.is_int(detail) { json.int_value(detail) } else { cached0 }
+      types.Usage(
+        common.json_int(obj, "prompt_tokens", input0),
+        common.json_int(obj, "completion_tokens", output0), cached)
+    }
+  }
+}
+
+// bump_bad: 单帧解析失败不报 Error；连续 3 帧失败才终止并发 transport error。
+fn bump_bad(rawst, fails, usage) {
+  let n = fails + 1
+  if n >= MAX_BAD_FRAMES {
+    Step(cons(types.ErrorFrame("transport", "malformed sse"), nil),
+      types.SseState(rawst, n, true, usage))
+  } else {
+    Step(nil, types.SseState(rawst, n, false, usage))
+  }
+}
+
+fn classify(st, rawst, fails, usage, data) {
+  if str.length(data) > MAX_FRAME_BYTES {
+    bump_bad(rawst, fails, usage)
+  } else if data == "[DONE]" {
+    // R2.4：[DONE] 后终止；调用方不再读后续字节。
+    Step(cons(types.DoneFrame(usage), nil), types.SseState(rawst, 0, true, usage))
+  } else {
+    match json.try_parse(data) {
+      result.Ok(j) -> Step(cons(types.Data(data), nil),
+        types.SseState(rawst, 0, false, merge_usage(usage, j)))
+      result.Err(_) -> bump_bad(rawst, fails, usage)
+    }
+  }
+}
+
+fn step(st, rawframe) {
+  match st {
+    types.SseState(rawst, fails, terminal, usage) -> {
+      if terminal {
+        Step(nil, st)
+      } else {
+        match rawframe {
+          sse.SseFrame(data, _, _, _) -> classify(st, rawst, fails, usage, data)
+        }
+      }
+    }
+  }
+}
+
+fn run(rawframes, st, acc) {
+  if null?(rawframes) {
+    types.Decoded(list.reverse(acc), st)
+  } else {
+    match step(st, car(rawframes)) {
+      Step(fs, st2) -> {
+        match fs {
+          nil -> run(cdr(rawframes), st2, acc)
+          cons(f, _) -> run(cdr(rawframes), st2, cons(f, acc))
+        }
+      }
+    }
+  }
+}
+
+pub fn sse_decode(chunk : String, st : types.SseState) -> types.Decoded {
+  match st {
+    types.SseState(rawst, fails, terminal, usage) -> {
+      if terminal {
+        types.Decoded(nil, st)
+      } else {
+        match sse.decode(chunk, rawst) {
+          sse.Decoded(rawframes, rawst2) ->
+            run(rawframes, types.SseState(rawst2, fails, false, usage), nil)
+        }
+      }
+    }
+  }
+}
+
+// finish: EOF flush 尾部无空行的帧；终止后不再产生帧。
+pub fn finish(st : types.SseState) -> types.Decoded {
+  match st {
+    types.SseState(rawst, fails, terminal, usage) -> {
+      if terminal {
+        types.Decoded(nil, st)
+      } else {
+        match sse.finish(rawst) {
+          sse.Decoded(rawframes, rawst2) ->
+            run(rawframes, types.SseState(rawst2, fails, false, usage), nil)
+        }
+      }
+    }
+  }
+}
+
+// classify_frame: 对已切分好的单帧 data 做 [DONE]/坏帧/usage 判定。
+// 基础库没有单帧长度上限，超限保护只能在帧分类处做；调用方若自有帧切分路径可直接复用。
+pub fn classify_frame(data : String, st : types.SseState) -> types.Decoded {
+  match st {
+    types.SseState(rawst, fails, terminal, usage) -> {
+      if terminal {
+        types.Decoded(nil, st)
+      } else {
+        match classify(st, rawst, fails, usage, data) {
+          Step(fs, st2) -> types.Decoded(fs, st2)
+        }
+      }
+    }
+  }
+}
+
+fn delta_event(delta, key, thinking) {
+  let s = common.json_str(delta, key, "")
+  if s == "" { nil }
+  else if thinking { cons(types.ThinkingDelta(s), nil) }
+  else { cons(types.TextDelta(s), nil) }
+}
+
+fn tool_delta(tc) {
+  let f = json.object_get(tc, "function")
+  cons(types.ToolCallDelta(
+    index: common.json_int(tc, "index", -1),
+    id: common.json_str(tc, "id", ""),
+    name: common.json_str(f, "name", ""),
+    argsDelta: common.json_str(f, "arguments", "")), nil)
+}
+
+fn openai_events(j) {
+  let choice = json.array_get(json.object_get(j, "choices"), 0)
+  let delta = json.object_get(choice, "delta")
+  let texts = delta_event(delta, "content", false)
+  let thinks = list.append(list.append(
+    delta_event(delta, "reasoning_content", true),
+    delta_event(delta, "thinking", true)),
+    delta_event(delta, "reasoning", true))
+  let tools = list.flat_map(tool_delta, json.array_items(json.object_get(delta, "tool_calls")))
+  list.append(texts, list.append(thinks, tools))
+}
+
+fn anthropic_delta(j) {
+  let delta = json.object_get(j, "delta")
+  let t = common.json_str(delta, "type", "")
+  if t == "text_delta" {
+    delta_event(delta, "text", false)
+  } else if t == "thinking_delta" {
+    delta_event(delta, "thinking", true)
+  } else if t == "input_json_delta" {
+    // anthropic 分片：顶层 index 定位 tool_use 块（对齐原版 anthropic.go deltaEvent.Index）。
+    cons(types.ToolCallDelta(common.json_int(j, "index", -1), "", "",
+      common.json_str(delta, "partial_json", "")), nil)
+  } else {
+    nil
+  }
+}
+
+fn anthropic_start(j) {
+  let block = json.object_get(j, "content_block")
+  if common.json_str(block, "type", "") == "tool_use" {
+    cons(types.ToolCallDelta(
+      index: common.json_int(j, "index", -1),
+      id: common.json_str(block, "id", ""),
+      name: common.json_str(block, "name", ""),
+      argsDelta: ""), nil)
+  } else {
+    nil
+  }
+}
+
+// frame_to_events: 逐帧映射为统一事件；不发出 Start（由流层负责），不解析 argsDelta。
+pub fn frame_to_events(frame : types.LlmFrame) -> List(types.LLMEvent) {
+  match frame {
+    types.DoneFrame(u) -> cons(types.Done(u), nil)
+    types.ErrorFrame(kind, message) -> cons(types.Error(kind, message), nil)
+    types.Data(text) -> match json.try_parse(text) {
+      result.Err(_) -> nil
+      result.Ok(j) -> {
+        let api_type = common.json_str(j, "type", "")
+        if api_type == "content_block_delta" { anthropic_delta(j) }
+        else if api_type == "content_block_start" { anthropic_start(j) }
+        else { openai_events(j) }
+      }
+    }
+  }
+}

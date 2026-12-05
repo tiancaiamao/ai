@@ -1,0 +1,13 @@
+{
+  "id": "transport/unix-control-path",
+  "module": "transport",
+  "source": "task-W2-3-socket.md / 原版 pkg/transport/unixsocket.go + pkg/ctl/run.go；D11 裁定 control.sock",
+  "normalize": [],
+  "input": {
+    "run_dir": "/tmp/home/.ai/runs/w23-1"
+  },
+  "expect": {
+    "run_dir": "/tmp/home/.ai/runs/w23-1",
+    "socket": "/tmp/home/.ai/runs/w23-1/control.sock"
+  }
+}

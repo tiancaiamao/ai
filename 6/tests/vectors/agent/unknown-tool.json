@@ -1,0 +1,86 @@
+{
+  "id": "agent/unknown-tool",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/tool_exec.go:120-152（未注册工具产生错误 tool result）；规格推导 docs/modules/06-agent.md §5 R6.4、§7，docs/design.md §5 P0 Feature 4(2)",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-unknown",
+      "text": "call nope",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [],
+    "expected_concurrency": 0,
+    "release_order": [],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c9|nope|{}",
+        "done:1:0"
+      ],
+      [
+        "start",
+        "text_delta:ok",
+        "done:0:1"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c9|nope",
+      "ToolEnd:c9|false|unknown tool: nope",
+      "TokenUsage:1|0",
+      "TextDelta:ok",
+      "TokenUsage:0|1",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|call nope||",
+      "assistant|||c9:nope:{}",
+      "toolResult|unknown tool: nope|c9|",
+      "assistant|ok||"
+    ],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|call nope||"
+      ],
+      [
+        "system|sys||",
+        "user|call nope||",
+        "assistant|||c9:nope:{}",
+        "toolResult|unknown tool: nope|c9|"
+      ]
+    ],
+    "tool_calls": [],
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

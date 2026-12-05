@@ -1,0 +1,95 @@
+import "ai6:modules/agent/loop" as loop
+import "ai6:modules/ctl/events" as events
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// W3-2：events.jsonl 字节旁路（machine_read）、agent_end 镜像行、TurnEnd→镜像映射。
+// 语义锚点见 tests/vectors/ctl/events-since-seq.json 的 source 字段。
+
+const EVENTS_PATH = "/run/x/events.jsonl"
+
+fn rec_loop(items) {
+  receive {
+    RecLine(text) -> rec_loop(list.append(items, cons(text, nil)))
+    RecFetch(reply) -> {
+      let _ = send(reply, RecLines(items))
+      rec_loop(items)
+    }
+  }
+}
+
+fn fetch_lines(r) {
+  let _ = send(r, RecFetch(self()))
+  match recv() { RecLines(items) -> items }
+}
+
+// print 语义：每次调用输出 text 后接一个换行。
+fn joined(items) {
+  str.join(list.map(fn(t) { str.concat(t, "\n") }, items), "")
+}
+
+fn run_case(e) {
+  let name = json.string_value(json.object_get(e, "name"))
+  let label = str.concat("machine_read#", name)
+    let missing = json.string_value(json.object_get(e, "size")) == "missing"
+  let content = json.string_value(json.object_get(e, "content"))
+  let offset = json.int_value(json.object_get(e, "offset"))
+  let out = spawn(fn { rec_loop(nil) })
+  let warn = spawn(fn { rec_loop(nil) })
+  let read_range = fn(_path, off, len) { result.Ok(str.substr(content, off, len)) }
+  let size_of = fn(_path) {
+    if missing { result.Err("io") } else { result.Ok(str.length(content)) }
+  }
+  let code = events.machine_read(read_range, size_of,
+    fn(text) { let _ = send(out, RecLine(text)); 0 },
+    fn(text) { let _ = send(warn, RecLine(text)); 0 },
+    EVENTS_PATH, offset)
+  harness.expect_int(str.concat(label, " exit"), code,
+    json.int_value(json.object_get(e, "exit"))) +
+  harness.expect_str(str.concat(label, " stdout"), joined(fetch_lines(out)),
+    json.string_value(json.object_get(e, "stdout"))) +
+  harness.expect_list_str(str.concat(label, " warns"), fetch_lines(warn),
+    list.map(fn(x) { json.string_value(x) }, json.array_items(json.object_get(e, "warns"))))
+}
+
+fn mirror_line_case(e) {
+  let line = events.agent_end_line(json.bool_value(json.object_get(e, "success")),
+    json.string_value(json.object_get(e, "error")), json.int_value(json.object_get(e, "ts")))
+  harness.expect_str(str.concat("agent_end_line#",
+    str.from_int(json.int_value(json.object_get(e, "ts")))),
+    line, json.string_value(json.object_get(e, "line")))
+}
+
+fn mirror_reason_case(e) {
+  let reason = json.string_value(json.object_get(e, "reason"))
+  harness.expect_bool(str.concat("mirror#", reason),
+    loop.mirror_success(reason), json.bool_value(json.object_get(e, "success"))) +
+  harness.expect_str(str.concat("mirror_err#", reason),
+    loop.mirror_error(reason), json.string_value(json.object_get(e, "error")))
+}
+
+fn each_case(items, f, acc) {
+  match items {
+    nil -> acc
+    cons(e, rest) -> each_case(rest, f, acc + f(e))
+  }
+}
+
+pub fn main() {
+  let v = harness.load_vector("tests/vectors/ctl/events-since-seq.json")
+  let input = json.object_get(v, "input")
+  let n = harness.expect_str("vector id", harness.vector_id(v), "ctl/events-since-seq") +
+    each_case(json.array_items(json.object_get(input, "cases")), run_case, 0) +
+    each_case(json.array_items(json.object_get(input, "mirror_line_cases")), mirror_line_case, 0) +
+    each_case(json.array_items(json.object_get(input, "mirror_reason_cases")), mirror_reason_case, 0)
+  if n == 0 {
+    print("events: ok")
+    harness.finish("events", 0)
+  } else {
+    print(str.concat("events: FAIL (", str.concat(str.from_int(n), " assertions)")))
+    harness.finish("events", n)
+  }
+}

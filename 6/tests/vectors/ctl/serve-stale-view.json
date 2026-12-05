@@ -1,0 +1,62 @@
+{
+  "id": "ctl/serve-stale-view",
+  "module": "ctl",
+  "source": "用户机器实测：~/.ai/runs/registry.json 中 status=running 的历史条目 PID 已死；读视图应视为 stale 且不写回缓存。原版无并发准入闸门（grep 证据见 ctl/no-run-limit）。原 R7.10/R7.11 的「serve 启动时收敛并释放槽」已撤销。",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-stale-home",
+    "new_id": "run-new",
+    "id_file": "/tmp/ai6-stale-home/new.id",
+    "pid": 7000,
+    "port": 47010,
+    "now": "2026-11-22T02:00:00Z",
+    "registry": {
+      "run-s1": "running",
+      "run-s2": "running",
+      "run-s3": "running",
+      "run-s4": "running",
+      "run-s5": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-stale-home/.ai/runs/run-s1/run.json": "{\"id\":\"run-s1\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"role\":\"coder\",\"name\":\"run-s1\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-stale-home/.ai/runs/run-s2/run.json": "{\"id\":\"run-s2\",\"pid\":9102,\"socket\":\"127.0.0.1:47002\",\"role\":\"coder\",\"name\":\"run-s2\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-stale-home/.ai/runs/run-s3/run.json": "{\"id\":\"run-s3\",\"pid\":9103,\"socket\":\"127.0.0.1:47003\",\"role\":\"coder\",\"name\":\"run-s3\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-stale-home/.ai/runs/run-s4/run.json": "{\"id\":\"run-s4\",\"pid\":9104,\"socket\":\"127.0.0.1:47004\",\"role\":\"coder\",\"name\":\"run-s4\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-stale-home/.ai/runs/run-s5/run.json": "{\"id\":\"run-s5\",\"pid\":9105,\"socket\":\"127.0.0.1:47005\",\"role\":\"coder\",\"name\":\"run-s5\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}"
+    },
+    "alive_pids": [
+      "7000"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "registry_after": {
+      "run-s1": "failed",
+      "run-s2": "failed",
+      "run-s3": "failed",
+      "run-s4": "failed",
+      "run-s5": "failed",
+      "run-new": "running"
+    },
+    "view_after": {
+      "run-s1": "failed",
+      "run-s2": "failed",
+      "run-s3": "failed",
+      "run-s4": "failed",
+      "run-s5": "failed",
+      "run-new": "running"
+    },
+    "new_id_file_written": true,
+    "listen_count": 1,
+    "failed_write_paths": [
+      "/tmp/ai6-stale-home/.ai/runs/run-s1/run.json",
+      "/tmp/ai6-stale-home/.ai/runs/run-s2/run.json",
+      "/tmp/ai6-stale-home/.ai/runs/run-s3/run.json",
+      "/tmp/ai6-stale-home/.ai/runs/run-s4/run.json",
+      "/tmp/ai6-stale-home/.ai/runs/run-s5/run.json"
+    ]
+  }
+}

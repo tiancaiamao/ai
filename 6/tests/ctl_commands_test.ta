@@ -1,0 +1,175 @@
+// tests/ctl_commands_test.ta — R3：ctl 上的斜杠命令只经 CtlOps.cmd_run，不进 agent/WAL。
+// fake agent 记录 Prompt；fake send_line 记录事件行；不触碰真实 socket/文件。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/commands" as commands
+import "ai6:tests/harness" as harness
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/server" as server
+import "ai6:modules/ctl/types" as ctl
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+type LineRec { LineRec(target : String, line : String) }
+type LinesAsk { LinesAsk(reply : Pid) }
+type PromptAsk { PromptAsk(reply : Pid) }
+
+fn recorder(lines) {
+  receive {
+    LineRec(target, line) -> recorder(list.append(lines, [str.concat(target,
+      str.concat("|", line))]))
+    LinesAsk(reply) -> {
+      let _ = send(reply, lines)
+      recorder(lines)
+    }
+  }
+}
+
+fn agent(prompts) {
+  receive {
+    PromptAsk(reply) -> {
+      let _ = send(reply, prompts)
+      agent(prompts)
+    }
+    prompt -> agent(list.append(prompts, [prompt]))
+  }
+}
+
+fn prompt_text(p) {
+  match p {
+    types.Prompt(_, text, _, _, _) -> text
+    _ -> ""
+  }
+}
+
+fn prompt_texts(ps) { list.map(prompt_text, ps) }
+
+fn ask_lines(pid) {
+  let _ = send(pid, LinesAsk(self()))
+  receive { lines -> lines }
+}
+
+fn ask_prompts(pid) {
+  let _ = send(pid, PromptAsk(self()))
+  receive { ps -> ps }
+}
+
+fn post_line(srv, target, line) {
+  let _ = post_line_ack(srv, target, line)
+  0
+}
+
+// 返回 server 回执的 entries ring 长度，用于断言命令不进可拉取缓存（S4）。
+fn post_line_ack(srv, target, line) {
+  let reply = self()
+  let _ = send(srv, server.ServerLine(ctl.Socket(target), line, reply))
+  match recv() { server.ServerAck(n) -> n; _ -> -1 }
+}
+
+fn cmd_run(line) {
+  if line == "/help" {
+    commands.Reply("Commands:\n  [slash] help - Show available slash commands")
+  } else if line == "/nonexistent" {
+    commands.Fail("invalid slash command: /nonexistent")
+  } else if line == "/skill:tmux do it" {
+    commands.Prompt("<skill name=\"tmux\">\ndo it")
+  } else if line == "/model 99" {
+        commands.Fail("/model failed: model index out of range")
+  } else if line == "/quit" {
+    commands.Quit
+  } else { commands.Prompt(line) }
+}
+
+fn deps(rec) {
+  let noop = fn(_) { 0 }
+  let read = fn(_) { "" }
+  let lines = fn(_) { nil }
+  ctl.CtlDeps("/tmp/ctl-commands",
+    ctl.Fs(read, noop, noop, noop, lines), ctl.Proc(noop),
+    fn() { "0" }, fn() { 0 }, fn() { "" }, fn(_) { 0 },
+    fn() { "id" }, fn() { 1 }, fn() { 1 }, fn(_) { ctl.Socket("listener") },
+    fn(agent_pid, prompt) { let _ = send(agent_pid, prompt); 0 },
+    noop, noop, fn(ms, _) { 0 }, fn(_) { 0 },
+        fn(_, _) { ctl.Socket("client") },
+    fn(target, line) { let _ = send(rec, LineRec(target, line)); 0 }, noop,
+        ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, fn(_) { true },
+      fn(_, _) { 0 }, fn(_) { 0 }, cmd_run, fn(_) { "" }, fn(_) { 0 }))
+}
+
+fn check(label, ok) {
+  harness.check(label, ok)
+}
+
+fn has_text(lines, needle) {
+  list.foldl(fn(found, line) {
+    found || str.index_of(line, needle) >= 0
+  }, false, lines)
+}
+
+pub fn main() {
+  let rec = spawn(fn { recorder(nil) })
+  let fake_agent = spawn(fn { agent(nil) })
+  let srv = server.start(fake_agent, deps(rec), nil, "session-r3")
+  // 订阅者先登记（liveOnly：不回放历史）——命令回复不得广播给它（S4）。
+  let _ = post_line(srv, "watcher", protocol.request_line(1, "subscribe",
+    json.JObj(dict.str_from_list([dict.Entry("liveOnly", json.JBool(true))]))))
+  let after_subscribe = post_line_ack(srv, "watcher", protocol.request_line(99, "noop",
+    json.JObj(dict.str_new())))
+  let _ = post_line(srv, "client", protocol.request_line(2, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("/help"))]))))
+  let after_help = post_line_ack(srv, "client", protocol.request_line(98, "noop",
+    json.JObj(dict.str_new())))
+  let _ = post_line(srv, "client", protocol.request_line(3, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("/unknown"))]))))
+  let _ = post_line(srv, "client", protocol.request_line(4, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("/"))]))))
+  let _ = post_line(srv, "client", protocol.request_line(5, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("/skill:tmux do it"))]))))
+  let _ = post_line(srv, "client", protocol.request_line(6, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("/model 99"))]))))
+    let after_fail = post_line_ack(srv, "client", protocol.request_line(97, "noop",
+    json.JObj(dict.str_new())))
+  let after_quit = post_line_ack(srv, "client", protocol.request_line(96, "noop",
+    json.JObj(dict.str_new())))
+  let _ = post_line(srv, "client", protocol.request_line(7, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("/quit"))]))))
+  let before_quit = ask_lines(rec)
+  let _ = post_line(srv, "client", protocol.request_line(8, "prompt",
+    json.JObj(dict.str_from_list([dict.Entry("text", json.JStr("after quit"))]))))
+  let lines = ask_lines(rec)
+  let prompts = ask_prompts(fake_agent)
+  // S4：命令回复不进 entries ring（每次命令后 ring 长度不变，初值为 subscribe 后的 0）。
+  let f0 = check("commands: entries ring empty after subscribe",
+    after_subscribe == 0)
+  let f1 = check("commands: /help does not enter entries ring (S4)",
+    after_help == 0 && after_fail == 0 && after_quit == 0)
+  let f1b = check("commands: /help text not broadcast to other subscribers (S4)",
+    has_text(list.filter(fn(l) { str.index_of(l, "watcher|") == 0 }, lines),
+      "Show available slash commands") == false)
+      let f1c = check("commands: /help reply goes to requester conn only",
+    has_text(list.filter(fn(l) { str.index_of(l, "client|") == 0 }, before_quit),
+      "\"queued\""))
+  let f2 = check("commands: unknown cmd falls through to prompt",
+    list.member("/unknown", prompt_texts(prompts)))
+  let f3 = check("commands: no failed slash prompt reached agent",
+    list.length(prompt_texts(prompts)) == 3)
+  let f4 = check("commands: skill expanded into agent prompt",
+    list.member("<skill name=\"tmux\">\ndo it", prompt_texts(prompts)))
+    let f5 = check("commands: no TurnEnd (slash cmd is not an agent turn)",
+    has_text(before_quit, "TurnEnd") == false)
+  let f6 = check("commands: /quit stops accepting lines",
+    list.length(lines) == list.length(before_quit))
+  let f7 = check("commands: bare slash falls through to prompt",
+    list.member("/", prompt_texts(prompts)))
+  let f8 = check("commands: handler failure error goes to requester conn only (S4)",
+    has_text(list.filter(fn(l) { str.index_of(l, "client|") == 0 }, before_quit),
+      "/model failed: model index out of range") &&
+    has_text(list.filter(fn(l) { str.index_of(l, "watcher|") == 0 }, lines),
+      "model index out of range") == false)
+  let f9 = check("commands: handler failure replies error object",
+    has_text(list.filter(fn(l) { str.index_of(l, "client|") == 0 }, before_quit), "\"error\""))
+  harness.finish("ctl commands",
+    f0 + f1 + f1b + f1c + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9)
+}

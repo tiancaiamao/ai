@@ -1,0 +1,50 @@
+{
+  "id": "ctl/ls-scan-six-w31",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/ls/ls.go:15-80（只扫 ~/.ai/runs/*/run.json，不过滤 --all）、:122-178（展示词与状态色）；裁定 D20/D21（落盘四态、run.json 权威）；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-w31-six",
+    "files": {
+      "/tmp/ai6-w31-six/.ai/runs/run-01/run.json": "{\"id\":\"run-01\",\"pid\":9101,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"running\",\"started_at\":1001,\"finished_at\":0,\"name\":\"run-01\",\"pid_start_time\":1000,\"session\":\"session-run-01\",\"createdAt\":\"1001\",\"role\":\"coder\",\"socket\":\"127.0.0.1:26001\",\"acpSocket\":\"/tmp/ai6-w31-six/acp-1.sock\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-01/status.json": "{\"id\":\"run-01\",\"status\":\"running\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-02/run.json": "{\"id\":\"run-02\",\"pid\":9102,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"done\",\"started_at\":1002,\"finished_at\":1012,\"name\":\"run-02\",\"pid_start_time\":1000,\"session\":\"session-run-02\",\"createdAt\":\"1002\",\"role\":\"coder\",\"socket\":\"127.0.0.1:26002\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-02/status.json": "{\"id\":\"run-02\",\"status\":\"done\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-03/run.json": "{\"id\":\"run-03\",\"pid\":9103,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"failed\",\"started_at\":1003,\"finished_at\":1013,\"name\":\"run-03\",\"pid_start_time\":1000,\"session\":\"session-run-03\",\"createdAt\":\"1003\",\"role\":\"coder\",\"socket\":\"127.0.0.1:26003\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-03/status.json": "{\"id\":\"run-03\",\"status\":\"failed\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-04/run.json": "{\"id\":\"run-04\",\"pid\":9104,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"killed\",\"started_at\":1004,\"finished_at\":1014,\"name\":\"run-04\",\"pid_start_time\":1000,\"session\":\"session-run-04\",\"createdAt\":\"1004\",\"role\":\"coder\",\"socket\":\"127.0.0.1:26004\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-04/status.json": "{\"id\":\"run-04\",\"status\":\"killed\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-05/run.json": "{\"id\":\"run-05\",\"pid\":9105,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"running\",\"started_at\":1005,\"finished_at\":0,\"name\":\"run-05\",\"pid_start_time\":1000,\"session\":\"session-run-05\",\"createdAt\":\"1005\",\"role\":\"coder\",\"socket\":\"127.0.0.1:26005\",\"acpSocket\":\"/tmp/ai6-w31-six/acp-5.sock\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-05/status.json": "{\"id\":\"run-05\",\"status\":\"running\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-06/run.json": "{\"id\":\"run-06\",\"pid\":9106,\"cwd\":\"/tmp/ai6-cwd\",\"status\":\"running\",\"started_at\":1006,\"finished_at\":0,\"name\":\"run-06\",\"pid_start_time\":1000,\"session\":\"session-run-06\",\"createdAt\":\"1006\",\"role\":\"coder\",\"socket\":\"127.0.0.1:26006\"}",
+      "/tmp/ai6-w31-six/.ai/runs/run-06/status.json": "{\"id\":\"run-06\",\"status\":\"running\"}"
+    },
+    "alive_pids": [
+      "9101",
+      "9105",
+      "9106"
+    ],
+    "now": "1763761200"
+  },
+  "expect": {
+    "ls_lines": [
+      "run-01 running session-run-01",
+      "run-02 done session-run-02",
+      "run-03 failed session-run-03",
+      "run-04 killed session-run-04",
+      "run-05 running session-run-05",
+      "run-06 running session-run-06"
+    ],
+    "statuses": [
+      "running",
+      "done",
+      "failed",
+      "killed",
+      "running",
+      "running"
+    ]
+  }
+}

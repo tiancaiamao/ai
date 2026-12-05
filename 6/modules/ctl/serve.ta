@@ -1,0 +1,219 @@
+// modules/ctl/serve.ta — serve 启动顺序（R7.1/R7.2/R7.11/R7.12）。
+// parse flag → 读 input-file → live+subagent 准入 → mkdir → listen → 写 id-file → 登记 registry。
+// 原版无并发 run 上限；这里 ≤5 是 ai6 运维超集，只数 PID 存活且带 subagent 标记的 run。
+
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/registry" as registry
+import "ai6:modules/ctl/types" as ctl
+
+fn first_eight(s) {
+  if str.length(s) <= 8 { s } else { str.substr(s, 0, 8) }
+}
+
+// D20：原版九字段 + ai6 四别名同源写；status.json/registry.json 只是缓存。
+fn idfile_json(deps, id, pid, socket, role, name, session_id) {
+  let started_at = ctl.deps_now_sec(deps)
+  let created_at = str.from_int(started_at)
+  json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("pid", json.JInt(pid)),
+    dict.Entry("socket", json.JStr(socket)),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("name", json.JStr(name)),
+    dict.Entry("createdAt", json.JStr(created_at)),
+    dict.Entry("cwd", json.JStr(ctl.deps_cwd(deps))),
+    dict.Entry("status", json.JStr("running")),
+    dict.Entry("started_at", json.JInt(started_at)),
+    dict.Entry("finished_at", json.JInt(0)),
+    dict.Entry("pid_start_time", json.JInt(ctl.deps_pid_start_time(deps, pid))),
+    dict.Entry("session", json.JStr(session_id)),
+    dict.Entry("acpSocket", json.JStr(""))
+  ]))
+}
+
+fn record_meta_field_fs(fs, home, id, key, value) {
+  let path = str.concat(paths.run_dir(home, id), "/run.json")
+  match ctl.fs_read(fs, path) {
+    text -> if null?(text) {
+      0
+    } else {
+      match json.parse(text) {
+        meta -> if json.is_object(meta) {
+          let _ = ctl.fs_write(fs, path,
+            json.write(json.JObj(dict.insert(json.object_dict(meta), key, value))))
+          0
+        } else {
+          0
+        }
+      }
+    }
+  }
+}
+
+fn record_meta_field(deps, id, key, value) {
+  record_meta_field_fs(ctl.deps_fs(deps), ctl.deps_home(deps), id, key, value)
+}
+
+
+// 真实运行时在 6 字段 run.json 上补 acpSocket；fake ctl 门仍观察原有 6 字段形制。
+pub fn record_acp_socket(deps, id, acp_socket) {
+  record_meta_field(deps, id, "acpSocket", json.JStr(acp_socket))
+}
+
+// D15：ACP session/load 需要 sid；只补 session，不改其他字段。
+pub fn record_session(deps, id, session_id) {
+  record_meta_field(deps, id, "session", json.JStr(session_id))
+}
+
+// H3：/resume 切换成功后由 deps 注入 fs 刷新同一字段；缺 run.json 时不写。
+pub fn record_session_fs(fs, home, id, session_id) {
+  record_meta_field_fs(fs, home, id, "session", json.JStr(session_id))
+}
+
+
+// W3-2：watch 的 seq 接续点——run.json 的 watchSeq 字段（任务书 C「不倒退不重复」的持久面）。
+pub fn record_watch_seq(deps, id, seq) {
+  record_meta_field(deps, id, "watchSeq", json.JInt(seq))
+}
+
+pub fn read_watch_seq(deps, id) {
+  let fs = ctl.deps_fs(deps)
+  let path = str.concat(paths.run_dir(ctl.deps_home(deps), id), "/run.json")
+  match ctl.fs_read(fs, path) {
+    text -> if null?(text) {
+      0
+    } else {
+      match json.parse(text) {
+        meta -> if json.is_object(meta) {
+          match dict.get(json.object_dict(meta), "watchSeq") {
+            option.Some(v) -> if json.is_int(v) { json.int_value(v) } else { 0 }
+            option.None -> 0
+          }
+        } else {
+          0
+        }
+      }
+    }
+  }
+}
+
+type StartOutcome {
+  StartOutcome(result : ctl.ServeResult, input : option.Option(String))
+}
+
+fn start_after_input(f, deps, id_file, id, name, role, input_text) {
+  match registry.acquire_slot(deps) {
+    result.Err(msg) -> StartOutcome(ctl.err_result(2, msg), option.None)
+    result.Ok(_) -> {
+      let fs = ctl.deps_fs(deps)
+      let home = ctl.deps_home(deps)
+      let dir = paths.run_dir(home, id)
+      let _ = ctl.fs_mkdir_p(fs, dir)
+            let port = ctl.deps_port(deps)
+            let addr = paths.socket_address(port)
+      // reserve_port 耗尽返回 -1；net_listen(-1) 会落到 65535，必须在 listen 前显式失败。
+      let code = if port <= 0 { 2 } else { ctl.deps_listen(deps, addr) }
+      if code != 0 {
+
+        StartOutcome(ctl.err_result(2, str.concat("listen failed: ", addr)), option.None)
+      } else {
+        let created_at = ctl.deps_now(deps)
+        // 每 run 一个稳定且非空的 sessionId：初始 prompt 与 server 后续 prompt 共用。
+        let session_id = str.concat("session-", str.concat(id, str.concat("-", created_at)))
+        // 与路径无关：id-file 按原版写纯 id + "\n"（run.go:352-353）；控制面元数据另写 run.json。
+        let content = str.concat(id, "\n")
+        let _ = ctl.fs_write(fs, id_file, content)
+        let pid = ctl.deps_new_pid(deps)
+                let meta = json.write(idfile_json(deps, id, pid, addr,
+          role, name, session_id))
+        // 显式 --id-file 也写注册副本：send/watch/kill 的 registry 解析全链可达（F-GS1-3）。
+        let registered = str.concat(dir, "/run.json")
+        let _ = ctl.fs_write(fs, registered, meta)
+        // 登记自己的 running 状态；准入已在最前面完成，这里不改写历史 run 的状态。
+        let _ = registry.register_run(deps, id)
+        StartOutcome(ctl.ok_result(id, content, addr, dir, session_id), input_text)
+      }
+    }
+  }
+}
+
+
+// `ai acp` 的注册副本：与 serve 共用 run.json 形制，但没有 legacy loopback 监听，
+// 所以 `socket` 留空，`acpSocket` 指向真实 UDS；status.json 仍由 registry 写。
+pub fn register_acp_run(deps, id, acp_socket, role, name, created_at) {
+  let fs = ctl.deps_fs(deps)
+  let dir = paths.run_dir(ctl.deps_home(deps), id)
+  let _ = ctl.fs_mkdir_p(fs, dir)
+  let session_id = str.concat("session-", str.concat(id, str.concat("-", created_at)))
+  let pid = ctl.deps_new_pid(deps)
+    let meta = json.write(idfile_json(deps, id, pid, "",
+    role, name, session_id))
+  let _ = ctl.fs_write(fs, str.concat(dir, "/run.json"), meta)
+  let _ = record_acp_socket(deps, id, acp_socket)
+  registry.register_run(deps, id)
+}
+
+
+fn start_flags(f, deps, id_file) {
+  let raw_id = flags.string(f, "id", "")
+  let id = if str.length(raw_id) == 0 { ctl.deps_new_id(deps) } else { raw_id }
+  let raw_name = flags.string(f, "name", "")
+  let name = if str.length(raw_name) == 0 { first_eight(id) } else { raw_name }
+  let raw_role = flags.string(f, "role", "")
+  let role = if str.length(raw_role) == 0 { "coder" } else { raw_role }
+  let input_file = flags.string(f, "input-file", "")
+  if str.length(input_file) == 0 {
+    start_after_input(f, deps, id_file, id, name, role, option.None)
+  } else {
+    let text = ctl.fs_read(ctl.deps_fs(deps), input_file)
+    if null?(text) {
+      StartOutcome(ctl.err_result(2, str.concat("bad input file: ", input_file)), option.None)
+    } else {
+      start_after_input(f, deps, id_file, id, name, role, option.Some(text))
+    }
+  }
+}
+
+fn start_result(argv, deps) {
+  match flags.parse(argv) {
+    result.Err(msg) -> StartOutcome(ctl.err_result(2, msg), option.None)
+    result.Ok(f) -> {
+      let id_file = flags.string(f, "id-file", "")
+      if str.length(id_file) == 0 {
+        StartOutcome(ctl.err_result(2, "missing flag: --id-file"), option.None)
+      } else {
+        start_flags(f, deps, id_file)
+      }
+    }
+  }
+}
+
+pub fn start(argv, deps) {
+  match start_result(argv, deps) {
+    StartOutcome(r, _) -> r
+  }
+}
+
+// 初始 prompt 由 agent 的调用方注入（T1c 的 input-file 向量）；agent 队列归 agent 独占。
+pub fn start_with_agent(agent, argv, deps) {
+  match start_result(argv, deps) {
+    StartOutcome(r, input) -> {
+      match input {
+        option.Some(text) -> {
+          let enqueue = ctl.deps_enqueue(deps)
+          let _ = enqueue(agent, types.Prompt(ctl.result_session_id(r), text, "user", 0, "user"))
+          r
+        }
+        option.None -> r
+      }
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "id": "session/wal/meta",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/manager.go:14-29,391-405；实测 ~/.ai/sessions/--Users-genius-project-ai6--/0138a219-96af-43aa-9ad8-1db411ba9804/meta.json；规格推导 docs/design/session-and-resume.md §3.4",
+  "normalize": [],
+  "input": {
+    "home": "/home/u",
+    "gitRoot": "/repo/main",
+    "sessionId": "s-meta",
+    "now": "2026-11-21T00:00:00Z",
+    "role": "coder",
+    "cwd": "/repo/sub",
+    "appends": [
+      {
+        "etype": "msg",
+        "payload": {
+          "content": [
+            {
+              "text": "hello",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "ts": "2026-11-21T00:00:00Z"
+      }
+    ]
+  },
+  "expect": {
+    "meta": {
+      "id": "s-meta",
+      "name": "default",
+      "title": "Default Session",
+      "createdAt": "2026-11-21T00:00:00Z",
+      "updatedAt": "2026-11-21T00:00:00Z",
+      "messageCount": 1,
+      "currentWorkdir": "/repo/sub",
+      "role": "coder"
+    }
+  }
+}

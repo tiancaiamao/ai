@@ -1,0 +1,169 @@
+{
+  "id": "context/compact/pairing",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:475-505 Compact 在摘要后调用 pairing、:499 compactToolResultsInRecent；/Users/genius/project/ai/pkg/compact/compact_tools.go:99-210 ensureToolCallPairingWithGrace（归档 result 为不可见、过滤孤立 tool_call、grace 保护最近 result）；/Users/genius/project/ai/pkg/compact/compact_tool_pairing_test.go:1-210 call/result 边界场景；docs/modules/05-context.md §5 R5.7、§7",
+  "normalize": [
+    "sort:fields",
+    "script:llm=no-network",
+    "render:llm-message=role|text",
+    "tool-result-role=toolResult:<id>",
+    "tool-call-role=assistant:<id>",
+    "unicode:truncation-marker=literal"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 100,
+      "tierMedium": 50,
+      "tierHigh": 80,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "toolResultChars": 64,
+    "messages": [
+      "OLD-00",
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      {
+        "role": "assistant:call_p",
+        "content": [
+          {
+            "type": "tool_call",
+            "name": "bash",
+            "arguments": {}
+          }
+        ]
+      },
+      {
+        "role": "toolResult:call_p",
+        "content": [
+          {
+            "type": "text",
+            "text": "RESULT-P"
+          }
+        ]
+      },
+      {
+        "role": "assistant:call_p",
+        "content": [
+          {
+            "type": "text",
+            "text": "RECENT-ASSIST"
+          },
+          {
+            "type": "tool_call",
+            "name": "bash",
+            "arguments": {}
+          }
+        ]
+      },
+      {
+        "role": "assistant:call_q",
+        "content": [
+          {
+            "type": "tool_call",
+            "name": "read",
+            "arguments": {}
+          }
+        ]
+      },
+      {
+        "role": "toolResult:call_q",
+        "content": [
+          {
+            "type": "text",
+            "text": "RESULT-Q"
+          }
+        ]
+      },
+      "RECENT-02"
+    ],
+    "ask": [],
+    "summary": [
+      "SUMMARY-PAIR"
+    ],
+    "checks": [
+      {
+        "tokens": 150,
+        "toolCalls": 0
+      }
+    ]
+  },
+  "expect": {
+    "decisions": [
+      "Force"
+    ],
+    "lastAskCounts": [
+      "0"
+    ],
+    "askPrompts": [],
+    "summaryCallCount": 1,
+    "summaryIncludes": [
+      "assistant:call_p"
+    ],
+    "summaryExcludes": [
+      "RESULT-P",
+      "RESULT-Q",
+      "RECENT-ASSIST",
+      "assistant:call_q"
+    ],
+    "events": [
+      "CompactionStart",
+      "CompactionEnd"
+    ],
+    "entries": [
+      "Compact|SUMMARY-PAIR|snapshot-23.json|23|39"
+    ],
+    "compactKinds": [
+      "success"
+    ],
+    "summaryMessages": [
+      "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nSUMMARY-PAIR\n</summary>"
+    ],
+    "finalIncludes": [
+      "SUMMARY-PAIR",
+      "RECENT-ASSIST",
+      "assistant:call_q",
+      "RESULT-Q",
+      "RECENT-02"
+    ],
+    "finalExcludes": [
+      "assistant:call_p",
+      "call_p",
+      "RESULT-P"
+    ],
+    "builtIncludes": [
+      "SUMMARY-PAIR",
+      "RECENT-ASSIST",
+      "assistant:call_q",
+      "RESULT-Q",
+      "RECENT-02"
+    ],
+    "builtExcludes": [
+      "assistant:call_p",
+      "call_p",
+      "RESULT-P"
+    ],
+    "sessionLogIncludes": [
+      "RESULT-P",
+      "RESULT-Q",
+      "RECENT-ASSIST"
+    ],
+    "errorLeakFree": [],
+    "compactVisibility": [
+      "V|user",
+      "H|toolResult:call_p",
+      "V|assistant",
+      "V|assistant:call_q",
+      "V|toolResult:call_q",
+      "V|user"
+    ]
+  },
+  "comment": "keepRecent=5 → 前 7 条入摘要，切分点正好落在 assistant:call_p 与 toolResult:call_p 之间；归一化采用原版的「结果归档为不可见 + 过滤旧 call」：call_p 只在摘要请求出现，结果不可见，recent 中的重复 call_p 被过滤为可见文本；call_q/result 仍成对可见，事件/entry/session 语义同 T2b。"
+}

@@ -1,0 +1,619 @@
+// tests/scenarios_test.ta — L2：真实 agent 双层 loop + 注入 fake 的跨模块场景。
+// 与 L1 不同：LLM 事件经 loopback fake LLM 的真实 SSE 解码进入 agent，
+// 同一次运行里同时观察 TurnEvent / WAL / tool 调用 / trace / HTTP 请求体，
+// 断言四者可互相印证。所有产物只在 tests/tmp；不读真实时钟、不执行危险进程。
+
+import "ai6:modules/agent/loop" as loop
+import "ai6:modules/agent/types" as types
+import "ai6:modules/config" as config
+import "ai6:modules/llm/client" as client
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/trace/types" as trace
+import "ai6:tests/fake_agent" as fake_agent
+import "ai6:tests/fake_llm" as fake
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/tcp" as tcp
+import "tinyactor:lib/time" as time
+
+type FetchObserverMsg { FetchObserverMsg(reply : Pid) }
+type ObserverCount { ObserverCount(n : Int) }
+
+// observer 独立成 actor：server 的 'closed/'server_done 不污染测试的 recv。
+fn observer_loop(n) {
+  match recv() {
+    FetchObserverMsg(reply) -> {
+      let _ = send(reply, ObserverCount(n))
+      observer_loop(n)
+    }
+    _ -> observer_loop(n + 1)
+  }
+}
+
+fn new_observer() { spawn(fn { observer_loop(0) }) }
+
+fn observer_count(pid) {
+  let _ = send(pid, FetchObserverMsg(self()))
+  match recv() {
+    ObserverCount(n) -> n
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn has(v, key) {
+  let x = json.object_get(v, key)
+  null?(x) == false && json.is_null(x) == false
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    json.array_items(v))
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_list_str(label(v, path, what), got, want)
+}
+
+fn want_strings(e, key) {
+  if has(e, key) { strings(json.object_get(e, key)) } else { nil }
+}
+
+fn expect_if_list(v, path, e, key, got) {
+  if has(e, key) { vec_list(v, path, key, got, want_strings(e, key)) } else { 0 }
+}
+
+fn bool_text(ok) { if ok { "true" } else { "false" } }
+
+fn event_label(event) {
+  match event {
+    types.TurnStart -> "TurnStart"
+    types.TurnEnd(reason) -> str.concat("TurnEnd(", str.concat(reason, ")"))
+    types.TextDelta(_) -> "TextDelta"
+    types.ThinkingDelta(_) -> "ThinkingDelta"
+    types.ToolStart(_, _) -> "ToolStart"
+    types.ToolEnd(_, _, _) -> "ToolEnd"
+    types.TokenUsage(_, _) -> "TokenUsage"
+    types.ContextUsage(_, _) -> "ContextUsage"
+    types.CompactionAsk -> "CompactionAsk"
+    types.CompactionStart -> "CompactionStart"
+    types.CompactionEnd(_) -> "CompactionEnd"
+    types.Error(_, _) -> "Error"
+  }
+}
+
+fn event_detail(event) {
+  match event {
+    types.TurnStart -> "TurnStart"
+    types.TurnEnd(reason) -> str.concat("TurnEnd:", reason)
+    types.TextDelta(s) -> str.concat("TextDelta:", s)
+    types.ThinkingDelta(s) -> str.concat("ThinkingDelta:", s)
+    types.ToolStart(id, name) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
+    types.ToolEnd(id, ok, output) ->
+      str.concat("ToolEnd:", str.concat(id, str.concat("|", str.concat(bool_text(ok), str.concat("|", output)))))
+    types.TokenUsage(i, o) ->
+      str.concat("TokenUsage:", str.concat(str.from_int(i), str.concat("|", str.from_int(o))))
+    types.ContextUsage(u, s) ->
+      str.concat("ContextUsage:", str.concat(str.from_int(u), str.concat("|", str.from_int(s))))
+    types.CompactionAsk -> "CompactionAsk"
+    types.CompactionStart -> "CompactionStart"
+    types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
+    types.Error(msg, stack) -> str.concat("Error:", str.concat(msg, str.concat("|", stack)))
+  }
+}
+
+fn count_label(events, wants) {
+  list.foldl(fn(n, w) {
+    n + list.foldl(fn(k, e) { if event_label(e) == w { k + 1 } else { k } }, 0, events)
+  }, 0, wants)
+}
+
+fn turn_marker(event) {
+  match event {
+    types.TurnStart -> cons("TurnStart", nil)
+    types.TurnEnd(reason) -> cons(str.concat("TurnEnd(", str.concat(reason, ")")), nil)
+    _ -> nil
+  }
+}
+
+fn entry_type(payload) {
+  match js(payload, "op", "") {
+    "message" -> "msg"
+    "compaction" -> "compact"
+    _ -> "unknown"
+  }
+}
+
+fn block_text(payload) {
+  match json.array_items(json.object_get(payload, "content")) {
+    nil -> ""
+    cons(b, _) -> js(b, "text", "")
+  }
+}
+
+fn calls_text(payload) {
+  str.join(list.map(fn(c) {
+    str.concat(js(c, "id", ""), str.concat(":", str.concat(js(c, "name", ""),
+      str.concat(":", js(c, "argumentsJson", "")))))
+  }, json.array_items(json.object_get(payload, "toolCalls"))), ",")
+}
+
+fn wal_detail(payload) {
+  if js(payload, "op", "") == "compaction" {
+    str.concat("compact|", js(payload, "summary", ""))
+  } else {
+    str.join([js(payload, "role", ""), block_text(payload),
+      js(payload, "toolCallId", ""), calls_text(payload)], "|")
+  }
+}
+
+fn wal_tool_name(payload) { js(payload, "toolName", "") }
+
+fn wal_has_field(payload, key) { has(payload, key) }
+
+fn wal_stop_reason(payload) { js(payload, "stopReason", "") }
+
+fn count_end(events, reason) {
+  list.foldl(fn(n, e) {
+    if event_label(e) == str.concat("TurnEnd(", str.concat(reason, ")")) { n + 1 } else { n }
+  }, 0, events)
+}
+
+// trace 标签：name|phase|spanId|parent|fields；fields 用 json.write 消除字段表达差异。
+// 请求编码正确性由 tests/llm_test.ta 的 request-encoding 向量覆盖；这里只断言事件序列，
+// llm_request_json 的 body 统一归一化成占位符，不把自身输出当金标准。
+fn trace_label(e) {
+  let fields = dict.remove(trace.normalize_fields(trace.fields(e)), "actor_pid")
+  let shown = if trace.name(e) == "llm_request_json" {
+    json.write(json.JObj(dict.insert(fields, "body", json.JStr("<request-body>"))))
+  } else { json.write(json.JObj(fields)) }
+  str.join([trace.name(e), trace.phase(e), trace.span_id(e),
+    trace.parent_span_id(e), shown], "|")
+}
+
+fn split_lines(text, acc) {
+  let i = str.index_of(text, "\n")
+  if i < 0 {
+    let last = str.trim(text)
+    if str.length(last) == 0 { list.reverse(acc) } else { list.reverse(cons(last, acc)) }
+  } else {
+    split_lines(str.substr(text, i + 1, str.length(text) - i - 1),
+      cons(str.trim(str.substr(text, 0, i)), acc))
+  }
+}
+
+fn parse_record(line) {
+  match json.try_parse(line) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JObj(dict.str_new())
+  }
+}
+
+// 请求记录来自 fake_llm 的 JSONL；body 是真实 client.stream 编码出的 HTTP body。
+fn request_records(path) {
+  list.map(parse_record, split_lines(file.read(path), nil))
+}
+
+fn tool_call_detail(tc) {
+  let f = json.object_get(tc, "function")
+  str.join([js(tc, "id", ""), js(f, "name", ""), js(f, "arguments", "")], ":")
+}
+
+fn message_detail(m) {
+  str.join([js(m, "role", ""), js(m, "content", ""), js(m, "tool_call_id", ""),
+    str.join(list.map(tool_call_detail, json.array_items(json.object_get(m, "tool_calls"))), ",")], "|")
+}
+
+fn request_messages(record) {
+  match json.try_parse(js(record, "body", "")) {
+    result.Ok(v) -> list.map(message_detail, json.array_items(json.object_get(v, "messages")))
+    result.Err(_) -> nil
+  }
+}
+
+// R6.15：wire 顶层 tools 数组逐名逐序比较。期望值来自向量 input.tools 的装配顺序
+// （Deps.tool_specs 按注册表顺序构造），不是本测试自身输出的回读。
+// openai-completions 的 tools entry 形状是 {type:"function", function:{name,...}}。
+fn request_tools(record) {
+  match json.try_parse(js(record, "body", "")) {
+    result.Ok(v) ->
+      list.map(fn(tc) { js(json.object_get(tc, "function"), "name", "") },
+        json.array_items(json.object_get(v, "tools")))
+    result.Err(_) -> nil
+  }
+}
+
+fn compare_tools(v, path, records, want, index, acc) {
+  match records {
+    nil -> acc
+    cons(r, rest) ->
+      compare_tools(v, path, rest, want, index + 1,
+        acc + vec_list(v, path,
+          str.concat(str.concat("request ", str.from_int(index)), " tools"),
+          request_tools(r), want))
+  }
+}
+
+fn make_scripts(bodies, acc) {
+  match bodies {
+    nil -> list.reverse(acc)
+    cons(body, rest) ->
+      make_scripts(rest, cons(fake.Script(200, "json", body), acc))
+  }
+}
+
+// scenario socket 适配器：loopback 明文连接；新 LLMDeps 的 read/write/close 在此注入。
+fn scenario_connect(_scheme, host, port, ms) {
+  let timeout = if ms > 0 { ms } else { 3000 }
+  match tcp.connect(host, port, timeout) {
+    result.Ok(c) -> result.Ok(llm.Plain(c))
+    result.Err(_) -> result.Err("connect failed")
+  }
+}
+
+fn scenario_read(sock, n, ms) {
+  match sock {
+    llm.Plain(c) ->
+      if ms > 0 {
+        match tcp.read_timeout(c, n, ms) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("read failed")
+        }
+      } else {
+        match tcp.read(c, n) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(_) -> result.Err("read failed")
+        }
+      }
+    _ -> result.Err("read failed")
+  }
+}
+
+fn scenario_write(sock, text, ms) {
+  match sock {
+    llm.Plain(c) ->
+      if ms > 0 {
+        match tcp.write_timeout(c, text, ms) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("write failed")
+        }
+      } else {
+        match tcp.write(c, text) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(_) -> result.Err("write failed")
+        }
+      }
+    _ -> result.Err("write failed")
+  }
+}
+
+fn scenario_close(sock) {
+  match sock {
+    llm.Plain(c) -> match tcp.close(c) { _ -> 0 }
+    _ -> 0
+  }
+}
+
+// fake_agent 的 recorder 提供 WAL / trace / tool / ids / context 决策；
+
+// 只替换 llm_stream 与 ctx_build：前者接真实 loopback SSE，后者避免与 providers 重复注入 system。
+fn scenario_deps(ff, agent_input, port) {
+  match fake_agent.deps(ff, agent_input) {
+    types.Deps(_, toolExec, _, ctxCompact, decide, wal, tr, nowFn, idFn,
+      model, system, names, execCtx, budget, tokens, compactCtx, ask, eventsMirror,
+      specs, runtimeIdentity, runtimeLookup) ->
+    match model {
+            config.Model(mid, provider, _, api, cw, mt, reasoning, minput, name) -> {
+                let model2 = config.Model(mid, provider,
+          str.concat("http://127.0.0.1:", str.from_int(port)), api,
+          cw, mt, reasoning, minput, name)
+                let llmDeps = llm.LLMDeps(scenario_connect, scenario_read, scenario_write,
+          scenario_close, fn(_ms) { 0 }, fn() { time.now_ms() }, "sk-scenario", 0, 0, 0)
+
+        let stream = fn(req, target) { client.stream(req, target, llmDeps) }
+        types.Deps(stream, toolExec, fn(_system, messages) { messages },
+
+          ctxCompact, decide, wal, tr, nowFn, idFn, model2, system,
+          names, execCtx, budget, tokens, compactCtx, ask, eventsMirror, specs,
+          runtimeIdentity, runtimeLookup)
+      }
+    }
+  }
+}
+
+fn fake_input(input, toolNames) {
+  let specs = list.map(fn(n) {
+    json.JObj(dict.str_from_list([
+      dict.Entry("name", json.JStr(n)),
+      dict.Entry("ok", json.JBool(true)),
+      dict.Entry("output", json.JStr(js(input, "tool_output", "")))
+    ]))
+  }, toolNames)
+  let names = json.JArr(list.map(fn(n) { json.JStr(n) }, toolNames))
+  json.JObj(dict.insert(dict.insert(json.object_dict(input),
+    "tools", json.JArr(specs)), "known_tools", names))
+}
+
+fn compare_requests(v, path, got, want, index, acc) {
+  match got {
+    nil -> acc
+    cons(g, gr) -> match want {
+      nil -> acc
+      cons(w, wr) -> compare_requests(v, path, gr, wr, index + 1,
+        acc + vec_list(v, path, str.concat("request ", str.from_int(index)), g, w))
+    }
+  }
+}
+
+fn check_forbidden(v, path, e, requests) {
+  if has(e, "forbidden_after_compact") {
+    match list.reverse(requests) {
+      nil -> vec_bool(v, path, "forbidden after compact has request", false, true)
+      cons(last, _) -> {
+                let joined = str.join(last, "\n")
+
+        list.foldl(fn(acc, needle) {
+          acc + vec_bool(v, path, str.concat("forbidden after compact: ", needle),
+            str.index_of(joined, needle) < 0, true)
+        }, 0, strings(json.object_get(e, "forbidden_after_compact")))
+      }
+    }
+  } else { 0 }
+}
+
+fn run_scenario(path) {
+  let vec = harness.load_vector(path)
+  let input = json.object_get(vec, "input")
+  let e = json.object_get(vec, "expect")
+  let toolNames = strings(json.object_get(input, "tools"))
+  let agentInput = fake_input(input, toolNames)
+  let ff = fake_agent.new(agentInput)
+  let bodies = strings(json.object_get(input, "sse_bodies"))
+  let scripts = make_scripts(bodies, nil)
+  let log = str.concat(harness.tmp_dir(), "/scenarios_fake_llm_requests.jsonl")
+  let observer = new_observer()
+  fake.clear_log(log)
+
+  match fake.start(scripts, log, list.length(scripts), observer) {
+    fake.FakeServer(port, srv) -> {
+      let reachable = vec_bool(vec, path, "fake llm listening", port > 0, true)
+      let deps = scenario_deps(ff, agentInput, port)
+      let sid = js(input, "sessionId", "")
+      let prompt = types.Prompt(sid, js(input, "prompt", ""), "user", 0, "user")
+      let agent = loop.run_turn(prompt, deps, fake_agent.sink(ff))
+      let gate = ji(input, "enqueue_after_events", 0)
+      let cancelGate = ji(input, "cancel_after_events", 0)
+      let aborted = if cancelGate > 0 {
+        let seen = fake_agent.wait_events(ff, cancelGate, 10000)
+        let check = vec_bool(vec, path, "abort gate reached", seen, true)
+        loop.cancel(agent) + check
+      } else { 0 }
+            let queued = if gate > 0 {
+        let seen = fake_agent.wait_events(ff, gate, 10000)
+        let _ = vec_bool(vec, path, "enqueue gate reached", seen, true)
+        let next = types.Prompt(sid, js(input, "enqueue_prompt", ""), "user", 0,
+          js(input, "enqueue_source", "user"))
+        if jb(input, "cancel_after_gate", false) {
+          loop.steer(agent, next)
+        } else {
+          loop.enqueue(agent, next)
+        }
+        0
+      } else { 0 }
+      // W9-3：独立 steer 门——绕过 enqueue 路径直接走 SteerAgent（外层队列前部语义）。
+      let steerGate = ji(input, "steer_after_events", 0)
+      let steered = if steerGate > 0 {
+        let seen = fake_agent.wait_events(ff, steerGate, 10000)
+        let check = vec_bool(vec, path, "steer gate reached", seen, true)
+        let sp = types.Prompt(sid, js(input, "steer_prompt", ""), "user", 0,
+          js(input, "steer_source", "steer"))
+        let _ = loop.steer(agent, sp)
+        check
+      } else { 0 }
+      // W9-3：第二条 follow-up 门——同 turn 内再入队一条，验证多 prompt 的 FIFO。
+      let gate2 = ji(input, "enqueue2_after_events", 0)
+      let queued2 = if gate2 > 0 {
+        let seen = fake_agent.wait_events(ff, gate2, 10000)
+        let check = vec_bool(vec, path, "enqueue2 gate reached", seen, true)
+        let p2 = types.Prompt(sid, js(input, "enqueue2_prompt", ""), "user", 0,
+          js(input, "enqueue2_source", "user"))
+        let _ = loop.enqueue(agent, p2)
+        check
+      } else { 0 }
+
+      let need = list.length(want_strings(e, "events"))
+      let observed = fake_agent.wait_events(ff, need, 10000)
+      let records = request_records(log)
+      let requests = list.map(request_messages, records)
+      let events = fake_agent.events(ff)
+
+      fake.stop(srv)
+      let seenConns = observer_count(observer)
+      let connWant = list.length(scripts) + 1  // 每连接一个 'closed，末了 'server_done。
+      let cleanup = vec_int(vec, path, "fake llm observer messages", seenConns, connWant)
+
+      reachable + queued + steered + queued2 + aborted +
+        vec_bool(vec, path, "all turn events observed", observed, true) +
+        expect_if_list(vec, path, e, "events", list.map(event_label, events)) +
+        expect_if_list(vec, path, e, "event_details", list.map(event_detail, events)) +
+        expect_if_list(vec, path, e, "turn_boundaries",
+          list.flat_map(turn_marker, events)) +
+        vec_int(vec, path, "turn_start_count", count_label(events, cons("TurnStart", nil)),
+          ji(e, "turn_start_count", 0)) +
+        vec_int(vec, path, "turn_end_count", count_end(events, "done"),
+          ji(e, "turn_end_count", 0)) +
+        (if has(e, "turn_end_cancelled_count") {
+          vec_int(vec, path, "turn_end_cancelled_count",
+            count_end(events, "cancelled"), ji(e, "turn_end_cancelled_count", 0))
+        } else { 0 }) +
+        expect_if_list(vec, path, e, "wal_types",
+          list.map(entry_type, fake_agent.wal_entries(ff))) +
+        expect_if_list(vec, path, e, "wal_details",
+          list.map(wal_detail, fake_agent.wal_entries(ff))) +
+        expect_if_list(vec, path, e, "wal_tool_names",
+          list.map(wal_tool_name, fake_agent.wal_entries(ff))) +
+        expect_if_list(vec, path, e, "wal_stop_reasons",
+          list.map(wal_stop_reason, fake_agent.wal_entries(ff))) +
+        (if has(e, "wal_has_is_error") {
+          expect_if_list(vec, path, e, "wal_has_is_error",
+            list.map(fn(x) { bool_text(wal_has_field(x, "isError")) },
+              fake_agent.wal_entries(ff)))
+        } else { 0 }) +
+        expect_if_list(vec, path, e, "tool_calls", fake_agent.tool_calls(ff)) +
+        expect_if_list(vec, path, e, "cancel_records", fake_agent.cancel_records(ff)) +
+        expect_if_list(vec, path, e, "trace_labels",
+          list.map(trace_label, fake_agent.trace_events(ff))) +
+        compare_requests(vec, path, requests,
+          list.map(strings, json.array_items(json.object_get(e, "request_messages"))), 1, 0) +
+        (if has(e, "request_tools") {
+          compare_tools(vec, path, records,
+            strings(json.object_get(e, "request_tools")), 1, 0)
+        } else { 0 }) +
+        check_forbidden(vec, path, e, requests) +
+        vec_int(vec, path, "llm_calls", list.length(records), ji(e, "llm_calls", 0)) +
+        cleanup
+    }
+  }
+}
+
+fn pid_of_event(e) {
+  let fields = json.JObj(trace.fields(e))
+  let v = json.object_get(fields, "actor_pid")
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn pids_named(events, name) {
+  list.filter(fn(p) { str.length(p) > 0 },
+    list.map(pid_of_event,
+      list.filter(fn(e) { trace.name(e) == name }, events)))
+}
+
+fn all_equal_pids(ps) {
+  match ps {
+    nil -> false
+    cons(first, rest) -> list.foldl(fn(ok, p) { ok && p == first }, true, rest)
+  }
+}
+
+fn run_actor_pid_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let other = json.object_get(input, "other")
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+
+  let ff1 = fake_agent.new(input)
+  let deps1 = fake_agent.deps(ff1, input)
+  let sid1 = js(input, "sessionId", "")
+  let first1 = types.Prompt(sid1, js(input, "prompt", ""), "user", 0, "user")
+  let second1 = types.Prompt(sid1, js(input, "enqueue_prompt", "second question"),
+    "user", 0, "user")
+  let agent1 = loop.run_turn(first1, deps1, fake_agent.sink(ff1))
+  let firstGate = fake_agent.wait_events(ff1, 4, 10000)
+  let _ = loop.enqueue(agent1, second1)
+  let ready1 = fake_agent.wait_events(ff1, 8, 10000)
+
+  let events1 = fake_agent.events(ff1)
+  let trace1 = fake_agent.trace_events(ff1)
+  let llm1 = pids_named(trace1, "llm_request_json")
+  let turn1 = pids_named(trace1, "turn")
+
+  let ff2 = fake_agent.new(other)
+  let deps2 = fake_agent.deps(ff2, other)
+  let sid2 = js(other, "sessionId", "")
+  let p2 = types.Prompt(sid2, js(other, "prompt", ""), "user", 0, "user")
+  let agent2 = loop.run_turn(p2, deps2, fake_agent.sink(ff2))
+  let ready2 = fake_agent.wait_events(ff2, 2, 10000)
+  let events2 = fake_agent.events(ff2)
+  let trace2 = fake_agent.trace_events(ff2)
+  let llm2 = pids_named(trace2, "llm_request_json")
+  let turn2 = pids_named(trace2, "turn")
+  let pid1 = if null?(llm1) { "" } else { list.nth(llm1, 0) }
+  let pid2 = if null?(llm2) { "" } else { list.nth(llm2, 0) }
+      print(str.concat("actor-pid same-session=", str.concat(pid1,
+    str.concat(" other-session=", pid2))))
+
+
+
+
+  vec_bool(v, path, "same session events observed", firstGate && ready1, true) +
+    vec_bool(v, path, "other session events observed", ready2, true) +
+    vec_int(v, path, "same session llm requests", list.length(llm1),
+      ji(e, "same_session_pids", 2)) +
+    vec_int(v, path, "other session llm requests", list.length(llm2),
+      ji(e, "different_session_pids", 1)) +
+    vec_bool(v, path, "same session pid stable", all_equal_pids(llm1), true) +
+    vec_bool(v, path, "same session pid nonempty", str.length(pid1) > 0, true) +
+    vec_bool(v, path, "different session pid changed", pid1 != pid2, true) +
+    vec_bool(v, path, "turn pids match llm (same session)",
+      all_equal_pids(list.append(llm1, turn1)), true) +
+    vec_bool(v, path, "turn pids match llm (other session)",
+      all_equal_pids(list.append(llm2, turn2)), true)
+}
+
+fn main() {
+  let paths = [
+    "tests/vectors/scenarios/tool-round.json",
+        "tests/vectors/scenarios/queue-second-prompt.json",
+    "tests/vectors/scenarios/tool-thought-multi.json",
+    "tests/vectors/scenarios/compact-request.json",
+    "tests/vectors/scenarios/steer-cancel.json",
+    "tests/vectors/scenarios/r5b-steer-wal-pair.json",
+    "tests/vectors/scenarios/r5c-abort-wal.json",
+    "tests/vectors/scenarios/steer-prefix-freeze.json",
+    "tests/vectors/scenarios/followup-single-turn-end.json",
+    "tests/vectors/scenarios/steer-queue-front.json"
+  ]
+  let failed = list.foldl(fn(acc, p) { acc + run_scenario(p) }, 0, paths) +
+    run_actor_pid_vector("tests/vectors/scenarios/actor-pid.json")
+  print(str.concat("scenarios: ", str.concat(str.from_int(list.length(paths)),
+    str.concat(" executed, ", str.concat(str.from_int(failed),
+      " failed assertions")))))
+  if failed == 0 {
+    print("test-scenarios: PASS")
+    0
+  } else {
+    print(str.concat(str.concat("test-scenarios: FAIL (", str.from_int(failed)),
+            " assertions)"))
+    harness.finish("test-scenarios", failed)
+
+  }
+}
+

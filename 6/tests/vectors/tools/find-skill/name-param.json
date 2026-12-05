@@ -1,0 +1,38 @@
+{
+  "id": "tools/find-skill/name-param",
+  "module": "tools",
+  "source": "原项目 pkg/tools/find_skill.go:102-176（query 搜索）、315-327（name 精确命中 + load=true 返回全文）；技能文档 ~/.ai/skills/*/SKILL.md 契约 find_skill(name=\"X\", load=true)",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {
+      "/skills/tmux/SKILL.md": "# tmux skill\n\nUse tmux for long running jobs.\n",
+      "/skills/review/SKILL.md": "# review skill\n"
+    },
+    "skills": [
+      {"name": "tmux", "description": "Skill for orchestration of terminal sessions", "path": "/skills/tmux/SKILL.md", "aliases": ["session-management"], "keywords": ["worktree"], "useWhen": ["long running tasks"], "categories": ["terminal"]},
+      {"name": "review", "description": "Review code changes", "path": "/skills/review/SKILL.md", "aliases": ["code-review"], "keywords": ["audit"], "useWhen": ["tmux work"], "categories": ["quality"]}
+    ],
+    "steps": [
+      {"tool": "find_skill", "args": {"name": "tmux"}},
+      {"tool": "find_skill", "args": {"name": "tmux", "load": true}},
+      {"tool": "find_skill", "args": {"query": "orchestration"}},
+      {"tool": "find_skill", "args": {}}
+    ]
+  },
+  "expect": {
+    "results": [
+      {"ok": true, "output_contains": ["- tmux:", "Path: /skills/tmux/SKILL.md"]},
+      {"ok": true, "output": "# tmux skill\n\nUse tmux for long running jobs.\n"},
+      {"ok": true, "output_contains": ["- tmux:", "Use find_skill with name=<skill_name> and load=true to read the full skill."]},
+      {"ok": false, "output_contains": ["query or name parameter is required"]}
+    ],
+    "proc_calls": [],
+    "fs_calls": ["read:/skills/tmux/SKILL.md"]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "id": "history/windows-linear",
+  "module": "history",
+  "source": "原项目 pkg/session/history.go:220-266（historyWindowsLocked：首 window id=header.ID，其后按 compaction entry 顺序取 ID）与 :295-320（window id 不是 message entry）；契约 docs/design/history-cli.md H5/§3、docs/design/session-and-resume.md §3.1-3.3；裁定 .pge/w8-audit.md §5 风险6、.pge/w8-decisions.md D6 附（WAL compaction 序列为唯一代际来源）；H1 只读",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-history",
+    "gitRoot": "/repo",
+    "sessionId": "sess-h",
+    "lines": [
+      "{\"type\":\"session\",\"version\":1,\"id\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/repo\"}\n",
+      "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":\"sess-h\",\"timestamp\":\"2026-12-01T00:00:01Z\",\"seq\":1,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"before-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-1\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"seq\":2,\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"first compact\",\"tokensBefore\":1000}\n",
+      "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"c-1\",\"timestamp\":\"2026-12-01T00:00:03Z\",\"seq\":3,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after-1\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"compaction\",\"id\":\"c-2\",\"parentId\":\"e-2\",\"timestamp\":\"2026-12-01T00:00:04Z\",\"seq\":4,\"snapshotRef\":\"compactions/compaction_c-2.jsonl\",\"summary\":\"second compact\",\"tokensBefore\":2000}\n",
+      "{\"type\":\"message\",\"id\":\"e-3\",\"parentId\":\"c-2\",\"timestamp\":\"2026-12-01T00:00:05Z\",\"seq\":5,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"after-2\"}],\"timestamp\":0}}\n",
+      "{\"type\":\"message\",\"id\":\"e-partial\",\"parentId\":\"e-3\",\"timestamp\":\"2026-12-01T00:00:06Z\"\n"
+    ]
+  },
+  "expect": {
+    "ids": ["sess-h", "c-1", "c-2"],
+    "created": ["2026-12-01T00:00:00Z", "2026-12-01T00:00:02Z", "2026-12-01T00:00:04Z"],
+    "tokens": [0, 1000, 2000],
+    "generation": [0, 1, 2],
+    "kinds": ["window", "window", "window"]
+  }
+}

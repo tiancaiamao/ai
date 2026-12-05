@@ -1,0 +1,108 @@
+// modules/session/catalog.ta — G8.2：扫会话目录生成 /resume 列表快照。
+// 纯逻辑 + 注入 Fs：不读时钟、不做 cwd 自动选择；选择会话必须由调用方显式给 sid。
+
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/session/actor" as actor
+
+pub type SessionRow {
+  SessionRow(id : String, workspace : String, role : String, updated_at : String)
+}
+
+pub fn row_id(r) {
+  match r { SessionRow(id, _, _, _) -> id }
+}
+
+pub fn row_workspace(r) {
+  match r { SessionRow(_, workspace, _, _) -> workspace }
+}
+
+pub fn row_role(r) {
+  match r { SessionRow(_, _, role, _) -> role }
+}
+
+pub fn row_updated_at(r) {
+  match r { SessionRow(_, _, _, updated_at) -> updated_at }
+}
+
+fn fs_read(fs, p) {
+  match fs { actor.Fs(read, _, _, _, _, _, _, _, _, _) -> read(p) }
+}
+
+fn fs_read_range(fs, p, offset, length) {
+  match fs { actor.Fs(_, _, _, read_range, _, _, _, _, _, _) -> read_range(p, offset, length) }
+}
+
+fn fs_list_dir(fs, p) {
+  match fs { actor.Fs(_, _, _, _, _, _, _, _, _, list_dir) -> list_dir(p) }
+}
+
+fn text_field(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { "" }
+}
+
+fn join_path(root, name, leaf) {
+  str.concat(root, str.concat("/", str.concat(name, str.concat("/", leaf))))
+}
+
+// 无 meta.json 时只预读 header 窗口（S12：不因列表读整个 WAL）。
+fn header_row(fs, root, name) {
+  let head = fs_read_range(fs, join_path(root, name, "messages.jsonl"), 0, 4096)
+  if null?(head) {
+    nil
+  } else {
+    let first = match str.index_of(head, "\n") {
+      n -> if n < 0 { head } else { str.substr(head, 0, n) }
+    }
+    match json.try_parse(first) {
+      result.Err(_) -> nil
+      result.Ok(v) -> if text_field(v, "type") != "session" {
+        nil
+      } else {
+        cons(SessionRow(name, text_field(v, "cwd"), "",
+          text_field(v, "timestamp")), nil)
+      }
+    }
+  }
+}
+
+fn meta_row(fs, root, name) {
+  let text = fs_read(fs, join_path(root, name, "meta.json"))
+  if null?(text) {
+    header_row(fs, root, name)
+  } else {
+    match json.try_parse(text) {
+      result.Err(_) -> header_row(fs, root, name)
+      result.Ok(v) -> if json.is_object(v) == false {
+        header_row(fs, root, name)
+      } else {
+        cons(SessionRow(name, text_field(v, "workspace"), text_field(v, "role"),
+          text_field(v, "updatedAt")), nil)
+      }
+    }
+  }
+}
+
+fn row_cmp(a, b) {
+  let by_time = str.cmp(row_updated_at(a), row_updated_at(b))
+  if by_time != 0 { by_time } else { str.cmp(row_id(a), row_id(b)) }
+}
+
+// 排序对齐原版 ListSessions：updatedAt 由旧到新；同一时间用 id 打破平局以稳定向量。
+pub fn snapshot(fs, root) {
+  list.sort(row_cmp,
+    list.flat_map(fn(name) { meta_row(fs, root, name) }, fs_list_dir(fs, root)))
+}
+
+pub fn format_row(r) {
+  str.concat("  ", str.concat(row_id(r), str.concat("  workspace=",
+    str.concat(row_workspace(r), str.concat("  role=",
+      str.concat(row_role(r), str.concat("  updatedAt=", row_updated_at(r))))))))
+}
+
+pub fn format(rows) {
+  str.concat("Sessions:\n", str.join(list.map(format_row, rows), "\n"))
+}

@@ -1,0 +1,89 @@
+{
+  "id": "ctl/limit-6",
+  "module": "ctl",
+  "source": "规格推导：docs/design.md §5 P0 Feature 7(4)、docs/design/agent-control.md C12/O16/A5、AGENTS.md「Subagent 纪律」；B1 round 3 按 B1-eval E4 恢复规则并改用 live+subagent 口径（非 registry running 计数）",
+  "normalize": [
+    "sort:fields",
+    "replace:HOME",
+    "replace:PID",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/home/ai6-limit",
+    "pid": 5000,
+    "now": "2026-11-22T01:11:00Z",
+    "ids": [
+      "run-l1",
+      "run-l2",
+      "run-l3",
+      "run-l4",
+      "run-l5",
+      "run-l6"
+    ],
+    "ports": [
+      22001,
+      22002,
+      22003,
+      22004,
+      22005,
+      22006
+    ],
+    "id_file_prefix": "/tmp/ai6-limit-",
+    "id_file_suffix": ".id",
+    "argv_template": [
+      "serve",
+      "--id-file",
+      "@IDFILE@"
+    ],
+    "alive_pid": 5000,
+    "registry": {
+      "run-l1": "running",
+      "run-l2": "running",
+      "run-l3": "running",
+      "run-l4": "running",
+      "run-l5": "running"
+    },
+    "id_files": {
+      "/home/ai6-limit/.ai/runs/run-l1/run.json": "{\"id\":\"run-l1\",\"pid\":5000,\"socket\":\"127.0.0.1:0\",\"role\":\"coder\",\"name\":\"run-l1\",\"createdAt\":\"t0\",\"status\":\"stopped\",\"finished_at\":0}",
+      "/home/ai6-limit/.ai/runs/run-l1/status.json": "{\"id\":\"run-l1\",\"status\":\"stopped\"}",
+      "/home/ai6-limit/.ai/runs/run-l1/subagent": "",
+      "/home/ai6-limit/.ai/runs/run-l2/run.json": "{\"id\":\"run-l2\",\"pid\":5000,\"socket\":\"127.0.0.1:0\",\"role\":\"coder\",\"name\":\"run-l2\",\"createdAt\":\"t0\",\"status\":\"stopped\",\"finished_at\":0}",
+      "/home/ai6-limit/.ai/runs/run-l2/status.json": "{\"id\":\"run-l2\",\"status\":\"stopped\"}",
+      "/home/ai6-limit/.ai/runs/run-l2/subagent": "",
+      "/home/ai6-limit/.ai/runs/run-l3/run.json": "{\"id\":\"run-l3\",\"pid\":5000,\"socket\":\"127.0.0.1:0\",\"role\":\"coder\",\"name\":\"run-l3\",\"createdAt\":\"t0\",\"status\":\"stopped\",\"finished_at\":0}",
+      "/home/ai6-limit/.ai/runs/run-l3/status.json": "{\"id\":\"run-l3\",\"status\":\"stopped\"}",
+      "/home/ai6-limit/.ai/runs/run-l3/subagent": "",
+      "/home/ai6-limit/.ai/runs/run-l4/run.json": "{\"id\":\"run-l4\",\"pid\":5000,\"socket\":\"127.0.0.1:0\",\"role\":\"coder\",\"name\":\"run-l4\",\"createdAt\":\"t0\",\"status\":\"stopped\",\"finished_at\":0}",
+      "/home/ai6-limit/.ai/runs/run-l4/status.json": "{\"id\":\"run-l4\",\"status\":\"stopped\"}",
+      "/home/ai6-limit/.ai/runs/run-l4/subagent": "",
+      "/home/ai6-limit/.ai/runs/run-l5/run.json": "{\"id\":\"run-l5\",\"pid\":5000,\"socket\":\"127.0.0.1:0\",\"role\":\"coder\",\"name\":\"run-l5\",\"createdAt\":\"t0\",\"status\":\"stopped\",\"finished_at\":0}",
+      "/home/ai6-limit/.ai/runs/run-l5/status.json": "{\"id\":\"run-l5\",\"status\":\"stopped\"}",
+      "/home/ai6-limit/.ai/runs/run-l5/subagent": ""
+    }
+  },
+  "expect": {
+    "success_codes": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "limit_code": 2,
+    "limit_stderr": "limit reached: max 5 concurrent runs",
+    "registry_file": "/home/ai6-limit/.ai/runs/registry.json",
+    "rejected_id_file": "/tmp/ai6-limit-run-l6.id",
+    "forbidden_after_reject": [
+      "write|/tmp/ai6-limit-run-l6.id",
+      "listen|",
+      "write|/home/ai6-limit/.ai/runs/registry.json"
+    ],
+    "required_marker_reads": [
+      "/home/ai6-limit/.ai/runs/run-l1/subagent",
+      "/home/ai6-limit/.ai/runs/run-l2/subagent",
+      "/home/ai6-limit/.ai/runs/run-l3/subagent",
+      "/home/ai6-limit/.ai/runs/run-l4/subagent",
+      "/home/ai6-limit/.ai/runs/run-l5/subagent"
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "id": "tools/env/multi",
+  "module": "tools",
+  "source": "契约 I13/S3 + W7-D2：同一调用同时携带覆盖与删除两表，前缀按名字排序（export 在前、unset 在后）；两状态互斥（set 清 deletion、unset 清 override，envinject.go:27-43）；子进程有效视图 = 继承环境 + overrides − deletions",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "true"},
+    "proc": {"code": 0, "stdout": "", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": [],
+      "env": {"set": {"B": "two words", "A": "1"}, "unset": ["Z"]}}
+  },
+  "expect": {
+    "ok": true,
+    "output": "",
+    "proc_calls": [["/bin/sh", "-c", "export A='1'; export B='two words'; unset Z; true"]],
+    "proc_env_set": ["A=1", "B=two words"],
+    "proc_env_unset": ["Z"]
+  }
+}

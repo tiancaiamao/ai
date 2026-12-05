@@ -1,0 +1,99 @@
+{
+  "id": "scenarios/followup-single-turn-end",
+  "module": "scenarios",
+  "source": "规格推导（组合设计契约）：docs/modules/06-agent.md §5 R6.10（follow-up prompt 在外层当前 TurnEnd 后启动新 turn，复用同一 session 上下文可见上一轮结果）× R6.12（每 prompt 恰一次 TurnStart/TurnEnd）× §6 :258（enqueue 进同一外层 actor 的 FIFO，三路径只写同一 OuterState.messages）；FIFO 原源码锚点 /Users/genius/project/ai/pkg/agent/agent.go:190-215,547-553（followUpQueue）；组合扩展 scenarios/queue-second-prompt 至三条连续 prompt",
+  "normalize": [
+    "drop:ts",
+    "sort:fields",
+    "loopback-port",
+    "fixed:apiKey",
+    "inline:sse"
+  ],
+  "input": {
+    "system": "sys-followup",
+    "sessionId": "sc-followup",
+    "prompt": "first question",
+    "tools": [],
+    "tool_output": "",
+    "decide_script": [
+      "none",
+      "none",
+      "none"
+    ],
+    "compact_summary": "SUMMARY-ONLY",
+    "enqueue_after_events": 1,
+    "enqueue_prompt": "second question",
+    "enqueue2_after_events": 1,
+    "enqueue2_prompt": "third question",
+    "now": "2026-11-22T00:00:00Z",
+    "sse_bodies": [
+      "data: {\"choices\":[{\"delta\":{\"content\":\"FIRST\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"SECOND\"}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2}}\n\ndata: [DONE]",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"THIRD\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":3}}\n\ndata: [DONE]"
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "turn_boundaries": [
+      "TurnStart",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TurnEnd(done)",
+      "TurnStart",
+      "TurnEnd(done)"
+    ],
+    "wal_types": [
+      "msg",
+      "msg",
+      "msg",
+      "msg",
+      "msg",
+      "msg"
+    ],
+    "wal_details": [
+      "user|first question||",
+      "assistant|FIRST||",
+      "user|second question||",
+      "assistant|SECOND||",
+      "user|third question||",
+      "assistant|THIRD||"
+    ],
+    "tool_calls": [],
+    "request_messages": [
+      [
+        "system|sys-followup||",
+        "user|first question||"
+      ],
+      [
+        "system|sys-followup||",
+        "user|first question||",
+        "assistant|FIRST||",
+        "user|second question||"
+      ],
+      [
+        "system|sys-followup||",
+        "user|first question||",
+        "assistant|FIRST||",
+        "user|second question||",
+        "assistant|SECOND||",
+        "user|third question||"
+      ]
+    ],
+    "llm_calls": 3,
+    "turn_start_count": 3,
+    "turn_end_count": 3
+  }
+}

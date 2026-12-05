@@ -1,0 +1,10 @@
+#!/bin/sh
+# ai6 CLI wrapper：用 tinyactor 的 tavm 运行已编译的 bytecode 映像。
+# 路径基于脚本自身位置，避免调用方 CWD 影响。
+# 从 ai6 迁移到 ai/6 后，$root/../tinyactor 相对路径失效；默认改用主树绝对路径，
+# 保留 TINYACTOR_HOME 覆盖语义（见 W10-1 迁移记录）。
+set -e
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(dirname "$here")
+ta_home=${TINYACTOR_HOME:-"/Users/genius/project/tinyactor"}
+exec "$ta_home/tavm" -q "$root/build/ai6.tabc" "$@"

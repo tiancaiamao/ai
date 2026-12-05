@@ -1,0 +1,1360 @@
+// modules/session/actor.ta — session 唯一 owner：持有规范状态、WAL 文本与最后 entry id。
+// 调用方只传语义（消息/压缩/元信息）；header、entry、id/parentId/seq、时间戳与
+// EOF 换行全部在本文件与 format.ta 内完成，agent 侧不接触磁盘行形状。
+// 文件 IO、now()、id 生成全部由 deps 注入；不 import 上层模块，不起网络/进程。
+
+import "ai6:modules/session/format" as format
+import "ai6:modules/common" as common
+import "tinyactor:lib/bool" as bool
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const DEFAULT_SNAPSHOT_INTERVAL = 100
+const MAX_ENTRY_BYTES = 4194304
+const TAIL_WINDOW = 262144
+const HEADER_WINDOW = 8192
+
+// Fs 与 tools.Fs 同形但独立：session 不得 import tools。
+// read 返回 nil 表示文件缺失；write 经 deps 归一化后 0 表示成功（file.write 1→0），
+// mkdir_p 由 deps 原样转发 TinyActor 约定：1 成功、0 失败。
+// read_range/size 是 A4 lazy 加载专用 seam；加载路径不得绕过它们读全文。
+// A5：write_sync（tmp+fsync+rename）、append（O_APPEND+fsync）、lock/unlock（flock）
+// 仍经同一 seam 注入；actor 内没有裸 file.*。
+// A6：list_dir 只用于数 compactions/archived_* 分页，仍由 deps 注入（原语已存在）。
+pub type Fs {
+  Fs(read, write, mkdir_p, read_range, size, write_sync, append, lock, unlock, list_dir)
+}
+
+// snapshotInterval=0 用默认 100；负数关闭周期快照（compact 仍写快照）。
+// gitRoot/metaCtx/warn 是注入 seam：session 模块自身不起子进程、不读 cwd。
+pub type Deps {
+  Deps(home : String, snapshotInterval : Int, now, newId, newEntryId, fs : Fs,
+    gitRoot, metaCtx, warn, stamp)
+}
+
+pub type Store {
+  Store(owner : Pid)
+}
+
+// 语义输入：payload 是消息/压缩的业务字段，不是磁盘 entry。
+pub type Message {
+  Message(payload : json.Json)
+}
+
+pub fn message(payload) { Message(payload) }
+
+pub type Reply {
+  Appended(seq : Int, entry : json.Json)
+  Replay(session : json.Json)
+  Error(kind : String, message : String)
+}
+
+type InitMsg { Init(reply : Pid) }
+type SwitchMsg { SwitchMsg(sid : String, reply : Pid) }
+type AppendMsg { AppendMsg(payload : json.Json, reply : Pid) }
+
+type CompactMsg {
+  CompactMsg(summary : String, messages : json.Json, archived : json.Json, tokensBefore : Int,
+    reply : Pid)
+}
+type InfoMsg { InfoMsg(name : String, title : String, timestamp : String, reply : Pid) }
+type QueryMsg { QueryMsg(reply : Pid) }
+type CountMsg { CountMsg(reply : Pid) }
+type CountReply { CountReply(count : Int) }
+type EnsureMsg { EnsureMsg(reply : Pid) }
+type VisibleMsg { VisibleMsg(reply : Pid) }
+type VisibleReply { VisibleReply(messages : List(json.Json)) }
+
+type Loaded {
+  Loaded(state : json.Json, header : String, log : String)
+}
+
+// A2：base 与原版共用 ~/.ai；目录按 git 根 sanitize。
+pub fn base_dir(home) { path.join(home, ".ai") }
+
+pub fn sessions_root(home, root) {
+  path.join(path.join(base_dir(home), "sessions"), format.sanitize(root))
+}
+
+pub fn session_dir(home, root, id) {
+  path.join(sessions_root(home, root), id)
+}
+
+pub fn messages_path(home, root, id) {
+  path.join(session_dir(home, root, id), "messages.jsonl")
+}
+
+pub fn meta_path(home, root, id) {
+  path.join(session_dir(home, root, id), "meta.json")
+}
+
+fn snapshot_ref(entry_id) {
+  str.concat("compactions/compaction_", str.concat(entry_id, ".jsonl"))
+}
+
+// 写快照按契约 S7 用真实 entry ID 命名；旧语料的 compaction_NNNNN 只在读侧兼容。
+pub fn snapshot_path(home, root, id, entry_id) {
+  path.join(session_dir(home, root, id), snapshot_ref(entry_id))
+}
+
+// 读快照必须按 entry 的 snapshotRef 拼接，不能从 entry ID 反推文件名。
+pub fn snapshot_path_ref(home, root, id, ref) {
+  path.join(session_dir(home, root, id), ref)
+}
+
+// W8-6-fix P2-1：history --session 直连用户给的 session 目录，归档页命名与
+// canonical 布局同一口径（archived_NNNNN.jsonl），不经过 sanitize 推导。
+pub fn archive_name(index) {
+  str.concat("archived_", str.concat(pad5(index), ".jsonl"))
+}
+
+// A6：归档页与原版同为 <sessionDir>/compactions/archived_NNNNN.jsonl；
+// 序号由目录内所有 archived_* 条目数量 +1 得出（不是从 WAL 计数推）。
+pub fn compactions_dir(home, root, id) {
+  path.join(session_dir(home, root, id), "compactions")
+}
+
+pub fn archive_path(home, root, id, index) {
+  path.join(compactions_dir(home, root, id), archive_name(index))
+}
+
+fn pad5(n) {
+  if n < 10 { str.concat("0000", str.from_int(n)) }
+  else if n < 100 { str.concat("000", str.from_int(n)) }
+  else if n < 1000 { str.concat("00", str.from_int(n)) }
+  else if n < 10000 { str.concat("0", str.from_int(n)) }
+  else { str.from_int(n) }
+}
+
+
+fn js(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+fn ji(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_int(v) { json.int_value(v) } else { default }
+}
+
+fn jb(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_bool(v) { json.bool_value(v) } else { default }
+}
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn fs_read(fs, p) {
+  match fs { Fs(read, _, _, _, _, _, _, _, _, _) -> read(p) }
+}
+
+fn fs_write(fs, p, text) {
+  match fs { Fs(_, write, _, _, _, _, _, _, _, _) -> write(p, text) }
+}
+
+fn fs_mkdir(fs, p) {
+  match fs { Fs(_, _, mkdir_p, _, _, _, _, _, _, _) -> mkdir_p(p) }
+}
+
+fn fs_read_range(fs, p, offset, length) {
+  match fs { Fs(_, _, _, read_range, _, _, _, _, _, _) -> read_range(p, offset, length) }
+}
+
+fn fs_size(fs, p) {
+  match fs { Fs(_, _, _, _, size, _, _, _, _, _) -> size(p) }
+}
+
+fn fs_write_sync(fs, p, text) {
+  match fs { Fs(_, _, _, _, _, write_sync, _, _, _, _) -> write_sync(p, text) }
+}
+
+fn fs_append(fs, p, text) {
+  match fs { Fs(_, _, _, _, _, _, append, _, _, _) -> append(p, text) }
+}
+
+fn fs_lock(fs, p) {
+  match fs { Fs(_, _, _, _, _, _, _, lock, _, _) -> lock(p) }
+}
+
+fn fs_unlock(fs, fd) {
+  match fs { Fs(_, _, _, _, _, _, _, _, unlock, _) -> unlock(fd) }
+}
+
+fn fs_list_dir(fs, p) {
+  match fs { Fs(_, _, _, _, _, _, _, _, _, list_dir) -> list_dir(p) }
+}
+
+fn deps_home(deps) {
+  match deps { Deps(home, _, _, _, _, _, _, _, _, _) -> home }
+}
+
+fn deps_interval(deps) {
+  match deps { Deps(_, n, _, _, _, _, _, _, _, _) -> n }
+}
+
+fn deps_now(deps) {
+  match deps { Deps(_, _, now, _, _, _, _, _, _, _) -> now() }
+}
+
+fn deps_new_id(deps) {
+  match deps { Deps(_, _, _, new_id, _, _, _, _, _, _) -> new_id() }
+}
+
+fn deps_new_entry_id(deps) {
+  match deps { Deps(_, _, _, _, new_entry_id, _, _, _, _, _) -> new_entry_id() }
+}
+
+fn deps_git_root(deps) {
+  match deps { Deps(_, _, _, _, _, _, git_root, _, _, _) -> git_root() }
+}
+
+fn deps_meta_ctx(deps) {
+  match deps { Deps(_, _, _, _, _, _, _, meta_ctx, _, _) -> meta_ctx() }
+}
+
+fn deps_warn(deps, text) {
+  match deps { Deps(_, _, _, _, _, _, _, _, warn, _) -> warn(text) }
+}
+
+fn deps_stamp(deps) {
+  match deps { Deps(_, _, _, _, _, _, _, _, _, stamp) -> stamp }
+}
+
+fn deps_fs(deps) {
+  match deps { Deps(_, _, _, _, _, fs, _, _, _, _) -> fs }
+}
+
+fn state_seq(s) { ji(s, "lastSeq", 0) }
+fn state_messages(s) { json.array_items(json.object_get(s, "messages")) }
+
+fn state_last_id(s) {
+  let v = json.object_get(s, "lastEntryId")
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn encode_line(e) {
+  match format.encode_entry(e) {
+    result.Ok(line) -> line
+    result.Err(_) -> str.concat(json.write(e), "\n")
+  }
+}
+
+fn encode_header(h) {
+  match format.encode_header(h) {
+    result.Ok(line) -> line
+    result.Err(_) -> ""
+  }
+}
+
+fn header_line(id, ts, cwd) {
+  match format.encode_header(obj([
+    dict.Entry("cwd", json.JStr(cwd)), dict.Entry("id", json.JStr(id)),
+    dict.Entry("timestamp", json.JStr(ts)), dict.Entry("type", json.JStr("session")),
+    dict.Entry("version", json.JInt(1))
+  ])) {
+    result.Ok(line) -> line
+    result.Err(_) -> ""
+  }
+}
+
+fn header_from_state(s) {
+  match format.encode_header(json.object_get(s, "header")) {
+    result.Ok(line) -> line
+    result.Err(_) -> ""
+  }
+}
+
+fn empty_state(id, ts, cwd) {
+  match format.replay([header_line(id, ts, cwd)]) {
+    result.Ok(s) -> s
+    result.Err(_) -> obj([
+      dict.Entry("header", json.JNull), dict.Entry("lastCompaction", json.JNull),
+      dict.Entry("lastEntryId", json.JNull), dict.Entry("lastSeq", json.JInt(0)),
+      dict.Entry("messages", json.JArr(nil)), dict.Entry("name", json.JStr("")),
+      dict.Entry("title", json.JStr(""))
+    ])
+  }
+}
+
+fn drop_entry_id(m) {
+  match m {
+    json.JObj(d) -> json.JObj(dict.remove(d, "entryId"))
+    _ -> m
+  }
+}
+
+// 兼容旧行：无 id/parentId/timestamp 的历史 entry 跳过 + warn，不迁移。
+// 有 id 但无 seq 的行补连续 seq；snapshotRef 指向的快照在 compaction 点插入。
+type LegacyAcc {
+  LegacyAcc(lines : List(String), seq : Int, lastId : String, snapshotDone : Bool)
+}
+
+fn canonical_line(e, seq) {
+  let d = dict.insert(dict.insert(json.object_dict(e), "seq", json.JInt(seq)),
+    "parentId", json.object_get(e, "parentId"))
+  ok_entry(json.JObj(d))
+}
+
+fn ok_entry(e) {
+  match format.encode_entry(e) {
+    result.Ok(line) -> line
+    result.Err(_) -> str.concat(json.write(e), "\n")
+  }
+}
+
+fn snapshot_entries(deps, text, startSeq, parentId) {
+  if null?(text) { nil } else {
+    list.foldl(fn(acc, line) {
+      if str.trim(line) == "" { acc } else {
+        match json.try_parse(line) {
+          result.Err(_) -> {
+            let _ = deps_warn(deps, str.concat("skip legacy snapshot line: ", line))
+            acc
+          }
+          result.Ok(m) -> match format.decode_message(m) {
+            result.Err(err) -> {
+              let _ = deps_warn(deps, str.concat("skip legacy snapshot line (",
+                str.concat(format.error_kind(err), str.concat("): ", line))))
+              acc
+            }
+            result.Ok(msg) -> match acc {
+              LegacyAcc(lines, seq, prev, done) -> {
+                let id = str.concat("legacy-snapshot-", str.from_int(seq + 1))
+                let e = obj([
+                  dict.Entry("id", json.JStr(id)), dict.Entry("message", msg),
+                  dict.Entry("parentId", if prev == "" { json.JNull } else { json.JStr(prev) }),
+                  dict.Entry("seq", json.JInt(seq + 1)),
+                  dict.Entry("timestamp", json.JStr(js(msg, "timestamp", ""))),
+                  dict.Entry("type", json.JStr("message"))
+                ])
+                match format.encode_entry(e) {
+                  result.Ok(line2) -> LegacyAcc(list.append(lines, cons(line2, nil)),
+                    seq + 1, id, done)
+                  result.Err(_) -> acc
+                }
+              }
+            }
+          }
+        }
+      }
+    }, LegacyAcc(nil, startSeq, parentId, false), str.split(text, "\n"))
+  }
+}
+
+fn legacy_find_ref(lines) {
+  list.foldl(fn(acc, line) {
+    match format.decode_entry(line) {
+      result.Ok(e) -> if js(e, "type", "") == "compaction" {
+        js(e, "snapshotRef", "")
+      } else { acc }
+      result.Err(_) -> acc
+    }
+  }, "", lines)
+}
+
+fn legacy_fold(deps, id, rest, snapshot_text, acc) {
+  match rest {
+    nil -> acc
+    cons(line, tail) -> if str.trim(line) == "" {
+      legacy_fold(deps, id, tail, snapshot_text, acc)
+    } else {
+      match format.decode_entry(line) {
+        result.Err(err) -> {
+          let _ = deps_warn(deps, str.concat("skip legacy WAL line (",
+            str.concat(format.error_kind(err), str.concat("): ", line))))
+          legacy_fold(deps, id, tail, snapshot_text, acc)
+        }
+        result.Ok(e) -> match acc {
+          LegacyAcc(lines, seq, prev, snap_done) -> {
+            let warns = format.unknown_block_count(line)
+            let _ = if warns > 0 {
+              deps_warn(deps, "unknown content block dropped in legacy WAL")
+            } else { 0 }
+            let nextSeq = seq + 1
+            let eid = js(e, "id", str.concat("legacy-entry-", str.from_int(nextSeq)))
+            let withSeq = canonical_line(e, nextSeq)
+            match js(e, "type", "") {
+              "compaction" -> if snap_done {
+                legacy_fold(deps, id, tail, snapshot_text,
+                  LegacyAcc(list.append(lines, cons(withSeq, nil)), nextSeq, eid, true))
+              } else if null?(snapshot_text) || snapshot_text == "" {
+                let stub = obj([
+                  dict.Entry("id", json.JStr(eid)), dict.Entry("name", json.JStr("")),
+                  dict.Entry("parentId", json.object_get(e, "parentId")),
+                  dict.Entry("seq", json.JInt(nextSeq)),
+                  dict.Entry("timestamp", json.JStr(js(e, "timestamp", ""))),
+                  dict.Entry("title", json.JStr("")),
+                  dict.Entry("type", json.JStr("session_info"))
+                ])
+                match format.encode_entry(stub) {
+                  result.Ok(stub_line) -> legacy_fold(deps, id, tail, snapshot_text,
+                    LegacyAcc(list.append(lines, cons(stub_line, nil)), nextSeq, eid, true))
+                  result.Err(_) -> legacy_fold(deps, id, tail, snapshot_text, acc)
+                }
+              } else {
+                match snapshot_entries(deps, snapshot_text, seq - 1, "") {
+                  LegacyAcc(snap_lines, snap_seq, snap_prev, _) -> {
+                    let compactionSeq = snap_seq + 1
+                    let compacted = obj([
+                      dict.Entry("id", json.JStr(eid)),
+                      dict.Entry("parentId", if snap_prev == "" {
+                        json.object_get(e, "parentId")
+                      } else { json.JStr(snap_prev) }),
+                      dict.Entry("seq", json.JInt(compactionSeq)),
+                      dict.Entry("snapshotRef", json.object_get(e, "snapshotRef")),
+                      dict.Entry("summary", json.object_get(e, "summary")),
+                      dict.Entry("timestamp", json.object_get(e, "timestamp")),
+                      dict.Entry("type", json.JStr("compaction"))
+                    ])
+                    legacy_fold(deps, id, tail, snapshot_text,
+                      LegacyAcc(list.append(snap_lines,
+                        cons(ok_entry(compacted), nil)), compactionSeq, eid, true))
+                  }
+                }
+              }
+              _ -> legacy_fold(deps, id, tail, snapshot_text,
+                LegacyAcc(list.append(lines, cons(withSeq, nil)), nextSeq, eid, snap_done))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn legacy_load(deps, id, lines, original) {
+  match lines {
+    nil -> Loaded(empty_state(id, deps_now(deps), deps_git_root(deps)), "", "")
+    cons(first, rest) -> match format.decode_header(first) {
+      result.Err(err) -> {
+        let _ = deps_warn(deps, str.concat("legacy session header rejected: ",
+          format.error_kind(err)))
+        Loaded(empty_state(id, deps_now(deps), deps_git_root(deps)), "", "")
+      }
+      result.Ok(h) -> {
+        let ref = legacy_find_ref(rest)
+        let snap_text = if ref == "" { nil } else {
+          fs_read(deps_fs(deps), snapshot_path_ref(deps_home(deps),
+            deps_git_root(deps), id, ref))
+        }
+        let _ = if ref != "" && (null?(snap_text) || snap_text == "") {
+          deps_warn(deps, "snapshot missing in legacy WAL")
+        } else { 0 }
+        match legacy_fold(deps, id, rest, snap_text,
+          LegacyAcc(nil, 0, js(h, "id", ""), false)) {
+          LegacyAcc(canonical, _, _, _) -> {
+            let hline = encode_header(h)
+            let all = list.append(cons(hline, nil), canonical)
+            match format.replay(all) {
+              result.Ok(s) -> Loaded(s, hline, original)
+              result.Err(err) -> {
+                let _ = deps_warn(deps, str.concat("legacy replay failed: ",
+                  format.error_kind(err)))
+                Loaded(empty_state(id, deps_now(deps), deps_git_root(deps)), "", original)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn snapshot_refs_of(lines) {
+  list.foldl(fn(acc, line) {
+    if str.trim(line) == "" {
+      acc
+    } else {
+      match json.try_parse(line) {
+        result.Err(_) -> acc
+        result.Ok(v) -> {
+          let ref = js(v, "snapshotRef", "")
+          if js(v, "type", "") == "compaction" && ref != "" {
+            list.append(acc, cons(ref, nil))
+          } else { acc }
+        }
+      }
+    }
+  }, nil, lines)
+}
+
+// decode 侧异常输入诊断：非 RFC3339 timestamp 至少 warn 一次（真实语料 numeric=0）。
+fn bad_timestamp_count(lines) {
+  list.foldl(fn(n, line) {
+    match json.try_parse(line) {
+      result.Err(_) -> n
+      result.Ok(v) -> {
+        let ts = js(v, "timestamp", "")
+        if ts != "" && bool.not(format.timestamp_is_rfc3339(ts)) { n + 1 } else { n }
+      }
+    }
+  }, 0, lines)
+}
+
+fn check_snapshot_refs(deps, id, refs) {
+  let _ = list.foldl(fn(n, ref) {
+    let text = fs_read(deps_fs(deps), snapshot_path_ref(deps_home(deps),
+      deps_git_root(deps), id, ref))
+    if null?(text) || text == "" {
+      deps_warn(deps, "snapshot missing in WAL replay")
+      n + 1
+    } else { n }
+  }, 0, refs)
+  0
+}
+
+fn load_state(deps, id, text) {
+  if null?(text) || text == "" {
+    let h = header_line(id, deps_now(deps), deps_git_root(deps))
+    Loaded(empty_state(id, deps_now(deps), deps_git_root(deps)), h, "")
+  } else {
+    let lines = str.split(text, "\n")
+    let _ = if bad_timestamp_count(lines) > 0 {
+      deps_warn(deps, "non-RFC3339 timestamp in WAL")
+    } else { 0 }
+    match format.replay(lines) {
+      result.Ok(s) -> {
+        // decode_block 会静默丢弃未知 content block；从原始行计数，至少 warn 一次。
+        let unknown = list.foldl(fn(n, line) {
+          n + format.unknown_block_count(line)
+        }, 0, lines)
+        let _ = if unknown > 0 {
+          deps_warn(deps, "unknown content block dropped in WAL replay")
+        } else { 0 }
+        let _ = check_snapshot_refs(deps, id, snapshot_refs_of(lines))
+        Loaded(s, header_from_state(s), text)
+      }
+      result.Err(_) -> legacy_load(deps, id, lines, text)
+    }
+  }
+}
+
+// ---------- A4：尾部窗口加载与快照重建 ----------
+
+type Hit { Hit(index : Int, entry : json.Json) }
+
+fn min_int(a, b) { if a < b { a } else { b } }
+
+fn drop_n(n, lines) {
+  if n <= 0 { lines } else {
+    match lines {
+      nil -> nil
+      cons(_, rest) -> drop_n(n - 1, rest)
+    }
+  }
+}
+
+fn first_line(text) {
+  match str.split(text, "\n") {
+    cons(first, _) -> first
+    nil -> ""
+  }
+}
+
+// 首行落在行中间时原始 JSON 解析失败 -> 丢弃；恰好落在整行起点则保留。
+fn usable_first(line) {
+  if str.trim(line) == "" { false } else {
+    match json.try_parse(line) {
+      result.Ok(v) -> json.is_object(v)
+      result.Err(_) -> false
+    }
+  }
+}
+
+// header 单独从文件头预读；窗口内若覆盖到 header 行也要跳过。
+fn entry_lines(lines) {
+  list.filter(fn(line) {
+    if str.trim(line) == "" {
+      false
+    } else {
+      match json.try_parse(line) {
+        result.Ok(v) -> js(v, "type", "") != "session"
+        result.Err(_) -> true
+      }
+    }
+  }, lines)
+}
+
+fn find_compaction(lines, i, found) {
+  match lines {
+    nil -> found
+    cons(line, rest) -> {
+      let next = match format.decode_entry(line) {
+        result.Ok(e) -> if js(e, "type", "") == "compaction" { Hit(i, e) } else { found }
+        result.Err(_) -> found
+      }
+      find_compaction(rest, i + 1, next)
+    }
+  }
+}
+
+fn max_seq(lines, n) {
+  let m = list.foldl(fn(acc, line) {
+    match format.decode_entry(line) {
+      result.Ok(e) -> {
+        let seq = ji(e, "seq", 0)
+        if seq > acc { seq } else { acc }
+      }
+      result.Err(_) -> acc
+    }
+  }, n, lines)
+  // 老语料没有 seq：沿用 legacy_fold 的出现次序编号。
+  if m > 0 { m } else {
+    list.foldl(fn(k, line) {
+      match format.decode_entry(line) {
+        result.Ok(_) -> k + 1
+        result.Err(_) -> k
+      }
+    }, 0, lines)
+  }
+}
+
+
+fn warn_bad_entries(deps, lines) {
+  let bad = list.foldl(fn(n, line) {
+    match format.decode_entry(line) {
+      result.Err(_) -> n + 1
+      result.Ok(_) -> n
+    }
+  }, 0, lines)
+  let _ = if bad > 0 {
+    deps_warn(deps, "skip legacy WAL line in lazy window")
+  } else { 0 }
+  0
+}
+
+
+fn synthetic_id(prefix, n) {
+  str.concat(prefix, str.concat(":snap:", str.from_int(n)))
+}
+
+fn summary_message(deps, centry, prefix) {
+  let summary = str.concat("[Previous conversation summary]\n\n", js(centry, "summary", ""))
+  match format.decode_message(obj([
+    dict.Entry("content", json.JArr(cons(obj([
+      dict.Entry("text", json.JStr(summary)), dict.Entry("type", json.JStr("text"))
+    ]), nil))),
+    dict.Entry("role", json.JStr("user")), dict.Entry("timestamp", json.JInt(0))
+  ])) {
+    result.Err(err) -> {
+      let _ = deps_warn(deps, str.concat("summary fallback failed: ", format.error_kind(err)))
+      LegacyAcc(nil, 0, "", true)
+    }
+    result.Ok(msg) -> {
+      let id = synthetic_id(prefix, 1)
+      let line = make_entry(obj([dict.Entry("message", msg)]), id, "", 1,
+        js(centry, "timestamp", ""), "message")
+      LegacyAcc(cons(line, nil), 1, id, true)
+    }
+  }
+}
+
+// 快照消息用合成 ID 与线性 parentId 链；与可见序列重建共用这段逻辑。
+fn snapshot_join(deps, centry, snap_text, start_seq, prefix) {
+  if null?(snap_text) || snap_text == "" {
+    summary_message(deps, centry, prefix)
+  } else {
+    let _ = 0
+    list.foldl(fn(acc, line) {
+      if str.trim(line) == "" { acc } else {
+        match json.try_parse(line) {
+          result.Err(_) -> {
+            let _ = deps_warn(deps, str.concat("skip snapshot line: ", line))
+            acc
+          }
+          result.Ok(m) -> match format.decode_message(m) {
+            result.Err(err) -> {
+              let _ = deps_warn(deps, str.concat("skip snapshot line (",
+                str.concat(format.error_kind(err), str.concat("): ", line))))
+              acc
+            }
+            result.Ok(msg) -> match acc {
+              LegacyAcc(lines, seq, prev, done) -> {
+                let id = synthetic_id(prefix, seq - start_seq + 1)
+                let line2 = make_entry(obj([dict.Entry("message", msg)]), id, prev,
+                  seq + 1, js(msg, "timestamp", ""), "message")
+                LegacyAcc(list.append(lines, cons(line2, nil)), seq + 1, id, done)
+              }
+            }
+          }
+        }
+      }
+    }, LegacyAcc(nil, start_seq, "", false), str.split(snap_text, "\n"))
+  }
+}
+
+fn recent_join(lines, seq, first, compact_id, loaded, acc) {
+  match lines {
+    nil -> acc
+    cons(line, rest) -> match format.decode_entry(line) {
+      result.Err(_) -> recent_join(rest, seq, first, compact_id, loaded, acc)
+      result.Ok(e) -> {
+        let parent = js(e, "parentId", "")
+        let fixed = if first && parent != "" && bool.not(list.member(parent, loaded)) {
+          compact_id
+        } else { parent }
+        let e2 = json.JObj(dict.insert(json.object_dict(e), "parentId",
+          if fixed == "" { json.JNull } else { json.JStr(fixed) }))
+        let line2 = canonical_line(e2, seq)
+        recent_join(rest, seq + 1, false, compact_id, loaded,
+          list.append(acc, cons(line2, nil)))
+      }
+    }
+  }
+}
+
+// 把「快照 + compaction + 其后的 entry」拼成从 seq=1 开始的标准 JSONL。
+fn join_canonical(deps, hit, snap_text, lines) {
+  match hit {
+    Hit(_, e) -> {
+      let cid = js(e, "id", "")
+      match snapshot_join(deps, e, snap_text, 0, cid) {
+        LegacyAcc(snap_lines, snap_seq, snap_prev, _) -> {
+          let compact_seq = snap_seq + 1
+          let compact = canonical_line(json.JObj(dict.insert(json.object_dict(e),
+            "parentId", if snap_prev == "" {
+              json.object_get(e, "parentId")
+            } else { json.JStr(snap_prev) })), compact_seq)
+          let loaded = list.append(list.map(fn(n) { synthetic_id(cid, n) },
+            list.range(1, snap_seq + 1)), cons(cid, nil))
+          list.append(snap_lines, cons(compact,
+            recent_join(lines, compact_seq + 1, true, cid, loaded, nil)))
+        }
+      }
+    }
+  }
+}
+
+fn loaded_with_flag(s, full) {
+  json.JObj(dict.insert(json.object_dict(s), "fullyLoaded", json.JBool(full)))
+}
+
+fn replay_join(deps, id, hline, canonical, original_max_seq, full) {
+  match format.replay(list.append(cons(hline, nil), canonical)) {
+    result.Err(err) -> {
+      let _ = deps_warn(deps, str.concat("lazy replay failed: ", format.error_kind(err)))
+      Loaded(loaded_with_flag(empty_state(id, deps_now(deps), deps_git_root(deps)), true),
+        hline, "")
+    }
+    result.Ok(s) -> {
+      let st = loaded_with_flag(json.JObj(dict.insert(json.object_dict(s), "lastSeq",
+        json.JInt(original_max_seq))), full)
+      Loaded(st, hline, str.concat(hline, str.join(canonical, "")))
+    }
+  }
+}
+
+// 从文件尾部反向扫描；找不到 compaction 就翻倍，覆盖全文件后退化为全量加载。
+fn scan_tail(deps, id, wal, size, hline, window) {
+  let len = min_int(window, size)
+  let start = size - len
+  let chunk = fs_read_range(deps_fs(deps), wal, start, len)
+  if null?(chunk) {
+    Loaded(loaded_with_flag(empty_state(id, deps_now(deps), deps_git_root(deps)), true),
+      hline, "")
+  } else {
+    let split = str.split(chunk, "\n")
+        let lines = if start > 0 && usable_first(car(split)) {
+      entry_lines(drop_n(1, split))
+    } else { entry_lines(split) }
+    let _ = warn_bad_entries(deps, lines)
+    match find_compaction(lines, 0, nil) {
+
+      Hit(index, e) -> {
+        let ref = js(e, "snapshotRef", "")
+        let snap_text = if ref == "" { nil } else {
+          fs_read(deps_fs(deps), snapshot_path_ref(deps_home(deps),
+            deps_git_root(deps), id, ref))
+        }
+        let _ = if ref != "" && (null?(snap_text) || snap_text == "") {
+          deps_warn(deps, "snapshot missing in lazy WAL")
+        } else { 0 }
+        let hit = Hit(index, e)
+        replay_join(deps, id, hline, join_canonical(deps, hit, snap_text,
+          drop_n(index + 1, lines)), max_seq(split, 0), false)
+      }
+      _ -> if start == 0 {
+        match load_state(deps, id, chunk) {
+          Loaded(s, h, log) -> Loaded(loaded_with_flag(s, true), h, log)
+        }
+      } else { scan_tail(deps, id, wal, size, hline, window * 2) }
+    }
+  }
+}
+
+fn load_lazy(deps, id, wal) {
+  let fs = deps_fs(deps)
+  let size = fs_size(fs, wal)
+  if size <= 0 {
+    let h = header_line(id, deps_now(deps), deps_git_root(deps))
+    Loaded(loaded_with_flag(empty_state(id, deps_now(deps), deps_git_root(deps)), true),
+      h, "")
+  } else {
+    let head = fs_read_range(fs, wal, 0, min_int(HEADER_WINDOW, size))
+    match head {
+      nil -> Loaded(loaded_with_flag(empty_state(id, deps_now(deps),
+        deps_git_root(deps)), true), "", "")
+      text -> match format.decode_header(first_line(text)) {
+        result.Err(err) -> {
+          let _ = deps_warn(deps, str.concat("legacy session header rejected: ",
+            format.error_kind(err)))
+          Loaded(loaded_with_flag(empty_state(id, deps_now(deps),
+            deps_git_root(deps)), true), "", "")
+        }
+        result.Ok(h) -> scan_tail(deps, id, wal, size, encode_header(h), TAIL_WINDOW)
+      }
+    }
+  }
+}
+
+// 可见消息 = 「快照重建 + 其后 entry」；parentId 从重建后的 entry 链上取。
+pub fn visible_messages(store) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, VisibleMsg(self()))
+      match recv() {
+        VisibleReply(msgs) -> msgs
+        _ -> nil
+      }
+    }
+  }
+}
+
+fn visible_from_log(deps, id, log) {
+  if log == "" { nil } else {
+    let split = str.split(log, "\n")
+    let lines = entry_lines(split)
+    match find_compaction(lines, 0, nil) {
+      Hit(index, e) -> {
+        let ref = js(e, "snapshotRef", "")
+        let snap_text = if ref == "" { nil } else {
+          fs_read(deps_fs(deps), snapshot_path_ref(deps_home(deps),
+            deps_git_root(deps), id, ref))
+        }
+        let hit = Hit(index, e)
+        canonical_messages(deps, join_canonical(deps, hit, snap_text,
+          drop_n(index + 1, lines)))
+      }
+      _ -> message_entries(lines)
+    }
+  }
+}
+
+fn canonical_messages(deps, lines) {
+  list.foldl(fn(acc, line) {
+    match format.decode_entry(line) {
+      result.Ok(e) -> if js(e, "type", "") == "message" {
+        list.append(acc, cons(hydrate(e), nil))
+      } else { acc }
+      result.Err(_) -> acc
+    }
+  }, nil, lines)
+}
+
+fn hydrate(e) {
+  match format.decode_message(json.object_get(e, "message")) {
+    result.Ok(m) -> json.JObj(dict.insert(dict.insert(json.object_dict(m), "entryId",
+      json.JStr(js(e, "id", ""))), "parentId", json.object_get(e, "parentId")))
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn message_entries(lines) {
+  list.foldl(fn(acc, line) {
+    match format.decode_entry(line) {
+      result.Ok(e) -> if js(e, "type", "") == "message" {
+        list.append(acc, cons(hydrate(e), nil))
+      } else { acc }
+      result.Err(_) -> acc
+    }
+  }, nil, lines)
+}
+
+fn snapshot_due(deps, seq) {
+
+  let configured = deps_interval(deps)
+  let n = if configured == 0 { DEFAULT_SNAPSHOT_INTERVAL } else { configured }
+  if n <= 0 { false } else { seq / n * n == seq }
+}
+
+fn too_large(line) { str.length(line) > MAX_ENTRY_BYTES }
+
+// toolCall.arguments 原版是 map；agent 注入的语义字段用 argumentsJson 字符串，
+// 由 session 侧解析，agent 不需要知道 entry 的字段形状。
+fn tool_call_block(call) {
+  let args = match json.try_parse(js(call, "argumentsJson", "{}")) {
+    result.Ok(v) -> if json.is_object(v) { v } else { json.JObj(dict.str_new()) }
+    result.Err(_) -> json.JObj(dict.str_new())
+  }
+  obj([
+    dict.Entry("arguments", args),
+    dict.Entry("id", json.JStr(js(call, "id", ""))),
+    dict.Entry("name", json.JStr(js(call, "name", ""))),
+    dict.Entry("type", json.JStr("toolCall"))
+  ])
+}
+
+fn message_object(payload, ts) {
+  let blocks = json.array_items(json.object_get(payload, "content"))
+  let calls = list.map(tool_call_block, json.array_items(json.object_get(payload, "toolCalls")))
+  let fields = [
+    dict.Entry("content", json.JArr(list.append(blocks, calls))),
+    dict.Entry("role", json.JStr(js(payload, "role", "user"))),
+    dict.Entry("timestamp", json.JInt(ji(payload, "timestamp", 0)))
+  ]
+  let optional = ["api", "provider", "model", "stopReason", "toolCallId", "toolName",
+    "isError", "truncated", "truncated_at", "original_size", "entryId", "usage"]
+  let f1 = list.foldl(fn(acc, key) {
+    let v = json.object_get(payload, key)
+    if null?(v) || json.is_null(v) { acc } else {
+      list.append(acc, cons(dict.Entry(key, v), nil))
+    }
+  }, fields, optional)
+  let meta = json.object_get(payload, "meta")
+  let meta_kind = js(meta, "kind", "")
+  let f2 = if json.is_object(meta) && jb(meta, "empty_response", false) {
+    list.append(f1, cons(dict.Entry("metadata", obj([
+      dict.Entry("kind", json.JStr("canary"))
+    ])), nil))
+  } else if meta_kind != "" {
+    // W5-11a：语义 payload 的 meta.kind 原样落盘为 message.metadata.kind。
+    list.append(f1, cons(dict.Entry("metadata", obj([
+      dict.Entry("kind", json.JStr(meta_kind))
+    ])), nil))
+  } else { f1 }
+  let _ = ts
+  format.decode_message(obj(f2))
+}
+
+fn make_entry(payload, id, parent, seq, ts, etype) {
+  let d = dict.insert(dict.insert(json.object_dict(payload), "id", json.JStr(id)),
+    "parentId", if parent == "" { json.JNull } else { json.JStr(parent) })
+  let d2 = dict.insert(dict.insert(d, "seq", json.JInt(seq)),
+    "timestamp", json.JStr(ts))
+  let d3 = dict.insert(d2, "type", json.JStr(etype))
+  ok_entry(json.JObj(d3))
+}
+
+fn write_meta(deps, id, created, updated, count) {
+  let ctx = deps_meta_ctx(deps)
+  let fields = [
+    dict.Entry("createdAt", json.JStr(created)), dict.Entry("id", json.JStr(id)),
+    dict.Entry("messageCount", json.JInt(count)),
+    dict.Entry("name", json.JStr(js(ctx, "name", "default"))),
+    dict.Entry("title", json.JStr(js(ctx, "title", "Default Session"))),
+    dict.Entry("updatedAt", json.JStr(updated))
+  ]
+  let workspace = js(ctx, "workspace", "")
+  let cwd = js(ctx, "cwd", "")
+  let role = js(ctx, "role", "")
+  let f1 = if workspace == "" { fields } else {
+    list.append(fields, cons(dict.Entry("workspace", json.JStr(workspace)), nil))
+  }
+  let f2 = if cwd == "" { f1 } else {
+    list.append(f1, cons(dict.Entry("currentWorkdir", json.JStr(cwd)), nil))
+  }
+  let f3 = if role == "" { f2 } else {
+    list.append(f2, cons(dict.Entry("role", json.JStr(role)), nil))
+  }
+  match format.encode_meta(obj(f3)) {
+    result.Err(err) -> deps_warn(deps, str.concat("meta encode failed: ",
+      format.error_kind(err)))
+    result.Ok(text) -> {
+      let _ = fs_write(deps_fs(deps), meta_path(deps_home(deps),
+        deps_git_root(deps), id), text)
+      0
+    }
+  }
+}
+
+fn error(reply, kind, detail) {
+  let _ = send(reply, Error(kind, detail))
+  0
+}
+
+// owner 是唯一的递归循环；所有状态都放在递归参数里，无共享可变变量。
+fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
+  receive {
+    Init(reply) -> {
+      let new_id = deps_new_id(deps)
+      let home = deps_home(deps)
+      let root = deps_git_root(deps)
+      let sid = session_dir(home, root, new_id)
+      let wal = messages_path(home, root, new_id)
+      // 惰性建目录：纯客户端不应留下空目录；meta.json 与 WAL 首次写入时落盘。
+      // A4：只预读 header + 尾部窗口；全量读只在无 compaction 或显式升级时发生。
+      let loaded = load_lazy(deps, new_id, wal)
+      match loaded {
+        Loaded(state, h, log) -> {
+          let _ = send(reply, 'ready)
+          owner(deps, new_id, sid, wal, state, h, log, deps_now(deps))
+        }
+      }
+    }
+    SwitchMsg(next_id, reply) -> {
+      let home = deps_home(deps)
+      let root = deps_git_root(deps)
+      let sid = session_dir(home, root, next_id)
+      let wal = messages_path(home, root, next_id)
+      // 与 Init 同一 load_lazy 口径；ACP session/load 切 sid 时只换目标，不丢 actor。
+      let loaded = load_lazy(deps, next_id, wal)
+      match loaded {
+        Loaded(state, h, log) -> {
+          let _ = send(reply, 'ready)
+          owner(deps, next_id, sid, wal, state, h, log, deps_now(deps))
+        }
+      }
+    }
+    AppendMsg(payload, reply) -> {
+      let seq = state_seq(s) + 1
+      let entry_id = deps_new_entry_id(deps)
+      let ts = js(payload, "timestamp", "")
+      let stamp = if str.length(ts) > 0 { deps_stamp(deps)(ts) } else { deps_now(deps) }
+      match message_object(payload, stamp) {
+        result.Err(err) -> {
+          let _ = error(reply, "bad-entry", format.error_kind(err))
+          owner(deps, id, dir, wal_path, s, header, log_text, created)
+        }
+        result.Ok(msg) -> {
+          let fields = [
+            dict.Entry("message", msg), dict.Entry("seq", json.JInt(seq)),
+            dict.Entry("timestamp", json.JStr(stamp)), dict.Entry("type", json.JStr("message"))
+          ]
+          let line = make_entry(obj(fields), entry_id, state_last_id(s), seq, stamp, "message")
+          if too_large(line) {
+            let _ = error(reply, "too-large", wal_path)
+            owner(deps, id, dir, wal_path, s, header, log_text, created)
+          } else {
+                        let _ = fs_mkdir(deps_fs(deps), dir)
+            let prefix = if log_text == "" { header } else { "" }
+            // A5：不再读全文当 base；锁内 append，首次落盘才写 header。
+            let code = wal_append(deps, wal_path, prefix, line)
+            if code != 0 {
+              let kind = if code == -2 { "lock" } else { "write" }
+              let _ = error(reply, kind, wal_path)
+              owner(deps, id, dir, wal_path, s, header, log_text, created)
+            } else {
+              let next_log = str.concat(log_text, str.concat(prefix, line))
+
+              let next = match format.apply(s, entry_of(line)) {
+                result.Ok(x) -> x
+                result.Err(_) -> s
+              }
+              let _ = if snapshot_due(deps, seq) {
+                let snap_id = deps_new_entry_id(deps)
+                match format.snapshot_text(state_messages(next)) {
+                  result.Err(_) -> 0
+                  result.Ok(text) -> fs_write(deps_fs(deps),
+                    snapshot_path(deps_home(deps), deps_git_root(deps), id, snap_id), text)
+                }
+              } else { 0 }
+              let _ = write_meta(deps, id, created, deps_now(deps),
+                list.length(state_messages(next)))
+              let _ = send(reply, Appended(seq, parse_entry(line)))
+              owner(deps, id, dir, wal_path, next, header, next_log, created)
+            }
+          }
+        }
+      }
+    }
+        CompactMsg(summary, messages, archived, tokens_before, reply) -> {
+      let seq = state_seq(s) + 1
+      let entry_id = deps_new_entry_id(deps)
+      let ref = snapshot_ref(entry_id)
+      let snap = snapshot_path(deps_home(deps), deps_git_root(deps), id, entry_id)
+      // W4-6 必修 3：可见消息 <5 条时 archived 为空，archive_old_messages 不建目录；
+      // 快照仍写在 compactions/ 下，因此这里无条件先建目录（真实 mkdir_p 幂等）。
+      let cdir = compactions_dir(deps_home(deps), deps_git_root(deps), id)
+      let _ = fs_mkdir(deps_fs(deps), cdir)
+      // A6：归档失败只 warn，不阻断后续快照与 WAL 追加。
+      let _ = archive_old_messages(deps, dir, archived)
+      let snap_source = if json.is_array(messages) && json.array_size(messages) > 0 {
+        messages
+      } else {
+        json.JArr(state_messages(s))
+      }
+      match format.snapshot_text(json.array_items(snap_source)) {
+        result.Err(err) -> {
+          let _ = error(reply, "snapshot-write", format.error_kind(err))
+          owner(deps, id, dir, wal_path, s, header, log_text, created)
+        }
+        result.Ok(snap_text) -> {
+          let _ = fs_mkdir(deps_fs(deps), dir)
+          let snap_code = fs_write(deps_fs(deps), snap, snap_text)
+          if snap_code != 0 {
+            let _ = error(reply, "snapshot-write", snap)
+            owner(deps, id, dir, wal_path, s, header, log_text, created)
+          } else {
+            let fields = [
+              dict.Entry("seq", json.JInt(seq)),
+              dict.Entry("snapshotRef", json.JStr(ref)),
+              dict.Entry("summary", json.JStr(summary)),
+              dict.Entry("timestamp", json.JStr(deps_now(deps))),
+              dict.Entry("tokensBefore", json.JInt(tokens_before)),
+              dict.Entry("type", json.JStr("compaction"))
+            ]
+            let line = make_entry(obj(fields), entry_id, state_last_id(s), seq,
+              deps_now(deps), "compaction")
+            if too_large(line) {
+              let _ = error(reply, "too-large", wal_path)
+              owner(deps, id, dir, wal_path, s, header, log_text, created)
+            } else {
+              let prefix = if log_text == "" { header } else { "" }
+              let code = wal_append(deps, wal_path, prefix, line)
+              if code != 0 {
+                let kind = if code == -2 { "lock" } else { "write" }
+                let _ = error(reply, kind, wal_path)
+                owner(deps, id, dir, wal_path, s, header, log_text, created)
+              } else {
+                let next_log = str.concat(log_text, str.concat(prefix, line))
+                let next = match format.apply(s, entry_of(line)) {
+                  result.Ok(x) -> x
+                  result.Err(_) -> s
+                }
+                let _ = write_meta(deps, id, created, deps_now(deps),
+                  list.length(state_messages(next)))
+                let _ = send(reply, Appended(seq, parse_entry(line)))
+                owner(deps, id, dir, wal_path, next, header, next_log, created)
+              }
+            }
+          }
+        }
+      }
+    }
+    InfoMsg(name, title, timestamp, reply) -> {
+      let seq = state_seq(s) + 1
+      let entry_id = deps_new_entry_id(deps)
+      let stamp = if str.length(timestamp) > 0 { timestamp } else { deps_now(deps) }
+      let fields = [
+        dict.Entry("name", json.JStr(name)), dict.Entry("seq", json.JInt(seq)),
+        dict.Entry("timestamp", json.JStr(stamp)), dict.Entry("title", json.JStr(title)),
+        dict.Entry("type", json.JStr("session_info"))
+      ]
+      let line = make_entry(obj(fields), entry_id, state_last_id(s), seq, stamp, "session_info")
+      let _ = fs_mkdir(deps_fs(deps), dir)
+      let prefix = if log_text == "" { header } else { "" }
+      let code = wal_append(deps, wal_path, prefix, line)
+      if code != 0 {
+        let kind = if code == -2 { "lock" } else { "write" }
+        let _ = error(reply, kind, wal_path)
+        owner(deps, id, dir, wal_path, s, header, log_text, created)
+      } else {
+        let next_log = str.concat(log_text, str.concat(prefix, line))
+        let next = match format.apply(s, entry_of(line)) {
+          result.Ok(x) -> x
+          result.Err(_) -> s
+        }
+        let _ = send(reply, Appended(seq, parse_entry(line)))
+        owner(deps, id, dir, wal_path, next, header, next_log, created)
+      }
+    }
+    QueryMsg(reply) -> {
+      let _ = send(reply, Replay(s))
+      owner(deps, id, dir, wal_path, s, header, log_text, created)
+    }
+    CountMsg(reply) -> {
+      let _ = send(reply, CountReply(compaction_count_of(log_text)))
+      owner(deps, id, dir, wal_path, s, header, log_text, created)
+    }
+    EnsureMsg(reply) -> {
+      if jb(s, "fullyLoaded", false) {
+        let _ = send(reply, Replay(s))
+        owner(deps, id, dir, wal_path, s, header, log_text, created)
+      } else {
+        match load_state(deps, id, text_or_empty_nil(fs_read(deps_fs(deps), wal_path))) {
+          Loaded(state, h, log) -> {
+            let full = loaded_with_flag(state, true)
+            let _ = send(reply, Replay(full))
+            owner(deps, id, dir, wal_path, full, h, log, created)
+          }
+        }
+      }
+    }
+    VisibleMsg(reply) -> {
+      let _ = send(reply, VisibleReply(visible_from_log(deps, id, log_text)))
+      owner(deps, id, dir, wal_path, s, header, log_text, created)
+    }
+  }
+}
+
+fn entry_of(line) {
+  match json.try_parse(line) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn parse_entry(line) {
+  match format.decode_entry(line) {
+    result.Ok(e) -> e
+    result.Err(_) -> entry_of(line)
+  }
+}
+
+fn text_or_empty_nil(text) {
+  if null?(text) { "" } else { text }
+}
+
+// 与原版 GetCompactionCount 对齐：只数当前可见 WAL 文本里的 compaction 标记。
+// 原版 `compact` 历史标记也保留兼容（deps/context-stats 向量）。
+fn compaction_count_of(text) {
+  list.foldl(fn(n, line) {
+    if str.index_of(line, "\"type\":\"compact\"") >= 0 ||
+      str.index_of(line, "\"type\":\"compaction\"") >= 0 {
+      n + 1
+    } else { n }
+  }, 0, str.split(text, "\n"))
+}
+
+// A6：原版 saveArchivedMessages 先数列目录中 archived_* 条目，再写 count+1 页；
+// 写失败只 warn 并返回，不阻断压缩（pkg/compact/compact.go:592-635）。
+fn archive_index(names) {
+  list.foldl(fn(n, name) {
+    if common.starts_with(name, "archived_") { n + 1 } else { n }
+  }, 0, names)
+}
+
+fn archive_old_messages(deps, session_dir, archived) {
+      if json.is_array(archived) == false || json.array_size(archived) == 0 {
+    0
+  } else {
+    match format.snapshot_text(json.array_items(archived)) {
+      result.Err(err) -> {
+        let _ = deps_warn(deps, str.concat("archive encode failed: ",
+          format.error_kind(err)))
+        -1
+      }
+      result.Ok(text) -> {
+                let cdir = path.join(session_dir, "compactions")
+        let names = fs_list_dir(deps_fs(deps), cdir)
+        let index = archive_index(names) + 1
+        let p = path.join(cdir, archive_name(index))
+        let made = fs_mkdir(deps_fs(deps), cdir)
+                // file.mkdir_p 返回 1 表示成功（0/-1 为失败），与原版 mkdir -p 约定一致。
+        if made != 1 {
+          let _ = deps_warn(deps, str.concat("archive mkdir failed: ", cdir))
+          -1
+        } else {
+          let code = fs_write(deps_fs(deps), p, text)
+          if code != 0 {
+            let _ = deps_warn(deps, str.concat("archive write failed: ", p))
+          }
+          code
+        }
+      }
+    }
+  }
+}
+
+// A5：锁内单次落盘。首次（size<=0）用 tmp+fsync+rename 写 header+line；
+
+// 其后 O_APPEND 写一行并 fsync。两种路径都释放锁，失败返回 -1。
+fn wal_append(deps, wal_path, header, text) {
+  let fs = deps_fs(deps)
+  let lock_path = str.concat(wal_path, ".lock")
+  let fd = fs_lock(fs, lock_path)
+  if fd < 0 { -2 } else {
+    let code = if fs_size(fs, wal_path) <= 0 {
+      fs_write_sync(fs, wal_path, str.concat(header, text))
+    } else { fs_append(fs, wal_path, text) }
+    let _ = fs_unlock(fs, fd)
+    code
+  }
+}
+
+pub fn new(deps) {
+  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "") })
+  let _ = send(pid, Init(self()))
+  match recv() { 'ready -> Store(pid) }
+}
+
+fn await_reply() {
+  match recv() {
+    Appended(seq, e) -> Appended(seq, e)
+    Replay(s) -> Replay(s)
+    Error(kind, detail) -> Error(kind, detail)
+  }
+}
+
+// 语义追加：payload 只含业务字段；磁盘行由 owner + format 编码。
+pub fn append_message(store, msg) {
+  match msg {
+    Message(payload) -> match store {
+      Store(pid) -> {
+        let _ = send(pid, AppendMsg(payload, self()))
+        await_reply()
+      }
+    }
+  }
+}
+
+pub fn append_compaction(store, summary, messages, archived, tokens_before) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, CompactMsg(summary, messages, archived, tokens_before, self()))
+      await_reply()
+    }
+  }
+}
+
+pub fn append_info(store, name, title, timestamp) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, InfoMsg(name, title, timestamp, self()))
+      await_reply()
+    }
+  }
+}
+
+pub fn replay(store) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, QueryMsg(self()))
+      match await_reply() {
+        Replay(s) -> s
+        _ -> json.JNull
+      }
+    }
+  }
+}
+
+pub fn switch_session(store, sid) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, SwitchMsg(sid, self()))
+      match recv() { 'ready -> true; _ -> false }
+    }
+  }
+}
+
+// 需要完整历史的入口（index→entryId / history / 导出）显式升级，且只扫一次；
+// 压缩/归档只针对可见上下文，不升级全量（R4.17 / A6 D2）。
+
+pub fn ensure_fully_loaded(store) -> json.Json {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, EnsureMsg(self()))
+      match await_reply() {
+        Replay(s) -> s
+        _ -> json.JNull
+      }
+    }
+  }
+}
+
+// /context 的压缩次数直接消费 owner 的可见 WAL 计数，不再读整份 messages.jsonl。
+pub fn compaction_count(store) -> Int {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, CountMsg(self()))
+      match recv() {
+        CountReply(n) -> n
+      }
+    }
+  }
+}

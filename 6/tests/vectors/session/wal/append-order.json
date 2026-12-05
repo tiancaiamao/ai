@@ -1,0 +1,69 @@
+{
+  "id": "session/wal/append-order",
+  "module": "session",
+  "source": "规格推导：docs/modules/04-session.md §7 首个向量、§3 文件格式、§4 单 owner actor、§5 R4.1/R4.9；docs/design.md §5 P0 Feature 6(1)。输入/期望按契约校正：etype 用新格式 type 名 msg，固定 ts 由注入 now() 产生",
+  "normalize": [],
+  "input": {
+    "home": "/home/ai6-append",
+    "sessionId": "s-append-order",
+    "now": "2026-11-21T00:00:00Z",
+    "snapshotInterval": -1,
+    "appends": [
+      {
+        "etype": "msg",
+        "payload": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "a"
+            }
+          ]
+        }
+      },
+      {
+        "etype": "msg",
+        "payload": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ]
+        }
+      },
+      {
+        "etype": "msg",
+        "payload": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "c"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "expect": {
+    "lines": 4,
+    "seq": [
+      1,
+      2,
+      3
+    ],
+    "appended_order": [
+      "user:a",
+      "assistant:b",
+      "user:c"
+    ],
+    "file_text": "{\"cwd\":\"/home/ai6-append\",\"id\":\"s-append-order\",\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"session\",\"version\":1}\n{\"id\":\"e1\",\"message\":{\"content\":[{\"text\":\"a\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":null,\"seq\":1,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n{\"id\":\"e2\",\"message\":{\"content\":[{\"text\":\"b\",\"type\":\"text\"}],\"role\":\"assistant\",\"timestamp\":0},\"parentId\":\"e1\",\"seq\":2,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n{\"id\":\"e3\",\"message\":{\"content\":[{\"text\":\"c\",\"type\":\"text\"}],\"role\":\"user\",\"timestamp\":0},\"parentId\":\"e2\",\"seq\":3,\"timestamp\":\"2026-11-21T00:00:00Z\",\"type\":\"message\"}\n",
+    "parent_chain": [
+      "",
+      "e1",
+      "e2"
+    ]
+  }
+}

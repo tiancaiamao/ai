@@ -1,0 +1,256 @@
+// modules/agent/prefix_cache.ta — G5.9：逐请求指纹与前缀命中判定（纯规则）。
+// 不持有状态、不发副作用：指纹由 agent actor 传入，判定结果由 loop 写 trace。
+// FNV-1a 64 用 (hi32, lo32) 表示：TA Int 只有 48 位，不能直接承载 64 位乘法。
+
+import "ai6:modules/llm/types" as llm
+import "tinyactor:lib/bool" as bool
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+const M32 = 4294967296
+const M16 = 65536
+const OFFSET_HI = 3421674724
+const OFFSET_LO = 2216829733
+const PRIME_HI = 256
+const PRIME_LO = 435
+
+pub type Hash {
+  Hash(hi : Int, lo : Int)
+}
+
+pub type Fingerprint {
+  Fingerprint(model : String, system : Hash, tools : Hash, messages : List(Hash))
+}
+
+// reason 逐字对齐原版 llm_prefix_cache.go；hit 仅 appended/truncated 为真。
+pub type Verdict {
+  Verdict(reason : String, divergeIndex : Int, hit : Bool,
+    prevMessages : Int, currMessages : Int,
+    systemChanged : Bool, toolsChanged : Bool, modelChanged : Bool,
+    model : String)
+}
+
+fn mul32_mod(a, b) {
+  let alo = a % M16
+  let ahi = a / M16
+  let blo = b % M16
+  let bhi = b / M16
+    let lowPart = alo * blo
+  let crossPart = ((ahi * blo + alo * bhi) % M16) * M16
+    let result = (lowPart + crossPart) % M32
+  result
+}
+
+// XOR 只作用于一个字节；TA 没有按位运算符，用除/取模逐位计算。
+fn xor8(a, b, bit, power, acc) {
+  if bit >= 8 { acc } else {
+    let abit = (a / power) % 2
+    let bbit = (b / power) % 2
+    let x = if abit == bbit { 0 } else { power }
+    xor8(a, b, bit + 1, power * 2, acc + x)
+  }
+}
+
+// (hi*B+lo) * (Ph*B+Pl) mod B^2：低位只来自 lo*Pl，
+// 高位来自 hi*Pl + lo*Ph + floor(lo*Pl/B)。
+fn mul_prime(h) {
+  match h {
+    Hash(hi, lo) -> {
+      let carry = (lo * PRIME_LO) / M32
+      let cross = hi * PRIME_LO + lo * PRIME_HI
+      Hash((hi * PRIME_HI + carry + cross) % M32, mul32_mod(lo, PRIME_LO))
+    }
+  }
+}
+
+fn hash_byte(h, byte) {
+  match h {
+    Hash(hi, lo) -> {
+      let low = lo % 256
+      mul_prime(Hash(hi, lo - low + xor8(low, byte, 0, 1, 0)))
+    }
+  }
+}
+
+fn hash_chars(s, i, n, h) {
+  if i >= n { h } else { hash_chars(s, i + 1, n, hash_byte(h, str.char_at(s, i))) }
+}
+
+// hash_text 是 FNV-1a 64；hash 的 hi/lo 都是无符号 32 位整数。
+pub fn hash_text(s) {
+  match hash_chars(s, 0, str.length(s), Hash(OFFSET_HI, OFFSET_LO)) {
+    Hash(hi, lo) -> str.concat(str.concat(str.to_base(hi, 16), ":"), str.to_base(lo, 16))
+  }
+}
+
+fn hash_eq(a, b) {
+  match a {
+    Hash(ahi, alo) -> match b {
+      Hash(bhi, blo) -> ahi == bhi && alo == blo
+    }
+  }
+}
+
+// from_parts 直接哈希调用方给出的字节，供纯规则向量钉死比较语义。
+pub fn from_parts(model, system, toolsJson, messagesJson : List(String)) {
+  Fingerprint(model, hash_string(system), hash_string(toolsJson),
+    list.map(hash_string, messagesJson))
+}
+
+fn hash_string(s) {
+  match hash_chars(s, 0, str.length(s), Hash(OFFSET_HI, OFFSET_LO)) {
+    Hash(hi, lo) -> Hash(hi, lo)
+  }
+}
+
+fn call_json(c) {
+  match c {
+    llm.ToolCall(id, name, args) -> json.JObj(dict.str_from_list([
+      dict.Entry("argsJson", json.JStr(args)),
+      dict.Entry("id", json.JStr(id)),
+      dict.Entry("name", json.JStr(name))
+    ]))
+  }
+}
+
+fn message_json(m) {
+  match m {
+    llm.Message(role, content, toolCallId, calls, reasoning) ->
+      json.JObj(dict.str_from_list([
+        dict.Entry("content", json.JStr(content)),
+        dict.Entry("reasoningContent", json.JStr(reasoning)),
+        dict.Entry("role", json.JStr(role)),
+        dict.Entry("toolCallId", json.JStr(toolCallId)),
+        dict.Entry("toolCalls", json.JArr(list.map(call_json, calls)))
+      ]))
+  }
+}
+
+fn tool_json(t) {
+  match t {
+    llm.ToolSpec(name, description, schema) -> json.JObj(dict.str_from_list([
+      dict.Entry("description", json.JStr(description)),
+      dict.Entry("name", json.JStr(name)),
+      dict.Entry("schema", schema)
+    ]))
+  }
+}
+
+// 指纹字节口径：ai6 canonical JSON（dict 按 key 升序），与原版 Go json.Marshal
+// 不等价；只保证 ai6 内部同字节同哈希、任一要素变化可检出。见 tests/ORIGIN.md。
+pub fn fingerprint(model, system, tools : List(llm.ToolSpec), messages : List(llm.Message)) {
+  from_parts(model, system,
+    json.write(json.JArr(list.map(tool_json, tools))),
+    list.map(fn(m) { json.write(message_json(m)) }, messages))
+}
+
+fn lcp(prev, curr) {
+  match prev {
+    nil -> 0
+    cons(a, rest) -> match curr {
+      nil -> 0
+      cons(b, tail) -> if hash_eq(a, b) { 1 + lcp(rest, tail) } else { 0 }
+    }
+  }
+}
+
+fn verdict(reason, diverge, hit, prevCount, currCount, sysChanged, toolsChanged, modelChanged, model) {
+  Verdict(reason, diverge, hit, prevCount, currCount, sysChanged, toolsChanged, modelChanged, model)
+}
+
+// 比较顺序逐字照原版：model → system → tools → 逐条消息。
+// pendingReset 优先于一切比较：压缩成功后这一请求记为 compaction:<trigger>，
+// 不伪装成 cold_start / messages_diverged；调用方消费一次后立即清空。
+pub fn compare(prev : option.Option(Fingerprint), curr : Fingerprint,
+    pendingReset : String) -> Verdict {
+  if str.length(pendingReset) > 0 {
+    verdict(pendingReset, -1, false, 0, list.length(message_hashes(curr)),
+      false, false, false, curr_model(curr))
+  } else {
+    match prev {
+      option.None -> {
+        let currCount = list.length(message_hashes(curr))
+        verdict("cold_start", -1, false, 0, currCount, false, false, false, curr_model(curr))
+      }
+      option.Some(p) -> {
+        let systemChanged = bool.not(hash_eq(system_hash(p), system_hash(curr)))
+        let toolsChanged = bool.not(hash_eq(tools_hash(p), tools_hash(curr)))
+        let modelChanged = model_of(p) != curr_model(curr)
+        let prevCount = list.length(message_hashes(p))
+        let currCount = list.length(message_hashes(curr))
+        if modelChanged {
+          verdict("model_changed", -1, false, prevCount, currCount,
+            systemChanged, toolsChanged, true, curr_model(curr))
+        } else if systemChanged {
+          verdict("system_prompt_changed", -1, false, prevCount, currCount,
+            true, toolsChanged, false, curr_model(curr))
+        } else if toolsChanged {
+          verdict("tools_changed", -1, false, prevCount, currCount,
+            false, true, false, curr_model(curr))
+        } else {
+          let common = lcp(message_hashes(p), message_hashes(curr))
+          if common == prevCount {
+            verdict("appended", -1, true, prevCount, currCount,
+              false, false, false, curr_model(curr))
+          } else if common == currCount {
+            verdict("truncated", -1, true, prevCount, currCount,
+              false, false, false, curr_model(curr))
+          } else {
+            verdict("messages_diverged", common, false, prevCount, currCount,
+              false, false, false, curr_model(curr))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn model_of(f) {
+  match f { Fingerprint(model, _, _, _) -> model }
+}
+
+fn curr_model(f) { model_of(f) }
+
+fn system_hash(f) {
+  match f { Fingerprint(_, system, _, _) -> system }
+}
+
+fn tools_hash(f) {
+  match f { Fingerprint(_, _, tools, _) -> tools }
+}
+
+fn message_hashes(f) {
+  match f { Fingerprint(_, _, _, messages) -> messages }
+}
+
+pub fn reason(v) {
+  match v { Verdict(r, _, _, _, _, _, _, _, _) -> r }
+}
+
+pub fn hit(v) {
+  match v { Verdict(_, _, h, _, _, _, _, _, _) -> h }
+}
+
+pub fn diverge_index(v) {
+  match v { Verdict(_, i, _, _, _, _, _, _, _) -> i }
+}
+
+// verdict_text 之前的初始化哨兵；St 在首个请求前用它，随后由 compare 覆盖。
+pub fn empty_verdict() -> Verdict {
+  Verdict("cold_start", -1, false, 0, 0, false, false, false, "")
+}
+
+// 供纯规则测试逐字比较：reason|hit|diverge|prev|curr|modelChanged|toolsChanged|systemChanged|model名。
+pub fn verdict_text(v) {
+  match v {
+    Verdict(r, i, h, pc, cc, sc, tc, mc, model) ->
+      str.join([r, if h { "true" } else { "false" }, str.from_int(i),
+        str.from_int(pc), str.from_int(cc),
+        if mc { "true" } else { "false" },
+        if tc { "true" } else { "false" },
+        if sc { "true" } else { "false" }, model], "|")
+  }
+}

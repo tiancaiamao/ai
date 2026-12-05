@@ -1,0 +1,89 @@
+{
+  "id": "agent/runtime-state",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/runtime_meta.go:83-124（runtimeStateTurnMessage / lastRuntimeStateMessage / runtimeYAMLString）、/Users/genius/project/ai/pkg/agent/llm_stream.go:494-517（buildRuntimeStateSnapshot 模板）、/Users/genius/project/ai/pkg/agent/loop.go:153-160（turn 边界冻结）；契约 docs/design/prompt-injection.md:162-166 §6、:202-208 C7/O10；.pge/w5-decisions.md W5-D8/D12；任务书 W5-11b",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-runtime", "text": "q1", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys-runtime",
+    "now": "t-runtime",
+    "injection_wire": "real",
+    "injection_instructions": "RULE",
+    "runtime_identity_steps": [
+      {"run_id": "run-1", "role": "coder", "current_workdir": "/work/one", "startup_path": "/repo/root"},
+      {"run_id": "run-1", "role": "coder", "current_workdir": "/work/one", "startup_path": "/repo/root"},
+      {"run_id": "run-1", "role": "coder", "current_workdir": "/work/two", "startup_path": "/repo/root"}
+    ],
+    "llm_script": [
+      ["start", "gate", "text_delta:a1", "done:1:1"],
+      ["start", "text_delta:a2", "done:2:2"],
+      ["start", "text_delta:a3", "done:3:3"]
+    ],
+    "enqueue_after_events": 1,
+    "enqueue_prompts": [
+      {"sessionId": "s-runtime", "text": "q2", "role": "user", "maxTurns": 0, "source": "send"},
+      {"sessionId": "s-runtime", "text": "q3", "role": "user", "maxTurns": 0, "source": "send"}
+    ],
+    "release_after_enqueue": true
+  },
+  "expect": {
+    "events": [
+      "TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)",
+      "TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)",
+      "TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart", "TextDelta:a1", "TokenUsage:1|1", "TurnEnd:done",
+      "TurnStart", "TextDelta:a2", "TokenUsage:2|2", "TurnEnd:done",
+      "TurnStart", "TextDelta:a3", "TokenUsage:3|3", "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user", "user", "assistant",
+      "user", "assistant",
+      "user", "user", "assistant"
+    ],
+    "wal_details": [
+      "user|<agent:runtime_state/>\n  run_id: run-1\n  role: \"coder\"\n  current_workdir: \"/work/one\"\n  startup_path: \"/repo/root\"||",
+      "user|q1||",
+      "assistant|a1||",
+      "user|q2||",
+      "assistant|a2||",
+      "user|<agent:runtime_state/>\n  run_id: run-1\n  role: \"coder\"\n  current_workdir: \"/work/two\"\n  startup_path: \"/repo/root\"||",
+      "user|q3||",
+      "assistant|a3||"
+    ],
+    "wal_kinds": [
+      "runtimeState", "", "", "", "", "runtimeState", "", ""
+    ],
+    "llm_calls": 3,
+    "llm_requests": [
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  run_id: run-1\n  role: \"coder\"\n  current_workdir: \"/work/one\"\n  startup_path: \"/repo/root\"||",
+        "user|q1||"
+      ],
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  run_id: run-1\n  role: \"coder\"\n  current_workdir: \"/work/one\"\n  startup_path: \"/repo/root\"||",
+        "user|q1||",
+        "assistant|a1||",
+        "user|q2||"
+      ],
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  run_id: run-1\n  role: \"coder\"\n  current_workdir: \"/work/one\"\n  startup_path: \"/repo/root\"||",
+        "user|q1||",
+        "assistant|a1||",
+        "user|q2||",
+        "assistant|a2||",
+        "user|<agent:runtime_state/>\n  run_id: run-1\n  role: \"coder\"\n  current_workdir: \"/work/two\"\n  startup_path: \"/repo/root\"||",
+        "user|q3||"
+      ]
+    ],
+    "turn_start_count": 3,
+    "turn_end_count": 3,
+    "turn_end_reasons": ["done", "done", "done"],
+    "turns": 3,
+    "cancel_records": []
+  }
+}

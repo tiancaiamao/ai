@@ -1,0 +1,32 @@
+{
+  "id": "ctl/registry-lost-entry-reachable",
+  "module": "ctl",
+  "source": "用户更正后的 R2 问题 3：registry 条目丢失后进程仍活着，不能成为 ls/kill 都看不见的僵尸；ls 扫描 runs/*/run.json 与 registry 求并集，恢复可达性。；W8-2/G8.3 增 session 末列（ai6 有意偏离，原版 ai ls 无此列）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/home/ai6-r2",
+    "target": "run-r2-lost",
+    "pid": 7201,
+    "alive_pids": [
+      "7201"
+    ],
+    "registry": {},
+    "files": {
+      "/home/ai6-r2/.ai/runs/run-r2-lost/run.json": "{\"id\":\"run-r2-lost\",\"pid\":7201,\"socket\":\"127.0.0.1:26003\",\"role\":\"coder\",\"name\":\"run-r2-lost\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/home/ai6-r2/.ai/runs/run-r2-lost/status.json": "{\"id\":\"run-r2-lost\",\"status\":\"running\"}"
+    }
+  },
+  "expect": {
+    "ls_lines": [
+      "run-r2-lost running -"
+    ],
+    "resolve_id": "run-r2-lost",
+    "kill_code": 0,
+    "registry_after": {
+      "run-r2-lost": "killed"
+    }
+  }
+}

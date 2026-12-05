@@ -1,0 +1,1042 @@
+// tests/acp_wiring_test.ta — L1：ACP prompt → 真实 agent_loop 接线（ACP-4a）。
+// 来源：任务书 ACP-4a AC4a-1/AC4a-2 + docs/modules/10-acp.md §4/§7 +
+// docs/modules/06-agent.md §3/§4（设计推导向量）。
+// 用 fake LLM / fake 工具驱动真实 agent_loop，并让 server.ta 把 TurnEvent
+// 翻成 session/update；不碰真实 fd / socket / 凭据 / 时钟（fake_agent 注入）。
+
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/acp/server" as acp_server
+import "ai6:modules/agent/loop" as agent_loop
+import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/agent/hydrate" as hydrate
+
+import "ai6:modules/commands" as commands
+import "ai6:modules/llm/types" as llm
+import "ai6:modules/trace/types" as trace
+import "ai6:modules/transport/conn" as transport_conn
+import "ai6:src/main" as main
+import "ai6:tests/fake_agent" as fake_agent
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/down" as down
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const SID = "acp-wiring-1"
+
+fn lab(id, what) { str.concat(id, str.concat(" (", str.concat(what, ")"))) }
+fn e_str(id, what, got, want) { harness.expect_str(lab(id, what), got, want) }
+fn e_int(id, what, got, want) { harness.expect_int(lab(id, what), got, want) }
+fn e_bool(id, what, got, want) { harness.expect_bool(lab(id, what), got, want) }
+fn e_list(id, what, got, want) { harness.expect_list_str(lab(id, what), got, want) }
+
+fn jparse(text) {
+  match json.try_parse(str.trim(text)) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn write_value(line) { jparse(line) }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jobj(v, key) { json.object_get(v, key) }
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    json.array_items(v))
+}
+
+fn is_response(msg) { null?(json.object_get(msg, "result")) == false }
+fn variant(msg) { js(jobj(jobj(msg, "params"), "update"), "sessionUpdate", "") }
+fn variants(items) { list.map(variant, list.filter(fn(m) { js(m, "method", "") == "session/update" }, items)) }
+
+fn update_text(msg, key) {
+  let up = jobj(jobj(msg, "params"), "update")
+  js(jobj(up, key), "text", "")
+}
+
+fn stop_reason(msg) { js(jobj(msg, "result"), "stopReason", "") }
+
+fn msg_id(msg) { json.write(json.object_get(msg, "id")) }
+
+fn request(id, method, params) {
+  str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("jsonrpc", json.JStr("2.0")),
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ]))), "\n")
+}
+
+fn notify(method, params) {
+  str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("jsonrpc", json.JStr("2.0")),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ]))), "\n")
+}
+
+fn prompt_line(id, text) {
+  prompt_line_sid(SID, id, text)
+}
+
+fn prompt_line_sid(sid, id, text) {
+  request(id, "session/prompt", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr(sid)),
+    dict.Entry("prompt", json.JArr([json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")),
+      dict.Entry("text", json.JStr(text))
+    ]))]))
+  ])))
+}
+
+fn prompt_line_behavior(sid, id, text, behavior) {
+  request(id, "session/prompt", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr(sid)),
+    dict.Entry("streamingBehavior", json.JStr(behavior)),
+    dict.Entry("prompt", json.JArr([json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")),
+      dict.Entry("text", json.JStr(text))
+    ]))]))
+  ])))
+}
+
+
+
+// ---- fake Conn：只投递行并记录写出的 NDJSON 帧 ----
+type Feed { Feed(line : String) }
+type ReadReq { ReadReq(target : Pid) }
+type RecordWrite { RecordWrite(line : String) }
+type FetchWrites { FetchWrites(reply : Pid) }
+type WritesReply { WritesReply(lines : List(String)) }
+
+fn conn_loop(target, queued) {
+  receive {
+    ReadReq(t) -> match queued {
+      nil -> conn_loop(option.Some(t), nil)
+      cons(first, rest) -> {
+        let _ = send(t, transport_conn.Line(first))
+        conn_loop(target, rest)
+      }
+    }
+    Feed(line) -> match target {
+      option.Some(t) -> {
+        let _ = send(t, transport_conn.Line(line))
+        conn_loop(option.None, nil)
+      }
+      option.None -> conn_loop(target, list.append(queued, [line]))
+    }
+    _ -> conn_loop(target, queued)
+  }
+}
+
+fn write_recorder(writes) {
+  receive {
+    RecordWrite(line) -> write_recorder(cons(line, writes))
+    FetchWrites(reply) -> {
+      let _ = send(reply, WritesReply(list.reverse(writes)))
+      write_recorder(writes)
+    }
+    _ -> write_recorder(writes)
+  }
+}
+
+// 同时把 TurnEvent 送给 server（协议映射）和 fake_agent 的 sink（事件断言）。
+fn fanout(a, b) {
+  receive {
+    event -> {
+      let _ = send(a, event)
+      let _ = send(b, event)
+      fanout(a, b)
+    }
+  }
+}
+
+type Fix { Fix(conn : Pid, rec : Pid, srv : Pid, fake : fake_agent.Fake) }
+
+fn fixture(input) {
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let rec = spawn(fn { write_recorder(nil) })
+  let conn = spawn(fn { conn_loop(option.None, nil) })
+  let read = fn(target) { let _ = send(conn, ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, RecordWrite(line)); 0 }
+  let start_turn = fn(_sid, text, sink) {
+    let observer = spawn(fn { fanout(sink, fake_agent.sink(ff)) })
+    main.acp_real_start_turn(deps, SID, text, observer)
+  }
+  let cancel = fn(agent) { main.acp_real_cancel(agent) }
+    let enqueue = fn(agent, text, source) { main.acp_real_enqueue_source(agent, SID, text, source) }
+  let get_config = fn(_, default) { default }
+  let rt = acp_server.Runtime(
+    fn() { SID },
+    fn() { [acp_model()] },
+    fn() { nil },
+    fn(_) { true },
+    fn(_) { nil },
+    fn(_, _) { true },
+    start_turn, cancel, enqueue,
+    fn(_, value) { value },
+    fn(name, _) { acp.CommandFail(str.concat("unknown command: ", name)) },
+    fn() { 0 },
+    get_config)
+    Fix(conn, rec, acp_server.start(rt, transport_conn.Conn("acp-wiring-test", read, write, fn() { 0 })), ff)
+}
+
+// W4-3：sid→actor 复用版 fixture；reg 可跨 fixture 共享，用来验证多 session 隔离。
+fn fixture_reuse_with(reg, sid, input) {
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let rec = spawn(fn { write_recorder(nil) })
+  let conn = spawn(fn { conn_loop(option.None, nil) })
+  let read = fn(target) { let _ = send(conn, ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, RecordWrite(line)); 0 }
+  let broker = main.acp_reuse_broker_new(reg)
+    let start_turn = fn(prompt_sid, text, sink) {
+    let observer = spawn(fn { fanout(sink, fake_agent.sink(ff)) })
+    main.acp_real_start_turn_reuse_broker(broker, deps, prompt_sid, text, observer)
+  }
+  let cancel = fn(agent) { main.acp_real_cancel(agent) }
+  let enqueue = fn(agent, text, source) { main.acp_real_enqueue_source(agent, sid, text, source) }
+  let get_config = fn(_, default) { default }
+  let rt = acp_server.Runtime(
+    fn() { sid },
+    fn() { [acp_model()] },
+    fn() { nil },
+    fn(_) { true },
+    fn(_) { nil },
+    fn(_, _) { true },
+    start_turn, cancel, enqueue,
+    fn(_, value) { value },
+    fn(name, _) { acp.CommandFail(str.concat("unknown command: ", name)) },
+    fn() { 0 },
+    get_config)
+  Fix(conn, rec, acp_server.start(rt, transport_conn.Conn("acp-wiring-test", read, write, fn() { 0 })), ff)
+}
+
+fn fixture_reuse(sid, input) {
+  fixture_reuse_with(main.acp_agent_registry_new(), sid, input)
+}
+
+// W4-5：replay(store) 的假数据源；按调用次序返回向量里的 replay_states。
+type ReplayAsk { ReplayAsk(reply : Pid) }
+type ReplayReply { ReplayReply(state : json.Json) }
+
+fn replay_provider(states, i) {
+  receive {
+    ReplayAsk(reply) -> {
+      let state = if i < list.length(states) { list.nth(states, i) } else { list.nth(states, list.length(states) - 1) }
+      let _ = send(reply, ReplayReply(state))
+      replay_provider(states, i + 1)
+    }
+  }
+}
+
+fn ask_replay(provider) {
+  let _ = send(provider, ReplayAsk(self()))
+  match recv() { ReplayReply(state) -> state }
+}
+
+fn fixture_hydrate_with(reg, sid, input, provider, history_messages) {
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let rec = spawn(fn { write_recorder(nil) })
+  let conn = spawn(fn { conn_loop(option.None, nil) })
+  let read = fn(target) { let _ = send(conn, ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, RecordWrite(line)); 0 }
+  let broker = main.acp_reuse_broker_new(reg)
+  let start_turn = fn(prompt_sid, text, sink) {
+    let observer = spawn(fn { fanout(sink, fake_agent.sink(ff)) })
+    main.acp_real_start_turn_reuse_broker(broker, deps, prompt_sid, text, observer)
+  }
+  let hydrate = fn(hydrate_sid, sink) {
+    let observer = spawn(fn { fanout(sink, fake_agent.sink(ff)) })
+        main.acp_load_hydrate(deps, reg, hydrate_sid, observer, ask_replay(provider))
+  }
+  let history = fn(_sid) { main.acp_history_from_messages(history_messages) }
+  let cancel = fn(agent) { main.acp_real_cancel(agent) }
+  let enqueue = fn(agent, text, source) { main.acp_real_enqueue_source(agent, sid, text, source) }
+  let get_config = fn(_, default) { default }
+  let rt = acp_server.Runtime(
+    fn() { sid },
+    fn() { [acp_model()] },
+    fn() { nil },
+    fn(_) { true },
+    history, hydrate, start_turn, cancel, enqueue,
+    fn(_, value) { value },
+    fn(name, _) { acp.CommandFail(str.concat("unknown command: ", name)) },
+    fn() { 0 },
+    get_config)
+  Fix(conn, rec, acp_server.start(rt, transport_conn.Conn("acp-wiring-test", read, write, fn() { 0 })), ff)
+}
+
+fn acp_model() { acp.ModelSpec("fake-model", "Fake", "") }
+
+
+fn index_of(f, xs, i) {
+  match xs {
+    nil -> -1
+    cons(x, rest) -> if f(x) { i } else { index_of(f, rest, i + 1) }
+  }
+}
+
+fn wal_user_texts(payloads) {
+  list.flat_map(fn(payload) {
+    if js(payload, "role", "") == "user" {
+      [js(json.array_get(json.object_get(payload, "content"), 0), "text", "")]
+    } else { nil }
+  }, payloads)
+}
+
+fn feed(fx, line) {
+  match fx { Fix(conn, _, _, _) -> {
+    let _ = send(conn, Feed(line))
+    0
+  } }
+}
+
+fn writes_now(fx) {
+  match fx {
+    Fix(_, rec, _, _) -> {
+      let _ = send(rec, FetchWrites(self()))
+      match recv() {
+        WritesReply(lines) -> lines
+        _ -> nil
+      }
+    }
+  }
+}
+
+fn wait_writes(fx, n, tries) {
+  let got = writes_now(fx)
+  if list.length(got) >= n || tries <= 1 { got } else {
+    let _ = recv_after(5)
+    wait_writes(fx, n, tries - 1)
+  }
+}
+
+fn frames(fx, n) { list.map(write_value, wait_writes(fx, n, 60)) }
+
+// session/new 的两帧（result + available_commands_update）不属于 prompt 场景。
+fn drop_n(n, xs) {
+  if n <= 0 { xs } else {
+    match xs {
+      nil -> nil
+      cons(_, rest) -> drop_n(n - 1, rest)
+    }
+  }
+}
+
+fn session_new(fx) {
+  feed(fx, request(1, "session/new", jparse("{}")))
+  frames(fx, 2)
+}
+
+fn events_of(ff) {
+  list.map(fn(ev) {
+    match ev {
+      agent_types.TurnStart -> "TurnStart"
+      agent_types.TurnEnd(reason) -> str.concat("TurnEnd(", str.concat(reason, ")"))
+      agent_types.TextDelta(s) -> str.concat("TextDelta:", s)
+      agent_types.ToolStart(id, name) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
+      agent_types.ToolEnd(_, _, out) -> str.concat("ToolEnd:", out)
+      agent_types.TokenUsage(_, _) -> "TokenUsage"
+      agent_types.Error(msg, _) -> str.concat("Error:", msg)
+      _ -> "other"
+    }
+  }, fake_agent.events(ff))
+}
+
+fn wait_events(ff, n) {
+  if fake_agent.wait_events(ff, n, 5000) { true } else {
+    fake_agent.wait_events(ff, n, 5000)
+  }
+}
+
+// AC4a-1：真实 agent_loop 调 LLM + 工具，逐条 TurnEvent 变成 session/update；
+// TurnEnd 来自 agent，_turn_end 早于延迟响应，stopReason=end_turn。
+fn run_prompt_wiring() {
+  let id = "acp-wiring/prompt-tool-stream"
+  let input = jparse("{\"llm_script\":[[\"start\",\"text_delta:pre\",\"tool_call_delta:c1|read|{\\\"path\\\":\\\"a.txt\\\"}\",\"done:1:2\"],[\"start\",\"text_delta:post\",\"done:2:1\"]],\"known_tools\":[\"read\"],\"tools\":[{\"name\":\"read\",\"ok\":true,\"output\":\"tool-output\"}],\"expected_concurrency\":1,\"release_order\":[0],\"system\":\"sys\"}")
+  let fx = fixture(input)
+  let _ = session_new(fx)
+  feed(fx, prompt_line(2, "read a.txt"))
+  let out = drop_n(2, frames(fx, 11))
+  let names = variants(out)
+  let f1 = e_list(id, "update 序列", names,
+    ["user_message_chunk", "agent_message_chunk", "tool_call", "tool_call_update",
+      "usage_update", "agent_message_chunk", "usage_update", "_turn_end"])
+  let f2 = e_str(id, "首条 update 回显 prompt 文本", update_text(list.nth(out, 0), "content"), "read a.txt")
+  let f3 = e_bool(id, "agent 文本增量逐条流回", list.length(list.filter(fn(m) {
+    js(jobj(jobj(m, "params"), "update"), "sessionUpdate", "") == "agent_message_chunk" &&
+      update_text(m, "content") == "post"
+  }, out)) > 0, true)
+  let f4 = e_bool(id, "工具真被调用", list.member("read|{\"path\":\"a.txt\"}", fake_agent.tool_calls(fake_of(fx))), true)
+  let f5 = e_int(id, "真实 LLM 调用 2 次", list.length(fake_agent.llm_requests(fake_of(fx))), 2)
+  let f6 = e_bool(id, "prompt 响应 id 回显", list.member("2", list.map(msg_id, list.filter(is_response, out))), true)
+  let idx_end = index_of(fn(m) { variant(m) == "_turn_end" }, out, 0)
+  let idx_res = index_of(is_response, out, 0)
+  let f7 = e_bool(id, "_turn_end 早于 prompt 响应", idx_end >= 0 && idx_res > idx_end, true)
+  let responses = list.filter(is_response, out)
+  let f8 = e_str(id, "stopReason=end_turn", stop_reason(list.nth(responses, 0)), "end_turn")
+  let f9 = e_bool(id, "WAL 记录真实 user prompt",
+    list.member("read a.txt", wal_user_texts(fake_agent.wal_entries(fake_of(fx)))), true)
+  f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9
+}
+
+fn fake_of(fx) {
+  match fx { Fix(_, _, _, ff) -> ff }
+}
+
+// AC4a-2：session/cancel 经 Runtime → 真实 agent_loop.cancel，终止在途流并把 stopReason 置为 cancelled。
+fn run_cancel_wiring() {
+  let id = "acp-wiring/cancel-real-agent"
+  let input = jparse("{\"llm_script\":[\"start\",\"text_delta:before-cancel\",\"gate\",\"text_delta:late\",\"done:1:1\"]}")
+  let fx = fixture(input)
+  let _ = session_new(fx)
+  feed(fx, prompt_line(3, "stream forever"))
+  let _ = frames(fx, 4)
+  feed(fx, notify("session/cancel", jparse("{}")))
+  let out = drop_n(2, frames(fx, 8))
+  let ff = fake_of(fx)
+  let f1 = e_str(id, "cancelled stopReason", stop_reason(list.nth(list.filter(is_response, out), 0)), "cancelled")
+  let f2 = e_bool(id, "真实 LLM 收到 cancel", list.member("llm", fake_agent.cancel_records(ff)), true)
+  let ready = wait_events(ff, 3)
+  let events = events_of(ff)
+  let f3 = e_bool(id, "agent 发出 TurnEnd(cancelled)", ready && list.member("TurnEnd(cancelled)", events), true)
+  let f4 = e_bool(id, "cancel 后无迟到增量",
+    list.length(list.filter(fn(m) { update_text(m, "content") == "late" }, out)) == 0, true)
+  f1 + f2 + f3 + f4
+}
+
+// AC4a-2：enqueue 真正投递到在途 agent actor；第二条 turn 在第一条 TurnEnd 之后启动。
+fn run_enqueue_wiring() {
+  let id = "acp-wiring/enqueue-real-agent"
+  let input = jparse("{\"llm_script\":[[\"start\",\"gate\",\"text_delta:first\",\"done:1:1\"],[\"start\",\"text_delta:second\",\"done:2:1\"]]}")
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = main.acp_real_start_turn(deps, SID, "first", fake_agent.sink(ff))
+  let _ = e_bool(id, "观察到第一个 TurnStart", wait_events(ff, 1), true)
+  let _ = main.acp_real_enqueue(agent, SID, "second")
+  fake_agent.release_stream(ff)
+  let ready = wait_events(ff, 8)
+  let events = events_of(ff)
+  let requests = fake_agent.llm_requests(ff)
+  let f1 = e_bool(id, "两条 turn 事件完整", ready, true)
+  let f2 = e_int(id, "两次真实 LLM 调用", list.length(requests), 2)
+  let f3 = e_list(id, "事件顺序", list.filter(fn(e) {
+    str.substr(e, 0, 8) == "TurnEnd(" || e == "TurnStart"
+  }, events), ["TurnStart", "TurnEnd(done)", "TurnStart", "TurnEnd(done)"])
+  let f4 = e_bool(id, "sessionId 随 Prompt 传到 LLM", list.foldl(fn(ok, req) {
+    match req {
+      llm.LLMRequest(_, _, _, _, _, sid) -> ok && sid == SID
+      _ -> false
+    }
+  }, true, requests), true)
+  let f5 = e_bool(id, "两条 prompt 都写入 WAL",
+    list.length(list.filter(fn(text) { text == "first" || text == "second" },
+      wal_user_texts(fake_agent.wal_entries(ff)))) == 2, true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+// AC parity：/skill:<name> 不是 ACP 命令，但普通 prompt 路径必须展开技能全文。
+fn run_skill_prompt_expansion() {
+  let id = "acp-wiring/skill-prompt-expansion"
+  let unused1 = fn(_a) { result.Err("unused") }
+  let unused2 = fn(_a, _b) { result.Err("unused") }
+  let deps = commands.Deps(
+    commands.Read(fn() { nil }, fn() { nil }, fn() { 0 }, fn() { nil },
+      fn() { 0 }, fn() { nil }),
+    commands.Effects(unused1, unused1, unused1, unused1, unused1, unused1,
+      unused1, unused1, unused1, unused1, unused1, unused1, unused1, unused1,
+      unused1, unused1, fn(name, args) {
+        if name == "tmux" { result.Ok(str.concat("<skill name=\"tmux\">\n", args))
+        } else { result.Err(str.concat("skill not found: ", name)) }
+            }, fn() { false }, fn(_, default) { default },
+      fn(_op) { result.Err("unused") }))
+  let got = main.acp_prompt_text(deps, "/skill:tmux do it")
+  e_str(id, "skill 展开进普通 prompt", got, "<skill name=\"tmux\">\ndo it") +
+  e_str(id, "非 skill prompt 原样", main.acp_prompt_text(deps, "hello"), "hello")
+}
+
+// 来源：pkg/protocol/acp.go:515-547 + orchestrator 实测（首行以 / 开头时不回退末行）。
+fn run_slash_last_line_conditions() {
+  let id = "acp-wiring/slash-last-line-conditions"
+  let registered = ["help", "context"]
+  let started = acp.match_slash("/nonexistent\n/help", registered)
+  let injected = acp.match_slash("[Assistant Rules]\n/help", registered)
+  let spaced = acp.match_slash("/help\nsome more text", registered)
+  let matched = fn(o) {
+    match o { acp.SlashMatch(_, _) -> true; _ -> false }
+  }
+  let name_of = fn(o) {
+    match o { acp.SlashMatch(n, _) -> n; _ -> "" }
+  }
+  e_bool(id, "首行以 / 开头：整条解析，不回退末行", matched(started), false) +
+  e_bool(id, "host 注入前缀：末行命中命令", matched(injected), true) +
+  e_str(id, "末行命令名", name_of(injected), "help") +
+  e_bool(id, "首行命令后有正文：按整条解析落回 prompt", matched(spaced), false)
+}
+
+// ---- W4-3：sid→actor 复用 / 多 session 隔离（fake ACP + 真实 agent loop） ----
+
+fn vint(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn vbool(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn uniq(xs) {
+  list.foldl(fn(acc, x) { if list.member(x, acc) { acc } else { list.append(acc, [x]) } }, nil, xs)
+}
+
+fn llm_traces(ff) {
+  list.filter(fn(e) { trace.name(e) == "llm_request_json" }, fake_agent.trace_events(ff))
+}
+
+fn trace_field(e, key) { js(json.JObj(trace.fields(e)), key, "") }
+fn trace_pid(e) { trace_field(e, "actor_pid") }
+fn trace_body(e) {
+  match dict.get(trace.fields(e), "body") {
+    option.Some(body) -> body
+    option.None -> ""
+  }
+}
+fn trace_pids(ff) { list.map(trace_pid, llm_traces(ff)) }
+fn trace_bodies(ff) { list.map(trace_body, llm_traces(ff)) }
+
+fn body_texts(body) {
+  let parsed = json.parse(body)
+  match parsed {
+    json.JObj(_) -> list.map(fn(m) { js(m, "content", "") },
+      json.array_items(json.object_get(parsed, "messages")))
+    _ -> nil
+  }
+}
+
+fn body_roles(body) {
+  let parsed = json.parse(body)
+  match parsed {
+    json.JObj(_) -> list.map(fn(m) { js(m, "role", "") },
+      json.array_items(json.object_get(parsed, "messages")))
+    _ -> nil
+  }
+}
+
+fn body_tool_ids(body) {
+  let parsed = json.parse(body)
+  match parsed {
+    json.JObj(_) -> list.foldl(fn(acc, m) {
+      let id = js(m, "tool_call_id", "")
+      if id == "" { acc } else { list.append(acc, [id]) }
+    }, nil, json.array_items(json.object_get(parsed, "messages")))
+    _ -> nil
+  }
+}
+
+fn body_has_text(body, text) { list.member(text, body_texts(body)) }
+
+fn bodies_have(bodies, text) {
+  list.foldl(fn(found, b) { found || str.index_of(b, text) >= 0 }, false, bodies)
+}
+
+fn turn_end_count(ff) {
+  list.length(list.filter(fn(e) {
+    match e { agent_types.TurnEnd(_) -> true; _ -> false }
+  }, fake_agent.events(ff)))
+}
+
+fn wire_has_pid(frames) {
+  list.foldl(fn(ok, m) { ok || str.index_of(json.write(m), "actor_pid") >= 0 }, false, frames)
+}
+
+fn run_sid_actor_reuse() {
+  let path = "tests/vectors/acp/sid-actor-reuse.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let fx = fixture_reuse(sid, input)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+  feed(fx, prompt_line_sid(sid, 2, list.nth(prompts, 0)))
+  let first_ready = wait_events(ff, 4)
+  feed(fx, prompt_line_sid(sid, 3, list.nth(prompts, 1)))
+  let both_ready = wait_events(ff, 8)
+
+      let pids = trace_pids(ff)
+  let bodies = trace_bodies(ff)
+  let second = if null?(bodies) { "" } else { list.nth(bodies, 1) }
+  let first_user = list.nth(prompts, 0)
+  let first_assistant = "W43-FIRST-REPLY"
+      let wire_frames = list.map(write_value, writes_now(fx))
+  e_bool(id, "两次 prompt 事件收敛", first_ready && both_ready, true) +
+    e_int(id, "两次真实 LLM 调用", list.length(pids), vint(e, "llm_requests", 2)) +
+    e_int(id, "恰好两个 TurnEnd", turn_end_count(ff), vint(e, "turn_ends", 2)) +
+    e_int(id, "同一 sid 只有一个 actor_pid", list.length(uniq(pids)), vint(e, "pid_count", 1)) +
+    e_bool(id, "actor_pid 非空", list.foldl(fn(ok, p) { ok && str.length(p) > 0 }, true, pids), true) +
+    e_bool(id, "第二轮请求体含第一轮 user", body_has_text(second, first_user),
+      vbool(e, "second_body_has_first_user", true)) +
+    e_bool(id, "第二轮请求体含第一轮 assistant", body_has_text(second, first_assistant),
+      vbool(e, "second_body_has_first_assistant", true)) +
+            e_bool(id, "wire 帧不暴露 actor_pid", wire_has_pid(wire_frames), vbool(e, "wire_has_actor_pid", false))
+}
+
+fn run_sid_actor_isolation() {
+  let path = "tests/vectors/acp/sid-actor-isolation.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let reg = main.acp_agent_registry_new()
+  let a = json.object_get(input, "a")
+  let b = json.object_get(input, "b")
+  let sid_a = js(a, "sessionId", "")
+  let sid_b = js(b, "sessionId", "")
+  let prompts_a = strings(json.object_get(a, "prompts"))
+  let prompts_b = strings(json.object_get(b, "prompts"))
+  let fx_a = fixture_reuse_with(reg, sid_a, a)
+  let fx_b = fixture_reuse_with(reg, sid_b, b)
+  let ff_a = fake_of(fx_a)
+  let ff_b = fake_of(fx_b)
+  let _ = session_new(fx_a)
+  let _ = session_new(fx_b)
+
+  feed(fx_a, prompt_line_sid(sid_a, 2, list.nth(prompts_a, 0)))
+  let a1 = wait_events(ff_a, 4)
+  feed(fx_b, prompt_line_sid(sid_b, 2, list.nth(prompts_b, 0)))
+  let b1 = wait_events(ff_b, 4)
+  feed(fx_a, prompt_line_sid(sid_a, 3, list.nth(prompts_a, 1)))
+  let a2 = wait_events(ff_a, 8)
+  feed(fx_b, prompt_line_sid(sid_b, 3, list.nth(prompts_b, 1)))
+  let b2 = wait_events(ff_b, 8)
+
+  let pa = trace_pids(ff_a)
+  let pb = trace_pids(ff_b)
+  let ba = trace_bodies(ff_a)
+  let bb = trace_bodies(ff_b)
+    let sentinel_a = list.nth(prompts_a, 0)
+  let sentinel_b = list.nth(prompts_b, 0)
+  e_bool(id, "两个 sid 交替事件收敛", a1 && b1 && a2 && b2, true) +
+    e_int(id, "A 两次请求", list.length(pa), vint(e, "requests_per_sid", 2)) +
+    e_int(id, "B 两次请求", list.length(pb), vint(e, "requests_per_sid", 2)) +
+    e_int(id, "A actor 稳定", list.length(uniq(pa)), vint(e, "pid_count_per_sid", 1)) +
+    e_int(id, "B actor 稳定", list.length(uniq(pb)), vint(e, "pid_count_per_sid", 1)) +
+    e_bool(id, "A/B actor 不同",
+      list.nth(uniq(pa), 0) != list.nth(uniq(pb), 0), vbool(e, "pids_different", true)) +
+    e_bool(id, "A 请求体不含 B sentinel", bodies_have(ba, sentinel_b),
+      vbool(e, "a_bodies_have_b_sentinel", false)) +
+    e_bool(id, "B 请求体不含 A sentinel", bodies_have(bb, sentinel_a),
+      vbool(e, "b_bodies_have_a_sentinel", false)) +
+    e_int(id, "A 仍恰好两个 TurnEnd", turn_end_count(ff_a), 2) +
+        e_int(id, "B 仍恰好两个 TurnEnd", turn_end_count(ff_b), 2)
+}
+
+// W4-3：忙时探测必须拒绝，且不改变原 turn；调用方据此回落旧 run_turn 路径。
+fn run_try_prompt_busy() {
+  let path = "tests/vectors/acp/try-prompt-busy.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = agent_loop.spawn_idle(deps, fake_agent.sink(ff))
+  let first = agent_types.Prompt(sid, list.nth(prompts, 0), "user", 0, "acp")
+  let second = agent_types.Prompt(sid, list.nth(prompts, 1), "user", 0, "acp")
+        let ok1 = agent_loop.try_prompt_if_idle(agent, first)
+  // 等 TurnStart 后再探测：此时外层已过 new_id/WAL 的内部 recv 窗口，且 turn 仍在跑。
+  let started = wait_events(ff, 1)
+  let ok2 = agent_loop.try_prompt_if_idle(agent, second)
+  let settled = wait_events(ff, 4)
+  e_bool(id, "空闲 actor 接受首个 prompt", ok1, vbool(e, "first_accepted", true)) +
+    e_bool(id, "首个 turn 已启动", started, vbool(e, "turn_started", true)) +
+    e_bool(id, "忙时拒绝第二个 prompt", ok2, vbool(e, "second_accepted", false)) +
+    e_bool(id, "拒绝后原 turn 仍收敛", settled, vbool(e, "settled", true))
+}
+
+fn body_call_ids(body) {
+  let parsed = json.parse(body)
+  match parsed {
+    json.JObj(_) -> list.flat_map(fn(m) {
+      let calls = json.object_get(m, "tool_calls")
+      if json.is_array(calls) {
+        list.map(fn(c) { js(c, "id", "") }, json.array_items(calls))
+      } else { nil }
+    }, json.array_items(json.object_get(parsed, "messages")))
+    _ -> nil
+  }
+}
+
+fn body_result_ids(body) {
+  let parsed = json.parse(body)
+  match parsed {
+    json.JObj(_) -> list.flat_map(fn(m) {
+      if js(m, "role", "") == "tool" { [js(m, "tool_call_id", "")] } else { nil }
+    }, json.array_items(json.object_get(parsed, "messages")))
+    _ -> nil
+  }
+}
+
+
+// W4-4：第二次 prompt 在上一 turn 未结束时发出（排队路径），第三次仍复用同一 pid。
+fn run_queued_actor_continuity() {
+  let path = "tests/vectors/acp/queued-actor-continuity.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let fx = fixture_reuse(sid, input)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+
+  feed(fx, prompt_line_sid(sid, 2, list.nth(prompts, 0)))
+    let first_start = wait_events(ff, 1)
+  feed(fx, prompt_line_behavior(sid, 3, list.nth(prompts, 1), "followUp"))
+  let second_done = wait_events(ff, 8)
+  feed(fx, prompt_line_sid(sid, 4, list.nth(prompts, 2)))
+  let third_done = wait_events(ff, 12)
+  let pids = trace_pids(ff)
+  let bodies = trace_bodies(ff)
+  let third = if null?(bodies) { "" } else { list.nth(bodies, 2) }
+  e_bool(id, "三次 prompt 事件收敛", first_start && second_done && third_done, true) +
+    e_int(id, "三次真实 LLM 调用", list.length(pids), vint(e, "llm_requests", 3)) +
+    e_int(id, "三次各一个 TurnEnd", turn_end_count(ff), vint(e, "turn_ends", 3)) +
+    e_int(id, "三次同一 actor_pid", list.length(uniq(pids)), vint(e, "pid_count", 1)) +
+    e_bool(id, "actor_pid 非空", list.foldl(fn(ok, p) { ok && str.length(p) > 0 }, true, pids), true) +
+    e_bool(id, "第三次 body 含第一次 user", body_has_text(third, list.nth(prompts, 0)),
+      vbool(e, "third_body_has_first_user", true)) +
+    e_bool(id, "第三次 body 含第一次 assistant", body_has_text(third, "W44-QUEUED-FIRST-REPLY"),
+      vbool(e, "third_body_has_first_assistant", true)) +
+    e_bool(id, "wire 帧不暴露 actor_pid", wire_has_pid(list.map(write_value, writes_now(fx))),
+      vbool(e, "wire_has_actor_pid", false))
+}
+
+// W4-4：cancel 中断后紧接 prompt，工具调用/结果必须成对且不把半截助手文本喂回去。
+fn run_cancel_same_actor() {
+  let path = "tests/vectors/acp/cancel-same-actor.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let fx = fixture_reuse(sid, input)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+
+  feed(fx, prompt_line_sid(sid, 2, list.nth(prompts, 0)))
+  let started = wait_events(ff, 3)
+  feed(fx, notify("session/cancel", jparse("{}")))
+    let cancelled = wait_events(ff, 4)
+  feed(fx, prompt_line_sid(sid, 3, list.nth(prompts, 1)))
+    let next_done = wait_events(ff, 8)
+  let pids = trace_pids(ff)
+  let bodies = trace_bodies(ff)
+  let next = if null?(bodies) { "" } else { list.nth(bodies, 1) }
+  let calls = list.flat_map(body_call_ids, bodies)
+  let results = list.flat_map(body_result_ids, bodies)
+    e_bool(id, "cancel 前工具已启动且 turn 收敛", started && cancelled && next_done, true) +
+    e_int(id, "两次真实 LLM 调用", list.length(pids), vint(e, "llm_requests", 2)) +
+    e_int(id, "两次 TurnEnd", turn_end_count(ff), vint(e, "turn_ends", 2)) +
+    e_int(id, "仍是同一 actor_pid", list.length(uniq(pids)), vint(e, "pid_count", 1)) +
+    e_bool(id, "下一次 body 含第一次 user", body_has_text(next, list.nth(prompts, 0)),
+      vbool(e, "next_body_has_first_user", true)) +
+    e_bool(id, "下一次 body 无半截助手文本", str.index_of(next, js(input, "partial_text", "")) >= 0,
+      vbool(e, "next_body_has_partial", false)) +
+    e_bool(id, "工具调用/结果成对", list.length(calls) == list.length(results),
+      vbool(e, "tool_calls_balanced", true)) +
+    e_bool(id, "wire 帧不暴露 actor_pid", wire_has_pid(list.map(write_value, writes_now(fx))),
+      vbool(e, "wire_has_actor_pid", false))
+}
+
+// W4-4：两 sid 交替四次，其中 A 的第二条走 steer；pid 各自稳定、互不串。
+fn run_steer_sid_isolation() {
+  let path = "tests/vectors/acp/steer-sid-isolation.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let a = json.object_get(input, "a")
+  let b = json.object_get(input, "b")
+  let sid_a = js(a, "sessionId", "")
+  let sid_b = js(b, "sessionId", "")
+  let prompts_a = strings(json.object_get(a, "prompts"))
+  let prompts_b = strings(json.object_get(b, "prompts"))
+  let reg = main.acp_agent_registry_new()
+  let fx_a = fixture_reuse_with(reg, sid_a, a)
+  let fx_b = fixture_reuse_with(reg, sid_b, b)
+  let ff_a = fake_of(fx_a)
+  let ff_b = fake_of(fx_b)
+  let _ = session_new(fx_a)
+  let _ = session_new(fx_b)
+
+  feed(fx_a, prompt_line_sid(sid_a, 2, list.nth(prompts_a, 0)))
+  let a1 = wait_events(ff_a, 1)
+  feed(fx_b, prompt_line_sid(sid_b, 2, list.nth(prompts_b, 0)))
+  let b1 = wait_events(ff_b, 4)
+  // 默认 streamingBehavior=steer：cancel 当前 A turn，再把第二条排到同一 actor。
+  feed(fx_a, prompt_line_sid(sid_a, 3, list.nth(prompts_a, 1)))
+  let released = fake_agent.release_stream(ff_a)
+  let a2 = wait_events(ff_a, 8)
+  feed(fx_b, prompt_line_sid(sid_b, 3, list.nth(prompts_b, 1)))
+  let b2 = wait_events(ff_b, 8)
+
+  let pa = trace_pids(ff_a)
+  let pb = trace_pids(ff_b)
+  let ba = trace_bodies(ff_a)
+  let bb = trace_bodies(ff_b)
+  e_bool(id, "steer 交替事件收敛", a1 && b1 && released == 0 && a2 && b2, true) +
+    e_int(id, "A 两次请求", list.length(pa), vint(e, "requests_per_sid", 2)) +
+    e_int(id, "B 两次请求", list.length(pb), vint(e, "requests_per_sid", 2)) +
+    e_int(id, "A actor 稳定", list.length(uniq(pa)), vint(e, "pid_count_per_sid", 1)) +
+    e_int(id, "B actor 稳定", list.length(uniq(pb)), vint(e, "pid_count_per_sid", 1)) +
+    e_bool(id, "A/B actor 不同",
+      list.nth(uniq(pa), 0) != list.nth(uniq(pb), 0), vbool(e, "pids_different", true)) +
+    e_bool(id, "A 请求体不含 B sentinel", bodies_have(ba, list.nth(prompts_b, 0)),
+      vbool(e, "a_bodies_have_b_sentinel", false)) +
+    e_bool(id, "B 请求体不含 A sentinel", bodies_have(bb, list.nth(prompts_a, 0)),
+      vbool(e, "b_bodies_have_a_sentinel", false)) +
+    e_int(id, "A 仍恰好两个 TurnEnd", turn_end_count(ff_a), vint(e, "turn_ends_per_sid", 2)) +
+    e_int(id, "B 仍恰好两个 TurnEnd", turn_end_count(ff_b), vint(e, "turn_ends_per_sid", 2))
+}
+
+// W4-4：每次 prompt 完成后等其 TurnEnd，再发下一条；registry 只保留一个常驻 actor。
+fn feed_sequential(fx, ff, sid, prompts, i) {
+  match prompts {
+    nil -> true
+    cons(p, rest) -> {
+      let sent = feed(fx, prompt_line_sid(sid, 2 + i, p))
+      let done = wait_events(ff, 4 * (i + 1))
+      sent == 0 && done && feed_sequential(fx, ff, sid, rest, i + 1)
+    }
+  }
+}
+
+// W4-4：10 次 prompt 后活 actor 数不增长；reap 停掉的 pid 不再出现。
+fn run_actor_reap() {
+  let path = "tests/vectors/acp/actor-reap.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let reg = main.acp_agent_registry_new()
+  let fx = fixture_reuse_with(reg, sid, input)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+  let ok = feed_sequential(fx, ff, sid, prompts, 0)
+  let pids = trace_pids(ff)
+    let holder = main.acp_agent_registry_pid(reg, sid)
+  // 先挂 monitor 再 reap：reap 是异步停 actor，后挂 monitor 只能拿到 Noproc。
+  let watched = match holder {
+    option.Some(agent) -> option.Some(monitor(agent))
+    option.None -> option.None
+  }
+  let reaped = main.acp_agent_reap_all(reg)
+  let stopped = match watched {
+    option.Some(ref) -> {
+      receive {
+        down.Down(down_ref, _, reason) -> down_ref == ref && match reason {
+          down.Normal -> true
+          _ -> false
+        }
+      }
+    }
+    option.None -> false
+  }
+  e_bool(id, "10 次 prompt 事件收敛", ok, true) +
+    e_int(id, "10 次真实 LLM 调用", list.length(pids), vint(e, "llm_requests", 10)) +
+    e_int(id, "10 次各一个 TurnEnd", turn_end_count(ff), vint(e, "turn_ends", 10)) +
+    e_int(id, "活 actor 数不随次数增长", list.length(uniq(pids)), vint(e, "pid_count", 1)) +
+    e_bool(id, "reap 前 registry 有 actor", option.is_some(holder), true) +
+    e_int(id, "reap 停掉一个 actor", reaped, vint(e, "reaped", 1)) +
+    e_bool(id, "reap 后 pid 退出且不再出现", stopped && main.acp_agent_reap_all(reg) == 0,
+      vbool(e, "pid_stopped", true))
+}
+
+// W4-4 必修 B：探测结果必须可观测；忙/超时/异型消息都是拒绝，不被当成接受。
+fn outcome_name(o) {
+  match o {
+    agent_loop.ProbeAccepted -> "ProbeAccepted"
+    agent_loop.ProbeBusy -> "ProbeBusy"
+    agent_loop.ProbeTimeout -> "ProbeTimeout"
+    agent_loop.ProbeStale -> "ProbeStale"
+  }
+}
+
+fn stale_probe_agent() {
+  spawn(fn {
+    receive {
+            agent_types.TryPromptAgent(_, reply, _) -> {
+        // 旧协议消息：没有 token，必须判为异型而不是接受。
+        let _ = send(reply, agent_loop.PromptAccepted(true))
+        0
+      }
+    }
+  })
+}
+
+fn silent_probe_agent() {
+  spawn(fn {
+    receive {
+            agent_types.TryPromptAgent(_, _, _) -> 0
+    }
+  })
+}
+
+fn run_probe_outcomes() {
+  let path = "tests/vectors/acp/probe-outcomes.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let first = agent_types.Prompt(sid, list.nth(prompts, 0), "user", 0, "acp")
+  let second = agent_types.Prompt(sid, list.nth(prompts, 1), "user", 0, "acp")
+
+  let ff = fake_agent.new(input)
+  let deps = fake_agent.deps(ff, input)
+  let agent = agent_loop.spawn_idle(deps, fake_agent.sink(ff))
+  let _ = agent_loop.try_prompt_if_idle(agent, first)
+  let _ = fake_agent.wait_events(ff, 1, 5000)
+  let busy = agent_loop.try_prompt_if_idle_timed(agent, second)
+  let stale = agent_loop.try_prompt_if_idle_timed(stale_probe_agent(), first)
+  let stale_bool = agent_loop.try_prompt_if_idle(stale_probe_agent(), first)
+  let timeout = agent_loop.try_prompt_if_idle_timed(silent_probe_agent(), first)
+  e_str(id, "忙时显式拒绝", outcome_name(busy), js(e, "busy", "")) +
+    e_str(id, "超时显式拒绝", outcome_name(timeout), js(e, "timeout", "")) +
+    e_str(id, "陈旧 PromptAccepted 显式拒绝", outcome_name(stale), js(e, "stale", "")) +
+    e_bool(id, "陈旧消息不使布尔入口接受", stale_bool,
+      js(e, "stale_bool", "") == "true")
+}
+
+// ---- W4-5：session/load 水合（lazy replay → 同 sid actor） + UI replay 保留 ----
+
+fn load_line(id, sid) {
+  request(id, "session/load", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr(sid))
+  ])))
+}
+
+fn expected_meta(state) {
+  match hydrate.decode_history(state) {
+    result.Ok(hs) -> str.join(list.map(hydrate.signature, hs), "\n")
+    result.Err(_) -> "ERR"
+  }
+}
+
+fn run_session_load_hydrate() {
+  let path = "tests/vectors/acp/session-load-hydrate.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let states = json.array_items(json.object_get(input, "replay_states"))
+  let history_messages = json.array_items(json.object_get(input, "replay_messages"))
+  let reg = main.acp_agent_registry_new()
+  let provider = spawn(fn { replay_provider(states, 0) })
+  let fx = fixture_hydrate_with(reg, sid, input, provider, history_messages)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+
+  feed(fx, load_line(2, sid))
+  let load1 = drop_n(2, frames(fx, 6))
+  let f1 = e_list(id, "session/load replay 顺序不变",
+    list.take(vint(e, "replay_updates", 2), variants(load1)),
+    strings(json.object_get(e, "replay_variants")))
+  let last1 = list.nth(load1, list.length(load1) - 1)
+  let f2 = e_bool(id, "session/load 仍回 result",
+        is_response(last1) && js(jobj(last1, "result"), "stopReason", "") == "end_turn", true)
+
+  let pid = match main.acp_agent_registry_pid(reg, sid) {
+    option.Some(p) -> p
+    option.None -> spawn(fn { 0 })
+  }
+  let meta1 = agent_loop.hydrate_meta_snapshot(pid)
+  let f3 = e_str(id, "水合元数据进入 actor（首次）", meta1, expected_meta(list.nth(states, 0)))
+
+  let prompts = strings(json.object_get(input, "prompts"))
+  feed(fx, prompt_line_sid(sid, 3, list.nth(prompts, 0)))
+  let ready1 = wait_events(ff, 4)
+  feed(fx, prompt_line_sid(sid, 4, list.nth(prompts, 1)))
+  let ready2 = wait_events(ff, 8)
+  let bodies = trace_bodies(ff)
+  let pids = trace_pids(ff)
+  let first_body = if null?(bodies) { "" } else { list.nth(bodies, 0) }
+  let second_body = if null?(bodies) { "" } else { list.nth(bodies, 1) }
+  let f4 = e_list(id, "首个请求角色序列 = replay 可见集 + prompt",
+    body_roles(first_body), strings(json.object_get(e, "first_roles")))
+  let f5 = e_bool(id, "首个请求含摘要与 tool_call id",
+    str.index_of(first_body, js(e, "summary_sentinel", "")) >= 0 &&
+    list.member(js(e, "tool_call_id", ""), body_tool_ids(first_body)), true)
+  let f6 = e_bool(id, "首个请求不含已归档 sentinel",
+    str.index_of(first_body, js(e, "archived_sentinel", "")) < 0, true)
+  let f7 = e_bool(id, "第二轮请求仍在同一 actor", body_has_text(second_body, list.nth(prompts, 0)), true)
+  let f8 = e_int(id, "两次 LLM 请求", list.length(bodies), vint(e, "llm_requests", 2))
+  let f9 = e_int(id, "两个 TurnEnd", turn_end_count(ff), vint(e, "turn_ends", 2))
+  let f10 = e_int(id, "actor_pid 唯一", list.length(uniq(pids)), vint(e, "pid_count", 1))
+
+  let before = list.length(writes_now(fx))
+  feed(fx, load_line(5, sid))
+  let load2 = drop_n(before, frames(fx, before + vint(e, "reload_frames", 4)))
+  let f11 = e_list(id, "重复 load 仍回 UI replay",
+    list.take(vint(e, "replay_updates", 2), variants(load2)),
+    strings(json.object_get(e, "replay_variants")))
+  let meta2 = agent_loop.hydrate_meta_snapshot(pid)
+  let f12 = e_str(id, "重复 load 覆盖水合元数据",
+    meta2, expected_meta(list.nth(states, 1)))
+
+  feed(fx, prompt_line_sid(sid, 6, list.nth(prompts, 2)))
+  let ready3 = wait_events(ff, 12)
+  let third_body = list.nth(trace_bodies(ff), 2)
+  let f13 = e_bool(id, "覆盖后新请求含第二个 sentinel",
+    str.index_of(third_body, js(e, "second_sentinel", "")) >= 0, true)
+  let f14 = e_bool(id, "覆盖后新请求不含第一个 sentinel",
+    str.index_of(third_body, js(e, "summary_sentinel", "")) < 0, true)
+  let f15 = e_int(id, "重复 load 后 pid 仍唯一",
+    list.length(uniq(trace_pids(ff))), vint(e, "pid_count", 1))
+  f1 + f2 + f3 +
+    e_bool(id, "两次 prompt 事件收敛", ready1 && ready2, true) +
+    f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 + f12 +
+    e_bool(id, "第三次 prompt 事件收敛", ready3, true) + f13 + f14 + f15
+}
+
+fn main() {
+    let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
+    run_skill_prompt_expansion() + run_slash_last_line_conditions() +
+    run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
+    run_queued_actor_continuity() + run_cancel_same_actor() +
+    run_steer_sid_isolation() + run_actor_reap() + run_probe_outcomes() +
+    run_session_load_hydrate()
+  if failures == 0 {
+    print("acp wiring: PASS (14 real-agent scenarios)")
+
+    0
+  } else {
+    print(str.concat("acp wiring: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("acp wiring", failures)
+  }
+}

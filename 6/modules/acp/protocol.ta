@@ -1,0 +1,774 @@
+// modules/acp/protocol.ta — ACP stdio 前端的协议纯函数层（ACP-1 / R10.1-R10.21）。
+// 只处理 JSON 值与 ADT：不读 fd、不写 stdout、不访问文件/时钟/进程；
+// 帧 IO、actor 状态和 Runtime 能力由 ACP-2/3 注入。
+
+import "ai6:modules/common" as common
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+const JSONRPC_VERSION = "2.0"
+const ERR_INVALID_REQUEST = -32600
+const ERR_METHOD_NOT_FOUND = -32601
+const ERR_INVALID_PARAMS = -32602
+const STOP_END_TURN = "end_turn"
+const STOP_CANCELLED = "cancelled"
+
+// Envelope 是校验过 jsonrpc 的请求/通知；has_id 仅表示 id 非 null（缺省或显式 null 都为 false）。
+pub type Envelope {
+  Envelope(id : json.Json, has_id : Bool, method : String, params : json.Json)
+}
+
+pub type ErrorObj {
+  ErrorObj(code : Int, message : String)
+}
+
+pub type ParseOutcome {
+  Parsed(env : Envelope)
+  ParseFailed(error : ErrorObj)
+  VersionFailed(id : json.Json, error : ErrorObj)
+}
+
+pub type Method {
+  Initialize
+  SessionNew
+  SessionLoad
+  SessionPrompt
+  SessionCancel
+  SetConfig
+  Unknown
+}
+
+pub type Validation {
+  Valid
+  Invalid(error : ErrorObj)
+}
+
+pub type ModelSpec {
+  ModelSpec(value : String, name : String, description : String)
+}
+
+pub type Command {
+  Command(name : String, description : String)
+}
+
+// SlashDecision：只有注册命令才成支；未知/裸 /、skill 都落回普通 prompt。
+pub type SlashDecision {
+  SlashNone
+  SlashMatch(name : String, args : String)
+}
+
+pub type ConfigSelection {
+  ConfigSelection(id : String, value : String)
+}
+
+pub type CommandOutcome {
+  CommandOk(text : String, result : json.Json)
+  CommandFail(reason : String)
+}
+
+// 事件由 agent 回流；Internal 是 agent 内部事件，不上线。
+pub type Event {
+  TextDelta(text)
+  ThinkingDelta(text)
+  MessageEnd(role, used, size)
+  ToolStart(id, name, args)
+  ToolEnd(id, name, ok, text)
+  CompactionStart(info)
+  CompactionEnd(info)
+  Error(msg, stack)
+  LlmRetry(data)
+  LoopGuard(data)
+  ToolCallRecovery(data)
+  AgentEnd(error)
+  Internal
+}
+
+pub type EmitResult {
+  EmitResult(messages, stop_reason, ended)
+}
+
+// HistoryMessage 是 session/load 回放输入；顺序由调用方按历史顺序给出。
+pub type HistoryMessage {
+  HistoryUser(text)
+  HistoryAgent(text)
+  HistoryThought(text)
+  HistoryTool(id, name, args, result, ok)
+  HistoryTurnEnd(reason)
+  HistorySkip
+  CommandEntry(name, description)
+}
+
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+
+
+fn jint_of(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn present(v) { null?(v) == false && json.is_null(v) == false }
+
+fn has(v, key) { present(json.object_get(v, key)) }
+
+fn arr(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { x } else { json.JArr(nil) }
+}
+
+fn items(v) {
+  if json.is_array(v) { json.array_items(v) } else { nil }
+}
+
+// pick: 按原版 key 优先级取第一个非空字符串。
+fn pick(v, keys) {
+  match keys {
+    nil -> ""
+    cons(k, rest) -> {
+      let s = js(v, k, "")
+      if s != "" { s } else { pick(v, rest) }
+    }
+  }
+}
+
+fn starts_with(s, prefix) {
+  str.length(prefix) <= str.length(s) &&
+    str.substr(s, 0, str.length(prefix)) == prefix
+}
+
+// ---- envelope / 错误码 / 帧 ----
+
+pub fn malformed_error() {
+  ErrorObj(ERR_INVALID_REQUEST, "failed to parse message: invalid JSON")
+}
+
+pub fn bad_version_error() { ErrorObj(ERR_INVALID_REQUEST, "invalid jsonrpc version") }
+
+pub fn err_code(err) {
+  match err { ErrorObj(code, _) -> code }
+}
+
+pub fn err_message(err) {
+  match err { ErrorObj(_, message) -> message }
+}
+
+pub fn error_obj(code, message) { ErrorObj(code, message) }
+
+pub fn parse_line(line) {
+  let parsed = json.try_parse(str.trim(line))
+  match parsed {
+    result.Err(_) -> ParseFailed(malformed_error())
+    result.Ok(v) -> {
+      if json.is_object(v) == false {
+        ParseFailed(malformed_error())
+      } else if js(v, "jsonrpc", "") != JSONRPC_VERSION {
+        VersionFailed(json.object_get(v, "id"), bad_version_error())
+      } else {
+        let id = json.object_get(v, "id")
+        let params = json.object_get(v, "params")
+        Parsed(Envelope(id, present(id), js(v, "method", ""),
+          if present(params) { params } else { json.JObj(dict.str_new()) }))
+      }
+    }
+  }
+}
+
+pub fn envelope_id(env) {
+  match env { Envelope(id, _, _, _) -> id }
+}
+
+pub fn envelope_method(env) {
+  match env { Envelope(_, _, method, _) -> method }
+}
+
+pub fn envelope_params(env) {
+  match env { Envelope(_, _, _, params) -> params }
+}
+
+pub fn is_notification(env) {
+  match env { Envelope(_, has_id, _, _) -> has_id == false }
+}
+
+fn with_id(key, value, id) {
+  let base = [dict.Entry("jsonrpc", json.JStr(JSONRPC_VERSION))]
+  let with = if present(id) { cons(dict.Entry("id", id), base) } else { base }
+  obj(cons(dict.Entry(key, value), with))
+}
+
+pub fn result_message(id, value) { with_id("result", value, id) }
+pub fn error_message(id, error) {
+  match error {
+    ErrorObj(code, message) -> with_id("error",
+      obj([dict.Entry("code", json.JInt(code)), dict.Entry("message", json.JStr(message))]), id)
+  }
+}
+
+pub fn error_with(id, code, message) { error_message(id, ErrorObj(code, message)) }
+
+// busy prompt 失败（rpc_app.go 的 reject / invalid streamingBehavior）。
+pub fn prompt_failed_error(message) { error_obj(ERR_INVALID_PARAMS, message) }
+
+
+pub fn notification(method, params) {
+  obj([dict.Entry("jsonrpc", json.JStr(JSONRPC_VERSION)),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)])
+}
+
+pub fn frame(message) { str.concat(json.write(message), "\n") }
+pub fn frames(messages) { list.map(frame, messages) }
+pub fn eof_messages() { nil }
+
+// ---- dispatch ----
+
+pub fn route(method) {
+  if method == "initialize" { Initialize }
+  else if method == "session/new" { SessionNew }
+  else if method == "session/load" { SessionLoad }
+  else if method == "session/prompt" { SessionPrompt }
+  else if method == "session/cancel" { SessionCancel }
+  else if method == "session/set_config_option" ||
+    method == "session/set_config_options" ||
+    method == "session/set_model" ||
+    method == "config/set_option" { SetConfig }
+  else { Unknown }
+}
+
+pub fn route_name(method) {
+  match method {
+    Initialize -> "initialize"
+    SessionNew -> "session/new"
+    SessionLoad -> "session/load"
+    SessionPrompt -> "session/prompt"
+    SessionCancel -> "session/cancel"
+    SetConfig -> "session/set_config_option"
+    Unknown -> "unknown"
+  }
+}
+
+pub fn method_not_found_error(method) {
+  ErrorObj(ERR_METHOD_NOT_FOUND, str.concat("method not found: ", method))
+}
+
+// ---- 响应构造 ----
+
+pub fn initialize_result() {
+  obj([dict.Entry("protocolVersion", json.JInt(1)),
+    dict.Entry("agentCapabilities", obj([
+      dict.Entry("loadSession", json.JBool(true)),
+      dict.Entry("promptCapabilities", obj([dict.Entry("embeddedContext", json.JBool(true))]))
+    ]))])
+}
+
+fn option_json(spec) {
+  match spec {
+    ModelSpec(value, name, description) -> {
+      let base = [dict.Entry("value", json.JStr(value)), dict.Entry("name", json.JStr(name))]
+      obj(if description == "" { base } else { cons(dict.Entry("description", json.JStr(description)), base) })
+    }
+  }
+}
+
+pub fn catalog(current, specs) {
+  let options = list.map(option_json, specs)
+  let model = obj([
+    dict.Entry("id", json.JStr("model")),
+    dict.Entry("name", json.JStr("Model")),
+    dict.Entry("category", json.JStr("model")),
+    dict.Entry("type", json.JStr("select")),
+    dict.Entry("currentValue", json.JStr(current)),
+    dict.Entry("current_value", json.JStr(current)),
+    dict.Entry("options", json.JArr(options))
+  ])
+  json.JArr([model])
+}
+
+pub fn with_catalog(fields, catalog_value) {
+  obj(cons(dict.Entry("configOptions", catalog_value),
+    cons(dict.Entry("config_options", catalog_value),
+      cons(dict.Entry("_meta", obj([dict.Entry("config_options", catalog_value)])), fields))))
+}
+
+pub fn session_new_result(session_id, catalog_value) {
+  with_catalog([dict.Entry("sessionId", json.JStr(session_id))], catalog_value)
+}
+
+pub fn session_load_result(catalog_value) {
+  with_catalog([dict.Entry("stopReason", json.JStr(STOP_END_TURN))], catalog_value)
+}
+
+pub fn set_config_result(catalog_value) { with_catalog(nil, catalog_value) }
+
+// ---- 参数校验 ----
+
+fn first_string(v, keys) {
+  let a = pick(v, keys)
+  if a != "" { a } else { pick(json.object_get(v, "configuration"), keys) }
+}
+
+pub fn parse_set_config(params) {
+  let id = first_string(params, ["option_id", "id", "config_option_id", "configId", "optionId"])
+  let value = first_string(params, ["value", "model_id", "new_value", "newValue", "modelId", "model"])
+  if id == "" || value == "" {
+    option.None
+  } else {
+    option.Some(ConfigSelection(id, value))
+  }
+}
+
+pub fn set_config_error(method) {
+  ErrorObj(ERR_INVALID_PARAMS,
+    str.concat("invalid ", str.concat(method, " params: need a config option id and value")))
+}
+
+pub fn unknown_config_error(id) {
+  ErrorObj(ERR_INVALID_PARAMS, str.concat("unknown config option: \"", str.concat(id, "\"")))
+}
+
+pub fn load_requires_error() {
+  ErrorObj(ERR_INVALID_PARAMS, "session/load requires sessionId")
+}
+
+pub fn busy_load_error() {
+  ErrorObj(ERR_INVALID_REQUEST, "cannot load session while a prompt is in flight")
+}
+
+pub fn load_failure_error() { ErrorObj(ERR_INVALID_PARAMS, "unknown sessionId") }
+
+pub fn unknown_session_error() { ErrorObj(ERR_INVALID_PARAMS, "unknown sessionId") }
+pub fn empty_prompt_error() { ErrorObj(ERR_INVALID_PARAMS, "empty prompt") }
+
+pub fn validate_load(params, busy) {
+  let sid = js(params, "sessionId", "")
+  if sid == "" { Invalid(load_requires_error()) }
+  else if busy { Invalid(busy_load_error()) }
+  else { Valid }
+}
+
+fn block_text(block) {
+  let typ = js(block, "type", "")
+  if typ == "text" {
+    js(block, "text", "")
+  } else if typ == "resource" {
+    let res = json.object_get(block, "resource")
+    let uri = js(res, "uri", "")
+    let label = if uri == "" { "embedded resource" } else { uri }
+    let text = js(res, "text", "")
+    if text == "" { str.concat("=== ", str.concat(label, " ===")) }
+    else { str.concat("=== ", str.concat(label, str.concat(" ===\n", text))) }
+  } else if typ == "resource_link" {
+    let uri = js(block, "uri", "")
+    if uri == "" { "" } else { str.concat("[", str.concat(uri, "]")) }
+  } else { "" }
+}
+
+pub fn prompt_text(params) {
+  let blocks = items(arr(params, "prompt"))
+  let parts = list.filter(fn(s) { s != "" }, list.map(block_text, blocks))
+  str.join(parts, "\n\n")
+}
+
+pub fn validate_prompt(params, session_id) {
+  let sid = js(params, "sessionId", "")
+  if sid != "" && sid != session_id { Invalid(unknown_session_error()) }
+  else if str.trim(prompt_text(params)) == "" { Invalid(empty_prompt_error()) }
+  else { Valid }
+}
+
+// ---- session/update variants ----
+
+fn text_update(kind, text) {
+  update_fields(kind, [dict.Entry("content", obj([dict.Entry("type", json.JStr("text")),
+    dict.Entry("text", json.JStr(text))]))])
+}
+
+pub fn user_chunk(text) { text_update("user_message_chunk", text) }
+pub fn agent_chunk(text) { text_update("agent_message_chunk", text) }
+pub fn thought_chunk(text) { text_update("agent_thought_chunk", text) }
+
+pub fn tool_kind(name) {
+  if name == "read" || name == "read_file" { "read" }
+  else if name == "write" || name == "edit" || name == "apply_patch" { "edit" }
+  else if name == "grep" || name == "glob" || name == "find" { "search" }
+  else if name == "bash" || name == "exec" || name == "shell" || name == "terminal" { "execute" }
+  else { "other" }
+}
+
+fn update_fields(kind, fields) {
+  obj(cons(dict.Entry("sessionUpdate", json.JStr(kind)), fields))
+}
+
+pub fn tool_call(id, title, kind, raw_input) {
+  update_fields("tool_call", [
+    dict.Entry("toolCallId", json.JStr(id)),
+    dict.Entry("title", json.JStr(title)),
+    dict.Entry("kind", json.JStr(kind)),
+    dict.Entry("status", json.JStr("pending")),
+    dict.Entry("rawInput", raw_input)
+  ])
+}
+
+pub fn tool_call_update(id, title, status, text) {
+  let content = if text == "" { nil } else {
+    [obj([dict.Entry("type", json.JStr("content")),
+      dict.Entry("content", obj([dict.Entry("type", json.JStr("text")),
+        dict.Entry("text", json.JStr(text))]))])]
+  }
+  let base = [dict.Entry("toolCallId", json.JStr(id)),
+    dict.Entry("title", json.JStr(title)),
+    dict.Entry("status", json.JStr(status))]
+  update_fields("tool_call_update",
+    if text == "" { base } else { cons(dict.Entry("content", json.JArr(content)), base) })
+}
+
+fn command_json(cmd) {
+  match cmd {
+    Command(name, description) -> obj([dict.Entry("name", json.JStr(name)),
+      dict.Entry("description", json.JStr(description))])
+  }
+}
+
+pub fn commands_update(commands) {
+  update_fields("available_commands_update", [
+    dict.Entry("commands", json.JArr(list.map(command_json, commands)))
+  ])
+}
+
+pub fn usage_update(used, size) {
+  update_fields("usage_update", [dict.Entry("used", json.JInt(used)),
+    dict.Entry("size", json.JInt(size))])
+}
+
+
+
+fn extension(kind, meta) {
+  obj([dict.Entry("sessionUpdate", json.JStr(str.concat("_", kind))),
+    dict.Entry("_meta", meta)])
+}
+
+pub fn compaction_update(status, info) {
+  extension("compaction", obj([dict.Entry("status", json.JStr(status)),
+    dict.Entry("info", info)]))
+}
+
+pub fn error_update(message, stack) {
+  extension("error", obj([dict.Entry("error", json.JStr(message)),
+    dict.Entry("errorStack", json.JStr(stack))]))
+}
+
+pub fn llm_retry_update(data) { extension("llm_retry", data) }
+pub fn loop_guard_update(data) { extension("loop_guard", data) }
+pub fn tool_call_recovery_update(data) { extension("tool_call_recovery", data) }
+
+pub fn turn_end_update(success, error) {
+  let base = [dict.Entry("success", json.JBool(success))]
+  extension("turn_end", obj(if error == "" { base } else { cons(dict.Entry("error", json.JStr(error)), base) }))
+}
+
+pub fn update_notification(session_id, update) {
+  notification("session/update", obj([
+    dict.Entry("sessionId", json.JStr(session_id)),
+    dict.Entry("update", update)
+  ]))
+}
+
+pub fn available_commands_update(session_id, commands) {
+  update_notification(session_id, commands_update(commands))
+}
+
+pub fn prompt_echo(session_id, params) {
+  match validate_prompt(params, session_id) {
+    Valid -> [update_notification(session_id, user_chunk(prompt_text(params)))]
+    Invalid(_) -> nil
+  }
+}
+
+// ---- 事件映射 ----
+
+pub fn stop_reason(cancelled) {
+  if cancelled { STOP_CANCELLED } else { STOP_END_TURN }
+}
+
+pub fn map_event(session_id, event) {
+  match event {
+    TextDelta(text) -> [update_notification(session_id, agent_chunk(text))]
+    ThinkingDelta(text) -> [update_notification(session_id, thought_chunk(text))]
+    MessageEnd(role, used, size) -> {
+      if role == "assistant" && size > 0 {
+        [update_notification(session_id, usage_update(used, size))]
+      } else { nil }
+    }
+    ToolStart(id, name, args) ->
+      [update_notification(session_id, tool_call(id, name, tool_kind(name), args))]
+    ToolEnd(id, name, ok, text) -> {
+      let status = if ok { "completed" } else { "error" }
+      [update_notification(session_id, tool_call_update(id, name, status, text))]
+    }
+    CompactionStart(info) -> [update_notification(session_id, compaction_update("start", info))]
+    CompactionEnd(info) -> [update_notification(session_id, compaction_update("end", info))]
+    Error(msg, stack) -> [update_notification(session_id, error_update(msg, stack))]
+    LlmRetry(data) -> [update_notification(session_id, llm_retry_update(data))]
+    LoopGuard(data) -> [update_notification(session_id, loop_guard_update(data))]
+    ToolCallRecovery(data) -> [update_notification(session_id, tool_call_recovery_update(data))]
+    AgentEnd(_) -> nil
+    Internal -> nil
+  }
+}
+
+fn end_error(events, acc) {
+  match events {
+    nil -> acc
+    cons(ev, rest) -> match ev {
+      AgentEnd(error) -> end_error(rest, error)
+      _ -> end_error(rest, acc)
+    }
+  }
+}
+
+fn has_agent_end(events, acc) {
+  match events {
+    nil -> acc
+    cons(ev, rest) -> match ev {
+      AgentEnd(_) -> has_agent_end(rest, true)
+      _ -> has_agent_end(rest, acc)
+    }
+  }
+}
+
+pub fn map_events(session_id, events, cancelled, pending_id) {
+  let updates = list.flat_map(fn(ev) { map_event(session_id, ev) }, events)
+  let ended = has_agent_end(events, false)
+  let with_end = if ended {
+    list.append(updates, [update_notification(session_id,
+      turn_end_update(end_error(events, "") == "", end_error(events, "")))])
+  } else { updates }
+  let reason = stop_reason(cancelled)
+  let messages = if ended && present(pending_id) {
+    list.append(with_end, [result_message(pending_id, obj([dict.Entry("stopReason", json.JStr(reason))]))])
+  } else { with_end }
+  EmitResult(messages, reason, ended)
+}
+
+pub fn emit_messages(result) {
+  match result { EmitResult(messages, _, _) -> messages }
+}
+
+pub fn emit_stop_reason(result) {
+  match result { EmitResult(_, reason, _) -> reason }
+}
+
+pub fn emit_ended(result) {
+  match result { EmitResult(_, _, ended) -> ended }
+}
+
+type ReplayState {
+  ReplayState(ups, commands)
+}
+
+fn replay_step(session_id, state, msg) {
+  match state {
+    ReplayState(ups, commands) -> match msg {
+      HistoryUser(text) -> ReplayState(cons(update_notification(session_id, user_chunk(text)), ups), commands)
+      HistoryAgent(text) -> ReplayState(cons(update_notification(session_id, agent_chunk(text)), ups), commands)
+      HistoryThought(text) -> ReplayState(cons(update_notification(session_id, thought_chunk(text)), ups), commands)
+      HistoryTool(id, name, args, text, ok) -> {
+        let status = if ok { "completed" } else { "error" }
+        let pair = [update_notification(session_id, tool_call(id, name, tool_kind(name), args)),
+          update_notification(session_id, tool_call_update(id, name, status, text))]
+        ReplayState(list.append(list.reverse(pair), ups), commands)
+      }
+      HistoryTurnEnd(reason) -> {
+        // 扩展帧：只由 WAL 的终态 assistant 消息推导，形状沿用 live 的 _turn_end。
+        let ok = reason == "done"
+        ReplayState(cons(update_notification(session_id, turn_end_update(ok,
+          if ok { "" } else { reason })), ups), commands)
+      }
+      HistorySkip -> ReplayState(ups, commands)
+      CommandEntry(name, description) -> ReplayState(ups, cons(Command(name, description), commands))
+    }
+  }
+}
+
+// session/load：回放顺序由 HistoryMessage 列表给出，commands 汇总后末尾统一推送。
+pub fn replay(session_id, messages) {
+  let state = list.foldl(fn(acc, msg) { replay_step(session_id, acc, msg) }, ReplayState(nil, nil), messages)
+  match state {
+    ReplayState(ups, commands) -> list.append(list.reverse(ups),
+      [available_commands_update(session_id, list.reverse(commands))])
+  }
+}
+
+// ---- slash 命令（纯匹配/回显，真实命令执行由 ACP-2 注入） ----
+
+fn slash_from_line(line, registered) {
+  let t = str.trim(line)
+  if str.length(t) < 2 || str.char_at(t, 0) != 47 { SlashNone }
+  else {
+    let sp = str.index_of(t, " ")
+    let tab = str.index_of(t, "\t")
+    let cut = if sp < 0 { tab } else if tab < 0 { sp } else if sp < tab { sp } else { tab }
+    let name = if cut < 0 { str.substr(t, 1, str.length(t) - 1) }
+      else { str.substr(t, 1, cut - 1) }
+    // 原版 matchACPCommand：/skill:* 明确不是命令，交给 prompt 路径展开；
+    // ParseSlashCommand 失败与未注册名字都落回普通 prompt（不产生错误对象）。
+    if name == "" || common.starts_with(name, "skill:") { SlashNone }
+    else if list.member(name, registered) == false { SlashNone }
+    else { SlashMatch(name, str.trim(if cut < 0 { "" } else {
+      str.substr(t, cut, str.length(t) - cut)
+    })) }
+  }
+}
+
+fn last_line(lines) {
+  match lines {
+    nil -> ""
+    cons(line, nil) -> line
+    cons(_, rest) -> last_line(rest)
+  }
+}
+
+pub fn match_slash(message, registered) {
+  let t = str.trim(message)
+  // 原版 matchACPCommand：消息本身以 `/` 开头时用整条解析；只有不以 `/` 开头时
+  // 才回退看最后一行（host 注入的 context block）。
+  let candidate = if str.length(t) > 0 && str.char_at(t, 0) == 47 {
+    t
+  } else {
+    let last = str.trim(last_line(str.split(t, "\n")))
+    if str.length(last) > 0 && str.char_at(last, 0) == 47 { last } else { "" }
+  }
+  slash_from_line(candidate, registered)
+}
+
+// 命令回复帧形按原版 dispatchACPCommand（pkg/protocol/acp.go:545-575）：
+// 成功 = 有可见文本时一条 agent_message_chunk + result
+// {"stopReason":"end_turn"}（handler result 非 nil 时带 _meta.commandResult）；
+// 失败 = `/<name> failed: <err>` 可见 chunk + JSON-RPC error（错误也要可见，
+// 交互式客户端只渲染 chunk 会丢 request error）。
+// S4/I8：这些帧只写请求方 conn，session_id 必须是真实会话 id（不进 replay/WAL）。
+pub fn slash_messages(id, session_id, name, outcome) {
+  match outcome {
+    CommandOk(text, result) ->
+      list.append(if text == "" { nil } else {
+        [update_notification(session_id, agent_chunk(text))]
+      }, [result_message(id, command_ok_result(result))])
+    CommandFail(reason) -> {
+      let shown = str.concat("/", str.concat(name, str.concat(" failed: ", reason)))
+      [update_notification(session_id, agent_chunk(shown)),
+       error_message(id, ErrorObj(ERR_INVALID_PARAMS, shown))]
+    }
+  }
+}
+
+fn command_ok_result(result) {
+  if json.is_null(result) {
+    obj([dict.Entry("stopReason", json.JStr(STOP_END_TURN))])
+  } else {
+    obj([dict.Entry("stopReason", json.JStr(STOP_END_TURN)),
+      dict.Entry("_meta", obj([dict.Entry("commandResult", result)]))])
+  }
+}
+
+// ---- conformance（结构化断言；不是 JSON Schema validator） ----
+
+pub fn standard_variants() {
+  ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
+   "tool_call_update", "available_commands_update", "usage_update"]
+}
+
+pub fn extension_variants() {
+  ["_compaction", "_error", "_llm_retry", "_loop_guard", "_tool_call_recovery", "_turn_end"]
+}
+
+pub fn is_extension_update(update) {
+  let kind = js(update, "sessionUpdate", "")
+  str.length(kind) > 0 && str.char_at(kind, 0) == 95
+}
+
+fn valid_content(content) {
+  js(content, "type", "") == "text" && json.is_string(json.object_get(content, "text"))
+}
+
+fn valid_text_update(update) {
+  valid_content(json.object_get(update, "content"))
+}
+
+fn valid_tool_call(update) {
+  js(update, "toolCallId", "") != "" && js(update, "title", "") != "" &&
+    list.member(js(update, "kind", ""), ["read", "edit", "execute", "search", "other"]) &&
+    js(update, "status", "") == "pending" &&
+    json.is_object(json.object_get(update, "rawInput"))
+}
+
+fn valid_tool_call_update(update) {
+  let content = json.object_get(update, "content")
+  let content_ok = present(content) == false || list.foldl(fn(ok, c) {
+    ok && js(c, "type", "") == "content" && valid_content(json.object_get(c, "content"))
+  }, true, items(content))
+  js(update, "toolCallId", "") != "" && js(update, "title", "") != "" &&
+    list.member(js(update, "status", ""), ["completed", "error"]) && content_ok
+}
+
+fn valid_commands_update(update) {
+  list.foldl(fn(ok, c) {
+    ok && json.is_object(c) && js(c, "name", "") != "" && json.is_string(json.object_get(c, "description"))
+  }, true, items(json.object_get(update, "commands")))
+}
+
+fn valid_usage_update(update) {
+  json.is_int(json.object_get(update, "used")) && json.is_int(json.object_get(update, "size"))
+}
+
+pub fn conforms_update(update) {
+  if json.is_object(update) == false || is_extension_update(update) { false }
+  else {
+    let kind = js(update, "sessionUpdate", "")
+    if list.member(kind, ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk"]) {
+      valid_text_update(update)
+    } else if kind == "tool_call" { valid_tool_call(update) }
+    else if kind == "tool_call_update" { valid_tool_call_update(update) }
+    else if kind == "available_commands_update" { valid_commands_update(update) }
+    else if kind == "usage_update" { valid_usage_update(update) }
+    else { false }
+  }
+}
+
+fn conforms_result(value) {
+  if json.is_object(value) == false { false }
+  else {
+    let version_ok = has(value, "protocolVersion") == false || json.is_int(json.object_get(value, "protocolVersion"))
+    let sid_ok = has(value, "sessionId") == false || json.is_string(json.object_get(value, "sessionId"))
+    let stop_ok = has(value, "stopReason") == false || json.is_string(json.object_get(value, "stopReason"))
+    version_ok && sid_ok && stop_ok
+  }
+}
+
+pub fn conforms_message(message) {
+  if json.is_object(message) == false || js(message, "jsonrpc", "") != JSONRPC_VERSION { false }
+  else if has(message, "result") { conforms_result(json.object_get(message, "result")) }
+  else if has(message, "error") {
+    let error = json.object_get(message, "error")
+    json.is_int(json.object_get(error, "code")) && json.is_string(json.object_get(error, "message"))
+  } else if has(message, "method") {
+    let params = json.object_get(message, "params")
+    if js(message, "method", "") == "session/update" {
+      let update = json.object_get(params, "update")
+      conforms_update(update)
+    } else { json.is_object(params) }
+  } else { false }
+}

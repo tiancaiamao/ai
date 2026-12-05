@@ -1,0 +1,13 @@
+{
+  "id": "transport/unix-stale-rebind",
+  "module": "transport",
+  "source": "原版 unixsocket.go stale 清理；T-UDS /tmp/T-UDS-report.md §stale 清理",
+  "normalize": [],
+  "input": {
+    "stale_socket": "<tmp>/control.sock",
+    "cause": "进程 kill -9 后仅 fd 关闭，socket 文件残留"
+  },
+  "expect": {
+    "rebound": "ok"
+  }
+}

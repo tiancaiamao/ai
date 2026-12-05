@@ -1,0 +1,20 @@
+{
+  "id": "tools/env/override",
+  "module": "tools",
+  "source": "契约 O3（docs/design/env-and-slash.md §5）：/env set K hello world 后下一 bash 调用 $K 展开为 hello world；注入机制为 W7-D2 命令前缀（机制偏离，登记 tests/ORIGIN.md W7-2 条目）；合成规则 §4.5；原版锚点 pkg/tools/envinject.go:60-95、pkg/tools/bash.go:267-268",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "printf %s \"$K\""},
+    "proc": {"code": 0, "stdout": "hello world", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": [],
+      "env": {"set": {"K": "hello world"}}}
+  },
+  "expect": {
+    "ok": true,
+    "output": "hello world",
+    "proc_calls": [["/bin/sh", "-c", "export K='hello world'; printf %s \"$K\""]],
+    "proc_env_set": ["K=hello world"],
+    "proc_env_unset": []
+  }
+}

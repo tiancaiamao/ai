@@ -1,0 +1,110 @@
+// modules/ctl/kill.ta — 目标 id 的 kill 顺序（R7.9/R7.10 / D23）。
+// ACP cancel → wait_exit(5s) → TERM → wait_exit(1s) → 仍存活才 KILL；
+// --force 跳过 cancel/wait/TERM 直接 KILL → release_slot → killed。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/registry" as registry
+import "ai6:modules/ctl/types" as ctl
+
+const WAIT_LIMIT_MS = 5000
+const TERM_WAIT_MS = 1000
+const SHUTDOWN_REQUEST_ID = 9
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn ji(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn id_file_of(deps, id) {
+  str.concat(paths.run_dir(ctl.deps_home(deps), id), "/run.json")
+}
+
+// cancel 是注入的停止请求：legacy 发 ctl shutdown，新 run 发 ACP session/cancel。
+// 两种路径共用 wait/kill/release/killed 收尾（R7.9 不变）。
+fn stop_with(deps, id, ops, pid, force, alive, cancel) {
+  if force {
+    // --force：SIGKILL 快杀，跳过 cancel/wait/TERM（原版 kill.go:21）。
+    match ops {
+      ctl.CtlOps(_, _, _, _, kill_pid, _, _, _) -> kill_pid(pid, "KILL")
+    }
+  } else if alive {
+    let cancel_code = cancel()
+    // 第一层收敛等待；返回 true 表示进程仍在，需要进入信号层。
+    let after_cancel = match ops {
+      ctl.CtlOps(_, _, _, wait_exit, _, _, _, _) -> wait_exit(pid, WAIT_LIMIT_MS)
+    }
+    let stop_code = if after_cancel {
+      let term_code = match ops {
+        ctl.CtlOps(_, _, _, _, kill_pid, _, _, _) -> kill_pid(pid, "TERM")
+      }
+      // 第二层有界等待：仍存活才 SIGKILL（ai6 扩展，见 ORIGIN）。
+      let after_term = match ops {
+        ctl.CtlOps(_, _, _, wait_exit, _, _, _, _) -> wait_exit(pid, TERM_WAIT_MS)
+      }
+      let kill_code = if after_term {
+        match ops {
+          ctl.CtlOps(_, _, _, _, kill_pid, _, _, _) -> kill_pid(pid, "KILL")
+        }
+      } else { 0 }
+      if term_code != 0 { term_code } else { kill_code }
+    } else { 0 }
+    // 取消写失败不让 kill 误报成功：收尾照做，退出码保留失败。
+    if cancel_code != 0 { cancel_code } else { stop_code }
+  } else {
+        // failed 清理不报错；stderr 说明由 CLI 的 output sink 承载。
+    let _ = ctl.deps_output(deps)(str.concat("已清理 failed run ", id))
+    0
+  }
+}
+
+fn run_parsed(deps, id, v, force, cancel) {
+  let pid = ji(v, "pid", 0)
+  let ops = ctl.deps_ops(deps)
+  let alive = match ops {
+    ctl.CtlOps(_, _, is_alive, _, _, _, _, _) -> is_alive(pid)
+  }
+  let code = stop_with(deps, id, ops, pid, force, alive, cancel)
+  let _ = registry.release_slot(deps, id)
+  let _ = registry.mark_stopped(deps, id)
+  code
+}
+
+pub fn run_file(deps, id, file, force) {
+  let text = ctl.fs_read(ctl.deps_fs(deps), file)
+  match json.try_parse(text) {
+    result.Err(_) -> 2
+    result.Ok(v) -> {
+      let socket = js(v, "socket", "")
+      let send_line = ctl.deps_send_line(deps)
+      let cancel = fn() {
+        let _ = send_line(socket,
+          protocol.request_line(SHUTDOWN_REQUEST_ID, "shutdown", json.JObj(dict.str_new())))
+        0
+      }
+      run_parsed(deps, id, v, force, cancel)
+    }
+  }
+}
+
+// W2-4：新 run 的取消请求经注入回调发出；不碰 ctl shutdown，其余收尾与 legacy 相同。
+pub fn run_file_acp(deps, id, file, force, cancel) {
+  let text = ctl.fs_read(ctl.deps_fs(deps), file)
+  match json.try_parse(text) {
+    result.Err(_) -> 2
+    result.Ok(v) -> run_parsed(deps, id, v, force, cancel)
+  }
+}
+
+pub fn run(deps, id) {
+  run_file(deps, id, id_file_of(deps, id), false)
+}

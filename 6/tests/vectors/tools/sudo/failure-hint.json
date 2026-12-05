@@ -1,0 +1,46 @@
+{
+  "id": "tools/sudo/failure-hint",
+  "module": "tools",
+  "source": "AC6（sudo 失败标记 → 给模型提示）；逐字锚点原版 pkg/tools/sudo.go:224-250（sudoFailureMarkers 四标记 + SudoHint 文案，大小写不敏感 contains）与 bash.go:523-528（追加到输出）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "tool": "bash",
+    "args": {
+      "command": "sudo id"
+    },
+    "proc": {
+      "code": 1,
+      "stdout": "",
+      "stderr": "sudo: a password is required\nsudo: 1 incorrect password attempt",
+      "timedOut": false
+    },
+    "ctx": {
+      "cwd": "/workspace",
+      "timeoutSec": 120,
+      "maxChars": 10000,
+      "roleTools": []
+    }
+  },
+  "expect": {
+    "ok": true,
+    "output_contains": [
+      "Command exited with error (exit code 1)",
+      "sudo: a password is required",
+      "💡 Tip: Ask the human operator to run `/env set SUDO_PASSWORD <password>` in the client, or use a narrowly scoped NOPASSWD sudoers rule. Do not put the password in a prompt or a plaintext file."
+    ],
+    "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "sudo -n id"
+      ]
+    ],
+    "proc_stdin": [
+      ""
+    ],
+    "proc_env_set": [],
+    "proc_env_unset": []
+  }
+}

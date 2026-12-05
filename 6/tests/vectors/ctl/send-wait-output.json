@@ -1,0 +1,26 @@
+{
+  "id": "ctl/send-wait-output",
+  "module": "ctl",
+  "source": "原版 subcommand/send/send.go:99-165 sendAndWait（--wait 流式打印事件；--summary 抑制事件、TurnEnd 后 finishSend 只打 trim 后的最终 assistant 文本，:110 currentText 累计 :137-139 仅 assistant 文本）；ai6 docs/modules/07-ctl-subagent.md R7.16",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "",
+    "client": "srv-out",
+    "send_text": "second",
+    "request_id": 1,
+    "from_seq": 1,
+    "deltas": [
+      "你好",
+      "世界"
+    ],
+    "reason": "done"
+  },
+  "expect": {
+    "summary_print": "你好世界",
+    "summary_event_print_count": 0,
+    "stream_print_count": 3,
+    "exit_code": 0
+  }
+}

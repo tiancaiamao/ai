@@ -1,0 +1,39 @@
+{
+  "id": "agent/hydrate-entry",
+  "module": "agent",
+  "source": "用户验收场景 + 规格推导：.pge/tasks/task-W4-2-hydrate-entry.md「Hydrate 灌入 sentinel → 首个 LLM 请求体含 sentinel，且恰好一个 TurnEnd」；.pge/w4-decisions.md D7（先旁路后切换）；原版 /Users/genius/project/ai/pkg/session/entries.go:88-103,163-250（history → llm.Message）；ai6 hydrate.ta decode_entry（W4-1）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "hydrate_entries": [
+      {
+        "type": "message",
+        "id": "hydrate-1",
+        "message": {
+          "role": "user",
+          "content": [{"type": "text", "text": "HYDRATE-SENTINEL-W4-2"}]
+        }
+      }
+    ],
+    "hydrate_seq": 41,
+    "prompt": {"sessionId": "s-hydrate", "text": "复述之前的原话", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys-hydrate",
+    "now": "2026-11-30T00:00:00Z",
+    "llm_script": [
+      ["text_delta:HYDRATE-SENTINEL-W4-2", "done:1:1"]
+    ]
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "event_details": ["TurnStart", "TextDelta:HYDRATE-SENTINEL-W4-2", "TokenUsage:1|1", "TurnEnd:done"],
+    "wal_messages": ["user", "assistant"],
+    "wal_details": ["user|复述之前的原话||", "assistant|HYDRATE-SENTINEL-W4-2||"],
+    "llm_calls": 1,
+    "llm_requests": [
+      ["system|sys-hydrate||", "user|HYDRATE-SENTINEL-W4-2||", "user|复述之前的原话||"]
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": ["done"],
+    "actor_pid_same": true
+  }
+}

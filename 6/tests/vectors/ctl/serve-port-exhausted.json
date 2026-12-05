@@ -1,0 +1,31 @@
+{
+  "id": "ctl/serve-port-exhausted",
+  "module": "ctl",
+  "source": "实测 + 规格推导：src/transport.ta:46-47,77-85 reserve_port 耗尽返回 -1；net_listen 把 -1 转成 65535 会误监听。B1 round 3 E1 探针实测：占满 36000..45999 后 serve 未在 120s 内失败。故端口不可用时必须在 listen 前拒绝，诊断只走 stderr。",
+  "normalize": [
+    "sort:fields",
+    "replace:HOME",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/home/ai6-port",
+    "id": "port-exhausted",
+    "pid": 4321,
+    "port": -1,
+    "now": "2026-11-28T22:00:00Z",
+    "id_file": "/tmp/ai6-port/serve.id",
+    "argv": [
+      "serve",
+      "--id-file",
+      "/tmp/ai6-port/serve.id",
+      "--id",
+      "port-exhausted"
+    ]
+  },
+  "expect": {
+    "code": 2,
+    "stderr": "listen failed: 127.0.0.1:-1",
+    "id_file": "/tmp/ai6-port/serve.id",
+    "meta_file": "/home/ai6-port/.ai/runs/port-exhausted/run.json"
+  }
+}

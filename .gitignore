@@ -31,3 +31,5 @@ coverage.out
 coverage_new.out
 docs/refactor/
 results/
+
+# ai6 迁移子目录 6/ 已纳入版本管理（W11 PR）；其自身 .gitignore 排除跑生成产物。

@@ -1,0 +1,35 @@
+{
+  "id": "tools/sudo/env-injection-e2e",
+  "module": "tools",
+  "source": "用户验收场景（用户指定观察方式：给运行中 agent 发 `ai send --id <id> \"/env set SUDO_PASSWORD 0101001\"`，再 prompt 让它用 sudo 执行命令，观察注入行为）+ 原版锚点 /Users/genius/project/ai/pkg/tools/sudo.go:55-82,224-250（transformSudoCommand/stdin 注入/failure markers/SudoHint）、pkg/tools/bash.go:211-219,276-290,523-528（Lookup 时机、cmd.Env 传环境、stdin pipe、hint 追加）；契约 docs/design/test-strategy.md T10/T12、task .pge/tasks/task-W9-5.md",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "harness": "tests/sudo_env_smoke.sh：真实 bin/ai serve + 真实 agent loop + 真实 /bin/sh + 脚本化 fake LLM + PATH 前端 fake sudo shim；独立临时 HOME，不写共享 ~/.ai",
+    "fake_sudo_reason": "宿主 sudo 需要真实 root 口令/TTY，无法在无害只读观察中使用；shim 属 T12 受控 fake：记录自身 argv、PPID(/bin/sh) 的 argv 与收到的 stdin 后按脚本应答",
+    "env_password": "0101001",
+    "bash_command": "sudo whoami"
+  },
+  "expect": {
+    "password_rewrite_argv": ["-S", "-p", ""],
+    "password_stdin": "0101001\n",
+    "nopassword_rewrite_argv": ["-n"],
+    "nopassword_stdin": "",
+    "sudo_failure_marker": "sudo: a password is required",
+    "hint_marker": "💡 Tip: Ask the human operator to run `/env set SUDO_PASSWORD <password>` in the client, or use a narrowly scoped NOPASSWD sudoers rule. Do not put the password in a prompt or a plaintext file.",
+    "secret": "0101001",
+    "secret_forbidden_channels": [
+      "sudo 自身 argv（含 -S/-p 重写后的调用）",
+      "/bin/sh -c 命令行（含 env 前缀；原版经 cmd.Env 传环境，命令行无密文）",
+      "watch 事件流（ToolStart/ToolEnd/文本帧）",
+      "trace.jsonl",
+      "messages WAL",
+      "serve stderr 诊断",
+      "fake LLM 请求日志",
+      "agent 对用户的文本输出",
+      "SudoHint 静态文案"
+    ],
+    "secret_allowed_channels": [
+      "fake sudo shim 的 stdin 记录段（观测信道本体，位于独立记录文件，不进 ai6 任何产物）"
+    ]
+  }
+}

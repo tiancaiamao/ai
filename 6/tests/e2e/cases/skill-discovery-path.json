@@ -1,0 +1,25 @@
+{
+  "id": "skill-discovery-path",
+  "origin": "真实使用发现（2026-11-26 AionUi 接入 session a1795694347275-0）：用户问 subagent 技能的 SKILL.md 内容与路径，模型因 find_skill 搜索结果缺 Path 行与 load 提示而未答，deflect 反问用户。修复（R3.12）后的回归 case。『query or name parameter is required』为原版同款行为（find_skill.go:117-120：name 无 load 时同样报错），由 runner 的结构化分类器识别，不再依赖精确子串。本 case 同时是 truncate-utf8 修复的 WAL 级回归（find_skill load 13KB SKILL.md 触发截断）。",
+  "role": "coder",
+  "timeout_sec": 240,
+  "prompts": [
+    "先用 find_skill(query=\"subagent\") 找到技能，再用 find_skill(name=\"subagent\", load=true) 读取 SKILL.md；告诉我路径以及 frontmatter 里的 name 和 description。"
+  ],
+  "answer": {
+    "must_contain": [
+      ".ai/skills/subagent/SKILL.md",
+      "subagent"
+    ],
+    "must_not_contain": [
+      "具体是指哪一个",
+      "skill 'subagent' not found",
+      "failed to read skill",
+      "claude/skills"
+    ]
+  },
+  "tool_error_allowlist": [
+    "parameter is required"
+  ],
+  "max_tool_calls": 10
+}

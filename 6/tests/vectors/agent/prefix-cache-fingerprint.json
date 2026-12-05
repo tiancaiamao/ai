@@ -1,0 +1,379 @@
+{
+ "id": "agent/prefix-cache-fingerprint",
+ "module": "agent",
+ "source": "原源码 /Users/genius/project/ai/pkg/agent/llm_prefix_cache.go:13-25,50-75,82-134（比较顺序、原因名、diverge_index、check 事件字段）、pkg/agent/llm_stream.go:98-106,195-213（llm_call span 与 cache_read）；设计契约 docs/design/prompt-injection.md:37,54,92-94,190-197（C3/C8、指标）；.pge/w5-decisions.md W5-D9；/tmp/task-W5-12.md A1-A6；W11-3b：TextDelta→text_delta（C/llm，补 delta 字段）、tool.exec→tool_execution（X/tool，dur_ms→duration_ms），新增事件镜像（turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end，I/event）与诊断事件（tool_call_invalid_args/tool_call_unresolved/llm_response_json）；见 tests/ORIGIN.md W11-3b（llm_call 摘要补 model/input/output/total_tokens/duration_ms）",
+ "normalize": [
+  "drop:ts",
+  "sort:fields"
+ ],
+ "input": {
+  "rule_cases": [
+   {
+    "name": "fnv-offset",
+    "text": ""
+   },
+   {
+    "name": "reset-overrides-cold-start",
+    "prev": null,
+    "reset": "compaction_reset",
+    "curr": {
+     "model": "m",
+     "system": "s",
+     "tools": "[]",
+     "messages": [
+      "{}"
+     ]
+    }
+   },
+   {
+    "name": "cold-start",
+    "prev": null,
+    "reset": "",
+    "curr": {
+     "model": "m",
+     "system": "s",
+     "tools": "[]",
+     "messages": [
+      "{}",
+      "{\"role\":\"user\"}"
+     ]
+    }
+   },
+   {
+    "name": "model-priority",
+    "prev": {
+     "model": "m1",
+     "system": "s1",
+     "tools": "[1]",
+     "messages": [
+      "a"
+     ]
+    },
+    "reset": "",
+    "curr": {
+     "model": "m2",
+     "system": "s2",
+     "tools": "[2]",
+     "messages": [
+      "b"
+     ]
+    }
+   },
+   {
+    "name": "system-priority",
+    "prev": {
+     "model": "m",
+     "system": "s1",
+     "tools": "[1]",
+     "messages": [
+      "a"
+     ]
+    },
+    "reset": "",
+    "curr": {
+     "model": "m",
+     "system": "s2",
+     "tools": "[2]",
+     "messages": [
+      "b"
+     ]
+    }
+   },
+   {
+    "name": "tools-priority",
+    "prev": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a"
+     ]
+    },
+    "reset": "",
+    "curr": {
+     "model": "m",
+     "system": "s",
+     "tools": "[2]",
+     "messages": [
+      "b"
+     ]
+    }
+   },
+   {
+    "name": "appended",
+    "prev": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a",
+      "b"
+     ]
+    },
+    "reset": "",
+    "curr": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a",
+      "b",
+      "c"
+     ]
+    }
+   },
+   {
+    "name": "truncated",
+    "prev": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a",
+      "b",
+      "c"
+     ]
+    },
+    "reset": "",
+    "curr": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a",
+      "b"
+     ]
+    }
+   },
+   {
+    "name": "diverged",
+    "prev": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a",
+      "b",
+      "c"
+     ]
+    },
+    "reset": "",
+    "curr": {
+     "model": "m",
+     "system": "s",
+     "tools": "[1]",
+     "messages": [
+      "a",
+      "x",
+      "c",
+      "d"
+     ]
+    }
+   }
+  ],
+  "trace_case": {
+   "system": "prefix-sys",
+   "prompts": [
+    "q1",
+    "q2",
+    "q3",
+    "q4"
+   ],
+   "llm_script": [
+    [
+     "start",
+     "text_delta:first",
+     "done:1:1:7"
+    ],
+    [
+     "start",
+     "text_delta:second",
+     "done:2:2"
+    ],
+    [
+     "start",
+     "text_delta:third",
+     "done:3:3:0"
+    ],
+    [
+     "start",
+     "text_delta:fourth",
+     "done:4:4"
+    ]
+   ],
+   "message_edits": [
+    {},
+    {},
+    {
+     "drop_tail": 3
+    },
+    {
+     "set_at_index": 1,
+     "set_content": "first-changed"
+    }
+   ]
+  }
+ },
+ "expect": {
+  "rule_cases": [
+   {
+    "name": "fnv-offset",
+    "hash": "cbf29ce4:84222325"
+   },
+   {
+    "name": "reset-overrides-cold-start",
+    "verdict": "compaction_reset|false|-1|0|1|false|false|false|m"
+   },
+   {
+    "name": "cold-start",
+    "verdict": "cold_start|false|-1|0|2|false|false|false|m"
+   },
+   {
+    "name": "model-priority",
+    "verdict": "model_changed|false|-1|1|1|true|true|true|m2"
+   },
+   {
+    "name": "system-priority",
+    "verdict": "system_prompt_changed|false|-1|1|1|false|true|true|m"
+   },
+   {
+    "name": "tools-priority",
+    "verdict": "tools_changed|false|-1|1|1|false|true|false|m"
+   },
+   {
+    "name": "appended",
+    "verdict": "appended|true|-1|2|3|false|false|false|m"
+   },
+   {
+    "name": "truncated",
+    "verdict": "truncated|true|-1|3|2|false|false|false|m"
+   },
+   {
+    "name": "diverged",
+    "verdict": "messages_diverged|false|1|3|4|false|false|false|m"
+   }
+  ],
+  "trace_case": {
+   "events": [
+    "TurnStart",
+    "TextDelta",
+    "TokenUsage",
+    "TurnEnd(done)",
+    "TurnStart",
+    "TextDelta",
+    "TokenUsage",
+    "TurnEnd(done)",
+    "TurnStart",
+    "TextDelta",
+    "TokenUsage",
+    "TurnEnd(done)",
+    "TurnStart",
+    "TextDelta",
+    "TokenUsage",
+    "TurnEnd(done)"
+   ],
+   "event_details": [
+    "TurnStart",
+    "TextDelta:first",
+    "TokenUsage:1|1",
+    "TurnEnd:done",
+    "TurnStart",
+    "TextDelta:second",
+    "TokenUsage:2|2",
+    "TurnEnd:done",
+    "TurnStart",
+    "TextDelta:third",
+    "TokenUsage:3|3",
+    "TurnEnd:done",
+    "TurnStart",
+    "TextDelta:fourth",
+    "TokenUsage:4|4",
+    "TurnEnd:done"
+   ],
+   "llm_calls": 4,
+   "turn_end_reasons": [
+    "done",
+    "done",
+    "done",
+    "done"
+   ],
+   "llm_call_events": [
+    "B|id-1-llm0|id-1|-|-|-|-|fake-model|-|-|-|-",
+    "E|id-1-llm0|id-1|false|cold_start|-|7|-|1|1|2|0",
+    "B|id-2-llm0|id-2|-|-|-|-|fake-model|-|-|-|-",
+    "E|id-2-llm0|id-2|true|appended|-|-|-|2|2|4|0",
+    "B|id-3-llm0|id-3|-|-|-|-|fake-model|-|-|-|-",
+    "E|id-3-llm0|id-3|true|truncated|-|0|-|3|3|6|0",
+    "B|id-4-llm0|id-4|-|-|-|-|fake-model|-|-|-|-",
+    "E|id-4-llm0|id-4|false|messages_diverged|1|-|-|4|4|8|0"
+   ],
+   "check_events": [
+    "false|cold_start|-1|0|1|false|false|false|fake-model",
+    "false|messages_diverged|1|2|7|false|false|false|fake-model"
+   ],
+   "prefix_trace_events": [
+    "turn|B|id-1||",
+    "turn_start|I|id-1||",
+    "llm_call|B|id-1-llm0|id-1|",
+    "llm_request_json|I|id-1|id-1|",
+    "llm_prefix_cache_check|I|id-1-llm0|id-1|",
+    "text_delta|C|id-1|id-1|chars=5",
+    "llm_call|E|id-1-llm0|id-1|",
+    "turn_end|I|id-1||",
+    "turn|E|id-1||",
+    "turn|B|id-2||",
+    "turn_start|I|id-2||",
+    "llm_call|B|id-2-llm0|id-2|",
+    "llm_request_json|I|id-2|id-2|",
+    "text_delta|C|id-2|id-2|chars=6",
+    "llm_call|E|id-2-llm0|id-2|",
+    "turn_end|I|id-2||",
+    "turn|E|id-2||",
+    "turn|B|id-3||",
+    "turn_start|I|id-3||",
+    "llm_call|B|id-3-llm0|id-3|",
+    "llm_request_json|I|id-3|id-3|",
+    "text_delta|C|id-3|id-3|chars=5",
+    "llm_call|E|id-3-llm0|id-3|",
+    "turn_end|I|id-3||",
+    "turn|E|id-3||",
+    "turn|B|id-4||",
+    "turn_start|I|id-4||",
+    "llm_call|B|id-4-llm0|id-4|",
+    "llm_request_json|I|id-4|id-4|",
+    "llm_prefix_cache_check|I|id-4-llm0|id-4|",
+    "text_delta|C|id-4|id-4|chars=6",
+    "llm_call|E|id-4-llm0|id-4|",
+    "turn_end|I|id-4||",
+    "turn|E|id-4||"
+   ],
+   "llm_requests": [
+    [
+     "system|prefix-sys||",
+     "user|q1||"
+    ],
+    [
+     "system|prefix-sys||",
+     "user|q1||",
+     "assistant|first||",
+     "user|q2||"
+    ],
+    [
+     "system|prefix-sys||",
+     "user|q1||",
+     "assistant|first||"
+    ],
+    [
+     "system|prefix-sys||",
+     "user|q1||",
+     "assistant|first-changed||",
+     "user|q2||",
+     "assistant|second||",
+     "user|q3||",
+     "assistant|third||",
+     "user|q4||"
+    ]
+   ]
+  }
+ }
+}

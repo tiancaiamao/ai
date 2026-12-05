@@ -1,0 +1,160 @@
+{
+  "id": "context/compact/failure",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact_summary.go:96-135 摘要失败返回 error、compact.go:467-472 失败直接返回不改消息；/Users/genius/project/ai/pkg/agent/loop_state.go:115-147 失败发 End(error) 但本阶段按 R5.9 只发 Error；W6-D2（摘要失败即内存 no-op）；docs/modules/05-context.md §5 R5.9、§6、§7",
+  "normalize": [
+    "sort:fields",
+    "script:llm=no-network",
+    "render:llm-message=role|text"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 100,
+      "tierMedium": 50,
+      "tierHigh": 80,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "messages": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "ask": [],
+    "summary": [
+      {
+        "err": "retryable:model-down"
+      },
+      {
+        "err": "retryable:model-down"
+      },
+      {
+        "err": "retryable:model-down"
+      }
+    ],
+    "checks": [
+      {
+        "tokens": 150,
+        "toolCalls": 0
+      }
+    ]
+  },
+  "expect": {
+    "decisions": [
+      "Force"
+    ],
+    "lastAskCounts": [
+      "0"
+    ],
+    "askPrompts": [],
+    "summaryCallCount": 3,
+    "summaryIncludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "summaryExcludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "events": [
+      "CompactionStart",
+      "Error:summary-retry:1:2000",
+      "Error:summary-retry:2:4000",
+      "Error:compact-llm-failed"
+    ],
+    "entries": [],
+    "compactKinds": [
+      "failed"
+    ],
+    "summaryMessages": [],
+    "finalIncludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "finalExcludes": [],
+    "builtIncludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "builtExcludes": [],
+    "sessionLogIncludes": [],
+    "errorLeakFree": [
+      "model-down",
+      "retryable"
+    ]
+  },
+  "comment": "W6-D2 + 摘要重试：retryable 错误最多 3 次（退避 2s/4s 仅记为事件），耗尽后 Error(\"compact-llm-failed\")、无 End、无 entry；内存上下文原样保留，下一次请求仍是完整 20 条。"
+}

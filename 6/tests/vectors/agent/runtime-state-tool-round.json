@@ -1,0 +1,62 @@
+{
+  "id": "agent/runtime-state-tool-round",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/runtime_meta.go:83-102（快照在 turn 边界计算一次）、/Users/genius/project/ai/pkg/agent/loop.go:153-160（内层工具回合不再调 runtimeStateTurnMessage）；设计契约 docs/design/prompt-injection.md:164-166；.pge/w5-decisions.md W5-D8/D12；任务书 W5-11b 验收⑧",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-runtime-tool", "text": "q", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys",
+    "now": "t-runtime-tool",
+    "injection_wire": "real",
+    "injection_instructions": "RULE",
+    "runtime_identity_steps": [
+      {"run_id": "run-tool", "role": "coder", "current_workdir": "/w", "startup_path": "/repo"}
+    ],
+    "known_tools": ["read"],
+    "tools": [{"name": "read", "ok": true, "output": "file-body"}],
+    "expected_concurrency": 1,
+    "release_order": [0],
+    "llm_script": [
+      ["start", "tool_call_delta:c1|read|{}", "done:1:1"],
+      ["start", "text_delta:done", "done:2:2"]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart", "ToolStart", "ToolEnd", "TokenUsage",
+      "TextDelta", "TokenUsage", "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart", "ToolStart:c1|read", "ToolEnd:c1|true|file-body",
+      "TokenUsage:1|1", "TextDelta:done", "TokenUsage:2|2", "TurnEnd:done"
+    ],
+    "wal_messages": ["user", "user", "assistant", "toolResult", "assistant"],
+    "wal_details": [
+      "user|<agent:runtime_state/>\n  run_id: run-tool\n  role: \"coder\"\n  current_workdir: \"/w\"\n  startup_path: \"/repo\"||",
+      "user|q||",
+      "assistant|||c1:read:{}",
+      "toolResult|file-body|c1|",
+      "assistant|done||"
+    ],
+    "wal_kinds": ["runtimeState", "", "", "", ""],
+    "llm_calls": 2,
+    "llm_requests": [
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  run_id: run-tool\n  role: \"coder\"\n  current_workdir: \"/w\"\n  startup_path: \"/repo\"||",
+        "user|q||"
+      ],
+      [
+        "user|<agent:instructions>\nRULE\n</agent:instructions>||",
+        "user|<agent:runtime_state/>\n  run_id: run-tool\n  role: \"coder\"\n  current_workdir: \"/w\"\n  startup_path: \"/repo\"||",
+        "user|q||",
+        "assistant|||c1:read:{}",
+        "toolResult|file-body|c1|"
+      ]
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": ["done"],
+    "cancel_records": []
+  }
+}

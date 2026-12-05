@@ -1,0 +1,13 @@
+{
+  "id": "llm/sse/comment-and-blank",
+  "module": "llm",
+  "source": "原项目 pkg/llm/responses_stream.go:55-58（注释/空行/非 data 行忽略）；pkg/llm/client.go:275-282（[DONE] 后立即返回）；docs/modules/02-llm.md §5 R2.3-R2.4、§7",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "sse": ": ping\n\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"after\"}}]}\n\n"
+  },
+  "expect": {
+    "events": ["start", "text_delta:ok", "done"]
+  }
+}

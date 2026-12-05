@@ -1,0 +1,32 @@
+{
+  "id": "llm/transport/opencode-session",
+  "module": "llm",
+  "source": "原版 /Users/genius/project/ai/pkg/llm/client.go:166 (路径拼接) + client.go:178 (`Provider==\"opencode\" && SessionID!=\"\"` 发 x-opencode-session)；HTTPS 端口/TLS 按 Go http.Client scheme 推断；chunked 由 Go net/http 自动解；本任务 P7-T2 AC1/AC2/AC3/AC4",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "hy4-flash-free",
+      "provider": "opencode",
+      "baseUrl": "https://opencode.ai/zen/go/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "sess-42",
+    "script_file": "tests/vectors/llm/responses/success.sse",
+    "mode": "chunked"
+  },
+  "expect": {
+    "connect": "https|opencode.ai|443",
+    "path": "/zen/go/v1/chat/completions",
+    "session": "sess-42",
+    "events": ["start", "text_delta:h", "text_delta:e", "text_delta:l", "done"]
+  }
+}

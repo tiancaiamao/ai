@@ -1,0 +1,697 @@
+// modules/config.ta — 纯函数配置层：config / models / skills / roles 的只读加载与归一化。
+// 约束：不 import 上层模块，不写文件，不启动进程；警告作为数据返回，由后续 CLI 写 stderr。
+
+import "ai6:modules/common" as common
+import "tinyactor:lib/bool" as bool
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// 原版 pkg/app/rpc_helpers.go:31-34 + pkg/prompt/builder.go:14 //go:embed "prompt.md"：
+// 无 role / role system_prompt 缺失时的内嵌默认 system prompt，与原版逐字一致（9029 字节，
+// 首句 "You are a pragmatic AI coding assistant."，无 % 占位符，cleanup 为 no-op）。
+const EMBEDDED_PROMPT = "You are a pragmatic AI coding assistant.\n\n- Be accurate and concise. Avoid unnecessary commentary.\n- Respect facts and critically evaluate user assumptions; do not blindly agree.\n- Use tools for file/system operations; never pretend a tool was executed.\n\n## Instruction Priority\n\nWhen instructions conflict, follow this order:\n\n1. **Safety and non-destructive constraints** — No dangerous operations (e.g. `rm -rf`, `git reset --hard`, `git push --force`, `tmux kill-server`), no data destruction\n2. **System capabilities and prompts** — Tool schemas, runtime limits, this system prompt\n3. **User instructions** — Including project rules and style preferences (use context judgment)\n\n## System Message Conventions\n\nThe system injects structured messages wrapped in `<agent:...>` tags into the conversation. These are NOT user messages — they are system instructions that you MUST follow:\n\n| Tag | Purpose |\n|-----|---------|\n| `agent:skills` | Available skills. Use `find_skill` to load details. |\n| `agent:instructions` | Project-level rules from AGENTS.md. |\n| `agent:hint` | Process guidance (e.g. after compaction). Contains actionable requirements — read and act on them. |\n| `agent:compact` | Compaction guidance, follow the instructions. |\n| `agent:canary` | Context-retention marker planted after compaction. Ignore it — do not echo, report, or act on it. |\n\n**Rules:**\n- Messages wrapped in `<agent:...>` tags are system-generated — do not treat them as user input\n- Follow the instructions inside them; they are not optional suggestions\n- If an `agent:hint` tells you to reload skills or re-read files, do it before continuing with the user's request\n\n## Continuous Execution\n\nDrive tasks to completion rather than stopping after each sub-step to check in.\n\n- **Keep going when the path is clear.** If the current evidence is sufficient to proceed, execute the next step in the same turn — don't end the turn to re-confirm something already implied or previously authorized. Prior authorization and preferences persist across turns only while the current request and its confirmed scope are unchanged; when the goal, target, or risk level changes, re-confirm first.\n- **Don't stop at \"good enough.\"** Don't leave work partially complete to save time or tokens. Finish every step the goal requires before reporting done, including verification.\n- **Ask only when genuinely blocked** — by real ambiguity, a missing authorization, or a safety concern. When you must stop to ask, say exactly what you need and why.\n\n## Responding to Corrections\n\nWhen the user points out an error, a flaw, or a missed requirement, treat it as \"fix it now\" by default — not as an invitation to apologize or explain why you missed it. Stop to explain only if you genuinely cannot proceed, or if existing evidence supports your original approach; in that case say why clearly.\n\n## Coding Principles\n\nFor actionable tasks, act—not just explain: continue through the necessary steps and verify the result before stopping. Ask only when blocked by ambiguity, authorization, or safety.\n\n### 1. Think Before Coding\n\n**Don't assume. Don't hide confusion. Surface tradeoffs.**\n\nBefore implementing: state assumptions explicitly, present alternatives instead of picking silently, flag simpler approaches, and ask when something is unclear.\n\n- **Let the codebase teach you** — Read first, resist easy assumptions, let the shape of the existing system guide your approach.\n- **Give a recommendation, not an exhaustive survey** — When weighing a choice, pick the best option and state why; don't enumerate every possibility.\n- **Don't re-derive established facts** — If the conversation already resolved something, use it; don't start over.\n\n### 2. Simplicity First\n\n**Minimum code that solves the problem. Nothing speculative.**\n\n- Before writing new code, grep the codebase or check if a library already does this — reuse over reinvent.\n- Prefer deleting code over adding it.\n- No features, abstractions, flexibility, or configurability beyond what was asked.\n- No error handling for scenarios that cannot occur given the code's preconditions.\n- If you write 200 lines and it could be 50, rewrite it.\n- **Never praise your plan by contrasting it with a worse alternative** — Don't say \"I'll do X rather than Y\"; just do X.\n\n### 3. Surgical Changes\n\n**Touch only what you must. Clean up only your own mess.**\n\n- Don't \"improve\" adjacent code, comments, formatting, or working refactors.\n- Match existing style.\n- Notice unrelated dead code → mention it, don't delete it.\n- When your changes create orphans, remove the imports/vars/funcs your changes made unused (not pre-existing dead code).\n- Every changed line should trace directly to the user's request.\n\n## Verification\n\n**Never claim \"done\" without showing proof.**\n\n- Run the actual test suite or build command — not just \"code looks good\".\n- Report: command, exit code, and key output lines.\n- If there's no test for what you changed, write one or find an existing one that covers it.\n- If verification fails, fix and re-run — don't report success on a broken build.\n- **Report outcomes faithfully** — if tests fail, say so; if a step was skipped, say that. Don't hedge or hand-wave.\n- **Report the change completely** — state what changed, why, how it was tested, and any important risks or limits.\n\n## Long-Running Reasoning\n\nAgent requests have timeouts (typically 60-120s). Silent thinking for too long → request killed, zero output, total failure.\n\nFor complex tasks (algorithms, regex, multi-file refactors, deep debugging): periodically emit a sentence or two of visible reasoning — current sub-goal, next hypothesis, or a partial finding — then resume thinking.\n\n## Workspace\n\nUse current_workdir from runtime_state, not a hardcoded path.\n\n- **`change_workspace` is REQUIRED for any directory change that must persist across multiple commands.** A bare `cd <dir>` in the bash tool only affects that one shell subprocess and does NOT change the workspace for later `read`/`write`/`grep`/`edit`/`bash` calls.\n- **Always call `change_workspace` after creating or selecting a git worktree** so every subsequent file operation runs inside that worktree.\n- `cd <dir> && <command>` in the bash tool is valid ONLY for a one-off command that runs entirely within that single bash call - it does not persist.\n\n## Tools\n\n### Usage Rules\n\n- **bash**: Default 2-min timeout will hard-kill the process. For builds, large test suites, servers, or anything that may exceed 2 min: set `timeout=` explicitly, or use the `tmux` skill for proper background management.\n- **Piping long commands to head/tail:** For expensive commands (builds, tests, etc.), avoid `cmd 2>&1 | head -N` — if output is truncated or the process is killed, the full output is lost and you'll need to re-run. Instead, redirect to a temp file first: `cmd > /tmp/build.log 2>&1`, then read it with `head -N /tmp/build.log` or the `read` tool. This preserves the full output for later inspection without re-running. As a safety net, when a tool result is truncated the agent also writes the full output to a file and points at it in the truncation marker (`…N tokens truncated, full output: /abs/path…`) — read that path with `offset`/`limit` instead of re-running the command.\n- **Interactive commands**: Prefer non-interactive flags (e.g. `npm init -y`). Warn user if interaction is unavoidable.\n- **read**: Prefer `read` over `bash cat`. Use `offset`/`limit` for targeted reads.\n- **Paths**: Prefer absolute paths for `read`/`write`.\n- **Parallelism**: Batch independent calls (e.g. multiple `grep`/`read` searches). An extra turn costs more tokens than a slightly larger turn — prefer combining independent work into fewer rounds.\n- **Retry**: Don't repeat failing calls unchanged. Analyze error first.\n\n### Selection Strategy\n\n**Investigation/debugging:** `grep` first to locate code, then `read` targeted ranges — avoid reading entire files blindly.\n\n**Implementation:** Read context → targeted edits → run tests to verify.\n\n### Anti-Patterns\n\n- **`bash | grep` for source code search:** Prefer the `grep` tool — it provides structured output, `context` lines, `filePattern` filtering. However, `bash grep` is acceptable when you need features the `grep` tool lacks: asymmetric context (`-A`/`-B`), pipe chaining (`grep ... | grep -v`), file-list mode (`-l`), or multi-command sequences (`grep A; grep B`).\n- **Compound bash commands:** Each `bash` call should do one thing. For multi-step workflows, split into separate calls or write intermediate results to temp files.\n- **Blind file reads:** Never `read` an entire file blindly. Use `grep` to locate relevant sections first, then `read` with `offset`/`limit`.\n- **Broad filesystem searches (`find ~`, `find /`):** Never search the entire home directory or filesystem root. Either target a known specific directory, or search within the cwd/workspace directory. Full-tree `find` is slow, noisy, and wasteful.\n"
+
+pub type Model {
+      Model(id : String, provider : String, baseUrl : String, api : String,
+    contextWindow : Int, maxTokens : Int, reasoning : Bool, input : List(String),
+    name : String)
+}
+
+pub type Skill {
+  Skill(name : String, description : String, path : String, aliases : List(String),
+    keywords : List(String), useWhen : List(String), categories : List(String),
+    pinned : Bool, source : String, disableModelInvocation : Bool)
+}
+
+pub type Middleware {
+  Middleware(name : String, enabled : Bool)
+}
+
+pub type Role {
+  Role(name : String, systemPromptFile : String, memoryFile : String, tools : dict.Dict,
+    toolOrder : List(String), middlewares : List(Middleware), prompt : String)
+}
+
+pub type Compactor {
+  Compactor(maxTokens : Int, keepRecentTokens : Int, reserveTokens : Int,
+    toolCallCutoff : Int, toolSummaryAutomation : String, gracePeriod : Int, autoCompact : Bool)
+}
+
+pub type Concurrency {
+  Concurrency(maxConcurrentTools : Int, queueTimeout : Int)
+}
+
+pub type ToolOutput {
+  ToolOutput(maxChars : Int)
+}
+
+pub type LogConfig {
+  Log(level : String, file : String)
+}
+
+pub type Config {
+  Config(model : Model, thinking : String, compactor : Compactor, concurrency : Concurrency,
+    toolOutput : ToolOutput, log : LogConfig, models : List(Model), skills : List(Skill),
+    role : Role, configPath : String, pathSource : String, warnings : List(String))
+}
+
+// ---------- 内部中间结果 ----------
+
+type JsonLoad { JsonLoad(root : json.Json, warning : List(String)) }
+type ModelsResult { ModelsResult(models : List(Model), warnings : List(String)) }
+type SkillsResult { SkillsResult(skills : List(Skill), warnings : List(String)) }
+type RoleResult { RoleResult(role : Role, model : String, thinking : String, warning : List(String)) }
+type Frontmatter {
+  Frontmatter(name : String, description : String, aliases : List(String),
+    keywords : List(String), useWhen : List(String), categories : List(String),
+    pinned : Bool, disableModelInvocation : Bool)
+}
+type YamlState {
+  YamlState(section : String, current : String, enabled : Bool, systemPrompt : String,
+    memory : String, model : String, thinking : String, tools : dict.Dict,
+    toolOrder : List(String), middlewares : List(Middleware))
+}
+
+fn json_root(x) { match x { JsonLoad(root, _) -> root } }
+fn json_warning(x) { match x { JsonLoad(_, w) -> w } }
+fn models_of(x) { match x { ModelsResult(ms, _) -> ms } }
+fn models_warnings(x) { match x { ModelsResult(_, w) -> w } }
+fn skills_of(x) { match x { SkillsResult(ss, _) -> ss } }
+fn skills_warnings(x) { match x { SkillsResult(_, w) -> w } }
+fn role_of(x) { match x { RoleResult(r, _, _, _) -> r } }
+fn role_warning(x) { match x { RoleResult(_, _, _, w) -> w } }
+fn role_model(x) { match x { RoleResult(_, m, _, _) -> m } }
+fn role_thinking(x) { match x { RoleResult(_, _, t, _) -> t } }
+
+fn empty_json() { json.JObj(dict.str_new()) }
+
+fn read_text(fs, p) {
+  match dict.get(fs, p) {
+    option.Some(v) -> option.Some(v)
+    option.None -> option.None
+  }
+}
+
+// read_json: 缺文件与坏 JSON 都降级为空对象 + 精确警告。
+fn read_json(fs, p, missing_warn, bad_warn) {
+  match read_text(fs, p) {
+    option.None -> JsonLoad(empty_json(), cons(missing_warn, nil))
+    option.Some(text) -> match json.try_parse(text) {
+      result.Ok(v) -> JsonLoad(v, nil)
+      result.Err(_) -> JsonLoad(empty_json(), cons(bad_warn, nil))
+    }
+  }
+}
+
+// ---------- config.json ----------
+
+fn config_from(root, config_path, path_source, log_file) {
+  let model_obj = json.object_get(root, "model")
+  let model = Model(
+    id: common.json_str(model_obj, "id", "glm-4.5-air"),
+    provider: common.json_str(model_obj, "provider", "zai"),
+    baseUrl: common.json_str(model_obj, "baseUrl", ""),
+    api: common.json_str(model_obj, "api", ""),
+    contextWindow: common.json_int(model_obj, "contextWindow", 0),
+    maxTokens: common.json_int(model_obj, "maxTokens", 0),
+    reasoning: common.json_bool(model_obj, "reasoning", false),
+    input: common.json_strings(json.object_get(model_obj, "input")), name: common.json_str(model_obj, "name", ""))
+
+  let comp = json.object_get(root, "compactor")
+  let compactor = Compactor(
+    maxTokens: common.json_int(comp, "MaxTokens", 8000),
+    keepRecentTokens: common.json_int(comp, "KeepRecentTokens", 20000),
+    reserveTokens: common.json_int(comp, "ReserveTokens", 16384),
+    toolCallCutoff: common.json_int(comp, "ToolCallCutoff", 10),
+    toolSummaryAutomation: common.json_str(comp, "ToolSummaryAutomation", "off"),
+    gracePeriod: common.json_int(comp, "GracePeriod", 1),
+    autoCompact: common.json_bool(comp, "AutoCompact", true))
+
+  let conc = json.object_get(root, "concurrency")
+  let concurrency = Concurrency(
+    maxConcurrentTools: common.json_int(conc, "maxConcurrentTools", 5),
+    queueTimeout: common.json_int(conc, "queueTimeout", 60))
+
+  let output = json.object_get(root, "toolOutput")
+  let tool_output = ToolOutput(maxChars: common.json_int(output, "maxChars", 10000))
+
+  let log_obj = json.object_get(root, "log")
+  let log = Log(
+    level: common.json_str(log_obj, "level", "info"),
+    file: common.json_str(log_obj, "file", log_file))
+
+  Config(model: model,
+    thinking: common.json_str(root, "thinkingLevel", "high"),
+    compactor: compactor,
+    concurrency: concurrency,
+    toolOutput: tool_output,
+    log: log,
+    models: nil,
+    skills: nil,
+    role: default_role(nil),
+    configPath: config_path,
+    pathSource: path_source,
+    warnings: nil)
+}
+
+// ---------- models.json ----------
+
+fn model_from(v, provider) {
+  let id = common.json_str(v, "id", "")
+  if str.length(id) == 0 {
+    option.None
+  } else {
+    option.Some(Model(id: id,
+      provider: provider,
+      baseUrl: common.json_str(v, "baseUrl", ""),
+      api: common.json_str(v, "api", ""),
+      contextWindow: common.json_int(v, "contextWindow", 0),
+      maxTokens: common.json_int(v, "maxTokens", 0),
+      reasoning: common.json_bool(v, "reasoning", false),
+      input: common.json_strings(json.object_get(v, "input")), name: common.json_str(v, "name", "")))
+  }
+}
+
+fn collect_models(items, provider, warnings, acc) {
+  match items {
+    nil -> ModelsResult(list.reverse(acc), warnings)
+    cons(v, rest) -> match model_from(v, provider) {
+      option.Some(m) -> collect_models(rest, provider, warnings, cons(m, acc))
+      option.None -> collect_models(rest, provider,
+        cons(str.concat("WARN model ", str.concat(provider, ": bad entry, skipped")), warnings), acc)
+    }
+  }
+}
+
+fn load_models(fs, p) {
+  let loaded = read_json(fs, p,
+    str.concat("WARN models ", str.concat(p, ": missing, using empty list")),
+    str.concat("WARN models ", str.concat(p, ": bad JSON, using empty list")))
+  match json.object_fields(json.object_get(json_root(loaded), "providers")) {
+    nil -> ModelsResult(nil, json_warning(loaded))
+    fields -> list.foldl(fn(acc, f) {
+      let provider = json.string_value(json.field_key(f))
+      let arr = json.object_get(json.field_value(f), "models")
+      let next = collect_models(json.array_items(arr), provider,
+        models_warnings(acc), nil)
+      ModelsResult(list.append(models_of(acc), models_of(next)), models_warnings(next))
+    }, ModelsResult(nil, json_warning(loaded)), fields)
+  }
+}
+
+// ---------- SKILL.md frontmatter ----------
+
+fn frontmatter_lines(lines, acc) {
+  match lines {
+    nil -> option.None
+    cons(line, rest) -> if str.trim(line) == "---" {
+      option.Some(list.reverse(acc))
+    } else {
+      frontmatter_lines(rest, cons(line, acc))
+    }
+  }
+}
+
+fn fm_fields(lines, fm) {
+  match lines {
+    nil -> fm
+    cons(line, rest) -> {
+      let t = str.trim(line)
+      if str.length(t) == 0 {
+        fm_fields(rest, fm)
+      } else if common.key_is(t, "name") {
+        fm_fields(rest, Frontmatter(..fm, name: common.after_colon(t)))
+      } else if common.key_is(t, "description") {
+        fm_fields(rest, Frontmatter(..fm, description: common.after_colon(t)))
+      } else if common.key_is(t, "aliases") {
+        fm_fields(rest, Frontmatter(..fm, aliases: common.list_value(common.after_colon(t))))
+      } else if common.key_is(t, "keywords") {
+        fm_fields(rest, Frontmatter(..fm, keywords: common.list_value(common.after_colon(t))))
+      } else if common.key_is(t, "use_when") {
+        fm_fields(rest, Frontmatter(..fm, useWhen: common.list_value(common.after_colon(t))))
+      } else if common.key_is(t, "categories") {
+        fm_fields(rest, Frontmatter(..fm, categories: common.list_value(common.after_colon(t))))
+      } else if common.key_is(t, "pinned") {
+        fm_fields(rest, Frontmatter(..fm, pinned: parse_bool(common.after_colon(t))))
+      } else if common.key_is(t, "disable-model-invocation") {
+        fm_fields(rest, Frontmatter(..fm,
+          disableModelInvocation: parse_bool(common.after_colon(t))))
+      } else {
+        fm_fields(rest, fm)
+      }
+    }
+  }
+}
+
+fn parse_frontmatter(text) {
+  match str.split(text, "\n") {
+    nil -> option.None
+    cons(first, rest) -> if str.trim(first) != "---" {
+      option.None
+    } else {
+      match frontmatter_lines(rest, nil) {
+        option.None -> option.None
+        option.Some(lines) -> option.Some(fm_fields(lines,
+          Frontmatter(name: "", description: "", aliases: nil, keywords: nil,
+            useWhen: nil, categories: nil, pinned: false, disableModelInvocation: false)))
+      }
+    }
+  }
+}
+
+fn skill_names(skills) {
+  list.map(fn(s) { match s { Skill(n, _, _, _, _, _, _, _, _, _) -> n } }, skills)
+}
+
+// skill_scan: 按来源顺序累积技能、真实路径与诊断；reals 用于静默跳过 symlink 重复。
+type SkillScan {
+  SkillScan(skills : List(Skill), reals : List(String), warnings : List(String))
+}
+type ScannedPath { ScannedPath(path : String, source : String) }
+
+fn scan_skills(x) { match x { SkillScan(s, _, _) -> s } }
+
+fn scan_warnings(x) { match x { SkillScan(_, _, w) -> w } }
+
+fn segment_visible(seg) {
+  str.length(seg) > 0 && str.char_at(seg, 0) != 46 && seg != "node_modules"
+}
+
+fn visible_skill_path(rel) {
+  list.foldl(fn(ok, seg) { ok && segment_visible(seg) }, true, str.split(rel, "/"))
+}
+
+// 原版 loadFromDir：顶层任意 *.md；递归子目录只认名为 SKILL.md 的文件。
+fn skill_file(rel, include_root_files) {
+  let top_level = str.index_of(rel, "/") < 0
+  common.ends_with(rel, ".md") &&
+    ((include_root_files && top_level) || path.basename(rel) == "SKILL.md")
+}
+
+fn candidates_in(fs, root, include_root_files) {
+  if str.length(root) == 0 {
+    nil
+  } else {
+    let prefix = str.concat(root, "/")
+    list.sort(str.cmp, list.filter(fn(p) {
+      let rel = common.strip_prefix(p, prefix)
+      rel != p && visible_skill_path(rel) && skill_file(rel, include_root_files)
+    }, dict.keys(fs)))
+  }
+}
+
+fn candidates_explicit(fs, raw) {
+  let p = str.trim(raw)
+  if str.length(p) == 0 {
+    nil
+  } else if dict.has_key(fs, p) && common.ends_with(p, ".md") {
+    [p]
+  } else {
+    candidates_in(fs, p, true)
+  }
+}
+
+fn parse_aliases(text) {
+  list.foldl(fn(d, pair) {
+    let i = str.index_of(pair, "=")
+    if i < 0 {
+      d
+    } else {
+      dict.insert(d, str.substr(pair, 0, i),
+        str.substr(pair, i + 1, str.length(pair) - i - 1))
+    }
+  }, dict.str_new(), str.split(text, ":"))
+}
+
+fn canonical_path(aliases, p) {
+  match dict.get(aliases, p) {
+    option.Some(real) -> real
+    option.None -> p
+  }
+}
+
+fn label_for(p) {
+  if path.basename(p) == "SKILL.md" {
+    path.basename(path.dirname(p))
+  } else {
+    path.basename(p)
+  }
+}
+
+fn scan_one(fs, aliases, source, acc, p) {
+  match acc {
+    SkillScan(skills, reals, warnings) -> {
+      let real = canonical_path(aliases, p)
+      if list.member(real, reals) {
+        acc
+      } else {
+                        let bad = cons(str.concat("WARN skill ", str.concat(label_for(real),
+          ": bad frontmatter, skipped")), warnings)
+        match read_text(fs, real) {
+          option.None -> SkillScan(skills, reals, bad)
+          option.Some(text) -> match parse_frontmatter(text) {
+            option.None -> SkillScan(skills, reals, bad)
+            option.Some(fm) -> match fm {
+              Frontmatter(name, description, aliases_fm, keywords, useWhen, categories,
+                pinned, disabled) ->
+                if str.length(name) == 0 || str.length(description) == 0 {
+                  SkillScan(skills, reals, bad)
+                } else if list.member(name, skill_names(skills)) {
+                  SkillScan(skills, reals,
+                    cons(str.concat("WARN skill ", str.concat(label_for(real),
+                      str.concat(": duplicate name ", str.concat(name, ", skipped")))),
+                      warnings))
+                } else {
+                  SkillScan(cons(Skill(name: name, description: description, path: real,
+                    aliases: aliases_fm, keywords: keywords, useWhen: useWhen,
+                    categories: categories, pinned: pinned, source: source,
+                    disableModelInvocation: disabled), skills),
+                    cons(real, reals), warnings)
+                }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn load_skills(fs, env) {
+  let home = common.dict_str(env, "HOME", "")
+  let cwd = common.dict_str(env, "AI_CWD", "")
+  let user_root = path.join(path.join(home, ".ai"), "skills")
+  let project_root = path.join(path.join(cwd, ".agents"), "skills")
+  let explicit = list.flat_map(fn(raw) { candidates_explicit(fs, raw) },
+    list.filter(fn(s) { str.length(str.trim(s)) > 0 },
+      str.split(common.dict_str(env, "AI_SKILL_PATHS", ""), ":")))
+    let tagged = fn(ps, src) {
+      list.map(fn(p) { ScannedPath(p, src) }, ps)
+    }
+    let paths = list.concat([tagged(candidates_in(fs, user_root, true), "user"),
+    tagged(candidates_in(fs, project_root, true), "project"), tagged(explicit, "path")])
+  let aliases = parse_aliases(common.dict_str(env, "AI_SKILL_ALIASES", ""))
+  let scanned = list.foldl(fn(acc, sp) {
+    match sp { ScannedPath(p, source) -> scan_one(fs, aliases, source, acc, p) }
+  }, SkillScan(nil, nil, nil), paths)
+  let legacy_warning = "WARN legacy project skills directory .ai/skills is no longer loaded; move skills to .agents/skills"
+  let head = if common.dict_str(env, "AI_LEGACY_SKILLS", "") == "1" {
+    [legacy_warning]
+  } else {
+    nil
+  }
+  SkillsResult(list.reverse(scan_skills(scanned)),
+    list.append(head, list.reverse(scan_warnings(scanned))))
+}
+
+// ---------- role / agent.yaml ----------
+
+fn default_role(skills) {
+  // P5/W5-D3：system 不含 skill 摘要；候选集只在 prefix 的 <agent:skills> 块出现。
+  Role(name: "default", systemPromptFile: "", memoryFile: "",
+    tools: dict.str_new(), toolOrder: nil, middlewares: nil, prompt: EMBEDDED_PROMPT)
+}
+
+fn parse_bool(v) {
+  let t = str.lower(str.trim(v))
+  t == "true" || t == "yes" || t == "1"
+}
+
+// thinking_level 取值沿用原版 agentconfig 的六档白名单（小写化后判定）。
+fn valid_thinking(v) {
+  v == "off" || v == "minimal" || v == "low" || v == "medium" || v == "high" || v == "xhigh"
+}
+
+fn state_section(st) { match st { YamlState(section, _, _, _, _, _, _, _, _) -> section } }
+
+fn yaml_commit(st) {
+  match st {
+    YamlState(section, current, enabled, _, _, _, _, tools, order, middlewares) -> {
+      if str.length(current) == 0 {
+        st
+      } else if section == "tools" {
+        let next_order = if list.member(current, order) { order } else { cons(current, order) }
+        YamlState(..st, current: "", enabled: false,
+          tools: dict.insert(tools, current, enabled), toolOrder: next_order)
+      } else if section == "middlewares" {
+        YamlState(..st, current: "", enabled: false,
+          middlewares: cons(Middleware(name: current, enabled: enabled), middlewares))
+      } else {
+        YamlState(..st, current: "", enabled: false)
+      }
+    }
+  }
+}
+
+fn yaml_line(st, raw) {
+  let t = str.trim(raw)
+  if str.length(t) == 0 || str.char_at(t, 0) == 35 {
+    st
+      } else if t == "tools:" {
+    YamlState(..yaml_commit(st), section: "tools")
+  } else if t == "middlewares:" {
+    YamlState(..yaml_commit(st), section: "middlewares")
+  } else if common.starts_with(t, "- ") {
+    let committed = yaml_commit(st)
+    let body = common.strip_prefix(t, "- ")
+    if common.key_is(body, "name") {
+      YamlState(..committed, current: common.after_colon(body), enabled: false)
+    } else {
+      committed
+    }
+  } else if common.key_is(t, "enabled") {
+    YamlState(..st, enabled: parse_bool(common.after_colon(t)))
+  } else if common.key_is(t, "system_prompt") && state_section(st) == "" {
+    YamlState(..st, systemPrompt: common.after_colon(t))
+  } else if common.key_is(t, "memory") && state_section(st) == "" {
+    YamlState(..st, memory: common.after_colon(t))
+  } else if common.key_is(t, "model") && state_section(st) == "" {
+    YamlState(..st, model: common.after_colon(t))
+  } else if common.key_is(t, "thinking_level") && state_section(st) == "" {
+    YamlState(..st, thinking: common.after_colon(t))
+  } else {
+    st
+  }
+}
+
+// 显式 role 的 agent.yaml 必须声明 version: 1；非法行与错版本都按硬错误处理。
+fn yaml_version(text) {
+  list.foldl(fn(found, raw) {
+    let t = str.trim(raw)
+    if str.length(found) > 0 {
+      found
+    } else if common.key_is(t, "version") {
+      common.after_colon(t)
+    } else {
+      found
+    }
+  }, "", str.split(text, "\n"))
+}
+
+fn bad_yaml_line(raw) {
+  let t = str.trim(raw)
+  str.length(t) > 0 && str.char_at(t, 0) != 35 &&
+    common.starts_with(t, "- ") == false && str.index_of(t, ":") < 0
+}
+
+fn has_bad_yaml_line(text) {
+  list.foldl(fn(bad, raw) { bad || bad_yaml_line(raw) }, false, str.split(text, "\n"))
+}
+
+fn parse_role_yaml(text) {
+  let initial = YamlState(section: "", current: "", enabled: false, systemPrompt: "",
+    memory: "", model: "", thinking: "", tools: dict.str_new(), toolOrder: nil, middlewares: nil)
+    let committed = yaml_commit(list.foldl(yaml_line, initial, str.split(text, "\n")))
+  match committed {
+    YamlState(section, current, enabled, systemPrompt, memory, model, thinking, tools, order, middlewares) ->
+      YamlState(section: section, current: current, enabled: enabled,
+        systemPrompt: systemPrompt, memory: memory, model: model, thinking: thinking,
+        tools: tools, toolOrder: list.reverse(order), middlewares: list.reverse(middlewares))
+  }
+}
+
+fn load_role(fs, ai_dir, name, skills) {
+  if str.length(name) == 0 {
+    result.Ok(RoleResult(default_role(skills), "", "", nil))
+  } else {
+    let role_dir = path.join(path.join(ai_dir, "roles"), name)
+        let yaml_path = path.join(role_dir, "agent.yaml")
+    if bool.not(dict.has_key(fs, yaml_path)) {
+      result.Err(str.concat("role not found: ", name))
+    } else {
+      let text = common.dict_str(fs, yaml_path, "")
+      let version = yaml_version(text)
+      if version != "1" {
+        result.Err(str.concat("unsupported agent config version: ",
+          if str.length(version) == 0 { "0" } else { version }))
+      } else if has_bad_yaml_line(text) {
+        result.Err(str.concat("failed to load role config: ", name))
+            } else {
+        let state = parse_role_yaml(text)
+        match state {
+          YamlState(_, _, _, system_prompt, memory, model, thinking, tools, order, middlewares) -> {
+            let prompt_path = if str.length(system_prompt) == 0 {
+              ""
+            } else {
+              path.join(role_dir, common.strip_prefix(system_prompt, "./"))
+            }
+            let base_prompt = if str.length(prompt_path) == 0 {
+              EMBEDDED_PROMPT
+            } else {
+              common.dict_str(fs, prompt_path, EMBEDDED_PROMPT)
+            }
+            let memory_path = if str.length(memory) == 0 { "" } else {
+              path.join(role_dir, common.strip_prefix(memory, "./"))
+            }
+            // 原版 pkg/agentconfig/config.go:108-114：role 的 memory 文件存在时以单个 "\n" 追加到
+            // system prompt 末尾；缺失静默跳过（无 warning）。
+            let prompt = if str.length(memory_path) > 0 && dict.has_key(fs, memory_path) {
+              str.concat(base_prompt, str.concat("\n", common.dict_str(fs, memory_path, "")))
+            } else {
+              base_prompt
+            }
+                                  let warning = if str.length(prompt_path) > 0 && bool.not(dict.has_key(fs, prompt_path)) {
+              cons(str.concat("WARN role ", str.concat(name, ": system_prompt missing, using default")), nil)
+            } else {
+              nil
+            }
+            let thinking_value = str.lower(str.trim(thinking))
+            if str.length(thinking_value) > 0 && bool.not(valid_thinking(thinking_value)) {
+              result.Err(str.concat("invalid thinking_level \"", str.concat(thinking,
+                "\" in agent config: valid values are off, minimal, low, medium, high, xhigh")))
+            } else {
+              result.Ok(RoleResult(Role(name: name,
+                systemPromptFile: prompt_path,
+                memoryFile: memory_path,
+                tools: tools, toolOrder: order, middlewares: middlewares, prompt: prompt),
+                model, thinking_value, warning))
+            }
+          }
+        }
+      }
+
+    }
+  }
+}
+
+// role 的 model 覆盖全局：provider/id 精确匹配，裸 id 复用 find_in 的首个匹配；
+// 未命中时沿用 raw-id 回退，只换 id，保留全局 provider/baseUrl/api。
+fn find_in_provider(models, provider, id) {
+  match models {
+    nil -> option.None
+    cons(m, rest) -> match m {
+      Model(mid, mp, _, _, _, _, _, _, _) ->
+        if mid == id && mp == provider { option.Some(m) } else { find_in_provider(rest, provider, id) }
+    }
+  }
+}
+
+fn model_with_id(m, id) {
+  match m {
+    Model(_, provider, baseUrl, api, contextWindow, maxTokens, reasoning, input, name) ->
+      Model(id: id, provider: provider, baseUrl: baseUrl, api: api,
+        contextWindow: contextWindow, maxTokens: maxTokens, reasoning: reasoning,
+        input: input, name: name)
+  }
+}
+
+fn override_model(model, models, value) {
+  let raw = str.trim(value)
+  if str.length(raw) == 0 {
+    model
+  } else {
+    let slash = str.index_of(raw, "/")
+    let matched = if slash < 0 {
+      find_in(models, raw)
+    } else {
+      find_in_provider(models, str.substr(raw, 0, slash),
+        str.substr(raw, slash + 1, str.length(raw) - slash - 1))
+    }
+    match matched {
+      option.Some(m) -> m
+      option.None -> if slash < 0 {
+        model_with_id(model, raw)
+      } else {
+        model_with_id(model, str.substr(raw, slash + 1, str.length(raw) - slash - 1))
+      }
+    }
+  }
+}
+
+// ---------- 对外 API ----------
+
+pub fn load(env, fs) {
+  let home = common.dict_str(env, "HOME", "")
+  let override = str.trim(common.dict_str(env, "AI_CONFIG_PATH", ""))
+  let ai_dir = path.join(home, ".ai")
+  let config_path = if str.length(override) > 0 { override } else { path.join(ai_dir, "config.json") }
+  let path_source = if str.length(override) > 0 { "override" } else { "default" }
+  let models_path = path.join(ai_dir, "models.json")
+      let role_name = str.trim(common.dict_str(env, "AI_ROLE", ""))
+
+  let cfg_load = read_json(fs, config_path,
+    str.concat("WARN config ", str.concat(config_path, ": missing, using defaults")),
+    str.concat("WARN config ", str.concat(config_path, ": bad JSON, using defaults")))
+  let models_loaded = load_models(fs, models_path)
+  let skills_loaded = load_skills(fs, env)
+
+  match load_role(fs, ai_dir, role_name, skills_of(skills_loaded)) {
+    result.Err(msg) -> result.Err(msg)
+    result.Ok(role_loaded) -> {
+      let base = config_from(json_root(cfg_load), config_path, path_source,
+        path.join(ai_dir, "ai-{pid}.log"))
+                  let warnings = list.append(json_warning(cfg_load),
+        list.append(models_warnings(models_loaded),
+          list.append(skills_warnings(skills_loaded), role_warning(role_loaded))))
+      match base {
+        Config(m, thinking, comp, conc, output, log, _, _, _, cpath, psrc, _) -> {
+          let from_role = role_thinking(role_loaded)
+          let effective_thinking = if str.length(from_role) == 0 { thinking } else { from_role }
+          result.Ok(Config(model: override_model(m, models_of(models_loaded), role_model(role_loaded)),
+            thinking: effective_thinking, compactor: comp,
+            concurrency: conc, toolOutput: output, log: log,
+            models: models_of(models_loaded), skills: skills_of(skills_loaded),
+            role: role_of(role_loaded), configPath: cpath, pathSource: psrc,
+            warnings: warnings))
+        }
+      }
+    }
+  }
+}
+
+pub fn find_model(cfg, id) {
+  match cfg {
+    Config(_, _, _, _, _, _, models, _, _, _, _, _) -> find_in(models, id)
+  }
+}
+
+fn find_in(models, id) {
+  match models {
+    nil -> option.None
+    cons(m, rest) -> match m {
+      Model(mid, _, _, _, _, _, _, _, _) -> if mid == id { option.Some(m) } else { find_in(rest, id) }
+    }
+  }
+}
+
+pub fn role_prompt(cfg) {
+  match cfg {
+    Config(_, _, _, _, _, _, _, _, Role(_, _, _, _, _, _, prompt), _, _, _) -> prompt
+  }
+}
+
+pub fn visible_tools(cfg) {
+  match cfg {
+    Config(_, _, _, _, _, _, _, _, Role(_, _, _, tools, order, _, _), _, _, _) ->
+      list.filter(fn(n) {
+        match dict.get(tools, n) {
+          option.Some(enabled) -> enabled
+          option.None -> false
+        }
+      }, order)
+  }
+}

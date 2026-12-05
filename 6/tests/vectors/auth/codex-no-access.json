@@ -1,0 +1,14 @@
+{
+  "id": "auth/codex-no-access",
+  "module": "auth",
+  "source": "R5 原版实测 + 原源码：/Users/genius/project/ai/pkg/auth/codex_oauth.go:393-460（缺 access 不能解析出 key）；原 ai6 只认 apiKey|key|token，OAuth 条目被静默丢弃",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "provider": "openai-codex",
+    "env": {"HOME": "/home/ai6", "AI6_NOW_MS": "1700000000000"},
+    "files": {
+      "/home/ai6/.ai/auth.json": "{\"openai-codex\":{\"type\":\"oauth\",\"refresh\":\"CODEX-REFRESH\",\"expires\":1800000000000}}"
+    }
+  },
+  "expect": {"error": "missing API key for provider openai-codex: set OPENAI-CODEX_API_KEY or add /home/ai6/.ai/auth.json"}
+}

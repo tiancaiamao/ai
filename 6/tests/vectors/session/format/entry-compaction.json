@@ -1,0 +1,21 @@
+{
+  "id": "session/format/entry-compaction",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/entries.go:57-68 SessionEntry；实测 ~/.ai/sessions/--Applications-ZCode.app--/06a7bc28-7005-47c9-a82e-ef721af35648/messages.jsonl:70",
+  "normalize": [],
+  "input": {
+    "line": "{\"extra\":\"drop me\",\"firstKeptEntryId\":\"m-2\",\"id\":\"c-1\",\"parentId\":\"m-1\",\"snapshotRef\":\"compactions/compaction_c-1.jsonl\",\"summary\":\"older context\",\"timestamp\":\"2026-11-27T00:00:02Z\",\"tokensBefore\":1234,\"type\":\"compaction\"}"
+  },
+  "expect": {
+    "entry": {
+      "type": "compaction",
+      "id": "c-1",
+      "parentId": "m-1",
+      "timestamp": "2026-11-27T00:00:02Z",
+      "snapshotRef": "compactions/compaction_c-1.jsonl",
+      "summary": "older context",
+      "tokensBefore": 1234,
+      "firstKeptEntryId": "m-2"
+    }
+  }
+}

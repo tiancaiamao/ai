@@ -1,0 +1,473 @@
+// tests/history_cli_test.ta — L1：W8-4a history CLI 命令面与寻址（G8.4 前半）。
+// 覆盖：route 白名单两种 handlers 变体 dispatch（AC1/AC4）、四 action flags 解析
+//（O10 只列本 action flag）、H2 显式寻址（精确/前缀/歧义候选/无 cwd 自动选择/
+// --session 逃生门）、H5 window-id 误用提示、windows 有界与排序。全程只读（H1）：
+// 向量断言零 mutation fs 调用、WAL 不变。向量来源见 tests/ORIGIN.md「W8-4a」节；
+// 契约输出（列头/有界/JSON）归 W8-4b，本轮过渡输出只断 exit/包含性。
+
+import "ai6:modules/ctl/flags" as flags
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/session/actor" as actor
+import "ai6:src/main" as cli
+import "ai6:tests/fake_session" as fake_session
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// ---------- 断言 helpers（对齐 history_test 风格） ----------
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn label(v, case, what) {
+  str.concat(harness.vector_id(v), str.concat("/", str.concat(case,
+    str.concat(": ", what))))
+}
+
+fn vec_str(v, case, what, got, want) {
+  harness.expect_str(label(v, case, what), got, want)
+}
+
+fn vec_int(v, case, what, got, want) {
+  vec_str(v, case, what, str.from_int(got), str.from_int(want))
+}
+
+fn vec_bool(v, case, what, got, want) {
+  vec_str(v, case, what, if got { "true" } else { "false" },
+    if want { "true" } else { "false" })
+}
+
+fn vec_list(v, case, what, got, want) {
+  harness.expect_list_str(label(v, case, what), got, want)
+}
+
+fn strings_of(v) { list.map(json.string_value, json.array_items(v)) }
+
+fn run_vector(path, run) {
+  let v = harness.load_vector(path)
+  print(str.concat("== ", str.concat(harness.vector_id(v), " ==")))
+  run(v, path)
+}
+
+// ---------- out/err 收集 actor（history 输出为注入打印机，收进列表断言） ----------
+
+type OutMsg { OutMsg(line : String, reply : Pid) }
+type OutGet { OutGet(reply : Pid) }
+type OutLines { OutLines(xs : List(String)) }
+
+fn collector(xs) {
+  match recv() {
+    OutMsg(line, reply) -> {
+      let _ = send(reply, 0)
+      collector(cons(line, xs))
+    }
+        OutGet(reply) -> {
+      let _ = send(reply, OutLines(list.reverse(xs)))
+      collector(nil)
+    }
+  }
+}
+
+fn out_printer(col) {
+  fn(s) {
+    let _ = send(col, OutMsg(s, self()))
+    recv()
+    0
+  }
+}
+
+fn out_lines(col) {
+  let _ = send(col, OutGet(self()))
+  match recv() { OutLines(xs) -> xs }
+}
+
+// ---------- dispatch recorder actor（AC1/AC4：两种 handlers 变体） ----------
+
+type RecMsg { RecMsg(call : String, reply : Pid) }
+type RecGet { RecGet(reply : Pid) }
+type RecList { RecList(xs : List(String)) }
+
+fn recorder(xs) {
+  match recv() {
+    RecMsg(call, reply) -> {
+      let _ = send(reply, 0)
+      recorder(cons(call, xs))
+    }
+    RecGet(reply) -> {
+      let _ = send(reply, RecList(list.reverse(xs)))
+      recorder(xs)
+    }
+  }
+}
+
+fn record(rec, call) {
+  let _ = send(rec, RecMsg(call, self()))
+  recv()
+}
+
+fn rec_calls(rec) {
+  let _ = send(rec, RecGet(self()))
+  match recv() { RecList(xs) -> xs }
+}
+
+// AC1 + AC4：route 白名单加 history 后，四种 action 在 CliHandlers 与
+// CliHandlersAcp 两个变体下都 dispatch 到同一 history handler；空 rest 也到达。
+fn test_dispatch() {
+  let rec = spawn(fn { recorder(nil) })
+  let hh = fn(args) { record(rec, str.concat("history|", str.join(args, ","))); 0 }
+  let h = cli.CliHandlers(
+    fn(args) { record(rec, "serve"); 0 },
+    fn(args) { record(rec, "watch"); 0 },
+    fn(args) { record(rec, "send"); 0 },
+    fn(args) { record(rec, "kill"); 0 },
+    fn(args) { record(rec, "ls"); 0 },
+    hh,
+    fn(cmd) { record(rec, str.concat("help|", cmd)); 0 },
+    fn(name) { record(rec, str.concat("unknown|", name)); 2 })
+  let ha = cli.CliHandlersAcp(
+    fn(args) { record(rec, "serve"); 0 },
+    fn(args) { record(rec, "watch"); 0 },
+    fn(args) { record(rec, "send"); 0 },
+    fn(args) { record(rec, "kill"); 0 },
+    fn(args) { record(rec, "ls"); 0 },
+    fn(args) { record(rec, "acp"); 0 },
+    hh,
+    fn(cmd) { record(rec, str.concat("help|", cmd)); 0 },
+    fn(name) { record(rec, str.concat("unknown|", name)); 2 })
+  let exits =
+    cli.dispatch(cons("history", cons("windows", cons("--id", cons("r1", nil)))), h) +
+    cli.dispatch(cons("history", cons("list", nil)), h) +
+    cli.dispatch(cons("history", cons("read", cons("--entry", cons("e-1", nil)))), h) +
+    cli.dispatch(cons("history", cons("search", cons("q", nil))), h) +
+    cli.dispatch(cons("history", cons("windows", cons("--id", cons("r1", nil)))), ha) +
+    cli.dispatch(cons("history", nil), ha)
+  harness.expect_list_str("cli/history dispatch calls", rec_calls(rec),
+    ["history|windows,--id,r1", "history|list", "history|read,--entry,e-1",
+     "history|search,q", "history|windows,--id,r1", "history|"]) +
+  harness.expect_int("cli/history dispatch exits", exits, 0)
+}
+
+// ---------- fake fs（把 fake_session 的 actor.Fs 包成 ctl.Fs；只读字段对齐） ----------
+
+fn ctl_fs_of(ff) {
+  match fake_session.fs(ff) {
+    actor.Fs(read, write, mkdir_p, _, _, _, _, _, _, list_dir) ->
+      ctl.Fs(read, write, mkdir_p, fn(a, b) { 0 }, list_dir)
+  }
+}
+
+// run.json fixture；marker 文件（路径即 run 目录名）让 fake list_dir(runs_root)
+// 能列出 run 目录名（与 registry 测试同口径）。
+fn run_json(id, session) {
+  json.write(json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(id)),
+    dict.Entry("session", json.JStr(session)),
+    dict.Entry("status", json.JStr("done"))
+  ])))
+}
+
+// ---------- addressing（H2） ----------
+
+// 构造 runs fixture：runs 对象 name→meta；meta 是 object 则写 run.json，
+// 否则写坏 JSON（覆盖「坏 run.json 跳过」）。marker 让 list_dir 列出目录名。
+fn runs_files(input) {
+  list.foldl(fn(acc, f) {
+    let name = json.string_value(json.field_key(f))
+    let dir = paths.run_dir_from_name(js(input, "home", ""), name)
+    let meta = json.field_value(f)
+        dict.insert(dict.insert(acc, dir, ""),
+      str.concat(dir, "/run.json"),
+      if json.is_object(meta) {
+        json.write(json.JObj(dict.insert(json.object_dict(meta), "id", json.JStr(name))))
+      } else { "not-json{" })
+  }, dict.str_new(), json.object_fields(json.object_get(input, "runs")))
+}
+
+fn err_eq(v, case, c, msg) {
+  match json.object_get(c, "want_err") {
+    x -> if null?(x) { 0 } else {
+      vec_str(v, case, "err", msg, json.string_value(x))
+    }
+  }
+}
+
+fn contains_one(v, case, what, joined, needle) {
+  if str.length(needle) == 0 { 0 } else {
+    vec_bool(v, case, what, str.index_of(joined, needle) >= 0, true)
+  }
+}
+
+fn last_of(xs) {
+  match xs {
+    nil -> ""
+    cons(x, rest) -> match rest {
+      nil -> x
+      cons(_, _) -> last_of(rest)
+    }
+  }
+}
+
+// 通道分离（W8-4b H9）：out_contains/out_not_contains 只看 stdout，
+// err_contains* 只看 stderr —— 诊断/警告必须走 stderr。
+fn contains_checks(v, case, outs, errs, c) {
+  contains_one(v, case, "err_contains", errs, js(c, "err_contains", "")) +
+  contains_one(v, case, "err_contains2", errs, js(c, "err_contains2", "")) +
+  (if str.length(js(c, "err_not_contains", "")) == 0 { 0 } else {
+    vec_bool(v, case, "err_not_contains",
+      str.index_of(errs, js(c, "err_not_contains", "")) < 0, true)
+  }) +
+    contains_one(v, case, "out_contains", outs, js(c, "out_contains", "")) +
+  contains_one(v, case, "out_contains2", outs, js(c, "out_contains2", "")) +
+  (if str.length(js(c, "out_not_contains", "")) == 0 { 0 } else {
+    vec_bool(v, case, "out_not_contains",
+      str.index_of(outs, js(c, "out_not_contains", "")) < 0, true)
+  })
+}
+
+fn run_address_cases(v, home, fs, root_of, cases, acc) {
+  match cases {
+    nil -> acc
+    cons(c, rest) -> {
+      let case = js(c, "case", "")
+      match cli.history_resolve(fs, home, root_of, js(c, "id", ""),
+        js(c, "session", "")) {
+        cli.HistoryTarget(root, sid, dir, msg, candidates) -> {
+          let cand = json.object_get(c, "want_candidates")
+          run_address_cases(v, home, fs, root_of, rest, acc +
+            err_eq(v, case, c, msg) +
+            vec_str(v, case, "sid", sid, js(c, "want_sid", "")) +
+            vec_str(v, case, "root", root, js(c, "want_root", "")) +
+            vec_str(v, case, "dir", dir, js(c, "want_dir", "")) +
+            contains_one(v, case, "err_contains", msg, js(c, "want_err_contains", "")) +
+            (if json.is_array(cand) {
+              vec_list(v, case, "candidates", candidates, strings_of(cand))
+            } else { 0 }))
+        }
+      }
+    }
+  }
+}
+
+fn run_addressing(v, path) {
+  let input = json.object_get(v, "input")
+  let ff = fake_session.new_fs(runs_files(input), nil)
+  // P2-2 口径：root_of(cwd) 把 run.json 的 cwd 映射到 session 根；测试里把 cwd
+  // 直接当作已解析的根，cwd 缺失回退 fixture 的 gitRoot（同 real_history 注入口）。
+  let git_root = js(input, "gitRoot", "")
+  let root_of = fn(cwd) { if str.length(cwd) == 0 { git_root } else { cwd } }
+  run_address_cases(v, js(input, "home", ""), ctl_fs_of(ff), root_of,
+    json.array_items(json.object_get(input, "cases")), 0)
+}
+
+// ---------- flag matrix（O10） ----------
+
+fn check_flags(v, case, f, checks) {
+  list.foldl(fn(acc, field) {
+    let k = json.string_value(json.field_key(field))
+    let jv = json.field_value(field)
+    if json.is_bool(jv) {
+      acc + vec_bool(v, case, k, flags.bool(f, k), json.bool_value(jv))
+    } else {
+      acc + vec_str(v, case, k, flags.string(f, k, ""), json.string_value(jv))
+    }
+  }, 0, json.object_fields(checks))
+}
+
+fn run_flag_cases(v, cases, acc) {
+  match cases {
+    nil -> acc
+    cons(c, rest) -> {
+      let case = js(c, "case", "")
+      let got = cli.history_flags(js(c, "action", ""),
+        strings_of(json.object_get(c, "args")))
+      let ok_want = json.bool_value(json.object_get(c, "ok"))
+      let f1 = match got {
+        result.Err(msg) ->
+          vec_bool(v, case, "ok", false, ok_want) +
+          contains_one(v, case, "err_contains", msg, js(c, "err_contains", ""))
+        result.Ok(f) ->
+          vec_bool(v, case, "ok", true, ok_want) +
+          check_flags(v, case, f, json.object_get(c, "check"))
+      }
+      run_flag_cases(v, rest, acc + f1)
+    }
+  }
+}
+
+fn run_flag_matrix(v, path) {
+  run_flag_cases(v, json.array_items(json.object_get(
+    json.object_get(v, "input"), "cases")), 0)
+}
+
+// ---------- misuse + exit codes（H5；--session 逃生门寻址避免 runs fixture） ----------
+
+fn run_misuse_cases(v, fs, col, ecol, cases, acc) {
+  match cases {
+    nil -> acc
+    cons(c, rest) -> {
+      let case = js(c, "case", "")
+      let args = list.append(strings_of(json.object_get(c, "args")),
+        cons("--session", cons("/x/sess-h", nil)))
+      let code = cli.history_run(fs, "/home/x", fn(_) { "/repo" },
+        js(c, "action", ""), args, out_printer(col), out_printer(ecol))
+      let outs = str.join(out_lines(col), "\n")
+      let errs = str.join(out_lines(ecol), "\n")
+      run_misuse_cases(v, fs, col, ecol, rest, acc +
+        vec_int(v, case, "exit", code, json.int_value(json.object_get(c, "exit"))) +
+        contains_checks(v, case, outs, errs, c))
+    }
+  }
+}
+
+fn run_misuse(v, path) {
+  let input = json.object_get(v, "input")
+  let wal = str.join(strings_of(json.object_get(input, "lines")), "")
+  let ff = fake_session.new_fs(
+    dict.insert(dict.str_new(), "/x/sess-h/messages.jsonl", wal), nil)
+  run_misuse_cases(v, ctl_fs_of(ff), spawn(fn { collector(nil) }),
+    spawn(fn { collector(nil) }),
+    json.array_items(json.object_get(input, "cases")), 0)
+}
+
+// ---------- windows / 四 action 端到端（AC1 + H1 只读负向断言） ----------
+
+fn run_actions(v, fs, home, root_of, extra, col, ecol, actions, acc) {
+  match actions {
+    nil -> acc
+    cons(c, rest) -> {
+      let case = js(c, "case", "")
+      let code = cli.history_run(fs, home, root_of, js(c, "action", ""),
+        list.append(strings_of(json.object_get(c, "args")), extra),
+        out_printer(col), out_printer(ecol))
+      let outs = out_lines(col)
+      let errs = out_lines(ecol)
+      let out_want = json.object_get(c, "out")
+      let last_want = json.object_get(c, "out_last")
+      run_actions(v, fs, home, root_of, extra, col, ecol, rest, acc +
+        vec_int(v, case, "exit", code, json.int_value(json.object_get(c, "exit"))) +
+        contains_checks(v, case, str.join(outs, "\n"), str.join(errs, "\n"), c) +
+        (if json.is_array(out_want) {
+          vec_list(v, case, "out lines", outs, strings_of(out_want))
+        } else { 0 }) +
+        (if json.is_string(last_want) {
+          vec_str(v, case, "out_last", last_of(outs), json.string_value(last_want))
+        } else { 0 }))
+    }
+  }
+}
+
+fn run_windows_cli(v, path) {
+  let input = json.object_get(v, "input")
+  let home = js(input, "home", "")
+  let wal_path = actor.messages_path(home, js(input, "gitRoot", ""),
+    js(input, "sessionId", ""))
+  let wal = str.join(strings_of(json.object_get(input, "lines")), "")
+  let run_dir = paths.run_dir_from_name(home, js(input, "runId", ""))
+    let files0 = dict.insert(
+    dict.insert(
+      dict.insert(dict.str_new(), str.concat(run_dir, "/run.json"),
+        run_json(js(input, "runId", ""), js(input, "sessionId", ""))),
+      run_dir, ""),
+    wal_path, wal)
+  // 可选 files：相对 session 目录的附加 fixture（快照/归档页），W8-4b H7 用。
+  let sess = actor.session_dir(home, js(input, "gitRoot", ""),
+    js(input, "sessionId", ""))
+  let files = list.foldl(fn(acc, f) {
+    dict.insert(acc,
+      str.concat(sess, str.concat("/", js(f, "path", ""))),
+      str.join(strings_of(json.object_get(f, "lines")), ""))
+  }, files0, json.array_items(json.object_get(input, "files")))
+  let ff = fake_session.new_fs(files, nil)
+  let before = fake_session.fs_content(ff, wal_path)
+  // P2-2 口径：cwd 直接当作已解析的 session 根，缺失回退 gitRoot（测试无真 git）。
+  let git_root = js(input, "gitRoot", "")
+  let root_of = fn(cwd) { if str.length(cwd) == 0 { git_root } else { cwd } }
+  let failures = run_actions(v, ctl_fs_of(ff), home, root_of, nil,
+    spawn(fn { collector(nil) }), spawn(fn { collector(nil) }),
+    json.array_items(json.object_get(input, "actions")), 0)
+  let calls = fake_session.fs_calls(ff)
+  let mutations = list.filter(fn(c) {
+    str.index_of(c, "write:") >= 0 || str.index_of(c, "append:") >= 0 ||
+      str.index_of(c, "mkdir:") >= 0 || str.index_of(c, "lock:") >= 0 ||
+      str.index_of(c, "unlock:") >= 0
+  }, calls)
+  failures +
+  vec_int(v, "read-only", "no mutating fs call", list.length(mutations), 0) +
+  vec_str(v, "read-only", "WAL unchanged", fake_session.fs_content(ff, wal_path), before)
+}
+
+// ---------- W8-6-fix 回归（P2-1 --session sdir / P2-2 --id run cwd） ----------
+// 向量来源：.pge/review-phase-H.md finding 1/2 + task W8-6-fix 推导（登记
+// tests/ORIGIN.md「W8-6-fix」节）。P2-1：--session 下快照/归档与 WAL 同源，都以
+// 用户给的目录为根；P2-2：--id 以 run.json cwd 推导 session 根（测试把 cwd 直接
+// 当作已解析的根，同 run_windows_cli 口径；无 cwd 回退 gitRoot）。
+fn run_fix_vec(v, path) {
+  let input = json.object_get(v, "input")
+  let home = js(input, "home", "")
+  let git_root = js(input, "gitRoot", "")
+  let run_id = js(input, "runId", "")
+  let run_cwd = js(input, "runCwd", "")
+  let sess_dir_flag = js(input, "sessionDir", "")
+  let run_root = if str.length(run_cwd) == 0 { git_root } else { run_cwd }
+  let sdir = if str.length(sess_dir_flag) > 0 { sess_dir_flag } else {
+    actor.session_dir(home, run_root, js(input, "sessionId", ""))
+  }
+  let wal_path = str.concat(sdir, "/messages.jsonl")
+  let wal = str.join(strings_of(json.object_get(input, "lines")), "")
+  let files0 = dict.insert(dict.str_new(), wal_path, wal)
+  let files1 = if str.length(run_id) == 0 { files0 } else {
+    let run_dir = paths.run_dir_from_name(home, run_id)
+    dict.insert(dict.insert(files0, str.concat(run_dir, "/run.json"),
+      json.write(json.JObj(dict.str_from_list([
+        dict.Entry("id", json.JStr(run_id)),
+        dict.Entry("session", json.JStr(js(input, "sessionId", ""))),
+        dict.Entry("cwd", json.JStr(run_cwd)),
+        dict.Entry("status", json.JStr("done"))])))),
+      run_dir, "")
+  }
+  let files = list.foldl(fn(acc, f) {
+    dict.insert(acc, str.concat(sdir, str.concat("/", js(f, "path", ""))),
+      str.join(strings_of(json.object_get(f, "lines")), ""))
+  }, files1, json.array_items(json.object_get(input, "files")))
+  let ff = fake_session.new_fs(files, nil)
+  let before = fake_session.fs_content(ff, wal_path)
+  let extra = if str.length(sess_dir_flag) > 0 {
+    cons("--session", cons(sdir, nil))
+  } else {
+    cons("--id", cons(run_id, nil))
+  }
+  let root_of = fn(cwd) { if str.length(cwd) == 0 { git_root } else { cwd } }
+  let failures = run_actions(v, ctl_fs_of(ff), home, root_of, extra,
+    spawn(fn { collector(nil) }), spawn(fn { collector(nil) }),
+    json.array_items(json.object_get(input, "actions")), 0)
+  let calls = fake_session.fs_calls(ff)
+  let mutations = list.filter(fn(c) {
+    str.index_of(c, "write:") >= 0 || str.index_of(c, "append:") >= 0 ||
+      str.index_of(c, "mkdir:") >= 0 || str.index_of(c, "lock:") >= 0 ||
+      str.index_of(c, "unlock:") >= 0
+  }, calls)
+  failures +
+  vec_int(v, "read-only", "no mutating fs call", list.length(mutations), 0) +
+  vec_str(v, "read-only", "WAL unchanged", fake_session.fs_content(ff, wal_path),
+    before)
+}
+
+fn main() {
+  let failures =
+    test_dispatch() +
+    run_vector("tests/vectors/history-cli/addressing.json", run_addressing) +
+    run_vector("tests/vectors/history-cli/flag-matrix.json", run_flag_matrix) +
+    run_vector("tests/vectors/history-cli/misuse.json", run_misuse) +
+    run_vector("tests/vectors/history-cli/windows-cli.json", run_windows_cli) +
+    run_vector("tests/vectors/history-cli/contract.json", run_windows_cli) +
+    run_vector("tests/vectors/history-cli/warns.json", run_windows_cli) +
+    run_vector("tests/vectors/history-cli/session-dir-root.json", run_fix_vec) +
+    run_vector("tests/vectors/history-cli/id-run-cwd.json", run_fix_vec)
+  harness.finish("history_cli", failures)
+}

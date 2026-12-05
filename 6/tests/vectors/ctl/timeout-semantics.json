@@ -1,0 +1,33 @@
+{
+  "id": "ctl/timeout-semantics",
+  "module": "ctl",
+  "source": "原项目锚点 subcommand/send/send.go:24,101-147（4m 默认/0 unlimited/STILL IN FLIGHT 文案）、subcommand/run/watch_model.go:413（10m 默认）；F-GS1-4 实测 60s 硬上限与 fromSeq=1 重复重放",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "watch-timeout-semantics",
+    "home": "/tmp/ai6-timeout-home",
+    "from_seq": 1,
+    "timeout": "1m",
+    "message_text": "2s"
+  },
+  "expect": {
+    "send_default_ms": 240000,
+    "watch_default_ms": 600000,
+    "duration_empty": 240000,
+    "duration_2s": 2000,
+    "duration_1m": 60000,
+    "duration_2": 2000,
+    "duration_zero": 0,
+    "message_needles": [
+      "STILL IN FLIGHT",
+      "未完成",
+      "ai watch --id",
+      "ai send --id"
+    ],
+    "resubscribe_from_seq": 3,
+    "resubscribe_count": 1,
+    "reconnect_exit_code": 0
+  }
+}

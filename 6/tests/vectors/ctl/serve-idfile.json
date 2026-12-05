@@ -1,0 +1,57 @@
+{
+  "id": "ctl/serve-idfile",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/run/run.go:352-353（--id-file 写 id+\"\\n\" 纯文本）；用户验收场景：B1 Bug 3（2026-11-28 实测 subagent 用 ID=$(cat $ID_FILE) 取 id，ai6 旧 JSON 破坏互操作）。ai6 内部注册副本 run.json 继续保留 JSON（socket/pid），本次由规格推导拆分写盘",
+  "normalize": [
+    "sort:fields",
+    "replace:HOME",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/home/ai6-t1a",
+    "id": "run-42",
+    "pid": 4321,
+    "port": 21001,
+    "now": "2026-11-22T01:10:00Z",
+    "name": "demo",
+    "role": "coder",
+    "id_file": "/tmp/ai6-t1a/serve.id",
+    "argv": [
+      "serve",
+      "--id-file",
+      "/tmp/ai6-t1a/serve.id",
+      "--id",
+      "run-42",
+      "--name",
+      "demo",
+      "--role",
+      "coder"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "id_file_bytes": "run-42\n",
+    "listen_call": "listen|127.0.0.1:21001",
+    "forbidden_call": "proc|tmux",
+    "id_file_write": "write|/tmp/ai6-t1a/serve.id|run-42\n",
+    "meta_file": "/home/ai6-t1a/.ai/runs/run-42/run.json",
+    "meta_file_write": "write|/home/ai6-t1a/.ai/runs/run-42/run.json|",
+    "internal_meta": {
+      "id": "run-42",
+      "pid": 4321,
+      "socket": "127.0.0.1:21001",
+      "role": "coder",
+      "name": "demo",
+            "createdAt": "1763761200",
+      "cwd": "/tmp/ai6-cwd",
+      "status": "running",
+      "started_at": 1763761200,
+      "finished_at": 0,
+      "pid_start_time": 1000,
+      "session": "session-run-42-2026-11-22T01:10:00Z",
+      "acpSocket": ""
+    },
+    "registry_file": "/home/ai6-t1a/.ai/runs/registry.json",
+    "single_line": true
+  }
+}

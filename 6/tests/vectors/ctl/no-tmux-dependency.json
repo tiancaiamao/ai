@@ -1,0 +1,78 @@
+{
+  "id": "ctl/no-tmux-dependency",
+  "module": "ctl",
+  "source": "用户实测 2026-11-22（bin/ai kill <id> 打印 can't find session: agent-<id>-...）；原版 docs/adr/003-tmux-subagent.md 状态 Superseded + docs/architecture.md Decision 4（bridge-per-agent, No tmux dependency）+ CHANGELOG.md 2026-04（detached process + Unix socket control plane, No tmux dependency）；docs/modules/07-ctl-subagent.md §5 R7.1/R7.9 去 tmux 后的规格推导",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-notmux",
+    "id": "run-legacy",
+    "pid": 9301,
+    "port": 25001,
+    "now": "2026-11-22T12:00:00Z",
+    "name": "legacy",
+    "id_file": "/tmp/ai6-notmux.id",
+    "argv": [
+      "serve",
+      "--id-file",
+      "/tmp/ai6-notmux.id",
+      "--id",
+      "run-legacy",
+      "--name",
+      "legacy"
+    ],
+    "registry": {
+      "run-legacy": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-notmux/.ai/runs/run-legacy/run.json": "{\"id\":\"run-legacy\",\"pid\":9301,\"socket\":\"127.0.0.1:25001\",\"tmux\":\"agent-run-legacy\",\"role\":\"coder\",\"name\":\"legacy\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}"
+    },
+    "alive_pids": [
+      "9301"
+    ],
+    "wait_result": "alive"
+  },
+  "expect": {
+    "code": 0,
+    "forbidden_calls": [
+      "proc|tmux",
+      "killtmux|"
+    ],
+    "kill_code": 0,
+    "shutdown_socket": "127.0.0.1:25001",
+    "killed_pids": [
+      "9301",
+      "9301"
+    ],
+    "kill_signals": [
+      "TERM",
+      "KILL"
+    ],
+    "wait_calls": [
+      "9301|5000",
+      "9301|1000"
+    ],
+    "registry_after": {
+      "run-legacy": "killed"
+    },
+    "id_file_bytes": "run-legacy\n",
+    "meta_file": "/tmp/ai6-notmux/.ai/runs/run-legacy/run.json",
+    "meta_keys": [
+      "id",
+      "pid",
+      "socket",
+      "role",
+      "name",
+      "createdAt",
+      "cwd",
+      "status",
+      "started_at",
+      "finished_at",
+      "pid_start_time",
+      "session",
+      "acpSocket"
+    ]
+  }
+}

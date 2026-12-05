@@ -1,0 +1,12 @@
+{
+  "id": "transport/unix-live-in-use",
+  "module": "transport",
+  "source": "T-UDS /tmp/T-UDS-report.md §错误区分（活 socket 探测 → 'in_use）；原版 bind 冲突语义",
+  "normalize": [],
+  "input": {
+    "listen_twice": "<tmp>/control.sock"
+  },
+  "expect": {
+    "error": "in_use"
+  }
+}

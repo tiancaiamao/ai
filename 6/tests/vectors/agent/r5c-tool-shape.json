@@ -1,0 +1,131 @@
+{
+  "id": "agent/r5c-tool-shape",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/app/rpc_app.go:193-201（message_end 先落 assistant）、pkg/session/entries.go（toolResult 字段）；用户验收 /tmp/fix-r5c-task.md D2 验收 3 / D3 验收 1/3/4；docs/modules/04-session.md R4.11、08-trace.md R8.10；W11-3b：TextDelta→text_delta（C/llm，补 delta 字段）、tool.exec→tool_execution（X/tool，dur_ms→duration_ms），新增事件镜像（turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end，I/event）与诊断事件（tool_call_invalid_args/tool_call_unresolved/llm_response_json）；见 tests/ORIGIN.md W11-3b",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-r5c-shape",
+      "text": "read+write",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read",
+      "write"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "A"
+      },
+      {
+        "name": "write",
+        "ok": false,
+        "output": "BOOM"
+      }
+    ],
+    "expected_concurrency": 2,
+    "release_order": [
+      0,
+      1
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"path\":\"a\"}",
+        "tool_call_delta:c2|write|{\"path\":\"b\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "text_delta:DONE",
+        "done:3:4"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolStart",
+      "ToolEnd",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolStart:c2|write",
+      "ToolEnd:c1|true|A",
+      "ToolEnd:c2|false|BOOM",
+      "TokenUsage:1|2",
+      "TextDelta:DONE",
+      "TokenUsage:3|4",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|read+write||",
+      "assistant|||c1:read:{\"path\":\"a\"},c2:write:{\"path\":\"b\"}",
+      "toolResult|A|c1|",
+      "toolResult|BOOM|c2|",
+      "assistant|DONE||"
+    ],
+    "wal_stop_reasons": [
+      "",
+      "tool_calls",
+      "",
+      "",
+      "stop"
+    ],
+    "wal_tool_names": [
+      "",
+      "",
+      "read",
+      "write",
+      ""
+    ],
+    "wal_key_sets": [
+      "content,op,role,timestamp,toolCallId,toolCalls",
+      "content,op,role,stopReason,timestamp,toolCallId,toolCalls",
+      "content,op,role,timestamp,toolCallId,toolCalls,toolName",
+      "content,op,role,timestamp,toolCallId,toolCalls,toolName",
+      "content,op,role,stopReason,timestamp,toolCallId,toolCalls"
+    ],
+    "tool_exec_fields": [
+      "tool_execution|X|{\"duration_ms\":0,\"name\":\"read\",\"tool_call_id\":\"c1\"}",
+      "tool_execution|X|{\"duration_ms\":0,\"name\":\"write\",\"ok\":false,\"tool_call_id\":\"c2\"}"
+    ],
+    "turn_end_fields": [
+      "turn|B|{}",
+      "turn|E|{\"reason\":\"done\"}"
+    ],
+    "llm_calls": 2,
+    "tool_calls": [
+      "read|{\"path\":\"a\"}",
+      "write|{\"path\":\"b\"}"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "done"
+    ]
+  }
+}

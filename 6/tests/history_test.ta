@@ -1,0 +1,361 @@
+// tests/history_test.ta — L1：W8-3a history 读侧数据面前半（windows / 寻址 / id 类型 / 发布门）。
+// 向量只读；所有文件副作用经 fake_session.Fs 注入；不跑 actor 写路径、不产生 turn。
+
+import "ai6:modules/session/actor" as actor
+import "ai6:modules/session/format" as format
+import "ai6:modules/session/history" as history
+import "ai6:tests/fake_session" as fake_session
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jb(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn label(v, case, what) {
+  str.concat(harness.vector_id(v), str.concat("/", str.concat(case,
+    str.concat(": ", what))))
+}
+
+fn vec_str(v, case, what, got, want) {
+  harness.expect_str(label(v, case, what), got, want)
+}
+
+fn vec_bool(v, case, what, got, want) {
+  vec_str(v, case, what, if got { "true" } else { "false" },
+    if want { "true" } else { "false" })
+}
+
+fn vec_list(v, case, what, got, want) {
+  harness.expect_list_str(label(v, case, what), got, want)
+}
+
+
+fn input_of(v) { json.object_get(v, "input") }
+fn expect_of(v) { json.object_get(v, "expect") }
+fn lines_of(v) {
+  list.map(json.string_value, json.array_items(json.object_get(input_of(v), "lines")))
+}
+fn wal_of(v) { str.join(lines_of(v), "") }
+fn wal_path(input) {
+  actor.messages_path(js(input, "home", ""), js(input, "gitRoot", ""),
+    js(input, "sessionId", ""))
+}
+
+fn state_of(v) { format.replay(lines_of(v)) }
+fn replay_failures(v, case) {
+  match state_of(v) {
+    result.Ok(_) -> 0
+    result.Err(err) -> vec_str(v, case, "WAL replay", format.error_kind(err), "")
+  }
+}
+fn messages_of(v) {
+  match state_of(v) {
+    result.Ok(s) -> json.array_items(json.object_get(s, "messages"))
+    result.Err(_) -> nil
+  }
+}
+fn windows_of(v) {
+  match history.windows_of_text(wal_of(v)) {
+    result.Ok(wins) -> wins
+    result.Err(_) -> nil
+  }
+}
+fn strings_of(v) { list.map(json.string_value, json.array_items(v)) }
+
+fn run_vector(path, run) {
+  let v = harness.load_vector(path)
+  print(str.concat("== ", str.concat(harness.vector_id(v), " ==")))
+  run(v, path)
+}
+
+// AC1 + AC5：线性 id 序列精确、window 类型明确；调用后 WAL 不变且无任何写入记账。
+fn run_windows(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let p = wal_path(input)
+  let wal = wal_of(v)
+  let ff = fake_session.new_fs(dict.insert(dict.str_new(), p, wal), nil)
+  let before = fake_session.fs_content(ff, p)
+  let got = history.windows(fake_session.fs(ff), js(input, "home", ""),
+    js(input, "gitRoot", ""), js(input, "sessionId", ""))
+  let after = fake_session.fs_content(ff, p)
+  let wins = match got {
+    result.Ok(w) -> w
+    result.Err(err) -> {
+      let _ = vec_str(v, path, "windows error", format.error_kind(err), "")
+      nil
+    }
+  }
+  let calls = fake_session.fs_calls(ff)
+  let mutations = list.filter(fn(c) {
+    str.index_of(c, "write:") >= 0 || str.index_of(c, "append:") >= 0 ||
+      str.index_of(c, "mkdir:") >= 0 || str.index_of(c, "lock:") >= 0 ||
+      str.index_of(c, "unlock:") >= 0
+  }, calls)
+  vec_list(v, path, "window ids (header then compaction)", list.map(history.window_id, wins),
+    strings_of(json.object_get(e, "ids"))) +
+  vec_list(v, path, "created timestamps", list.map(history.window_created_at, wins),
+    strings_of(json.object_get(e, "created"))) +
+    vec_str(v, path, "tokens_before",
+    str.join(list.map(str.from_int, list.map(history.window_tokens_before, wins)), "|"),
+    str.join(list.map(str.from_int, list.map(json.int_value,
+      json.array_items(json.object_get(e, "tokens")))), "|")) +
+  vec_str(v, path, "generation",
+    str.join(list.map(str.from_int, list.map(history.window_generation, wins)), "|"),
+    str.join(list.map(str.from_int, list.map(json.int_value,
+      json.array_items(json.object_get(e, "generation")))), "|")) +
+
+  vec_list(v, path, "window id kind", list.map(fn(w) {
+    history.kind_name(history.window_kind(w))
+  }, wins), strings_of(json.object_get(e, "kinds"))) +
+  vec_int(v, path, "read-only: no mutating fs call", list.length(mutations), 0) +
+  vec_str(v, path, "read-only: WAL unchanged", after, before)
+}
+
+fn vec_int(v, case, what, got, want) {
+  vec_str(v, case, what, str.from_int(got), str.from_int(want))
+}
+
+// AC2：S9 注入的 entryId 就是 index→entryId 的唯一来源；越界/缺字段分开报错。
+fn check_indices(v, path, msgs, indices, wants, i, failures) {
+  match indices {
+    nil -> failures
+    cons(index, rest) -> {
+      let got = match history.entry_id_at(msgs, index) {
+        result.Ok(id) -> id
+        result.Err(err) -> format.error_kind(err)
+      }
+      check_indices(v, path, msgs, rest, wants, i + 1,
+        failures + vec_str(v, str.concat(path, str.concat("#", str.from_int(i))),
+          "index -> entryId", got, list.nth(wants, i)))
+    }
+  }
+}
+
+fn run_entry_address(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let msgs = messages_of(v)
+  let got_oob = match history.entry_id_at(msgs, json.int_value(json.object_get(input,
+    "out_of_range"))) {
+    result.Ok(id) -> id
+    result.Err(err) -> format.error_kind(err)
+  }
+  let got_lookup = match history.entry_lookup(js(input, "lookup_id", ""),
+    windows_of(v), msgs) {
+    result.Ok(m) -> js(m, "entryId", "")
+    result.Err(err) -> format.error_kind(err)
+  }
+  let raw = json.array_items(json.object_get(input, "raw_messages"))
+  let got_raw = match history.entry_id_at(raw, 0) {
+    result.Ok(id) -> id
+    result.Err(err) -> format.error_kind(err)
+  }
+  check_indices(v, path, msgs, list.map(json.int_value, json.array_items(
+    json.object_get(input, "indices"))), strings_of(json.object_get(e, "entry_ids")),
+        0, replay_failures(v, path)) +
+  vec_str(v, path, "out-of-range kind", got_oob, js(e, "out_of_range_kind", "")) +
+  vec_str(v, path, "lookup injected entryId", got_lookup, js(e, "lookup_entry_id", "")) +
+  vec_str(v, path, "missing entryId kind", got_raw, js(e, "missing_entry_id_kind", ""))
+}
+
+// AC3：window id 误交 entry 寻址给结构化 kind/hint/target_kind，不是裸 not found。
+fn check_kind_cases(v, path, cases, wants, wins, msgs, i, failures) {
+  match cases {
+    nil -> failures
+    cons(c, rest) -> {
+      let case = js(c, "id", "")
+      let id = case
+      let kind = history.kind_name(history.id_kind(id, wins, msgs))
+      let lookup = match history.entry_lookup(id, wins, msgs) {
+        result.Ok(m) -> vec_str(v, case, "lookup entryId", js(m, "entryId", ""),
+          js(c, "lookup_entry_id", "")) +
+          vec_str(v, case, "unexpected lookup error kind", "", "")
+        result.Err(err) -> vec_str(v, case, "error kind", format.error_kind(err),
+          js(c, "error_kind", "")) +
+          vec_str(v, case, "hint", format.error_string(err, "hint"), js(c, "hint", "")) +
+          vec_str(v, case, "target kind", format.error_string(err, "target_kind"),
+            js(c, "target_kind", ""))
+      }
+      check_kind_cases(v, path, rest, wants, wins, msgs, i + 1,
+        failures + vec_str(v, case, "id kind", kind, list.nth(wants, i)) + lookup)
+    }
+  }
+}
+
+fn run_id_kind(v, path) {
+  check_kind_cases(v, path, json.array_items(json.object_get(input_of(v), "cases")),
+        strings_of(json.object_get(expect_of(v), "kinds")), windows_of(v), messages_of(v),
+    0, replay_failures(v, path))
+}
+
+// AC4：纯函数判定 + 注入 fs 判定都只认 archived_NNNNN.jsonl。
+fn check_gate_cases(v, cases, wants, cdir, input, i, failures) {
+  match cases {
+    nil -> failures
+    cons(c, rest) -> {
+      let name = js(c, "name", "")
+      let names = strings_of(json.object_get(c, "names"))
+      let files = list.foldl(fn(d, n) { dict.insert(d, path.join(cdir, n), "dir") },
+        dict.str_new(), names)
+      let ff = fake_session.new_fs(files, nil)
+      let want = jb(c, "gate", false)
+      check_gate_cases(v, rest, wants, cdir, input, i + 1, failures +
+        vec_bool(v, name, "pure gate", history.gate_names(names), want) +
+        vec_bool(v, name, "fs gate", history.publication_gate(fake_session.fs(ff),
+          js(input, "home", ""), js(input, "gitRoot", ""),
+          js(input, "sessionId", "")), want) +
+        vec_bool(v, name, "golden", want, json.bool_value(list.nth(wants, i))))
+    }
+  }
+}
+
+fn run_gate(v, path) {
+  let input = input_of(v)
+  let cdir = actor.compactions_dir(js(input, "home", ""), js(input, "gitRoot", ""),
+    js(input, "sessionId", ""))
+  check_gate_cases(v, json.array_items(json.object_get(input, "cases")),
+    json.array_items(json.object_get(expect_of(v), "gates")), cdir, input, 0, 0)
+}
+
+// ---- W8-3b：归档页/快照读取 + 全量加载 + warn-跳过 ----
+
+type EnsurePing { EnsurePing(reply : Pid) }
+type EnsureCountReply { EnsureCountReply(n : Int) }
+
+// ensure seam 计数器：recovered 每次查询先触发一次，AC2 的可观察点。
+fn ensure_counter(n) {
+  receive {
+    EnsurePing(reply) -> {
+      let _ = send(reply, EnsureCountReply(n))
+      ensure_counter(n + 1)
+    }
+  }
+}
+
+fn counting_ensure(counter) {
+  fn() {
+    let me = self()
+    let _ = send(counter, EnsurePing(me))
+    receive {
+      EnsureCountReply(_) -> 1
+    }
+  }
+}
+
+fn ensure_count(counter) {
+  let me = self()
+  let _ = send(counter, EnsurePing(me))
+  receive {
+    EnsureCountReply(n) -> n
+  }
+}
+
+fn lines_of_obj(f) {
+  list.map(json.string_value, json.array_items(json.object_get(f, "lines")))
+}
+
+// 快照/归档行是 message JSON 本体；断言 role + 首个 text block 的精确内容。
+fn msg_text(m) {
+  let blocks = json.array_items(json.object_get(m, "content"))
+  let texts = list.filter(fn(b) {
+    json.is_object(b) && js(b, "type", "") == "text"
+  }, blocks)
+  let t = if null?(texts) { "" } else { js(list.nth(texts, 0), "text", "") }
+  str.concat(js(m, "role", ""), str.concat("|", t))
+}
+
+// AC1/AC2/AC3/AC4/AC5：快照+归档补回、ensure 先行、损坏只 warn+跳过、
+// 两次调用一致视图、全程零写入零尾读。
+fn run_recovery(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let home = js(input, "home", "")
+  let root = js(input, "gitRoot", "")
+  let sid = js(input, "sessionId", "")
+  let p = wal_path(input)
+  let wal = wal_of(v)
+  let compactions = json.array_items(json.object_get(input, "compactions"))
+  let cdir = actor.compactions_dir(home, root, sid)
+  let files = list.foldl(fn(d, f) {
+    dict.insert(d, path.join(cdir, js(f, "name", "")), str.join(lines_of_obj(f), ""))
+  }, dict.insert(dict.str_new(), p, wal), compactions)
+  let ff = fake_session.new_fs(files, nil)
+  let counter = spawn(fn { ensure_counter(0) })
+    let before = fake_session.fs_content(ff, p)
+  let unwrap = fn(r) {
+    match r {
+      result.Ok(rec) -> rec
+      result.Err(err) -> {
+        let _ = vec_str(v, path, "unexpected query error", format.error_kind(err), "")
+        history.Recovery(nil, nil)
+      }
+    }
+  }
+  let first = unwrap(history.recovered(fake_session.fs(ff), home, root, sid,
+    counting_ensure(counter)))
+  let second = unwrap(history.recovered(fake_session.fs(ff), home, root, sid,
+    counting_ensure(counter)))
+  let ser = fn(r) {
+    str.concat(json.write(json.JArr(history.recovery_messages(r))),
+      str.concat("|", str.join(history.recovery_warns(r), ";")))
+  }
+  let calls = fake_session.fs_calls(ff)
+  let mutations = list.filter(fn(c) {
+    str.index_of(c, "write:") >= 0 || str.index_of(c, "append:") >= 0 ||
+      str.index_of(c, "mkdir:") >= 0 || str.index_of(c, "lock:") >= 0 ||
+      str.index_of(c, "unlock:") >= 0
+  }, calls)
+  let wal_missing = match history.recovered(fake_session.fs(ff), home, root,
+    "no-such-sid", fn() { 1 }) {
+    result.Err(err) -> format.error_kind(err)
+    result.Ok(_) -> ""
+  }
+  vec_list(v, path, "recovered role|text (snapshots then archive pages)",
+    list.map(msg_text, history.recovery_messages(first)),
+    strings_of(json.object_get(e, "items"))) +
+  vec_list(v, path, "warns (no silent swallow)", history.recovery_warns(first),
+    strings_of(json.object_get(e, "warns"))) +
+  vec_str(v, path, "consistent view (two calls identical)", ser(first), ser(second)) +
+  vec_int(v, path, "ensure called before each query", ensure_count(counter), 2) +
+  vec_int(v, path, "read-only: no mutating fs call", list.length(mutations), 0) +
+  vec_str(v, path, "read-only: WAL unchanged", fake_session.fs_content(ff, p), before) +
+    vec_bool(v, path, "full WAL read (no tail range)", list.member(str.concat("read:", p), calls),
+    true) +
+  vec_int(v, path, "one full WAL read per query", list.length(list.filter(fn(c) {
+    c == str.concat("read:", p)
+  }, calls)), 2) +
+  vec_str(v, path, "missing WAL error kind", wal_missing, js(e, "wal_missing_kind", ""))
+}
+
+// 有界化辅助：原版 boundedLimit（默认 20 / 上限 100）。
+fn run_bounded(v, path) {
+  let got = list.map(history.bounded_limit,
+    list.map(json.int_value, json.array_items(input_of(v))))
+  vec_list(v, path, "bounded limits", list.map(str.from_int, got),
+    strings_of(json.object_get(expect_of(v), "limits")))
+}
+
+fn main() {
+  let failures =
+    run_vector("tests/vectors/history/windows-linear.json", run_windows) +
+    run_vector("tests/vectors/history/entry-address.json", run_entry_address) +
+    run_vector("tests/vectors/history/id-kind-misuse.json", run_id_kind) +
+    run_vector("tests/vectors/history/publication-gate.json", run_gate) +
+    run_vector("tests/vectors/history/recovery-snapshots.json", run_recovery) +
+    run_vector("tests/vectors/history/recovery-corrupt.json", run_recovery) +
+    run_vector("tests/vectors/history/bounded-limit.json", run_bounded)
+  harness.finish("history", failures)
+}

@@ -1,0 +1,311 @@
+// tests/fake_llm.ta — 脚本化 LLM 假的依赖骨架。
+// L1：请求体追加 JSONL、按调用序号确定性返回脚本响应；
+// P2-T3：真实 loopback listener，把 HTTP 请求写成 JSONL，按脚本返回
+// 200 SSE / 错误 JSON / 半帧 EOF / 无限流，供 client actor 集成测试使用。
+// 业务模块不 import 本文件。
+
+import "tinyactor:lib/bufio"
+import "tinyactor:lib/dict"
+import "tinyactor:lib/http"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/option"
+import "tinyactor:lib/random"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/tcp"
+import "tinyactor:lib/time"
+
+pub type Script {
+  Script(status : Int, mode : String, body : String)
+}
+
+type Bound {
+  Bound(port : Int, lst : tcp.TcpConn)
+}
+
+pub type FakeServer {
+  FakeServer(port : Int, pid : Pid)
+}
+
+// response_at: 第 index 次调用返回 script[index]；越界返回空串，保持确定性。
+pub fn response_at(script, index) {
+  let r = list.nth(script, index)
+  if null?(r) { "" } else { r }
+}
+
+// clear_log: 每个向量开始前清空上一条向量的请求记录。
+pub fn clear_log(path) {
+  file.write(path, "")
+}
+
+// record_request: 把一次请求的 body 追加为一行 JSONL。
+pub fn record_request(path, body) {
+  let old = file.read(path)
+  let prefix = if null?(old) { "" } else { old }
+  file.write(path, str.concat(prefix, str.concat(str.trim(body), "\n")))
+}
+
+// handle: 先记录请求，再按调用序号返回脚本响应（L1 纯骨架保留）。
+pub fn handle(script, path, index, body) {
+  record_request(path, body)
+  response_at(script, index)
+}
+
+fn bind_free_port(tries) {
+  if tries == 0 {
+    result.Err('bind_failed)
+  } else {
+    let p = match random.rand_int(5000) {
+      result.Ok(r) -> 50000 + r
+      result.Err(_) -> -1
+    }
+    if p < 0 {
+      bind_free_port(tries - 1)
+    } else {
+      match tcp.listen(p) {
+        result.Ok(lst) -> result.Ok(Bound(p, lst))
+        result.Err(_) -> bind_free_port(tries - 1)
+      }
+    }
+  }
+}
+
+fn header(dict, key) {
+  option.unwrap_or("", dict.get(dict, key))
+}
+
+fn content_length(headers) {
+  let s = header(headers, "Content-Length")
+  let n = str.to_int(s)
+  if n < 0 { 0 } else { n }
+}
+
+fn read_body(reader, n, acc) {
+  match bufio.read_exact(reader, n) {
+    result.Ok(bufio.Step(option.Some(data), rest)) -> str.concat(acc, data)
+    _ -> acc
+  }
+}
+
+fn record_http(log, path, headers, body) {
+  let d = dict.insert(
+    dict.insert(dict.insert(dict.insert(dict.insert(dict.str_new(),
+      "authorization", json.JStr(header(headers, "Authorization"))),
+      "content_type", json.JStr(header(headers, "Content-Type"))),
+      "path", json.JStr(path)),
+      "x_opencode_session", json.JStr(header(headers, "x-opencode-session"))),
+    "body", json.JStr(body))
+  record_request(log, json.write(json.JObj(d)))
+}
+
+fn sse_head() {
+  str.concat("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+    "Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+}
+
+fn chunked_head() {
+  str.concat("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+    "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+}
+
+// chunk_frame: 7 字节一个 HTTP chunk，结尾 0 块 + trailer 空行。
+fn chunk_frame(text, pos) {
+  let left = str.length(text) - pos
+  if left <= 0 {
+    "0\r\n\r\n"
+  } else {
+    let take = if left < 7 { left } else { 7 }
+    str.concat(str.concat(str.to_base(take, 16), "\r\n"),
+      str.concat(str.substr(text, pos, take),
+        str.concat("\r\n", chunk_frame(text, pos + take))))
+  }
+}
+
+// write_fragments: 再把 chunked 字节流按 5 字节切片写出，制造跨 chunk framing 的 TCP 分片。
+fn write_fragments(conn, text, pos) {
+  let left = str.length(text) - pos
+  if left <= 0 {
+    true
+  } else {
+    let take = if left < 5 { left } else { 5 }
+    write_all(conn, str.substr(text, pos, take)) &&
+      write_fragments(conn, text, pos + take)
+  }
+}
+
+fn error_head(status, n) {
+  str.concat(str.concat(str.concat("HTTP/1.1 ", str.from_int(status)),
+    str.concat(" Error\r\nContent-Type: application/json\r\nContent-Length: ", str.from_int(n))),
+    "\r\nConnection: close\r\n\r\n")
+}
+
+fn write_all(conn, text) {
+  match tcp.write(conn, text) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+}
+
+// stream_silent：R2.11 超时向量的服务器侧：收下请求后一字节不写，
+// 连接保持打开，轮询 'stop（有界，防泄漏）。
+fn stream_silent(conn, ticks) {
+  if ticks <= 0 {
+    false
+  } else {
+    match recv_after(200) {
+      'stop -> false
+      _ -> stream_silent(conn, ticks - 1)
+    }
+  }
+}
+
+// stream_no_read：B2.1 写侧故障对端：accept 后一字节都不读，连接保持打开，
+// 轮询 'stop（有界，防泄漏）。用于验证写 deadline，不记录请求。
+fn stream_no_read(conn, ticks) {
+  if ticks <= 0 {
+    false
+  } else {
+    match recv_after(200) {
+      'stop -> false
+      _ -> stream_no_read(conn, ticks - 1)
+    }
+  }
+}
+
+// stream_forever: 无限 SSE；每次写后短暂 sleep，并轮询 'stop / 对端关闭。
+
+// 对端关闭时 tcp.write 失败，函数返回并向 observer 报告 'closed。
+fn stream_forever(conn, payload, observer, ticks) {
+  if ticks <= 0 {
+    false
+  } else {
+    match recv_after(0) {
+      'stop -> false
+      _ -> {
+        let _ = time.sleep(20)
+        if write_all(conn, payload) {
+          stream_forever(conn, payload, observer, ticks - 1)
+        } else {
+          false
+        }
+      }
+    }
+  }
+}
+
+fn stream_one(conn, sc, observer) {
+  match sc {
+    Script(status, mode, body) -> {
+            let ok = if status == 200 {
+        if mode == "no-read" {
+          // 写侧故障向量走 serve_n 专用分支，不读取请求。
+          stream_no_read(conn, 500)
+          true
+        } else if mode == "silent" {
+
+          // 头阶段 chunk 超时向量：连响应头都不写。
+          stream_silent(conn, 500)
+          true
+        } else if mode == "head-then-silent" {
+          // 流中总时限超时向量：写完头 + 一帧后沉默。
+          write_all(conn, sse_head()) && write_all(conn, body) && stream_silent(conn, 500)
+        } else if mode == "chunked" {
+          write_all(conn, chunked_head()) &&
+            write_fragments(conn, chunk_frame(body, 0), 0)
+        } else {
+          write_all(conn, sse_head()) && write_all(conn, body)
+        }
+      } else {
+        write_all(conn, error_head(status, str.length(body))) && write_all(conn, body)
+      }
+      if mode == "infinite" && ok {
+        let _ = stream_forever(conn, body, observer, 100000)
+        0
+      } else {
+        0
+      }
+    }
+  }
+}
+
+fn serve_connection(conn, log, scripts, index, observer) {
+  match conn {
+    tcp.Conn(fd) ->
+    match bufio.read_until(bufio.reader_new_fd(fd), "\r\n\r\n") {
+      result.Ok(bufio.Step(option.Some(head), rest)) ->
+      match http.parse_request(str.concat(head, "\r\n\r\n")) {
+        option.Some(http.MkReq(_, path, _, headers, _)) -> {
+          let n = content_length(headers)
+          let body = read_body(rest, n, "")
+          record_http(log, path, headers, body)
+          let sc = list.nth(scripts, index)
+          if null?(sc) { 0 } else { stream_one(conn, sc, observer) }
+        }
+        option.None -> 0
+      }
+      _ -> 0
+    }
+  }
+}
+
+fn serve_n(lst, log, scripts, index, left, observer) {
+  if left <= 0 {
+    let _ = send(observer, 'server_done)
+    0
+  } else {
+    match recv_after(0) {
+      'stop -> { let _ = tcp.close(lst); 0 }
+      _ ->
+      match tcp.accept(lst) {
+        result.Err(_) -> { let _ = send(observer, 'server_error); 0 }
+        result.Ok(conn) -> {
+                    // silent/no-read 连接会占用当前 actor 直到客户端超时，必须 spawn，
+          // 否则重试的第二个连接无人受理（head-chunk / write-no-read 向量依赖此点）。
+          match list.nth(scripts, index) {
+            Script(_, "no-read", _) -> {
+              let _ = spawn(fn {
+                let _ = stream_no_read(conn, 500)
+                let _ = tcp.close(conn)
+                send(observer, 'closed)
+              })
+              0
+            }
+            Script(_, "silent", _) -> {
+
+              let _ = spawn(fn {
+                serve_connection(conn, log, scripts, index, observer)
+                let _ = tcp.close(conn)
+                send(observer, 'closed)
+              })
+              0
+            }
+                        _ -> {
+              serve_connection(conn, log, scripts, index, observer)
+              let _ = tcp.close(conn)
+              let _ = send(observer, 'closed)
+              0
+            }
+          }
+          serve_n(lst, log, scripts, index + 1, left - 1, observer)
+        }
+      }
+    }
+  }
+}
+
+pub fn start(script, log_path, connections, observer) {
+  match bind_free_port(20) {
+    result.Err(_) -> FakeServer(-1, self())
+    result.Ok(Bound(port, lst)) -> {
+      let pid = spawn(fn {
+        serve_n(lst, log_path, script, 0, connections, observer)
+      })
+      FakeServer(port, pid)
+    }
+  }
+}
+
+pub fn stop(pid) {
+  send(pid, 'stop)
+}

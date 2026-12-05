@@ -1,0 +1,486 @@
+// modules/acp/server.ta — ACP server actor（ACP-2 / R10.3-R10.21）。
+// 独占 sessionId、busy、pending prompt 队列、延迟响应 id 与 cancel 标志；
+// Conn 只提供「请求读一行 / 写一行」窄接口，Runtime 只提供 agent/session/catalog 能力。
+// 本模块不碰 fd/socket/文件/进程/时钟；所有事件经注入的 sink 回流到本 actor。
+
+import "ai6:modules/acp/protocol" as protocol
+import "ai6:modules/agent/types" as types
+import "ai6:modules/transport/conn" as transport_conn
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/str" as str
+
+// Conn 契约定义在 modules/transport/conn；协议层只拿到 id / read_line / write_line / close。
+// Runtime 的 agent 驱动接缝：start_turn 返回 agent Pid，TurnEvent 回流到传入的 sink。
+// hydrate 是 session/load 的 agent 面接缝：返回 false 表示水合失败，UI replay 不继续。
+pub type Runtime {
+  Runtime(new_session, models, commands, has_session, history, hydrate,
+    start_turn, cancel, enqueue, set_model, run_command, shutdown, get_config)
+}
+
+// Line / 'eof 由 Conn 投递；协议层不碰 fd、不 poll。
+
+type Pending { Pending(id : json.Json, params : json.Json) }
+
+type ToolName { ToolName(id : String, name : String) }
+
+type State {
+  State(session_id : String, busy : Bool, pending : List(Pending),
+    current_id : json.Json, cancelled : Bool, error : String,
+    history : List(protocol.HistoryMessage), agent : option.Option(Pid),
+    tools : List(ToolName))
+}
+
+type Adapted { Adapted(event : protocol.Event, tools : List(ToolName)) }
+
+fn conn_read(conn) {
+  match conn { transport_conn.Conn(_, read, _, _) -> read }
+}
+
+fn conn_write(conn) {
+  match conn { transport_conn.Conn(_, _, write, _) -> write }
+}
+
+fn rt_new_session(rt) {
+  match rt { Runtime(new_session, _, _, _, _, _, _, _, _, _, _, _, _) -> new_session() }
+}
+
+fn rt_models(rt) {
+  match rt { Runtime(_, models, _, _, _, _, _, _, _, _, _, _, _) -> models() }
+}
+
+fn rt_commands(rt) {
+  match rt { Runtime(_, _, commands, _, _, _, _, _, _, _, _, _, _) -> commands() }
+}
+
+fn rt_has_session(rt, sid) {
+  match rt { Runtime(_, _, _, has_session, _, _, _, _, _, _, _, _, _) -> has_session(sid) }
+}
+
+fn rt_history(rt, sid) {
+  match rt { Runtime(_, _, _, _, history, _, _, _, _, _, _, _, _) -> history(sid) }
+}
+
+fn rt_hydrate(rt, sid, sink) {
+  match rt {
+    Runtime(_, _, _, _, _, hydrate, _, _, _, _, _, _, _) -> hydrate(sid, sink)
+  }
+}
+
+fn rt_start_turn(rt, sid, text, sink) {
+  match rt {
+    Runtime(_, _, _, _, _, _, start_turn, _, _, _, _, _, _) -> start_turn(sid, text, sink)
+  }
+}
+
+fn rt_cancel(rt, agent) {
+  match rt { Runtime(_, _, _, _, _, _, _, cancel, _, _, _, _, _) -> cancel(agent) }
+}
+
+fn rt_enqueue(rt, agent, text, source) {
+  match rt {
+    Runtime(_, _, _, _, _, _, _, _, enqueue, _, _, _, _) -> enqueue(agent, text, source)
+  }
+}
+
+fn rt_set_model(rt, id, value) {
+  match rt { Runtime(_, _, _, _, _, _, _, _, _, set_model, _, _, _) -> set_model(id, value) }
+}
+
+fn rt_run_command(rt, name, args) {
+  match rt { Runtime(_, _, _, _, _, _, _, _, _, _, run_command, _, _) -> run_command(name, args) }
+}
+
+fn rt_shutdown(rt) {
+  match rt { Runtime(_, _, _, _, _, _, _, _, _, _, _, shutdown, _) -> shutdown() }
+}
+
+fn rt_get_config(rt, key, default) {
+  match rt {
+    Runtime(_, _, _, _, _, _, _, _, _, _, _, _, get_config) -> get_config(key, default)
+  }
+}
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn has_id(id) { null?(id) == false && json.is_null(id) == false }
+
+fn empty_obj() { json.JObj(dict.str_new()) }
+
+fn write_messages(conn, messages) {
+  let write = conn_write(conn)
+  list.each(fn(msg) { let _ = write(protocol.frame(msg)); 0 }, messages)
+}
+
+fn write_result(conn, id, value) {
+  write_messages(conn, [protocol.result_message(id, value)])
+}
+
+fn write_error(conn, id, err) {
+  write_messages(conn, [protocol.error_message(id, err)])
+}
+
+fn catalog(rt) {
+  let specs = rt_models(rt)
+  let current = match list.nth(specs, 0) {
+    protocol.ModelSpec(value, _, _) -> value
+    _ -> ""
+  }
+  protocol.catalog(current, specs)
+}
+
+fn command_names(commands) {
+  list.map(fn(cmd) {
+    match cmd { protocol.Command(name, _) -> name }
+  }, commands)
+}
+
+fn tool_name(tools, id) {
+  match tools {
+    nil -> id
+    cons(ToolName(tool_id, name), rest) -> if tool_id == id { name } else { tool_name(rest, id) }
+  }
+}
+
+// ---- 请求路由（R10.3-R10.13） ----
+
+fn handle_new(rt, conn, state, env) {
+  let sid = rt_new_session(rt)
+  let cat = catalog(rt)
+  write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
+      protocol.session_new_result(sid, cat)),
+    protocol.available_commands_update(sid, rt_commands(rt))])
+  match state {
+    State(_, busy, pending, current_id, cancelled, _, _, agent, tools) ->
+      State(sid, busy, pending, current_id, cancelled, "",
+        rt_history(rt, sid), agent, tools)
+  }
+}
+
+fn handle_load(rt, conn, state, env) {
+  let id = protocol.envelope_id(env)
+  let params = protocol.envelope_params(env)
+  match state {
+    State(session_id, busy, pending, current_id, cancelled, error, history, agent, tools) -> {
+      match protocol.validate_load(params, busy) {
+        protocol.Invalid(err) -> {
+          if protocol.is_notification(env) == false { write_error(conn, id, err) }
+          state
+        }
+        protocol.Valid -> {
+          let sid = js(params, "sessionId", "")
+          if rt_has_session(rt, sid) == false {
+            write_error(conn, id, protocol.load_failure_error())
+            state
+                    } else {
+            // D8：水合（agent 面）先于 replay（UI 面）；水合失败则不回 replay/result。
+            if rt_hydrate(rt, sid, self()) == false {
+              write_error(conn, id, protocol.load_failure_error())
+              state
+            } else {
+              let updates = rt_history(rt, sid)
+              write_messages(conn, list.append(protocol.replay(sid, updates),
+                [protocol.result_message(id, protocol.session_load_result(catalog(rt)))]))
+              State(sid, busy, pending, current_id, cancelled, error, updates, agent, tools)
+            }
+          }
+
+        }
+      }
+    }
+  }
+}
+
+fn slash_outcome(rt, name, args) {
+  rt_run_command(rt, name, args)
+}
+
+// streamingBehavior 缺省走 /set busy-mode（原版 rpc_app.go:350-357；ACP 恒传空串）。
+fn prompt_behavior(rt, params) {
+  let given = js(params, "streamingBehavior", "")
+  if str.length(given) > 0 {
+    given
+  } else {
+    let mode = rt_get_config(rt, "busy-mode", "steer")
+    if str.length(mode) == 0 { "steer"
+    } else if mode == "follow-up" { "followUp" } else { mode }
+  }
+}
+
+fn steer_agent(rt, agent, text) {
+  match agent {
+    option.Some(pid) -> {
+      let _ = rt_cancel(rt, pid)
+      let _ = rt_enqueue(rt, pid, text, "steer")
+      0
+    }
+    option.None -> 0
+  }
+}
+
+fn start_prompt(rt, conn, state, env, text, params) {
+  let id = protocol.envelope_id(env)
+  write_messages(conn, protocol.prompt_echo(state_session_id(state), params))
+  let history = list.append(state_history(state), [protocol.HistoryUser(text)])
+  match state {
+    State(sid, _, pending, _, _, _, agent, tools) -> {
+      let next = rt_start_turn(rt, sid, text, self())
+      State(sid, true, pending, id, false, "", history, option.Some(next), nil)
+    }
+  }
+}
+
+fn state_session_id(state) {
+  match state { State(sid, _, _, _, _, _, _, _, _) -> sid }
+}
+
+fn state_history(state) {
+  match state { State(_, _, _, _, _, _, history, _, _) -> history }
+}
+
+fn handle_prompt(rt, conn, state, env) {
+  let params = protocol.envelope_params(env)
+  let id = protocol.envelope_id(env)
+  let sid = state_session_id(state)
+  match protocol.validate_prompt(params, sid) {
+    protocol.Invalid(err) -> {
+      if protocol.is_notification(env) == false { write_error(conn, id, err) }
+      state
+    }
+    protocol.Valid -> {
+      let text = protocol.prompt_text(params)
+      let commands = rt_commands(rt)
+            match protocol.match_slash(text, command_names(commands)) {
+        protocol.SlashMatch(name, args) -> {
+                    write_messages(conn, protocol.slash_messages(id, sid, name,
+            slash_outcome(rt, name, args)))
+          state
+        }
+                protocol.SlashNone -> match state {
+                              State(session, busy, pending, current, cancelled, error, history, agent, tools) -> {
+            if busy == false {
+              start_prompt(rt, conn, state, env, text, params)
+            } else {
+            let behavior = prompt_behavior(rt, params)
+            if behavior == "steer" {
+              // 与 ctl 一致：cancel 当前 loop 后把 steer 文本以 source=steer 入队。
+              let _ = steer_agent(rt, agent, text)
+              write_messages(conn, protocol.prompt_echo(session, params))
+              State(session, busy, pending, current, cancelled, error, history, agent, tools)
+            } else if behavior == "followUp" || behavior == "follow_up" {
+              write_messages(conn, protocol.prompt_echo(session, params))
+              State(session, busy, list.append(pending, [Pending(id, params)]), current,
+                cancelled, error, history, agent, tools)
+                        } else {
+              let message = if behavior == "reject" {
+                "agent is streaming; rejected by busy-mode policy"
+              } else { str.concat("invalid streamingBehavior: ", behavior) }
+              write_error(conn, id, protocol.prompt_failed_error(message))
+              State(session, busy, pending, current, cancelled, error, history, agent, tools)
+            }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn handle_cancel(rt, state) {
+  match state {
+    State(sid, busy, pending, current, _, error, history, agent, tools) -> {
+      match agent {
+        option.Some(pid) -> if busy { rt_cancel(rt, pid) } else { 0 }
+        option.None -> 0
+      }
+      // cancel 是 notification（原版 protocol.go:630-648）：无写出、无响应。
+      State(sid, busy, pending, current, true, error, history, agent, tools)
+    }
+  }
+}
+
+fn handle_config(rt, conn, state, env) {
+  let id = protocol.envelope_id(env)
+  let params = protocol.envelope_params(env)
+  let method = protocol.envelope_method(env)
+  match protocol.parse_set_config(params) {
+    option.None -> {
+      write_error(conn, id, protocol.set_config_error(method))
+      state
+    }
+    option.Some(sel) -> match sel {
+      protocol.ConfigSelection(option_id, value) -> {
+        let specs = rt_models(rt)
+        let allowed = list.foldl(fn(ok, spec) {
+          match spec {
+            protocol.ModelSpec(model, _, _) -> ok || option_id == "model" && model == value
+          }
+        }, false, specs)
+        if allowed == false {
+          write_error(conn, id, protocol.unknown_config_error(option_id))
+          state
+        } else {
+          let current = rt_set_model(rt, option_id, value)
+          write_result(conn, id, protocol.set_config_result(
+            protocol.catalog(current, specs)))
+          state
+        }
+      }
+    }
+  }
+}
+
+fn handle_line(rt, conn, state, line) {
+  match protocol.parse_line(line) {
+    protocol.ParseFailed(err) -> {
+      write_error(conn, json.JNull, err)
+      state
+    }
+    protocol.VersionFailed(id, err) -> {
+      if has_id(id) { write_error(conn, id, err) }
+      state
+    }
+    protocol.Parsed(env) -> {
+      let id = protocol.envelope_id(env)
+      match protocol.route(protocol.envelope_method(env)) {
+        protocol.Initialize -> {
+          if protocol.is_notification(env) == false {
+            write_result(conn, id, protocol.initialize_result())
+          }
+          state
+        }
+        protocol.SessionNew -> handle_new(rt, conn, state, env)
+        protocol.SessionLoad -> handle_load(rt, conn, state, env)
+        protocol.SessionPrompt -> handle_prompt(rt, conn, state, env)
+        protocol.SessionCancel -> handle_cancel(rt, state)
+        protocol.SetConfig -> handle_config(rt, conn, state, env)
+        protocol.Unknown -> {
+          if protocol.is_notification(env) == false {
+            write_error(conn, id, protocol.method_not_found_error(protocol.envelope_method(env)))
+          }
+          state
+        }
+      }
+    }
+  }
+}
+
+// ---- agent.TurnEvent → protocol.Event（R10.14-R10.17） ----
+
+fn adapt_event(event, tools) {
+  match event {
+    types.TurnStart -> Adapted(protocol.Internal, tools)
+    types.TextDelta(s) -> Adapted(protocol.TextDelta(s), tools)
+    types.ThinkingDelta(s) -> Adapted(protocol.ThinkingDelta(s), tools)
+    types.ToolStart(id, name) ->
+      Adapted(protocol.ToolStart(id, name, empty_obj()), cons(ToolName(id, name), tools))
+    types.ToolEnd(id, ok, text) ->
+      Adapted(protocol.ToolEnd(id, tool_name(tools, id), ok, text), tools)
+    types.TokenUsage(input, output) ->
+      Adapted(protocol.MessageEnd("assistant", input + output, input + output), tools)
+    // D19：独立 ContextUsage 直接映射原版 usage_update(used, size)；本棒 agent 仍发 TokenUsage。
+    types.ContextUsage(used, size) ->
+      Adapted(protocol.MessageEnd("assistant", used, size), tools)
+    types.CompactionAsk -> Adapted(protocol.Internal, tools)
+    types.CompactionStart -> Adapted(protocol.CompactionStart(empty_obj()), tools)
+    types.CompactionEnd(summary) -> Adapted(protocol.CompactionEnd(json.JStr(summary)), tools)
+    types.Error(msg, stack) -> Adapted(protocol.Error(msg, stack), tools)
+    // TurnEnd 由 handle_turn_end 单独处理；这里只兜住非终态事件。
+    types.TurnEnd(_) -> Adapted(protocol.Internal, tools)
+  }
+}
+
+fn emit_events(conn, sid, pending_id, events) {
+  let result = protocol.map_events(sid, events, false, pending_id)
+  write_messages(conn, protocol.emit_messages(result))
+}
+
+fn emit_turn_end(conn, state, reason) {
+  match state {
+    State(sid, _, _, current_id, cancelled, error, _, _, _) -> {
+      // 原版 protocol.go:760-789：清 pending → _turn_end → 延迟 response。
+      // P1-1：agent 的 TurnEnd(reason) 不再被吞成 AgentEnd("")，失败原文进 _meta.error。
+      let end_error = if reason == "error" || reason == "failed" {
+        if error == "" { reason } else { error }
+      } else { "" }
+      let result = protocol.map_events(sid, [protocol.AgentEnd(end_error)],
+        cancelled, current_id)
+      write_messages(conn, protocol.emit_messages(result))
+    }
+  }
+}
+
+fn handle_turn_end(rt, conn, state, reason) {
+  emit_turn_end(conn, state, reason)
+  match state {
+    State(sid, _, pending, _, _, _, history, agent, tools) -> {
+      match pending {
+        nil -> State(sid, false, nil, json.JNull, false, "", history, option.None, nil)
+        cons(Pending(id, params), rest) -> {
+          let text = protocol.prompt_text(params)
+          // 排队时已回显过 user_message_chunk，出队只启动新 turn，不再重复回显。
+          let next = rt_start_turn(rt, sid, text, self())
+          State(sid, true, rest, id, false, "",
+            list.append(history, [protocol.HistoryUser(text)]), option.Some(next), nil)
+        }
+      }
+    }
+  }
+}
+
+fn tools_from_state(state) {
+  match state { State(_, _, _, _, _, _, _, _, tools) -> tools }
+}
+
+fn handle_agent_event(rt, conn, state, event) {
+  match event {
+    types.TurnEnd(reason) -> handle_turn_end(rt, conn, state, reason)
+    _ -> {
+      let adapted = adapt_event(event, tools_from_state(state))
+      match adapted {
+        Adapted(pe, tools) -> {
+          match state {
+            State(sid, busy, pending, current, cancelled, error, history, agent, _) -> {
+              emit_events(conn, sid, json.JNull, [pe])
+              let next_error = match pe {
+                protocol.Error(msg, _) -> if error == "" { msg } else { error }
+                _ -> error
+              }
+              State(sid, busy, pending, current, cancelled, next_error, history, agent, tools)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn loop(rt, conn, state) {
+  let read = conn_read(conn)
+  let _ = read(self())
+  receive {
+        transport_conn.Line(line) -> loop(rt, conn, handle_line(rt, conn, state, line))
+    'eof -> {
+      // 原版 eofConn → cancel → 退出：不再发任何帧，只通知 Runtime 关闭。
+      let _ = rt_shutdown(rt)
+      let _ = transport_conn.close(conn)
+      0
+    }
+        types.TurnEventValue(event) -> loop(rt, conn, handle_agent_event(rt, conn, state, event))
+    // 不留 catch-all：hub 的同步收口已按回复类型选择接收，任何未识别消息
+    // 都留在邮箱里，绝不在协议层静默吞掉（包括误达的 hub.ReadReply/Ack）。
+  }
+
+}
+
+pub fn start(rt, conn) {
+  spawn(fn {
+    loop(rt, conn, State("", false, nil, json.JNull, false, "", nil,
+      option.None, nil))
+  })
+}

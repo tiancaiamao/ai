@@ -1,0 +1,25 @@
+{
+  "id": "agent/events-mirror",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/subcommand/run/run.go:380-419 mirror（只镜像 _turn_end，每 turn 恰一次）；/Users/genius/project/ai/subcommand/run/acp.go:776-778 meta（success=Error==\"\")；docs/modules/06-agent.md §3 TurnEnd 不变量",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {
+      "sessionId": "s-mirror",
+      "text": "hello",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [],
+    "tools": [],
+    "llm_script": [["start", "text_delta:hi", "done"]]
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "turn_end_reasons": ["done"],
+    "events_mirror_calls": ["true:"]
+  }
+}

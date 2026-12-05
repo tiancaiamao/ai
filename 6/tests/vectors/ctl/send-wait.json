@@ -1,0 +1,57 @@
+{
+  "id": "ctl/send-wait",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.5（prompt → enqueue；send --wait 等下一条 TurnEnd；期间事件不影响等待）、§6（断连非零返回）；锚点 /Users/genius/project/ai/subcommand/send/send.go:65-133（sendAndWait 只认 _turn_end，stream 关闭返回 1）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "client": "send-cli",
+    "disconnect_client": "send-gone",
+    "first_text": "first",
+    "second_text": "second",
+    "request_id": 7,
+    "live_events": [
+      {
+        "type": "TextDelta",
+        "text": "still-working"
+      },
+      {
+        "type": "ToolStart",
+        "id": "t1",
+        "name": "read"
+      },
+      {
+        "type": "TurnEnd",
+        "reason": "done"
+      }
+    ],
+    "accepted_reasons": [
+      "done",
+      "error",
+      "max_turns"
+    ],
+    "seed_events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      }
+    ],
+    "from_seq": 1
+  },
+  "expect": {
+    "agent_before_turn_end": [
+      "prompt|first|user"
+    ],
+    "second_prompt": "prompt|second|user",
+    "pending_before_turn_end": true,
+    "send_exit_code": 0,
+    "turn_end_reason": "done",
+    "disconnect_exit_code": 1,
+    "no_prompt_after_disconnect": true
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "id": "llm/sse/cache-usage",
+  "module": "llm",
+  "source": "原源码 /Users/genius/project/ai/pkg/llm/usage.go:PromptTokensDetails.CachedTokens、pkg/agent/llm_stream.go:205-213（cache_read：优先 timings.cache_n，回退 cached_tokens；显式 0 保留）；设计契约 docs/design/prompt-injection.md:196；/tmp/task-W5-12.md A6。ai6 无 timings 来源，见 tests/ORIGIN.md 的非等价登记",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "api": "openai-completions",
+    "sse": "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "events": ["start", "done"],
+    "usage": {"inputTokens": 11, "outputTokens": 3},
+    "cacheRead": 7
+  }
+}

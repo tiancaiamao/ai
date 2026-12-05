@@ -1,0 +1,44 @@
+{
+  "id": "tools/output/truncate-utf8",
+  "module": "tools",
+  "source": "回归：截断按字节切会把多字节字符切成两半，产生非法 UTF-8（E2E case skill-discovery-path 实跑发现 WAL 中 0xe5 悬空字节 + 历史_ORIGIN 字节级乱码同族）。修复=rune_backoff 回退到合法边界。锚点：原版 pkg/truncate/truncate.go:60-105 splitString 按 rune 迭代保证 UTF-8 boundary safety；marker 位数 ceil(chars/4) 见 pkg/truncate/estimate.go:5-23。",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "tool": "bash",
+    "args": {
+      "command": "printf x"
+    },
+    "proc": {
+      "code": 0,
+      "stdout": {
+        "repeat": "a中",
+        "times": 15000
+      },
+      "stderr": "",
+      "timedOut": false
+    },
+    "ctx": {
+      "cwd": "/workspace",
+      "timeoutSec": 120,
+      "maxChars": 102,
+      "roleTools": []
+    }
+  },
+  "expect": {
+    "ok": true,
+    "output_length": 101,
+    "output_prefix": "a中a中a中a中a中a中a中a中a中a中a中a中a中a中a中a中a中a中a",
+    "output_contains": [
+      "…14982 tokens truncated…"
+    ],
+    "proc_calls": [
+      [
+        "/bin/sh",
+        "-c",
+        "printf x"
+      ]
+    ]
+  }
+}

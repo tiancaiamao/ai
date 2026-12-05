@@ -1,0 +1,31 @@
+{
+  "id": "tools/edit/multiedit-atomic",
+  "module": "tools",
+  "source": "原项目 pkg/tools/multiedit.go:79-160（任一步失败整体不写回）；docs/modules/03-tools.md §5、§6 R3.8（ai6 按顺序工作串，最后一次性写回）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {"/workspace/edit.txt": "one\ntwo\nthree\n"},
+    "steps": [
+      {"tool": "multi_edit", "args": {"path": "edit.txt", "edits": [
+        {"oldText": "one", "newText": "ONE"},
+        {"oldText": "missing", "newText": "X"}
+      ]}},
+      {"tool": "read", "args": {"path": "edit.txt"}}
+    ]
+  },
+  "expect": {
+    "results": [
+      {"ok": false, "output_contains": ["edits[1]", "missing"]},
+      {"ok": true, "output": "one\ntwo\nthree"}
+    ],
+    "proc_calls": [],
+    "fs_calls": ["read:/workspace/edit.txt", "read:/workspace/edit.txt"],
+    "files_after": {"/workspace/edit.txt": "one\ntwo\nthree\n"}
+  }
+}

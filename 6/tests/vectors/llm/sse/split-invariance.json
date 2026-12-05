@@ -1,0 +1,18 @@
+{
+  "id": "llm/sse/split-invariance",
+  "module": "llm",
+  "source": "规格推导：docs/modules/02-llm.md §3 不变量（任意分片帧序列相同）/§9（1/3/7 字节属性测试）；docs/design.md §5 P0 Feature 2(1)-2(3)、§7（CRLF/半闭/超帧）",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "sse": "data: {\"choices\":[{\"delta\":{\"content\":\"split\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"-ok\"}}]}\n\ndata: [DONE]\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n\n",
+    "chunk_sizes": [1, 3, 7],
+    "max_frame_bytes": 1048576,
+    "oversized_frames": 3
+  },
+  "expect": {
+    "frames": ["data", "data", "done"],
+    "events": ["start", "text_delta:split", "text_delta:-ok", "done"],
+    "oversized_events": ["start", "error:transport|malformed sse"]
+  }
+}

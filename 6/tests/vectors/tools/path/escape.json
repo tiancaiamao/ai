@@ -1,0 +1,23 @@
+{
+  "id": "tools/path/escape",
+  "module": "tools",
+  "source": "docs/modules/03-tools.md §5、§6 R3.3（解析后必须仍在允许根目录内）；原项目 pkg/tools/read.go:106-122（~ 展开 + workspace 解析）",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": ["/workspace"],
+    "homeDir": "/home/tester",
+    "files": {"/etc/passwd": "root:x:0:0\n"},
+    "tool": "read",
+    "args": {"path": "../../etc/passwd"}
+  },
+  "expect": {
+    "ok": false,
+    "output_contains": ["outside allowed root"],
+    "proc_calls": [],
+    "fs_calls": []
+  }
+}

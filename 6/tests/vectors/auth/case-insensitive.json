@@ -1,0 +1,21 @@
+{
+  "id": "auth/case-insensitive",
+  "module": "auth",
+  "source": "原版 /Users/genius/project/ai/pkg/config/auth.go ResolveAPIKeyWithProxy/resolveAPIKeyFromAuth（auth-first、provider 专属 env、大小写不敏感 provider 键）；P8 AC1；provider 键与查询 provider 均大小写不敏感",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "provider": "OPENCODE",
+    "env": {
+      "HOME": "/home/ai6"
+    },
+    "files": {
+      "/home/ai6/.ai/auth.json": "{\"OpenCode\": \"mixed-case-key\"}"
+    }
+  },
+  "expect": {
+    "key": "mixed-case-key"
+  }
+}

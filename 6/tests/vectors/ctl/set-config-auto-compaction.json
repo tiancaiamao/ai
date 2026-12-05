@@ -1,0 +1,128 @@
+{
+  "id": "ctl/set-config-auto-compaction",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.13（set_config{key,value} 校验后转发 agent；auto=false 关闭 idle compaction，重新 true 后下一次 TurnEnd 才重新安排；未知 key 回 error 且连接保持）；语义锚点 modules/context/idle.ta::set_config/turn_end/fire；协议锚点 /Users/genius/project/ai/docs/rpc-protocol.md 的 session/set_config_option",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "client": "cfg-cli",
+    "provider": "anthropic",
+    "fire_tokens": 200,
+    "soft_threshold": 100,
+    "auto_key": "auto_compaction",
+    "unknown_key": "nope",
+    "turn_end_reason": "done",
+    "messages": [
+      {
+        "id": 3,
+        "method": "set_config",
+        "params": {
+          "key": "auto_compaction",
+          "value": false
+        }
+      },
+      {
+        "id": 4,
+        "method": "set_config",
+        "params": {
+          "key": "nope",
+          "value": false
+        }
+      },
+      {
+        "id": 5,
+        "method": "set_config",
+        "params": {
+          "key": "auto_compaction",
+          "value": true
+        }
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 3,
+        "result": {
+          "applied": true
+        }
+      },
+      {
+        "id": 4,
+        "error": {
+          "code": "unknown_config_key",
+          "message": "unknown config key: nope"
+        }
+      },
+      {
+        "id": 5,
+        "result": {
+          "applied": true
+        }
+      }
+    ],
+    "agent_config_calls": [
+      "config|auto_compaction|false",
+      "config|auto_compaction|true"
+    ],
+    "agent_turn_calls": [
+      "turn|done",
+      "turn|done"
+    ],
+    "idle_off_notes": [
+      "idle.skip:auto-off"
+    ],
+    "compact_entries_before_re_enable": [],
+    "arm_before_re_enable": 0,
+    "arm_after_re_enable": 1,
+    "compact_entries_after_re_enable": [
+      "idle-compact"
+    ],
+    "close_calls": 0
+  },
+  "production": {
+    "source": "W6-F3b：生产 wrapper 装配断言；src/deps.ta 的 wrapper_start_idle + idle.ta；fake arm/cancel/run，不碰真实时钟",
+    "providers": {
+      "armed": "anthropic",
+      "disabled": "deepseek"
+    },
+    "arm_ms": 295000,
+    "expect": {
+      "first_arm": [
+        "arm|1|295000"
+      ],
+      "opt_out_cancel": "cancel|now",
+      "stale_note": "note|idle.stale@1",
+      "auto_off_note": "note|idle.skip:auto-off",
+      "below_threshold_note": "note|idle.skip:below-threshold",
+      "failure_note": "note|idle.failed:failed",
+      "idle_trace": [
+        "trace|compaction|B|idle",
+        "trace|compaction|E|idle"
+      ],
+      "wal_compaction": "wal|compaction",
+      "deepseek_arms": []
+    },
+    "f3c": {
+      "source": "W6-F3c：手工 /compact 三态；queued 经 ctx_decide 工具步边界消费，idle 成功复用 F1 compact + F2 hydrate；fake LLM/WAL，无真实网络",
+      "expect": {
+        "flag_boundary": [
+          "none",
+          "force",
+          "none"
+        ],
+        "queued_reply": "{\n  \"status\": \"queued\"\n}",
+        "success_trace": [
+          "trace|compaction|B|manual_command",
+          "trace|compaction|E|manual_command"
+        ],
+        "failure_trace": "trace|compaction|E|manual_command|compact-llm-failed",
+        "wal_compaction": "wal|compaction",
+        "error_reply": "compact failed: failed"
+      }
+    }
+  }
+}

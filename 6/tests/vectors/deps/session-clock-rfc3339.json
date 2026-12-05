@@ -1,0 +1,16 @@
+{
+  "id": "deps/session-clock-rfc3339",
+  "module": "deps",
+  "source": "原版 /Users/genius/project/ai/pkg/session/entries.go:80（header 写 time.Now().Format(time.RFC3339Nano)）与 :112-120（timestampToMillis 只按 RFC3339Nano 解析）；实测 ~/.ai/sessions/--Users-genius-Library-Application Support-AionUi-aionui-conversations-users-01a03b47-73d0-7223-bf71-2349aebac1e1-2026-10-08-acp-temp-df8aeb3b--/f5e4c7f3-0f39-4cfb-acb5-912ed265ccec/messages.jsonl 首行 timestamp=2026-10-08T03:35:12.964573Z（300 份抽样：RFC3339 187 / numeric 0）；契约 docs/design/session-and-resume.md §3.1/§3.2",
+  "normalize": [],
+  "input": {
+    "samples": 3,
+    "explicit_ms": "1795804156468"
+  },
+  "expect": {
+    "fraction_digits": 9,
+    "strict_layout": true,
+    "within_wall_clock": true,
+    "explicit_rfc3339": "2026-11-27T18:29:16.468000000Z"
+  }
+}

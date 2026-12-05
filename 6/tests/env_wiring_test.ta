@@ -1,0 +1,217 @@
+// tests/env_wiring_test.ta — W9-4：真实 /env 接线可测化（Phase G Review P2-1）。
+// 被测对象：src/deps.ta 的 pub env_effect（真 env_lib.box_new actor + 受控 base +
+// 收集型日志）与 pub env_base_pairs_run（注入 fake run，不依赖真 /usr/bin/env 内容）。
+// 测试不重写「base + overrides − deletions」合成逻辑：期望值只对照受控输入，
+// 合成由 env_effect 内部的 commands.env_lookup / env_view（生产同函数）完成；
+// 删除>覆盖>底表优先级经 commands.env_lookup 与 sudo.lookup_password 直测同口径
+// （box 的 set/unset 互斥使两表同名不可达，重叠表只能直接构造——两个都是生产函数）。
+// 来源登记：tests/ORIGIN.md「W9-4」节。
+
+import "ai6:src/deps" as deps
+import "ai6:modules/commands" as commands
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/tools/env" as env_lib
+import "ai6:modules/tools/sudo" as sudo
+import "ai6:modules/tools/types" as tools_types
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// ---------- 日志收集器（actor，观察 env_log 只记名字不记值） ----------
+
+type LogMsg { LogMsg(line : String) }
+type LogGet { LogGet(reply : Pid) }
+type LogState { LogState(lines : List(String)) }
+
+fn log_collector(xs) {
+  match recv() {
+    LogMsg(line) -> log_collector(cons(line, xs))
+    LogGet(reply) -> {
+      let _ = send(reply, LogState(list.reverse(xs)))
+      log_collector(nil)
+    }
+  }
+}
+
+fn log_drain(col) {
+  let _ = send(col, LogGet(self()))
+  match recv() { LogState(lines) -> lines }
+}
+
+// ---------- helpers ----------
+
+fn pair_text(p) {
+  match p { commands.EnvPair(n, v) -> str.concat(n, str.concat("=", v)) }
+}
+
+// EnvList 结果（JArr of {name,value}）→ ["name=value", ...]
+fn json_pair_texts(v) {
+  list.map(fn(item) {
+    str.concat(json.string_value(json.object_get(item, "name")),
+      str.concat("=", json.string_value(json.object_get(item, "value"))))
+  }, json.array_items(v))
+}
+
+// env_effect 生产路径只返回 Ok；Err 视为接线破坏，转哨兵文本让断言必失败。
+fn ok_jstr(r) {
+  match r {
+    result.Ok(json.JStr(s)) -> s
+    result.Err(msg) -> str.concat("Err:", msg)
+    result.Ok(other) -> str.concat("non-str:", json.write(other))
+  }
+}
+
+fn ok_jarr_texts(r) {
+  match r {
+    result.Ok(v) -> json_pair_texts(v)
+    result.Err(msg) -> cons(str.concat("Err:", msg), nil)
+    result.Ok(_) -> cons("non-arr", nil)
+  }
+}
+
+fn is_ok_null(r) {
+  match r {
+    result.Ok(json.JNull) -> true
+    _ -> false
+  }
+}
+
+// fake run：与 src/deps.ta raw_run 同形状（fn(argv, stdin) -> ctl.ProcOutcome）。
+fn fake_run_ok(out) {
+  fn(_argv, _stdin) { ctl.ProcOutcome(0, out, "", false) }
+}
+
+fn fake_run_fail(msg) {
+  fn(_argv, _stdin) { ctl.ProcOutcome(-1, "", msg, false) }
+}
+
+// ---------- 1. 删除 > 覆盖 > 底表（EnvGet 与 sudo.lookup_password 同口径） ----------
+// 来源：原版 pkg/tools/envinject.go Lookup 顺序（deletion 隐藏 → override → base）；
+// tests/ORIGIN.md 既有向量 tools_test#run_sudo_checks 的三级顺序口径；契约
+// env-and-slash.md §4.5。重叠表只能直接构造（box 互斥），两函数均为生产函数。
+
+fn t_lookup_order_parity() {
+  let b = cons(commands.EnvPair("K", "base-v"), nil)
+  let o = cons(commands.EnvPair("K", "over-v"), nil)
+  let d = cons("K", nil)
+  // sudo 侧用 tools.types.EnvPair（生产 EnvTable 的类型）；名字固定 SUDO_PASSWORD
+  // （lookup_password 只查该常量名），值同形以对照口径。
+  let sb = cons(tools_types.EnvPair("SUDO_PASSWORD", "base-v"), nil)
+  let so = cons(tools_types.EnvPair("SUDO_PASSWORD", "over-v"), nil)
+    let sd = cons("SUDO_PASSWORD", nil)
+  harness.expect_str("env_lookup：删除 > 覆盖（同名重叠表）",
+    commands.env_lookup(b, o, d, "K"), "") +
+    harness.expect_str("env_lookup：覆盖 > 底表", commands.env_lookup(b, o, nil, "K"), "over-v") +
+    harness.expect_str("env_lookup：底表回退", commands.env_lookup(b, nil, nil, "K"), "base-v") +
+    harness.expect_str("sudo.lookup_password：删除 > 覆盖（与 env_lookup 同口径）",
+      sudo.lookup_password(tools_types.EnvTable(so, sd), sb), "") +
+    harness.expect_str("sudo.lookup_password：覆盖 > 底表",
+      sudo.lookup_password(tools_types.EnvTable(so, nil), sb), "over-v") +
+    harness.expect_str("sudo.lookup_password：底表回退",
+      sudo.lookup_password(tools_types.EnvTable(nil, nil), sb), "base-v")
+}
+
+// ---------- 2. env_effect：EnvSet → EnvGet/EnvList 反映新值；日志不含值 ----------
+// 来源：契约 env-and-slash.md §4.3（原版 slog 只带 name，get/list 明文不落日志）；
+// 原版 rpc_env_handlers.go set/get/list 行为。
+
+fn t_set_get_list() {
+  let box = env_lib.box_new()
+  let col = spawn(fn { log_collector(nil) })
+  let base = cons(commands.EnvPair("KEEP", "keep-v"), nil)
+  let f = fn(op) {
+    deps.env_effect(box, base, fn(line) {
+      let _ = send(col, LogMsg(line))
+      0
+    }, op)
+  }
+  let r_set = f(commands.EnvSet("K", "v1 with space"))
+  let r_get = f(commands.EnvGet("K"))
+  let r_list = f(commands.EnvList)
+  let lines = log_drain(col)
+  harness.expect_bool("env_effect EnvSet 返回 Ok(JNull)", is_ok_null(r_set), true) +
+    harness.expect_str("EnvSet 后 EnvGet 反映新值（覆盖底表）", ok_jstr(r_get), "v1 with space") +
+    harness.expect_contains("EnvSet 后 EnvList 反映新值且保留底表其余项",
+      ok_jarr_texts(r_list), ["K=v1 with space", "KEEP=keep-v"]) +
+    harness.expect_contains("日志记录 set 条目（只记名字）", lines, ["env set K"]) +
+    (if str.index_of(str.join(lines, "\n"), "v1 with space") < 0 {
+      harness.check("日志不含 secret 值", true)
+    } else {
+      harness.check("日志不含 secret 值", false)
+    })
+}
+
+// ---------- 3. env_effect：unset → deletion 隐藏底表（不回退）；底表回退路径 ----------
+// 来源：原版 envinject.go mutex 语义（Unset 清 override、留 deletion，ORIGIN 既有
+// 向量 tools/env/mutex）+ Lookup 删除隐藏不回退；契约 §4.5。「EnvUnset 后回退底表」
+// 按生产语义落在「无 override 且无 deletion 的名字回退底表」——unset 本身产生
+// deletion、隐藏继承同名变量，与原版一致（见 ORIGIN W9-4 节）。
+
+fn t_unset_and_fallback() {
+  let box = env_lib.box_new()
+  let col = spawn(fn { log_collector(nil) })
+  let base = cons(commands.EnvPair("K", "base-k"),
+    cons(commands.EnvPair("HOME", "base-home"), nil))
+  let f = fn(op) {
+    deps.env_effect(box, base, fn(line) {
+      let _ = send(col, LogMsg(line))
+      0
+    }, op)
+  }
+  let _ = f(commands.EnvSet("K", "over"))
+  let r_unset = f(commands.EnvUnset("K"))
+  let texts_after_unset = ok_jarr_texts(f(commands.EnvList))
+  harness.expect_bool("EnvUnset 返回 Ok(JNull)", is_ok_null(r_unset), true) +
+    harness.expect_str("set→unset 后 deletion 隐藏继承同名变量（不回退底表）",
+      ok_jstr(f(commands.EnvGet("K"))), "") +
+    harness.expect_bool("EnvList 不含被删除名字（底表值也不出现）",
+      list.member("K=base-k", texts_after_unset), false) +
+    harness.expect_str("无 override 无 deletion 的名字回退底表",
+      ok_jstr(f(commands.EnvGet("HOME"))), "base-home") +
+    harness.expect_contains("日志记录 unset 条目", log_drain(col), ["env unset K"])
+}
+
+// ---------- 4. EnvList keysort 稳定 ----------
+// 来源：原版 Environ 输出按名排序（envinject.go Environ / 契约 §4.5 keysort）。
+
+fn t_keysort() {
+  let box = env_lib.box_new()
+  let base = cons(commands.EnvPair("Z", "z-base"), nil)
+  let f = fn(op) { deps.env_effect(box, base, fn(_line) { 0 }, op) }
+  let _ = f(commands.EnvSet("C", "3"))
+  let _ = f(commands.EnvSet("A", "1"))
+  let _ = f(commands.EnvSet("B", "2"))
+  let first = ok_jarr_texts(f(commands.EnvList))
+  let second = ok_jarr_texts(f(commands.EnvList))
+  harness.expect_list_str("EnvList 按名排序（base+overrides 合成后）",
+    first, ["A=1", "B=2", "C=3", "Z=z-base"]) +
+    harness.expect_list_str("EnvList keysort 两次快照稳定", second, first)
+}
+
+// ---------- 5. env_base_pairs_run 解析与失败降级（注入 fake run） ----------
+// 来源：src/deps.ta env_base_line/env_base_pairs 既有实现（W7-3 登记 ORIGIN 的
+// /usr/bin/env 机制偏离）；按第一个 '=' 切分、空名/无 '=' 行丢弃、失败降级空底表。
+
+fn t_base_pairs() {
+  harness.expect_list_str("env_base_pairs_run：正常 NAME=value（值含 '=' 不再切分）",
+    list.map(pair_text,
+      deps.env_base_pairs_run(fake_run_ok("A=1\nB=two words\nURL=http://x?a=b\n"))),
+    ["A=1", "B=two words", "URL=http://x?a=b"]) +
+    harness.expect_list_str("env_base_pairs_run：空名行/无 '=' 行/空行丢弃",
+      list.map(pair_text, deps.env_base_pairs_run(fake_run_ok("A=1\n=v\nNOEQ\n\nB=2"))),
+      ["A=1", "B=2"]) +
+    harness.expect_int("env_base_pairs_run：raw_run 失败降级空底表",
+      list.length(deps.env_base_pairs_run(fake_run_fail("boom"))), 0)
+}
+
+pub fn main() {
+  let failures =
+    t_lookup_order_parity() +
+    t_set_get_list() +
+    t_unset_and_fallback() +
+    t_keysort() +
+    t_base_pairs()
+  harness.finish("env_wiring_test", failures)
+}

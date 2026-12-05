@@ -1,0 +1,572 @@
+// tests/trace_test.ta — L1：trace 纯函数层 5 个 golden 向量（P3-T3a）。
+// 只读向量输入；to_jsonl / to_perfetto 都是纯函数，不读时钟、文件、网络，不打印调试信息。
+// 断言失败时 label 携带 vector id + path + got/want（复用 tests/harness.ta）。
+
+import "ai6:modules/trace/actor" as actor
+import "ai6:modules/trace/config" as trace_config
+import "ai6:modules/trace/perfetto" as perfetto
+import "ai6:modules/trace/types" as types
+import "ai6:tests/fake_trace" as fake_trace
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/sha256" as sha256
+import "tinyactor:lib/str" as str
+
+
+fn js(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { default }
+}
+
+fn ji(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_int(v) { json.int_value(v) } else { default }
+}
+
+fn jb(obj, key, default) {
+  let v = json.object_get(obj, key)
+  if json.is_bool(v) { json.bool_value(v) } else { default }
+}
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v), str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_list_str(label(v, path, what), got, want)
+}
+
+fn vec_int_list(v, path, what, got, want) {
+  vec_str(v, path, what,
+    str.join(list.map(str.from_int, got), "|"),
+    str.join(list.map(str.from_int, want), "|"))
+}
+
+fn input_of(v) { json.object_get(v, "input") }
+fn expect_of(v) { json.object_get(v, "expect") }
+
+// parse: 解析失败时返回带错误文本的 JStr，断言仍会拿到可见的 got。
+fn parse(text) {
+  match json.try_parse(text) {
+    result.Err(msg) -> json.JStr(str.concat("<invalid json: ", str.concat(msg, ">")))
+    result.Ok(v) -> v
+  }
+}
+
+fn hash(text) {
+  match sha256.digest(text) {
+    option.Some(h) -> h
+    option.None -> "<sha256-unavailable>"
+  }
+}
+
+fn events_of(v) {
+  list.map(types.from_json, json.array_items(json.object_get(input_of(v), "events")))
+}
+
+fn jsonl_of(events) {
+  str.join(list.map(types.to_jsonl, events), "")
+}
+
+fn lines_of(text) {
+  if str.length(text) == 0 { nil } else { str.split(str.substr(text, 0, str.length(text) - 1), "\n") }
+}
+
+// quote_ts_numbers: TA 的 json.parse 不接受 >48 位整数；解析前只把向量声明的
+// 微秒整数 token 加引号。原始输出字节由 vec_str 的整串断言独立校验。
+fn quote_ts_numbers(text, want_ts) {
+  list.foldl(fn(acc, t) {
+    str.replace(acc, t, str.concat("\"", str.concat(t, "\"")))
+  }, text, want_ts)
+}
+
+fn items_of(text, want_ts) {
+  json.array_items(json.object_get(parse(quote_ts_numbers(text, want_ts)), "traceEvents"))
+}
+
+fn item_str(item, key) { js(item, key, "") }
+fn item_int(item, key) { ji(item, key, -1) }
+fn item_args(item) { json.object_get(item, "args") }
+
+fn texts_of(items, key) { list.map(fn(i) { item_str(i, key) }, items) }
+fn ints_of(items, key) { list.map(fn(i) { item_int(i, key) }, items) }
+fn want_strings(e, key) {
+  list.map(json.string_value, json.array_items(json.object_get(e, key)))
+}
+fn want_ints(e, key) {
+  list.map(json.int_value, json.array_items(json.object_get(e, key)))
+}
+fn args_json(items) { list.map(json.write, list.map(item_args, items)) }
+fn want_args_json(e) {
+  list.map(json.write, json.array_items(json.object_get(e, "args")))
+}
+
+fn run_round_trip(v, path) {
+  let e = expect_of(v)
+  let got = jsonl_of(events_of(v))
+  let lines = lines_of(got)
+  let all_parse = list.foldl(fn(ok, line) { ok && json.is_object(parse(line)) }, true, lines)
+  vec_str(v, path, "jsonl bytes", got, js(e, "jsonl", "")) +
+    vec_int(v, path, "line count", list.length(lines), ji(e, "line_count", 0)) +
+    vec_bool(v, path, "all lines parse as JSON", all_parse,
+      jb(e, "all_lines_parse_as_json", false))
+}
+
+fn run_perfetto_shape(v, path) {
+  let e = expect_of(v)
+  let out = perfetto.to_perfetto(events_of(v))
+  let parsed = parse(quote_ts_numbers(out, want_strings(e, "ts")))
+  let items = items_of(out, want_strings(e, "ts"))
+  vec_str(v, path, "perfetto bytes", out, js(e, "output", "")) +
+    vec_bool(v, path, "JSON object parseable", json.is_object(parsed),
+      jb(e, "json_parse_ok", false)) +
+    vec_str(v, path, "displayTimeUnit", js(parsed, "displayTimeUnit", ""),
+      js(e, "displayTimeUnit", "")) +
+    vec_list(v, path, "event names", texts_of(items, "name"), want_strings(e, "names")) +
+    vec_list(v, path, "phases", texts_of(items, "ph"), want_strings(e, "phases")) +
+    vec_list(v, path, "ts (microseconds)", texts_of(items, "ts"), want_strings(e, "ts")) +
+    vec_int_list(v, path, "pid", ints_of(items, "pid"), want_ints(e, "pid")) +
+    vec_int_list(v, path, "tid", ints_of(items, "tid"), want_ints(e, "tid")) +
+    vec_list(v, path, "args", args_json(items), want_args_json(e))
+}
+
+fn delta_event(input, x) {
+  let text = js(x, "text", "")
+  let ts = js(x, "ts", "")
+  let trace_id = js(input, "traceId", "")
+  let span_id = js(input, "spanId", "")
+  let parent = js(input, "parentSpanId", "")
+  let category = js(input, "category", "event")
+  if js(x, "kind", "") == "TextDelta" {
+    types.text_delta(text, ts, trace_id, span_id, parent, category)
+  } else {
+    types.thinking_delta(text, ts, trace_id, span_id, parent, category)
+  }
+}
+
+fn run_counter(v, path) {
+  let e = expect_of(v)
+  let input = input_of(v)
+  let events = list.map(fn(x) { delta_event(input, x) },
+    json.array_items(json.object_get(input, "deltas")))
+  let out = perfetto.to_perfetto(events)
+  let items = items_of(out, want_strings(e, "ts"))
+  let got_chars = list.map(fn(i) { item_int(item_args(i), "chars") }, items)
+  vec_str(v, path, "perfetto bytes", out, js(e, "output", "")) +
+    vec_list(v, path, "delta names", texts_of(items, "name"), want_strings(e, "names")) +
+    vec_list(v, path, "phases", texts_of(items, "ph"), want_strings(e, "phases")) +
+    vec_list(v, path, "ts (microseconds)", texts_of(items, "ts"), want_strings(e, "ts")) +
+    vec_int_list(v, path, "args.chars", got_chars, want_ints(e, "chars")) +
+    vec_list(v, path, "jsonl phases", list.map(types.phase, events), want_strings(e, "phases"))
+}
+
+fn repeat_text(unit, n) {
+  list.foldl(fn(acc, i) { str.concat(acc, unit) }, "", list.range(0, n))
+}
+
+fn run_oversize(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let long = repeat_text(js(input, "unit", "x"), ji(input, "length", 0))
+  let raw = js(input, "raw", "")
+  let fields = dict.str_from_list([
+    dict.Entry("blob", json.JStr(long)),
+    dict.Entry("raw", types.field_value(raw))
+  ])
+  let event = types.event(js(input, "ts", ""), js(input, "name", ""),
+    js(input, "phase", ""), js(input, "traceId", ""), js(input, "spanId", ""),
+    js(input, "parentSpanId", ""), js(input, "category", ""), fields)
+  let line = types.to_jsonl(event)
+  let f = json.object_get(parse(line), "fields")
+  let blob = js(f, "blob", "")
+    let pitems = items_of(perfetto.to_perfetto(cons(event, nil)), cons(js(e, "perfetto_ts", ""), nil))
+  let pargs = if null?(pitems) { json.JObj(dict.str_new()) } else { item_args(car(pitems)) }
+  let pblob = js(pargs, "blob", "")
+  vec_int(v, path, "line count", list.length(lines_of(line)), ji(e, "line_count", 0)) +
+    vec_int(v, path, "truncated blob length", str.length(blob), ji(e, "blob_length", 0)) +
+    vec_str(v, path, "truncated blob prefix", str.substr(blob, 0, 10), js(e, "blob_prefix", "")) +
+    vec_str(v, path, "stringified raw field", js(f, "raw", ""), js(e, "raw", "")) +
+    vec_bool(v, path, "truncated marker", jb(f, "truncated", false), jb(e, "truncated", false)) +
+    vec_str(v, path, "jsonl bytes hash", hash(line), js(e, "jsonl_hash", "")) +
+    vec_int(v, path, "perfetto blob length", str.length(pblob),
+      ji(e, "perfetto_blob_length", 0)) +
+    vec_bool(v, path, "perfetto truncated marker", jb(pargs, "truncated", false),
+      jb(e, "perfetto_truncated", false))
+}
+
+fn run_deterministic(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let events = events_of(v)
+  let first = perfetto.to_perfetto(events)
+  let first_hash = hash(first)
+  let n = ji(input, "repeat", 0)
+  let stable = list.foldl(fn(ok, i) {
+    ok && hash(perfetto.to_perfetto(events)) == first_hash
+  }, true, list.range(0, n))
+  let items = items_of(first, want_strings(e, "ts"))
+  vec_str(v, path, "perfetto bytes", first, js(e, "output", "")) +
+    vec_str(v, path, "sha256", first_hash, js(e, "hash", "")) +
+    vec_int(v, path, "repeat count", n, ji(e, "repeat", 0)) +
+    vec_bool(v, path, "repeat hashes identical", stable, jb(e, "hash_same", false)) +
+    vec_list(v, path, "reception order preserved", texts_of(items, "name"),
+      want_strings(e, "names")) +
+    vec_list(v, path, "ts (microseconds)", texts_of(items, "ts"), want_strings(e, "ts"))
+}
+
+// ---- T3b: actor / span / flush / WARN 向量的公共夹具 ----
+
+fn strings_of(obj, key) {
+  list.map(json.string_value, json.array_items(json.object_get(obj, key)))
+}
+
+
+
+fn fields_dict(value) {
+  match value {
+    json.JObj(d) -> d
+    _ -> dict.str_new()
+  }
+}
+
+fn make_fake(input) {
+  fake_trace.new(strings_of(input, "ids"), strings_of(input, "times"),
+    strings_of(input, "failing"))
+}
+
+fn make_deps(ff) {
+  actor.TraceDeps(fn() { fake_trace.next_time(ff) },
+    fn() { fake_trace.next_id(ff) }, fake_trace.fs(ff),
+    fn(text) { fake_trace.warn(ff, text) })
+}
+
+fn make_actor(input, ff) {
+  actor.start(js(input, "dir", ""), make_deps(ff))
+}
+
+// run_ops 返回 span_begin 生成的 spanId 列表，供父子关系断言。
+fn run_ops(sink, ops, begun) {
+  match ops {
+    nil -> begun
+    cons(op, rest) -> {
+      let kind = js(op, "op", "")
+      let next = if kind == "begin" {
+        let sid = actor.span_begin(sink, js(op, "name", ""),
+          js(op, "category", ""), js(op, "parent", ""))
+        list.append(begun, cons(sid, nil))
+      } else {
+        if kind == "emit" {
+          let _ = actor.emit(sink, types.from_json(op))
+          begun
+        } else {
+          if kind == "end" {
+            let _ = actor.span_end(sink, js(op, "spanId", ""),
+              fields_dict(json.object_get(op, "fields")))
+            begun
+          } else {
+            if kind == "flush" {
+              let _ = actor.flush(sink)
+              begun
+            } else { begun }
+          }
+        }
+      }
+      run_ops(sink, rest, next)
+    }
+  }
+}
+
+fn contents(ff, dir, name) {
+  fake_trace.content(ff, path.join(js(dir, "dir", ""), name))
+}
+
+fn jsonl_items(text) {
+  list.map(parse, lines_of(text))
+}
+
+fn paired_b_e(items) {
+  list.foldl(fn(ok, item) {
+    if js(item, "ph", "") == "B" {
+      let n = js(item, "name", "")
+      let sid = js(item, "spanId", "")
+      let found = list.foldl(fn(acc, other) {
+        acc || (js(other, "name", "") == n && js(other, "spanId", "") == sid &&
+          js(other, "ph", "") == "E")
+      }, false, items)
+      ok && found
+    } else { ok }
+  }, true, items)
+}
+
+fn run_span_parent(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+    let begun = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = actor.flush(sink)
+  let text = contents(ff, input, "trace.jsonl")
+  let items = jsonl_items(text)
+  vec_str(v, pathname, "jsonl bytes", text, js(e, "jsonl", "")) +
+    vec_int(v, pathname, "line count", list.length(items), 5) +
+    vec_list(v, pathname, "span_begin ids", begun, want_strings(e, "span_ids")) +
+    vec_list(v, pathname, "event names", texts_of(items, "name"), want_strings(e, "names")) +
+    vec_list(v, pathname, "phases", texts_of(items, "phase"), want_strings(e, "phases")) +
+    vec_list(v, pathname, "parentSpanId", texts_of(items, "parentSpanId"),
+      want_strings(e, "parent_span_ids")) +
+    vec_list(v, pathname, "traceId", texts_of(items, "traceId"), want_strings(e, "trace_ids")) +
+    vec_bool(v, pathname, "every B has matching E", paired_b_e(items), true)
+}
+
+fn run_phase_x(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = actor.flush(sink)
+  let text = contents(ff, input, "trace.perfetto.json")
+  let items = items_of(text, want_strings(e, "ts"))
+  let durs = list.map(fn(i) { item_int(item_args(i), "dur_ms") }, items)
+  vec_str(v, pathname, "perfetto bytes", text, js(e, "output", "")) +
+    vec_list(v, pathname, "names", texts_of(items, "name"), want_strings(e, "names")) +
+    vec_list(v, pathname, "phases", texts_of(items, "ph"), want_strings(e, "phases")) +
+    vec_int_list(v, pathname, "args.dur_ms", durs, want_ints(e, "dur_ms")) +
+    vec_list(v, pathname, "ts (microseconds)", texts_of(items, "ts"), want_strings(e, "ts"))
+}
+
+fn run_flush_order(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let jtext = contents(ff, input, "trace.jsonl")
+  let ptext = contents(ff, input, "trace.perfetto.json")
+  let items = items_of(ptext, want_strings(e, "ts"))
+  let jitems = jsonl_items(jtext)
+  let all_parse = list.foldl(fn(ok, x) { ok && json.is_object(x) }, true, jitems)
+  vec_list(v, pathname, "write call order", fake_trace.calls(ff), want_strings(e, "calls")) +
+    vec_str(v, pathname, "jsonl bytes", jtext, js(e, "jsonl", "")) +
+    vec_str(v, pathname, "perfetto overwritten bytes", ptext, js(e, "perfetto", "")) +
+    vec_bool(v, pathname, "jsonl lines parse", all_parse, true) +
+    vec_int(v, pathname, "perfetto event count", list.length(items), 3) +
+    vec_list(v, pathname, "event order", texts_of(items, "name"), want_strings(e, "names"))
+}
+
+fn run_write_fail(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let text = contents(ff, input, "trace.jsonl")
+  let ptext = contents(ff, input, "trace.perfetto.json")
+  let items = items_of(ptext, want_strings(e, "ts"))
+  let warns = fake_trace.warnings(ff)
+  vec_int(v, pathname, "WARN count", list.length(warns), ji(e, "warn_count", 0)) +
+    vec_list(v, pathname, "WARN text", warns, cons(js(e, "warn_text", ""), nil)) +
+    vec_list(v, pathname, "write calls continue", fake_trace.calls(ff), want_strings(e, "calls")) +
+    vec_str(v, pathname, "jsonl bytes after retry", text, js(e, "jsonl", "")) +
+    vec_list(v, pathname, "events after failure", texts_of(items, "name"),
+      want_strings(e, "names")) +
+    vec_list(v, pathname, "ts (microseconds)", texts_of(items, "ts"), want_strings(e, "ts"))
+}
+
+fn run_per_run(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let runs = json.array_items(json.object_get(input, "runs"))
+  let a = list.nth(runs, 0)
+  let b = list.nth(runs, 1)
+  let fa = make_fake(a)
+  let fb = make_fake(b)
+  let sa = actor.start(js(a, "dir", ""), make_deps(fa))
+  let sb = actor.start(js(b, "dir", ""), make_deps(fb))
+  let _ = run_ops(sa, json.array_items(json.object_get(a, "ops")), nil)
+  let _ = run_ops(sb, json.array_items(json.object_get(b, "ops")), nil)
+  let adir = js(a, "dir", "")
+  let bdir = js(b, "dir", "")
+  let aj = fake_trace.content(fa, path.join(adir, "trace.jsonl"))
+  let bj = fake_trace.content(fb, path.join(bdir, "trace.jsonl"))
+  let ap = fake_trace.content(fa, path.join(adir, "trace.perfetto.json"))
+  let bp = fake_trace.content(fb, path.join(bdir, "trace.perfetto.json"))
+  vec_str(v, pathname, "run A jsonl after two flushes", aj, js(e, "a_jsonl", "")) +
+    vec_str(v, pathname, "run B jsonl", bj, js(e, "b_jsonl", "")) +
+    vec_list(v, pathname, "run A write calls", fake_trace.calls(fa), want_strings(e, "a_calls")) +
+    vec_list(v, pathname, "run B write calls", fake_trace.calls(fb), want_strings(e, "b_calls")) +
+    vec_bool(v, pathname, "run A perfetto only A events",
+      str.index_of(ap, "a1") >= 0 && str.index_of(ap, "a2") >= 0 &&
+        str.index_of(ap, "b1") < 0, true) +
+    vec_bool(v, pathname, "run B perfetto only B events",
+      str.index_of(bp, "b1") >= 0 && str.index_of(bp, "a1") < 0 &&
+        str.index_of(bp, "a2") < 0, true)
+}
+
+fn reason_values(items) {
+  list.foldl(fn(acc, item) {
+    if js(item, "phase", "") == "E" {
+      list.append(acc, cons(js(json.object_get(item, "fields"), "reason", ""), nil))
+    } else { acc }
+  }, nil, items)
+}
+
+fn run_cancel_turn_pair(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let text = contents(ff, input, "trace.jsonl")
+  let items = jsonl_items(text)
+  vec_list(v, pathname, "write calls", fake_trace.calls(ff),
+    want_strings(e, "calls")) +
+    vec_bool(v, pathname, "cancelled turn jsonl exists", str.length(text) > 0, true) +
+    vec_str(v, pathname, "jsonl bytes", text, js(e, "jsonl", "")) +
+    vec_list(v, pathname, "names", texts_of(items, "name"),
+      want_strings(e, "names")) +
+    vec_list(v, pathname, "phases", texts_of(items, "phase"),
+      want_strings(e, "phases")) +
+    vec_list(v, pathname, "turn E reason", reason_values(items),
+      want_strings(e, "reasons")) +
+    vec_bool(v, pathname, "B/E paired", paired_b_e(items),
+      jb(e, "paired", false))
+}
+
+fn run_metrics_degraded(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = actor.flush(sink)
+  let text = contents(ff, input, "trace.jsonl")
+  let items = jsonl_items(text)
+  let warns = fake_trace.warnings(ff)
+  vec_str(v, pathname, "jsonl bytes", text, js(e, "jsonl", "")) +
+    vec_list(v, pathname, "category", texts_of(items, "category"),
+      cons(js(e, "category", ""), nil)) +
+    vec_int(v, pathname, "WARN count", list.length(warns), ji(e, "warn_count", 0)) +
+    vec_list(v, pathname, "WARN text", warns, cons(js(e, "warn_text", ""), nil))
+}
+
+fn run_vector(path, run) {
+  let v = harness.load_vector(path)
+  let shape = json.is_object(json.object_get(v, "input")) &&
+    json.is_object(json.object_get(v, "expect")) &&
+    json.is_array(json.object_get(v, "normalize"))
+  let shape_fails = vec_bool(v, path, "vector has input/expect/normalize", shape, true)
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  shape_fails + run(v, path)
+}
+
+// ---- W11-3a: T1 事件开关 / T2 log 桥 / T5 perfetto 字段向量 ----
+
+type ToggleWalk { ToggleWalk(state : dict.Dict, results : List(String)) }
+
+// events-toggle：按序驱动 trace_config.apply/is_enabled（生产 emit 闭包的过滤语义）。
+fn run_events_toggle(v, path) {
+  let e = expect_of(v)
+  let ops = json.array_items(json.object_get(input_of(v), "ops"))
+  let final = list.foldl(fn(acc, op) {
+    match acc {
+      ToggleWalk(state, results) -> {
+        if js(op, "op", "") == "check" {
+          let r = if trace_config.is_enabled(state, js(op, "name", "")) {
+            "on"
+          } else { "off" }
+          ToggleWalk(state, list.append(results, cons(r, nil)))
+        } else {
+          match trace_config.apply(state, js(op, "args", "")) {
+            trace_config.Applied(next, msg) -> ToggleWalk(next,
+              list.append(results, cons(str.concat("ok:", msg), nil)))
+            trace_config.Bad(msg) -> ToggleWalk(state,
+              list.append(results, cons(str.concat("err:", msg), nil)))
+          }
+        }
+      }
+    }
+  }, ToggleWalk(trace_config.default_state(), nil), ops)
+  vec_list(v, path, "toggle outcomes", match final {
+    ToggleWalk(_, results) -> results
+  }, want_strings(e, "results"))
+}
+
+// log-bridge：warn sink 镜像的纯函数面（log_event → JSONL 字节）。
+fn run_log_bridge(v, path) {
+  let e = expect_of(v)
+  let logs = json.array_items(json.object_get(input_of(v), "logs"))
+  let events = list.map(fn(x) {
+    trace_config.log_event(js(x, "level", ""), js(x, "source", ""),
+      js(x, "message", ""), js(x, "ts", ""), js(x, "traceId", ""))
+  }, logs)
+  let got = jsonl_of(events)
+  vec_str(v, path, "jsonl bytes", got, js(e, "jsonl", "")) +
+    vec_int(v, path, "line count", list.length(lines_of(got)), ji(e, "line_count", 0)) +
+    vec_list(v, path, "names", list.map(types.name, events), want_strings(e, "names")) +
+    vec_list(v, path, "categories", list.map(types.category, events),
+      want_strings(e, "categories"))
+}
+
+// perfetto-fields：cat/dur/s 字段补全（T5）。
+fn item_dur_text(item) {
+  match json.object_get(item, "dur") {
+    json.JInt(n) -> str.from_int(n)
+    _ -> ""
+  }
+}
+
+fn run_perfetto_fields(v, path) {
+  let e = expect_of(v)
+  let out = perfetto.to_perfetto(events_of(v))
+  let items = items_of(out, want_strings(e, "ts"))
+  vec_list(v, path, "ts (microseconds)", texts_of(items, "ts"), want_strings(e, "ts")) +
+    vec_list(v, path, "cat", texts_of(items, "cat"), want_strings(e, "cats")) +
+    vec_list(v, path, "dur", list.map(item_dur_text, items), want_strings(e, "durs")) +
+    vec_list(v, path, "s", texts_of(items, "s"), want_strings(e, "scopes"))
+}
+
+fn main() {
+  let failures =
+    run_vector("tests/vectors/trace/round-trip.json", run_round_trip) +
+    run_vector("tests/vectors/trace/perfetto-shape.json", run_perfetto_shape) +
+    run_vector("tests/vectors/trace/counter.json", run_counter) +
+        run_vector("tests/vectors/trace/oversize-field.json", run_oversize) +
+    run_vector("tests/vectors/trace/deterministic.json", run_deterministic) +
+    run_vector("tests/vectors/trace/span-parent.json", run_span_parent) +
+    run_vector("tests/vectors/trace/phase-x.json", run_phase_x) +
+    run_vector("tests/vectors/trace/flush-order.json", run_flush_order) +
+    run_vector("tests/vectors/trace/per-run-isolation.json", run_per_run) +
+    run_vector("tests/vectors/trace/write-fail.json", run_write_fail) +
+        run_vector("tests/vectors/trace/metrics-degraded.json", run_metrics_degraded) +
+    run_vector("tests/vectors/trace/cancel-turn-pair.json", run_cancel_turn_pair) +
+    run_vector("tests/vectors/trace/events-toggle.json", run_events_toggle) +
+    run_vector("tests/vectors/trace/log-bridge.json", run_log_bridge) +
+    run_vector("tests/vectors/trace/perfetto-fields.json", run_perfetto_fields)
+  if failures == 0 {
+    print("trace: PASS (15 vectors)")
+    0
+  } else {
+    print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("trace", failures)
+  }
+}

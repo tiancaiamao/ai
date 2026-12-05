@@ -1,0 +1,224 @@
+// modules/context/budget.ta — R5.1 token 估算 / R5.2 默认阈值 / R5.3 决策（P3-T2a 纯函数）。
+// 与原版 pkg/context/token_estimation.go、pkg/compact/compact.go 的公式对齐；
+// 只做计算，不读写文件、不访问网络/进程/时钟，不产生 LLM 请求或事件。
+
+import "ai6:modules/context/types" as types
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+
+const IMAGE_CHARS = 4800
+const DEFAULT_KEEP_RECENT = 5
+const DEFAULT_KEEP_RECENT_TOKENS = 20000
+const DEFAULT_RESERVE_TOKENS = 16384
+const DEFAULT_MAX_TOKENS = 8000
+const MIN_DYNAMIC_THRESHOLD = 4000
+const LARGE_WINDOW = 800000
+
+// LimitCfg: 原版 DefaultConfig / EffectiveTokenLimit 的参数，全部由调用方注入。
+// window<=0 时回退 maxTokens，source 为 max_tokens；reserve<=0 用 16384。
+pub type LimitCfg {
+  LimitCfg(window : Int, reserve : Int, maxTokens : Int, systemTokens : Int, toolsTokens : Int)
+}
+
+pub type TokenLimit { TokenLimit(limit : Int, source : String) }
+
+// DecideOverrides: 原版 LLMDecideConfig 的非零字段逐项覆盖默认值（0 = 不覆盖）。
+pub type DecideOverrides {
+  DecideOverrides(soft : Int, hard : Int, tierMedium : Int, tierHigh : Int,
+    intervalLow : Int, intervalMedium : Int, intervalHigh : Int, keepRecent : Int)
+}
+
+pub fn no_overrides() { DecideOverrides(0, 0, 0, 0, 0, 0, 0, 0) }
+
+pub fn apply_overrides(cfg, ov) {
+  match cfg {
+    types.BudgetCfg(s, h, tm, th, il, im, ih, k) -> match ov {
+      DecideOverrides(os, oh, otm, oth, oil, oim, oih, ok) ->
+        types.BudgetCfg(if os != 0 { os } else { s }, if oh != 0 { oh } else { h },
+          if otm != 0 { otm } else { tm }, if oth != 0 { oth } else { th },
+          if oil != 0 { oil } else { il }, if oim != 0 { oim } else { im },
+          if oih != 0 { oih } else { ih }, if ok != 0 { ok } else { k })
+    }
+  }
+}
+
+// effective_token_limit: contextWindow-reserve，否则 MaxTokens；取整 floor。
+pub fn effective_token_limit(cfg) {
+  match cfg {
+    LimitCfg(window, reserve, maxTokens, _, _) -> {
+      let r = if reserve > 0 { reserve } else { DEFAULT_RESERVE_TOKENS }
+      let m = if maxTokens > 0 { maxTokens } else { DEFAULT_MAX_TOKENS }
+      if window > 0 {
+        let limit = window - r
+        if limit > 0 { TokenLimit(limit, "context_window") } else { TokenLimit(m, "max_tokens") }
+      } else {
+        TokenLimit(m, "max_tokens")
+      }
+    }
+  }
+}
+
+// dynamic_threshold: 0.75×(window-system-tools-reserve)，最小 4000；无窗口回退 MaxTokens。
+pub fn dynamic_threshold(cfg) {
+  match cfg {
+    LimitCfg(window, reserve, maxTokens, systemTokens, toolsTokens) -> {
+      let r = if reserve > 0 { reserve } else { DEFAULT_RESERVE_TOKENS }
+      let m = if maxTokens > 0 { maxTokens } else { DEFAULT_MAX_TOKENS }
+      if window > 0 {
+        let available = window - systemTokens - toolsTokens - r
+        if available <= 0 {
+          m
+        } else {
+          let t = available * 75 / 100
+          if t < MIN_DYNAMIC_THRESHOLD { MIN_DYNAMIC_THRESHOLD } else { t }
+        }
+      } else {
+        m
+      }
+    }
+  }
+}
+
+// keep_recent_budget: 20000 受 EffectiveTokenLimit/2 与动态阈值 0.3 双重钳制（W6-D3 floor）。
+pub fn keep_recent_budget(cfg) {
+  match effective_token_limit(cfg) {
+    TokenLimit(limit, _) -> {
+      let threshold = dynamic_threshold(cfg)
+      let half = limit / 2
+      let cap = threshold * 30 / 100
+      let b = if half > 0 && DEFAULT_KEEP_RECENT_TOKENS > half { half } else { DEFAULT_KEEP_RECENT_TOKENS }
+      if cap > 0 && b > cap { cap } else { b }
+    }
+  }
+}
+
+
+// tool_json: 固定 Go toolDef struct 的字段顺序 type,function / name,description,parameters。
+fn tool_json(t) {
+  match t {
+    types.ToolDef(name, description, parameters) -> {
+      let p = if null?(parameters) || json.is_null(parameters) {
+        ""
+      } else {
+        str.concat(",\"parameters\":", json.write(parameters))
+      }
+      // json.write(JStr) 在此直接内联：TA 的单态化对「返回 json.write 的小函数」
+      // 会把结果推成 Symbol，直接调用没有该问题（tinyactor 类型检查器限制）。
+      let name_json = json.write(json.JStr(name))
+      let desc_json = json.write(json.JStr(description))
+      let head = "{\"type\":\"function\",\"function\":{\"name\":"
+      let mid = ",\"description\":"
+      str.concat(head, str.concat(name_json,
+        str.concat(mid, str.concat(desc_json, str.concat(p, "}}")))))
+    }
+  }
+}
+
+// tools_json: 与 Go json.Marshal([]toolDef) 的紧凑数组表示一致。
+pub fn tools_json(tools) {
+  str.concat("[", str.concat(str.join(list.map(tool_json, tools), ","), "]"))
+}
+
+pub fn estimate_tools_tokens(tools) {
+  str.length(tools_json(tools)) / 4
+}
+
+fn content_chars(block) {
+  match block {
+    types.Text(s) -> str.length(s)
+    types.Thinking(s) -> str.length(s)
+    types.ToolCall(name, args_json) -> str.length(name) + str.length(args_json)
+    types.Image -> IMAGE_CHARS
+  }
+}
+
+// extract_text_chars: 原版 ExtractText() 只拼接 TextContent 的长度。
+fn extract_text_chars(blocks) {
+  list.foldl(fn(n, b) {
+    match b {
+      types.Text(s) -> n + str.length(s)
+      _ -> n
+    }
+  }, 0, blocks)
+}
+
+pub fn message_chars(m) {
+  match m {
+    types.Message(_, blocks, visible) -> {
+      if visible == false {
+        0
+      } else {
+        let n = list.foldl(fn(acc, b) { acc + content_chars(b) }, 0, blocks)
+        if n == 0 { extract_text_chars(blocks) } else { n }
+      }
+    }
+  }
+}
+
+// estimate_tokens: floor((len(system) + EstimateToolsTokens(tools)*4 + Σ chars)/4)。
+pub fn estimate_tokens(system, tools, messages) {
+  let chars = str.length(system) + estimate_tools_tokens(tools) * 4 +
+    list.foldl(fn(n, m) { n + message_chars(m) }, 0, messages)
+  chars / 4
+}
+
+// default_budget: 原版 DefaultLLMDecideConfig 的三段式阈值，interval 固定 15/10/7。
+pub fn default_budget(contextWindow) {
+  if contextWindow >= LARGE_WINDOW {
+    types.BudgetCfg(80000, 200000, 100000, 120000, 15, 10, 7, DEFAULT_KEEP_RECENT)
+  } else if contextWindow > 0 {
+    types.BudgetCfg(contextWindow * 25 / 100, contextWindow * 75 / 100,
+      contextWindow * 35 / 100, contextWindow * 50 / 100, 15, 10, 7, DEFAULT_KEEP_RECENT)
+  } else {
+    types.BudgetCfg(50000, 150000, 70000, 100000, 15, 10, 7, DEFAULT_KEEP_RECENT)
+  }
+}
+
+pub fn interval_for(tokens, cfg) {
+  match cfg {
+        types.BudgetCfg(_, _, tierMedium, tierHigh, intervalLow, intervalMedium, intervalHigh, _) ->
+      if tokens >= tierHigh {
+        intervalHigh
+      } else if tokens >= tierMedium {
+        intervalMedium
+      } else {
+        intervalLow
+      }
+  }
+}
+
+// decide: 硬阈值优先，其次软阈值，最后按 tier 的 interval 与调用计数判断。
+// Ask 只表达「应该询问」，真正的 yes/no 请求由 P3-T2b 实现。
+// decide_with_canary: I4 的 canary_forced 覆盖分支——强制一次，不受软/硬阈值限制。
+// 旧 decide 保持原签名/语义；provider 差异由 DecideOverrides 参数注入。
+pub fn decide_with_canary(tokens, toolCallsSinceCheck, cfg, canaryForced) {
+  decide_configured(tokens, toolCallsSinceCheck, cfg, no_overrides(), canaryForced)
+}
+
+pub fn decide_configured(tokens, toolCallsSinceCheck, cfg, overrides, canaryForced) {
+  if canaryForced {
+    types.Force
+  } else {
+        decide(tokens, toolCallsSinceCheck, apply_overrides(cfg, overrides))
+
+  }
+}
+
+pub fn decide(tokens, toolCallsSinceCheck, cfg) {
+
+
+  match cfg {
+    types.BudgetCfg(soft, hard, _, _, _, _, _, _) -> {
+      if tokens >= hard {
+        types.Force
+      } else if tokens < soft {
+        types.None
+      } else if toolCallsSinceCheck >= interval_for(tokens, cfg) {
+        types.Ask
+      } else {
+        types.None
+      }
+    }
+  }
+}

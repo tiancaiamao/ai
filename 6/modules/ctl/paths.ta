@@ -1,0 +1,54 @@
+// modules/ctl/paths.ta — run 目录、短 hash 与 loopback 地址（R7.12）。
+// 纯函数：不打开文件或端口，地址/路径只由注入的 home 与 port 计算。
+
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/sha256" as sha256
+import "tinyactor:lib/str" as str
+
+const MAX_DIR_ID = 32
+
+// A2：run 根与原版共用 ~/.ai（会话根见 session/actor.base_dir）。
+pub fn runs_root(home) { str.concat(home, "/.ai/runs") }
+
+pub fn registry_path(home) { str.concat(runs_root(home), "/registry.json") }
+
+// 超过上限时用 sha256 前 16 位做稳定短目录，原始 id 仍写入 id-file。
+pub fn run_dir_name(id) {
+  if str.length(id) <= MAX_DIR_ID {
+    id
+  } else {
+    match sha256.digest(id) {
+      option.Some(digest) -> str.concat("h-", str.substr(digest, 0, 16))
+      option.None -> "h-0000000000000000"
+    }
+  }
+}
+
+pub fn run_dir(home, id) {
+  str.concat(runs_root(home), str.concat("/", run_dir_name(id)))
+}
+
+// runs 目录下的某个条目（由 ls 扫描得到）还原为该 run 的目录。
+pub fn run_dir_from_name(home, name) {
+  str.concat(runs_root(home), str.concat("/", name))
+}
+
+// 每个 run 独立状态文件：并发写只触碰自己的文件，不覆盖别人的条目。
+pub fn status_path(dir) {
+  str.concat(dir, "/status.json")
+}
+
+// W3-2：events.jsonl 镜像路径（原版 tui.EventsPath=RunDir/events.jsonl，meta.go:54-67）。
+pub fn events_path(dir) {
+  str.concat(dir, "/events.jsonl")
+}
+
+// W2-3（D11）：ACP 控制 socket 文件名按原版磁盘形制 control.sock。
+pub fn control_socket(dir) { str.concat(dir, "/control.sock") }
+
+// legacy loopback 地址仍保留给尚未切换的 send/watch/kill（W2-4 之前）。
+pub fn socket_address(port) {
+  str.concat("127.0.0.1:", str.from_int(port))
+}
+
+

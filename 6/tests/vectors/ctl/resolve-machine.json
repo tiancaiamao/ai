@@ -1,0 +1,30 @@
+{
+  "id": "ctl/resolve-machine",
+  "module": "ctl",
+    "source": "原源码 /Users/genius/project/ai/subcommand/run/watch_model.go:852-889 resolveRunForMachineWatch（--since 机器模式：显式 id 先按 run 目录精确 LoadRunMeta，不看 status；其次按前缀 FindByPrefix 全状态；无匹配 exit 1、歧义 exit 2）",
+  "normalize": [],
+  "input": {
+    "home": "/home/u",
+    "runs": [
+      {"id": "run-done", "status": "done", "pid": 0, "pid_start_time": 0},
+      {"id": "run-live", "status": "running", "pid": 4242, "pid_start_time": 1000},
+      {"id": "run-two", "status": "done", "pid": 0, "pid_start_time": 0}
+    ],
+    "cases": [
+      {"name": "done-exact", "id": "run-done"},
+      {"name": "unique-prefix", "id": "run-d"},
+      {"name": "ambiguous-prefix", "id": "run-"},
+      {"name": "no-match", "id": "nope"},
+      {"name": "missing-id", "id": ""}
+    ]
+  },
+  "expect": {
+    "done_exact_id": "run-done",
+    "unique_prefix_id": "run-done",
+    "ambiguous_code": 2,
+    "ambiguous_message": "ambiguous prefix \"run-\" matches 3 runs",
+    "no_match_code": 1,
+    "no_match_message": "no run found matching \"nope\"",
+    "missing_id_code": 1
+  }
+}

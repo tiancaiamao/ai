@@ -1,0 +1,32 @@
+{
+  "id": "trace/cancel-turn-pair",
+  "module": "trace",
+  "source": "用户验收场景 /tmp/fix-r5c-task.md D1：cancelled turn 的 B/E 必须配平且 flush 后 trace.jsonl 可读；docs/modules/08-trace.md §4/§5 R8.2/R8.5 + 新增 R8.9",
+  "normalize": [],
+  "input": {
+    "dir": "/run/trace/cancel-turn-pair",
+    "ids": ["tr-r5c", "span-cancel-turn"],
+    "times": [
+      "2026-11-27T00:00:00.000Z",
+      "2026-11-27T00:00:00.010Z",
+      "2026-11-27T00:00:00.020Z"
+    ],
+    "ops": [
+      {"op": "begin", "name": "turn", "category": "event", "parent": ""},
+      {"op": "emit", "name": "tool.cancel", "phase": "X", "spanId": "c1", "parentSpanId": "span-cancel-turn", "category": "tool", "fields": {"name": "bash", "tool_call_id": "c1"}},
+      {"op": "end", "spanId": "span-cancel-turn", "fields": {"reason": "cancelled"}},
+      {"op": "flush"}
+    ]
+  },
+  "expect": {
+    "calls": [
+      "write:/run/trace/cancel-turn-pair/trace.jsonl",
+      "write:/run/trace/cancel-turn-pair/trace.perfetto.json"
+    ],
+    "names": ["turn", "tool.cancel", "turn"],
+    "phases": ["B", "X", "E"],
+    "reasons": ["cancelled"],
+    "paired": true,
+    "jsonl": "{\"ts\":\"2026-11-27T00:00:00.000Z\",\"name\":\"turn\",\"phase\":\"B\",\"traceId\":\"tr-r5c\",\"spanId\":\"span-cancel-turn\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{}}\n{\"ts\":\"2026-11-27T00:00:00.010Z\",\"name\":\"tool.cancel\",\"phase\":\"X\",\"traceId\":\"tr-r5c\",\"spanId\":\"c1\",\"parentSpanId\":\"span-cancel-turn\",\"category\":\"tool\",\"fields\":{\"name\":\"bash\",\"tool_call_id\":\"c1\"}}\n{\"ts\":\"2026-11-27T00:00:00.020Z\",\"name\":\"turn\",\"phase\":\"E\",\"traceId\":\"tr-r5c\",\"spanId\":\"span-cancel-turn\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"reason\":\"cancelled\"}}\n"
+  }
+}

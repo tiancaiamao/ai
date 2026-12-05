@@ -1,0 +1,92 @@
+{
+  "id": "agent/r5c-abort-tool-wal",
+  "module": "agent",
+  "source": "用户验收 /tmp/fix-r5c-task.md D1/D3/D4（/abort 后 WAL 只剩 user）；原源码 /Users/genius/project/ai/pkg/agent/agent.go:479-535、pkg/tools/bash.go:489-495；docs/modules/04-session.md R4.11/R4.12、08-trace.md R8.9",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-r5c-abort",
+      "text": "tool abort",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "STEP1-SHOULD-NOT-APPEAR"
+      }
+    ],
+    "hold_tools": true,
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{}",
+        "done:1:1"
+      ]
+    ],
+    "cancel_after_events": 2
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "TurnEnd(cancelled)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "TurnEnd:cancelled"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult"
+    ],
+    "wal_details": [
+      "user|tool abort||",
+      "assistant|||c1:read:{}",
+      "toolResult|Command canceled.\n\nOutput:\n|c1|"
+    ],
+    "wal_stop_reasons": [
+      "",
+      "tool_calls",
+      ""
+    ],
+    "wal_tool_names": [
+      "",
+      "",
+      "read"
+    ],
+    "wal_key_sets": [
+      "content,op,role,timestamp,toolCallId,toolCalls",
+      "content,op,role,stopReason,timestamp,toolCallId,toolCalls",
+      "content,op,role,timestamp,toolCallId,toolCalls,toolName"
+    ],
+    "turn_end_fields": [
+      "turn|B|{}",
+      "turn|E|{\"reason\":\"cancelled\"}"
+    ],
+    "llm_calls": 1,
+    "tool_calls": [
+      "read|{}"
+    ],
+    "cancel_records": [
+      "tool"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "cancelled"
+    ]
+  }
+}

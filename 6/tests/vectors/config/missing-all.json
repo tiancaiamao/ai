@@ -1,0 +1,23 @@
+{
+  "id": "config/missing-all",
+  "module": "config",
+  "source": "docs/modules/01-config.md §5 R1.5、§6 文件不存在降级、§7；原项目 pkg/config/config.go:206-235 默认值",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6"},
+    "files": {}
+  },
+  "expect": {
+    "concurrency.maxConcurrentTools": 5,
+    "concurrency.queueTimeout": 60,
+    "toolOutput.maxChars": 10000,
+    "compactor.autoCompact": true,
+    "models.count": 0,
+    "skills.count": 0,
+    "role.name": "default",
+    "warnings": [
+      "WARN config /home/ai6/.ai/config.json: missing, using defaults",
+      "WARN models /home/ai6/.ai/models.json: missing, using empty list"
+    ]
+  }
+}

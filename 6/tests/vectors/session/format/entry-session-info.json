@@ -1,0 +1,19 @@
+{
+  "id": "session/format/entry-session-info",
+  "module": "session",
+  "source": "原源码 /Users/genius/project/ai/pkg/session/entries.go:69-70 Name/Title；实测 ~/.ai/sessions/--Users-genius-project-ai6--/02e29e1a-1507-4501-9632-8b502f93e992/messages.jsonl:2",
+  "normalize": [],
+  "input": {
+    "line": "{\"extra\":\"drop me\",\"id\":\"i-1\",\"name\":\"default\",\"parentId\":null,\"timestamp\":\"2026-11-27T00:00:00Z\",\"title\":\"Default Session\",\"type\":\"session_info\"}"
+  },
+  "expect": {
+    "entry": {
+      "type": "session_info",
+      "id": "i-1",
+      "parentId": null,
+      "timestamp": "2026-11-27T00:00:00Z",
+      "name": "default",
+      "title": "Default Session"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": "llm/sse/simple-delta",
+  "module": "llm",
+  "source": "原项目 pkg/llm/types.go:181-220（start/text_delta/done 事件名）；docs/modules/02-llm.md §7 首个向量；design.md §5 P0 Feature 2(1)",
+  "normalize": ["drop:ts", "trim:trailing"],
+  "input": {
+    "api": "openai-completions",
+    "sse": "data: {\"choices\":[{\"delta\":{\"content\":\"h\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"e\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"l\"}}]}\n\ndata: [DONE]\n\n"
+  },
+  "expect": {
+    "events": ["start", "text_delta:h", "text_delta:e", "text_delta:l", "done"]
+  }
+}

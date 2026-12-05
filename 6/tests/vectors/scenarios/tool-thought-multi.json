@@ -1,0 +1,121 @@
+{
+  "id": "scenarios/tool-thought-multi",
+  "module": "scenarios",
+  "source": "原项目行为推导 + 真模型实测：原版 pkg/llm/anthropic.go:226-286 按 Index 归并 tool_call 分片；opencode/hy4-flash-free 真流（/tmp/acp_realtask_e2e.py 2026-11-26 实测）同一回合 reasoning_content 流 + 4 个并行 tool_call（edit×2/write×2），分片仅首片带 id/name，后续片仅 index+arguments。来源锚点 tests/ORIGIN.md agent/tool-call-fragments* 同源。",
+  "normalize": [
+    "drop:ts",
+    "sort:fields",
+    "loopback-port",
+    "fixed:apiKey",
+    "inline:sse"
+  ],
+  "input": {
+    "system": "sys-l2",
+    "sessionId": "sc-thought-multi",
+    "prompt": "fix the files",
+    "tools": [
+      "edit",
+      "write"
+    ],
+    "tool_output": "EDITED",
+    "expected_concurrency": 4,
+    "release_order": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "decide_script": [
+      "none",
+      "none"
+    ],
+    "compact_summary": "SUMMARY-ONLY",
+    "now": "2026-11-22T00:00:00Z",
+    "sse_bodies": [
+      "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"PLAN-1\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"PLAN-2\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"oldText\\\":\\\"x\\\"\"},\"id\":\"c1\"}]}}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\",\\\"oldText\\\":\\\"y\\\"\"},\"id\":\"c2\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"c.txt\\\",\\\"content\\\":\\\"CCC\\\"\"},\"id\":\"c3\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":3,\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"d.txt\\\",\\\"content\\\":\\\"DDD\\\"\"},\"id\":\"c4\"}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"type\":\"function\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"type\":\"function\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":3,\"type\":\"function\",\"function\":{\"arguments\":\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
+      "data: {\"choices\":[{\"delta\":{\"content\":\"FINAL\"}}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ThinkingDelta",
+      "ThinkingDelta",
+      "ToolStart",
+      "ToolStart",
+      "ToolStart",
+      "ToolStart",
+      "ToolEnd",
+      "ToolEnd",
+      "ToolEnd",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ThinkingDelta:PLAN-1",
+      "ThinkingDelta:PLAN-2",
+      "ToolStart:c1|edit",
+      "ToolStart:c2|edit",
+      "ToolStart:c3|write",
+      "ToolStart:c4|write",
+      "ToolEnd:c1|true|EDITED",
+      "ToolEnd:c2|true|EDITED",
+      "ToolEnd:c3|true|EDITED",
+      "ToolEnd:c4|true|EDITED",
+      "TokenUsage:9|4",
+      "TextDelta:FINAL",
+      "TokenUsage:2|3",
+      "TurnEnd:done"
+    ],
+    "turn_boundaries": [
+      "TurnStart",
+      "TurnEnd(done)"
+    ],
+    "wal_types": [
+      "msg",
+      "msg",
+      "msg",
+      "msg",
+      "msg",
+      "msg",
+      "msg"
+    ],
+    "wal_details": [
+      "user|fix the files||",
+      "assistant|||c1:edit:{\"path\":\"a.txt\",\"oldText\":\"x\"},c2:edit:{\"path\":\"b.txt\",\"oldText\":\"y\"},c3:write:{\"path\":\"c.txt\",\"content\":\"CCC\"},c4:write:{\"path\":\"d.txt\",\"content\":\"DDD\"}",
+      "toolResult|EDITED|c1|",
+      "toolResult|EDITED|c2|",
+      "toolResult|EDITED|c3|",
+      "toolResult|EDITED|c4|",
+      "assistant|FINAL||"
+    ],
+    "tool_calls": [
+      "edit|{\"path\":\"a.txt\",\"oldText\":\"x\"}",
+      "edit|{\"path\":\"b.txt\",\"oldText\":\"y\"}",
+      "write|{\"path\":\"c.txt\",\"content\":\"CCC\"}",
+      "write|{\"path\":\"d.txt\",\"content\":\"DDD\"}"
+    ],
+    "request_messages": [
+      [
+        "system|sys-l2||",
+        "user|fix the files||"
+      ],
+      [
+        "system|sys-l2||",
+        "user|fix the files||",
+        "assistant|||c1:edit:{\"path\":\"a.txt\",\"oldText\":\"x\"},c2:edit:{\"path\":\"b.txt\",\"oldText\":\"y\"},c3:write:{\"path\":\"c.txt\",\"content\":\"CCC\"},c4:write:{\"path\":\"d.txt\",\"content\":\"DDD\"}",
+        "tool|EDITED|c1|",
+        "tool|EDITED|c2|",
+        "tool|EDITED|c3|",
+        "tool|EDITED|c4|"
+      ]
+    ],
+    "llm_calls": 2,
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "id": "llm/transport/path",
+  "module": "llm",
+  "source": "原版 /Users/genius/project/ai/pkg/llm/client.go:166 `url := model.BaseURL + \"/chat/completions\"`；本任务 P7-T2 AC1/AC3：baseUrl 已含 /v1 时只拼一次 /chat/completions，http 仍明文",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/zen/go/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "s-ignored",
+    "script_file": "tests/vectors/llm/responses/success.sse",
+    "mode": "json"
+  },
+  "expect": {
+    "connect": "http|127.0.0.1|<PORT>",
+    "path": "/zen/go/v1/chat/completions",
+    "session": "",
+    "events": ["start", "text_delta:h", "text_delta:e", "text_delta:l", "done"]
+  }
+}

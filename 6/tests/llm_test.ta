@@ -1,0 +1,1233 @@
+// tests/llm_test.ta — L1：llm 纯函数层的 7 个 SSE golden 向量（P2-T1）。
+// 断言只读取向量文件的 input/expect；事件以 "type:payload" 字符串形式逐项比较，
+// 失败由 harness 打印 vector id + path + got/want。
+// start 由测试在流头补入，归一化理由写在 tests/ORIGIN.md「SSE 测试归一化说明」。
+
+import "ai6:modules/config" as config
+import "ai6:src/deps" as deps
+import "ai6:modules/llm/client" as client
+import "ai6:modules/llm/providers" as providers
+import "ai6:modules/llm/sse" as sse
+
+import "ai6:modules/llm/types" as types
+import "ai6:tests/fake_llm" as fake
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/tcp" as tcp
+import "tinyactor:lib/time" as time
+
+
+
+fn strings(v) {
+  list.map(json.string_value, json.array_items(v))
+}
+
+fn event_text(e) {
+  match e {
+    types.Start -> "start"
+    types.TextDelta(s) -> str.concat("text_delta:", s)
+    types.ThinkingDelta(s) -> str.concat("thinking_delta:", s)
+    types.ToolCallDelta(_, id, name, args) ->
+      str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args)))))
+    types.Done(_) -> "done"
+    types.Error(kind, msg) -> str.concat("error:", str.concat(kind, str.concat("|", msg)))
+  }
+}
+
+fn frame_kind(f) {
+  match f {
+    types.Data(_) -> "data"
+    types.DoneFrame(_) -> "done"
+    types.ErrorFrame(_, _) -> "error"
+  }
+}
+
+// split_bytes: 把同一文本按固定字节数切片，末尾可以是短片。
+fn split_bytes(text, size, pos, acc) {
+  let n = str.length(text)
+  if pos >= n {
+    list.reverse(acc)
+  } else {
+    let rest = n - pos
+    let take = if size < rest { size } else { rest }
+    split_bytes(text, size, pos + take, cons(str.substr(text, pos, take), acc))
+  }
+}
+
+// feed: 增量喂给 sse_decode，连接半闭时调用 sse.finish flush 尾部无空行帧。
+fn feed(chunks, st, acc) {
+  if null?(chunks) {
+        match sse.finish(st) {
+      types.Decoded(tail, _) -> list.append(acc, tail)
+    }
+  } else {
+        match sse.sse_decode(car(chunks), st) {
+      types.Decoded(fs, st2) -> feed(cdr(chunks), st2, list.append(acc, fs))
+    }
+  }
+}
+
+fn frames_for(text, chunk_size) {
+  feed(split_bytes(text, chunk_size, 0, nil), sse.state_new(), nil)
+}
+
+fn events_for(frames) {
+  cons(types.Start, list.flat_map(sse.frame_to_events, frames))
+}
+
+fn rendered_parse(text) {
+  match json.try_parse(text) {
+    result.Ok(v) -> json.write(v)
+    result.Err(msg) -> str.concat("<invalid json: ", str.concat(msg, ">"))
+  }
+}
+
+fn collected_args(events, acc) {
+  match events {
+    nil -> acc
+    cons(e, rest) -> match e {
+      types.ToolCallDelta(_, _, _, args) -> collected_args(rest, str.concat(acc, args))
+      _ -> collected_args(rest, acc)
+    }
+  }
+}
+
+fn done_usage(events) {
+  match events {
+    nil -> ""
+    cons(e, rest) -> match e {
+      types.Done(types.Usage(input, output, _)) ->
+        str.concat(str.from_int(input), str.concat("|", str.from_int(output)))
+      _ -> done_usage(rest)
+    }
+  }
+}
+
+fn check_cache_usage(label, expect, events) {
+  if null?(json.object_get(expect, "cacheRead")) {
+    0
+  } else {
+    let want = str.from_int(json.int_value(json.object_get(expect, "cacheRead")))
+    harness.expect_str(str.concat(label, " cacheRead"), cache_usage(events), want)
+  }
+}
+
+fn cache_usage(events) {
+  match events {
+    nil -> "-1"
+    cons(e, rest) -> match e {
+      types.Done(types.Usage(_, _, cached)) -> str.from_int(cached)
+      _ -> cache_usage(rest)
+    }
+  }
+}
+
+fn check_usage(label, expect, events) {
+  if null?(json.object_get(expect, "usage")) {
+    0
+  } else {
+    let u = json.object_get(expect, "usage")
+    let want = str.concat(
+      str.from_int(json.int_value(json.object_get(u, "inputTokens"))),
+      str.concat("|", str.from_int(json.int_value(json.object_get(u, "outputTokens")))))
+    harness.expect_str(str.concat(label, " usage"), done_usage(events), want)
+  }
+}
+
+fn repeat(n, s) {
+  if n <= 0 {
+    ""
+  } else if n == 1 {
+    s
+  } else {
+    let half = repeat(n / 2, s)
+    if n % 2 == 0 { str.concat(half, half) } else { str.concat(str.concat(half, half), s) }
+  }
+}
+
+fn classify_oversized(data, count, st, acc) {
+  if count <= 0 {
+    list.reverse(acc)
+  } else {
+    match sse.classify_frame(data, st) {
+      types.Decoded(fs, st2) -> classify_oversized(data, count - 1, st2, list.append(acc, fs))
+    }
+  }
+}
+
+fn check_oversized(label, input, expect) {
+  if null?(json.object_get(input, "oversized_frames")) {
+    0
+  } else {
+    let limit = json.int_value(json.object_get(input, "max_frame_bytes"))
+    let count = json.int_value(json.object_get(input, "oversized_frames"))
+    let frames = classify_oversized(repeat(limit + 1, "x"), count, sse.state_new(), nil)
+    harness.expect_list_str(str.concat(label, " oversized"),
+      list.map(event_text, events_for(frames)), strings(json.object_get(expect, "oversized_events")))
+  }
+}
+fn check_sizes(label, input, expect, text, want, sizes) {
+  let want_frames = strings(json.object_get(expect, "frames"))
+  list.foldl(fn(acc, szv) {
+    let size = json.int_value(szv)
+    let tag = str.concat(label, str.concat(" size=", str.concat(str.from_int(size), " ")))
+    let frames = frames_for(text, size)
+    let a = harness.expect_list_str(str.concat(tag, "frames"), list.map(frame_kind, frames), want_frames)
+    let b = harness.expect_list_str(str.concat(tag, "events"), list.map(event_text, events_for(frames)), want)
+    acc + a + b
+  }, 0, sizes)
+}
+
+fn run_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let text = json.string_value(json.object_get(input, "sse"))
+  let want = strings(json.object_get(expect, "events"))
+  let frames = frames_for(text, str.length(text))
+  let events = events_for(frames)
+  let a = harness.expect_list_str(str.concat(label, " events"), list.map(event_text, events), want)
+  let sizes = json.array_items(json.object_get(input, "chunk_sizes"))
+  let b = if null?(sizes) { 0 } else { check_sizes(label, input, expect, text, want, sizes) }
+  let c = if null?(json.object_get(expect, "args_json")) {
+    0
+  } else {
+    let want_json = rendered_parse(json.string_value(json.object_get(expect, "args_json")))
+    harness.expect_str(str.concat(label, " args_json"), rendered_parse(collected_args(events, "")), want_json)
+  }
+  a + b + c + check_usage(label, expect, events) +
+    check_cache_usage(label, expect, events) + check_oversized(label, input, expect)
+}
+
+// ---------- P2-T2：请求编码与错误策略的向量断言 ----------
+
+fn jstr(obj, key) {
+  let v = json.object_get(obj, key)
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn jint(obj, key) {
+  json.int_value(json.object_get(obj, key))
+}
+
+fn string_dict(v) {
+  dict.str_from_list(list.map(fn(f) {
+    let value = json.field_value(f)
+    dict.Entry(json.string_value(json.field_key(f)),
+      if json.is_string(value) { json.string_value(value) } else { "" })
+  }, json.object_fields(v)))
+}
+
+// P5/W5-9：system 文本分支由 deps 装配期算定；这里用向量驱动同一个纯函数，
+// 再用 provider 编码结果反查 wire 上的 system，确认 API 参数编码未跟着改。
+fn default_role_prompt(input) {
+  match config.load(string_dict(json.object_get(input, "default_role_env")),
+    string_dict(json.object_get(input, "default_role_files"))) {
+    result.Err(msg) -> str.concat("<config error: ", str.concat(msg, ">"))
+    result.Ok(cfg) -> config.role_prompt(cfg)
+  }
+}
+
+fn wire_system(body) {
+  match json.try_parse(body) {
+    result.Err(_) -> "<invalid body>"
+    result.Ok(v) -> match json.array_items(json.object_get(v, "messages")) {
+      nil -> "<no messages>"
+      cons(m, _) -> jstr(m, "content")
+    }
+  }
+}
+
+fn run_thinking_system_case(vec, input, default_prompt, c) {
+  let label = str.concat(harness.vector_id(vec), str.concat(" (",
+    str.concat(jstr(c, "name"), "): ")))
+  let model = model_from(json.object_get(c, "model"))
+  let base = if jstr(c, "system_source") == "default_role" {
+    default_prompt
+  } else {
+    jstr(c, "system")
+  }
+  let thinking = jstr(c, "thinking")
+  let got = deps.system_with_thinking(model, base, thinking)
+  let want = jstr(c, "expect_system")
+  let req = types.LLMRequest(model: model, system: got,
+    messages: list.map(message_from, json.array_items(json.object_get(c, "messages"))),
+    tools: nil, thinking: thinking, sessionId: "s-thinking")
+  let body = providers.encode_request(jstr(input, "api"), req)
+  let a = harness.expect_str(str.concat(label, "system text"), got, want)
+  let b = harness.expect_bool(str.concat(label, "no cwd in system"),
+    str.index_of(got, jstr(input, "cwd")) < 0, true)
+  let b2 = harness.expect_bool(str.concat(label, "no skill summary in system"),
+    str.index_of(got, "Skills:") < 0, true)
+  let d = harness.expect_str(str.concat(label, "wire system"), wire_system(body), want)
+  let e = harness.expect_bool(str.concat(label, "api thinking unchanged"),
+    str.index_of(body, "reasoning_effort") >= 0,
+    json.bool_value(json.object_get(c, "expect_reasoning_effort")))
+  a + b + b2 + d + e
+}
+
+fn run_thinking_system_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), " ")
+  let input = json.object_get(vec, "input")
+  let default_prompt = default_role_prompt(input)
+  let a = harness.expect_str(str.concat(label, "default role prompt"), default_prompt,
+    jstr(input, "expect_default_prompt"))
+  // W11-2：默认 prompt 与原版内嵌 pkg/prompt/prompt.md 逐字一致（字节级钉死 9029）。
+  let a2 = harness.expect_int(str.concat(label, "default role prompt bytes"),
+    str.length(default_prompt), jint(input, "expect_default_prompt_bytes"))
+  let b = harness.expect_bool(str.concat(label, "default role prompt has no Skills:"),
+    str.index_of(default_prompt, "Skills:") < 0, true)
+  list.foldl(fn(n, c) { n + run_thinking_system_case(vec, input, default_prompt, c) },
+    a + a2 + b, json.array_items(json.object_get(input, "cases")))
+}
+
+// W11-2：role memory 追加与内嵌默认回退的 wire 级回归。
+// 走 config.load（fake FS）→ deps.system_with_thinking → providers.encode_request，
+// 用 wire 上的 system 字节钉住原版 pkg/agentconfig/config.go:100-118 与
+// rpc_helpers.go:21-25 的语义（memory 以单个 \n 追加、缺失静默；system_prompt
+// 文件缺失 warning + 内嵌 prompt，进程不失败）。
+fn run_role_memory_case(vec, input, c) {
+  let label = str.concat(harness.vector_id(vec), str.concat(" (",
+    str.concat(jstr(c, "name"), "): ")))
+  let model = model_from(json.object_get(input, "model"))
+  match config.load(string_dict(json.object_get(c, "env")),
+    string_dict(json.object_get(c, "files"))) {
+    result.Err(msg) -> {
+      print(str.concat("FAIL - ", str.concat(label,
+        str.concat("load returned Err: ", msg))))
+      1
+    }
+    result.Ok(cfg) -> match cfg {
+      config.Config(_, _, _, _, _, _, _, _, _, _, _, warns) -> {
+        let system = deps.system_with_thinking(model, config.role_prompt(cfg),
+          jstr(input, "thinking"))
+        let req = types.LLMRequest(model: model, system: system,
+          messages: list.map(message_from, json.array_items(
+            json.object_get(c, "messages"))),
+          tools: nil, thinking: jstr(input, "thinking"), sessionId: "s-role-memory")
+        let body = providers.encode_request(jstr(input, "api"), req)
+        let want = jstr(c, "expect_system")
+        let a = if str.length(want) == 0 {
+          0
+        } else {
+          harness.expect_str(str.concat(label, "wire system"), wire_system(body), want)
+        }
+        let b = harness.expect_int(str.concat(label, "system bytes"),
+          str.length(system), jint(c, "expect_system_bytes"))
+        let prefix = jstr(c, "expect_system_prefix")
+        let c2 = if str.length(prefix) == 0 {
+          0
+        } else {
+          harness.expect_bool(str.concat(label, "system first line"),
+            str.length(prefix) <= str.length(system) &&
+              str.substr(system, 0, str.length(prefix)) == prefix, true)
+        }
+                let d = harness.expect_list_str(str.concat(label, "warnings"), warns,
+          strings(json.object_get(c, "expect_warnings")))
+        a + b + c2 + d
+      }
+    }
+  }
+}
+
+fn run_role_memory_system_vector(path) {
+  let vec = harness.load_vector(path)
+  let input = json.object_get(vec, "input")
+  list.foldl(fn(n, c) { n + run_role_memory_case(vec, input, c) }, 0,
+    json.array_items(json.object_get(input, "cases")))
+}
+
+fn int_strs(v) {
+  list.map(fn(x) { str.from_int(json.int_value(x)) }, json.array_items(v))
+}
+
+fn ints_text(xs) {
+  list.map(fn(x) { str.from_int(x) }, xs)
+}
+
+fn model_from(v) {
+  config.Model(id: jstr(v, "id"), provider: jstr(v, "provider"),
+    baseUrl: jstr(v, "baseUrl"), api: jstr(v, "api"),
+    contextWindow: jint(v, "contextWindow"), maxTokens: jint(v, "maxTokens"),
+    reasoning: json.bool_value(json.object_get(v, "reasoning")),
+    input: strings(json.object_get(v, "input")), name: jstr(v, "name"))
+}
+
+fn toolcall_from(v) {
+  types.ToolCall(id: jstr(v, "id"), name: jstr(v, "name"), argsJson: jstr(v, "arguments"))
+}
+
+fn message_from(v) {
+  types.Message(role: jstr(v, "role"), content: jstr(v, "content"),
+    toolCallId: jstr(v, "tool_call_id"),
+    toolCalls: list.map(toolcall_from, json.array_items(json.object_get(v, "tool_calls"))),
+    reasoningContent: jstr(v, "reasoning_content"))
+}
+
+fn tool_from(v) {
+  types.ToolSpec(name: jstr(v, "name"), description: jstr(v, "description"),
+    schema: json.object_get(v, "schema"))
+}
+
+fn request_from(input) {
+  types.LLMRequest(model: model_from(json.object_get(input, "model")),
+    system: jstr(input, "system"),
+    messages: list.map(message_from, json.array_items(json.object_get(input, "messages"))),
+    tools: list.map(tool_from, json.array_items(json.object_get(input, "tools"))),
+    thinking: jstr(input, "thinking"), sessionId: jstr(input, "sessionId"))
+}
+
+fn run_request(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  match providers.encode_request_with_warnings(jstr(input, "api"), request_from(input)) {
+    types.EncodedRequest(body, warnings) -> {
+      let a = harness.expect_str(str.concat(label, " body"), rendered_parse(body),
+        json.write(json.object_get(expect, "body")))
+      let b = harness.expect_list_str(str.concat(label, " warnings"), warnings,
+        strings(json.object_get(expect, "warnings")))
+            let c = harness.expect_bool(str.concat(label, " no apiKey in body"),
+        str.index_of(body, key) < 0, true)
+      let d = harness.expect_str(str.concat(label, " encode_request"),
+        providers.encode_request(jstr(input, "api"), request_from(input)), body)
+      a + b + c + d
+
+    }
+  }
+}
+
+// RetryRun：只记录纯函数决定的请求/重试序列，不调用 sleep/network。
+type RetryRun {
+  RetryRun(events : List(String), delays : List(Int), retries : Int, requests : Int)
+}
+
+fn attempt_status(a) { jint(a, "status") }
+fn attempt_body(a) { jstr(a, "body") }
+
+fn simulate(attempts, base, idx, retries, events, delays) {
+  if null?(attempts) {
+    RetryRun(list.reverse(events), list.reverse(delays), retries, idx)
+  } else {
+    let a = car(attempts)
+    let status = attempt_status(a)
+    let kind = providers.classify_error(status, attempt_body(a))
+    let head = str.concat("request:", str.concat(str.from_int(status), str.concat(":", kind)))
+    let seen = cons(head, events)
+    let nidx = idx + 1
+    let delay = providers.backoff_ms(base, retries)
+    if status == 200 {
+      RetryRun(list.reverse(cons("done", seen)), list.reverse(delays), retries, nidx)
+    } else if providers.is_retryable(kind, status) == false {
+      RetryRun(list.reverse(cons(str.concat("error:", kind), seen)),
+        list.reverse(delays), retries, nidx)
+    } else if retries >= providers.max_retries(kind) {
+      RetryRun(list.reverse(cons(str.concat("error:", kind), seen)),
+        list.reverse(delays), retries, nidx)
+    } else {
+      let retry = str.concat("retry:", str.concat(str.from_int(retries + 1),
+        str.concat(":", str.from_int(delay))))
+      simulate(cdr(attempts), base, nidx, retries + 1, cons(retry, seen), cons(delay, delays))
+    }
+  }
+}
+
+fn check_extra(label, input, expect) {
+  let cases = json.array_items(json.object_get(input, "classify_cases"))
+  let a = if null?(cases) {
+    0
+  } else {
+    harness.expect_list_str(str.concat(label, " keyword kinds"),
+      list.map(fn(x) { providers.classify_error(attempt_status(x), attempt_body(x)) }, cases),
+      strings(json.object_get(expect, "classify_kinds")))
+  }
+  let server = json.array_items(json.object_get(input, "retryable_statuses"))
+  let b = if null?(server) {
+    0
+  } else {
+    let all = list.foldl(fn(ok, x) {
+      let status = json.int_value(x)
+      ok && providers.is_retryable(providers.classify_error(status, ""), status)
+    }, true, server)
+    harness.expect_bool(str.concat(label, " 5xx retryable"), all, true)
+  }
+  let auth = json.array_items(json.object_get(input, "not_retryable_statuses"))
+  let c = if null?(auth) {
+    0
+  } else {
+    let all = list.foldl(fn(ok, x) {
+      let status = json.int_value(x)
+      ok && (providers.is_retryable(providers.classify_error(status,
+        "{\"error\":{\"message\":\"unauthorized\"}}"), status) == false)
+    }, true, auth)
+    harness.expect_bool(str.concat(label, " 401/403 not retryable"), all,
+      json.bool_value(json.object_get(expect, "not_retryable")))
+  }
+  a + b + c
+}
+
+fn run_error(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let attempts = json.array_items(json.object_get(input, "attempts"))
+  let first = car(attempts)
+  let kind = providers.classify_error(attempt_status(first), attempt_body(first))
+  let run = simulate(attempts, jint(input, "base_delay_ms"), 0, 0, nil, nil)
+  match run {
+    RetryRun(events, delays, retries, requests) -> {
+      let a = harness.expect_str(str.concat(label, " kind"), kind, jstr(expect, "kind"))
+      let b = harness.expect_list_str(str.concat(label, " events"), events,
+        strings(json.object_get(expect, "events")))
+      let c = harness.expect_list_str(str.concat(label, " delays"), ints_text(delays),
+        int_strs(json.object_get(expect, "delays")))
+      let d = harness.expect_int(str.concat(label, " retry_count"), retries, jint(expect, "retry_count"))
+      let e = harness.expect_int(str.concat(label, " requests"), requests, jint(expect, "requests"))
+      a + b + c + d + e + check_extra(label, input, expect)
+    }
+  }
+}
+
+// ---------- P2-T3：真实 loopback 集成断言 ----------
+
+// delay_probe 是注入 sleep 的探针：client 每次退避把数值发给探针 actor，
+// 测试因此可以断言 P2-T2 的 backoff_ms 结果而不真实 sleep。
+type WithProbe {
+  WithProbe(deps : types.LLMDeps, probe : Pid)
+}
+
+type DelayList {
+  DelayList(xs : List(Int))
+}
+
+type Run {
+  Run(events : List(String), delays : List(Int), closed : Bool, timed_out : Bool)
+}
+
+fn collect(events, delays, closed, wait_ms) {
+  match recv_after(wait_ms) {
+    nil -> Run(events, delays, closed, true)
+    'closed -> collect(events, delays, true, wait_ms)
+    types.Start -> collect(list.append(events, cons("start", nil)), delays, closed, wait_ms)
+    types.TextDelta(s) -> collect(list.append(events, cons(str.concat("text_delta:", s), nil)), delays, closed, wait_ms)
+    types.ThinkingDelta(s) -> collect(list.append(events, cons(str.concat("thinking_delta:", s), nil)), delays, closed, wait_ms)
+    types.ToolCallDelta(_, id, name, args) -> collect(list.append(events, cons(
+      str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args))))), nil)),
+      delays, closed, wait_ms)
+    types.Done(_) -> Run(list.append(events, cons("done", nil)), delays, closed, false)
+    types.Error(kind, _) -> Run(list.append(events, cons(str.concat("error:", kind), nil)), delays, closed, false)
+    _ -> collect(events, delays, closed, wait_ms)
+  }
+}
+
+// observe: 终止后的短观察窗口；只有连接关闭与外部消息被记录，delta 会进入 events。
+fn observe(run, ticks) {
+  if ticks <= 0 {
+    run
+  } else {
+    match run {
+      Run(events, delays, closed, timed_out) ->
+      match recv_after(100) {
+        nil -> run
+        'closed -> observe(Run(events, delays, true, timed_out), ticks - 1)
+        types.TextDelta(s) -> observe(Run(list.append(events, cons(str.concat("text_delta:", s), nil)),
+          delays, closed, timed_out), ticks - 1)
+        types.Start -> observe(Run(list.append(events, cons("start", nil)), delays, closed, timed_out), ticks - 1)
+        types.Done(_) -> observe(Run(list.append(events, cons("done", nil)), delays, closed, timed_out), ticks - 1)
+        types.Error(kind, _) -> observe(Run(list.append(events, cons(str.concat("error:", kind), nil)),
+          delays, closed, timed_out), ticks - 1)
+        _ -> observe(run, ticks - 1)
+      }
+    }
+  }
+}
+
+fn first_delta(ticks, seen_start) {
+  if ticks <= 0 {
+    ""
+  } else {
+    match recv_after(5000) {
+      types.Start -> first_delta(ticks - 1, true)
+      types.TextDelta(s) -> if seen_start {
+        str.concat("text_delta:", s)
+      } else {
+        first_delta(ticks - 1, true)
+      }
+      _ -> first_delta(ticks - 1, seen_start)
+    }
+  }
+}
+
+fn delay_probe(owner, acc) {
+  match recv() {
+    'flush -> {
+      send(owner, DelayList(list.reverse(acc)))
+      DelayList(nil)
+    }
+    ms -> delay_probe(owner, cons(ms, acc))
+  }
+}
+
+// deps_for: sleep 探针用独立 actor 收集，避免把不同 ADT 混进同一邮箱。
+fn deps_for(key, base_delay) {
+  let me = self()
+  let probe = spawn(fn { delay_probe(me, nil) })
+      WithProbe(types.LLMDeps(test_connect, plain_read, plain_write, plain_close,
+    fn(ms) { send(probe, ms); 0 }, fn() { time.now_ms() },
+    key, base_delay, 0, 0), probe)
+
+
+}
+
+fn integration_request(port) {
+  let vec = harness.load_vector("tests/vectors/llm/request/openai.json")
+  match request_from(json.object_get(vec, "input")) {
+    types.LLMRequest(model, system, messages, tools, thinking, sid) ->
+    match model {
+      config.Model(id, provider, _, api, cw, mt, reasoning, input, name) ->
+      types.LLMRequest(model: config.Model(id: id, provider: provider,
+        baseUrl: str.concat("http://127.0.0.1:", str.from_int(port)),
+        api: api, contextWindow: cw, maxTokens: mt, reasoning: reasoning, input: input, name: name),
+        system: system, messages: messages, tools: tools, thinking: thinking, sessionId: sid)
+    }
+  }
+}
+
+fn split_lines(text, acc) {
+  let i = str.index_of(text, "\n")
+  if i < 0 {
+    let last = str.trim(text)
+    if str.length(last) == 0 { list.reverse(acc) } else { list.reverse(cons(last, acc)) }
+  } else {
+    split_lines(str.substr(text, i + 1, str.length(text) - i - 1),
+      cons(str.trim(str.substr(text, 0, i)), acc))
+  }
+}
+
+fn parse_record(line) {
+  match json.try_parse(line) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JArr(nil)
+  }
+}
+
+fn records_from_log(path) {
+  list.map(parse_record, split_lines(file.read(path), nil))
+}
+
+fn record_str(rec, key) {
+  let v = json.object_get(rec, key)
+  if json.is_string(v) { json.string_value(v) } else { "" }
+}
+
+fn run_events(r) { match r { Run(e, _, _, _) -> e } }
+fn run_closed(r) { match r { Run(_, _, c, _) -> c } }
+fn run_timed_out(r) { match r { Run(_, _, _, t) -> t } }
+
+fn count_token(tok, xs) {
+  list.foldl(fn(n, x) { if x == tok { n + 1 } else { n } }, 0, xs)
+}
+
+fn count_terminal(xs) {
+  count_token("done", xs) + count_token("error:cancelled", xs) +
+    count_token("error:transport", xs) + count_token("error:rate_limit", xs) +
+    count_token("error:context_length", xs) + count_token("error:reasoning_required", xs) +
+    count_token("error:api", xs) + count_token("error:timeout", xs)
+}
+
+fn check_invariants(label, expect, run) {
+  let a = harness.expect_bool(str.concat(label, " no timeout"), run_timed_out(run), false)
+  let b = if null?(json.object_get(expect, "starts")) {
+    0
+  } else {
+    harness.expect_int(str.concat(label, " starts"), count_token("start", run_events(run)),
+      jint(expect, "starts"))
+  }
+  let c = if null?(json.object_get(expect, "terminals")) {
+    0
+  } else {
+    harness.expect_int(str.concat(label, " terminals"), count_terminal(run_events(run)),
+      jint(expect, "terminals"))
+  }
+  let d = if null?(json.object_get(expect, "has_done")) {
+    0
+  } else {
+    harness.expect_bool(str.concat(label, " no done"),
+      list.member("done", run_events(run)) == false,
+      json.bool_value(json.object_get(expect, "has_done")) == false)
+  }
+  a + b + c + d
+}
+
+fn check_requests(label, key, count, records) {
+  let first_body = if null?(records) { "" } else { record_str(car(records), "body") }
+  let same_body = list.foldl(fn(ok, r) { ok && record_str(r, "body") == first_body },
+    true, records)
+  let no_key = list.foldl(fn(ok, r) { ok && str.index_of(record_str(r, "body"), key) < 0 },
+    true, records)
+  let auth = str.concat("Bearer ", key)
+  let has_auth = list.foldl(fn(ok, r) { ok && record_str(r, "authorization") == auth },
+    true, records)
+  harness.expect_int(str.concat(label, " http requests"), list.length(records), count) +
+    harness.expect_bool(str.concat(label, " identical retry bodies"), same_body, true) +
+    harness.expect_bool(str.concat(label, " apiKey absent from body"), no_key, true) +
+    harness.expect_bool(str.concat(label, " Authorization header present"), has_auth, true)
+}
+
+// script_delta_events: 期望的 text_delta 直接取自响应脚本，不在测试里硬编码内容。
+fn sse_text_delta(line) {
+  if str.substr(line, 0, 6) != "data: " {
+    nil
+  } else {
+    let data = str.substr(line, 6, str.length(line) - 6)
+    if data == "[DONE]" {
+      nil
+    } else {
+      let choices = json.array_items(json.object_get(json.parse(data), "choices"))
+      if null?(choices) {
+        nil
+      } else {
+        let content = json.object_get(json.object_get(car(choices), "delta"), "content")
+        if json.is_string(content) {
+          cons(str.concat("text_delta:", json.string_value(content)), nil)
+        } else {
+          nil
+        }
+      }
+    }
+  }
+}
+
+fn script_delta_events(text) {
+  list.flat_map(sse_text_delta, split_lines(text, nil))
+}
+
+fn attempts_to_script(attempts, success_sse, acc) {
+  if null?(attempts) {
+    list.reverse(acc)
+  } else {
+    let a = car(attempts)
+    let status = jint(a, "status")
+    let body = if status == 200 { success_sse } else { attempt_body(a) }
+    attempts_to_script(cdr(attempts), success_sse,
+      cons(fake.Script(status, "json", body), acc))
+  }
+}
+
+fn run_error_integration(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let success_sse = file.read("tests/vectors/llm/responses/success.sse")
+  let script = attempts_to_script(json.array_items(json.object_get(input, "attempts")), success_sse, nil)
+  // P2-T2 重试向量没有 apiKey 字段；HTTP 凭据由测试注入，不修改旧向量。
+  let key = "sk-integration-secret"
+  fake.clear_log(log)
+  match fake.start(script, log, jint(expect, "requests"), self()) {
+    fake.FakeServer(port, pid) -> {
+      match deps_for(key, jint(input, "base_delay_ms")) {
+        WithProbe(deps, probe) -> {
+          let _ = client.stream(integration_request(port), self(), deps)
+          let run = collect(nil, nil, false, 5000)
+          send(probe, 'flush)
+          let delays = match recv() {
+            DelayList(xs) -> xs
+            _ -> nil
+          }
+          fake.stop(pid)
+          // 纯函数向量的 events 用 request:/retry: 记账；actor 的对应可观察量是
+          // 单次 Start、注入 sleep 的 delays（单独断言）与最终事件。
+          let want_terminal = car(list.reverse(strings(json.object_get(expect, "events"))))
+          let want_tail = if want_terminal == "done" {
+            list.append(script_delta_events(success_sse), cons(want_terminal, nil))
+          } else {
+            cons(want_terminal, nil)
+          }
+          let a = harness.expect_list_str(str.concat(label, " integration events"), run_events(run),
+            cons("start", want_tail))
+          let b = harness.expect_list_str(str.concat(label, " backoff delays"),
+            ints_text(delays), int_strs(json.object_get(expect, "delays")))
+          let c = check_requests(label, key, jint(expect, "requests"), records_from_log(log))
+          a + b + c + check_invariants(label, expect, run)
+        }
+      }
+    }
+  }
+}
+
+fn run_scripted_vector(path, mode) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, mode, payload)], log, 1, self()) {
+    fake.FakeServer(port, pid) -> {
+      match deps_for(key, 0) {
+        WithProbe(deps, _) -> {
+          let _ = client.stream(integration_request(port), self(), deps)
+          let run = collect(nil, nil, false, 5000)
+          fake.stop(pid)
+          let a = harness.expect_list_str(str.concat(label, " integration events"), run_events(run),
+            strings(json.object_get(expect, "events")))
+          let b = check_requests(label, key, 1, records_from_log(log))
+          a + b + check_invariants(label, expect, run)
+        }
+      }
+    }
+  }
+}
+
+fn run_cancel(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, "infinite", payload)], log, 1, self()) {
+    fake.FakeServer(port, pid) -> {
+      match deps_for(key, 0) {
+        WithProbe(deps, _) -> {
+          let stream_pid = client.stream(integration_request(port), self(), deps)
+          let first = first_delta(30, false)
+          send(stream_pid, types.Cancel)
+          // first_delta 只返回首个 delta；Start 已被消费，仍须计入事件序列。
+          let raw = collect(cons("start", if str.length(first) == 0 { nil } else { cons(first, nil) }),
+            nil, false, 5000)
+          let run = observe(raw, 3)
+          // 先确认对端观察到 socket 关闭，再停 server；避免 'stop 自己造成 'closed。
+          let a = harness.expect_bool(str.concat(label, " connection closed"), run_closed(run), true)
+          fake.stop(pid)
+          let b = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+            strings(json.object_get(expect, "events")))
+          let c = harness.expect_int(str.concat(label, " deltas after cancel"),
+            count_token("text_delta:tick", cdr(cdr(run_events(run)))), jint(expect, "deltas_after_cancel"))
+          let d = check_requests(label, key, 1, records_from_log(log))
+          a + b + c + d + check_invariants(label, expect, run)
+        }
+      }
+    }
+  }
+}
+
+// ---------- P7-T2：transport 向量（路径 / header / scheme+port / chunked） ----------
+
+type ConnectCall {
+  ConnectCall(scheme : String, host : String, port : Int)
+}
+
+type ConnectCalls {
+  ConnectCalls(calls : List(String))
+}
+
+fn connect_probe(owner, acc) {
+  match recv() {
+    'flush -> {
+      let _ = send(owner, ConnectCalls(list.reverse(acc)))
+      ConnectCalls(nil)
+    }
+    ConnectCall(scheme, host, port) -> connect_probe(owner,
+      cons(str.concat(scheme, str.concat("|", str.concat(host, str.concat("|", str.from_int(port))))), acc))
+  }
+}
+
+fn wait_calls() {
+  match recv() {
+    ConnectCalls(xs) -> xs
+    _ -> wait_calls()
+  }
+}
+
+// R2.11-D：记录注入 read_fn 的 ms，区分第二次 attempt 的剩余预算与重新计满。
+type ReadBudgets {
+  ReadBudgets(ms : List(Int))
+}
+
+fn budget_probe(owner, acc) {
+  match recv() {
+    'flush -> {
+      let _ = send(owner, ReadBudgets(list.reverse(acc)))
+      ReadBudgets(nil)
+    }
+    ms -> budget_probe(owner, cons(ms, acc))
+  }
+}
+
+fn wait_budget() {
+  match recv() {
+    ReadBudgets(xs) -> xs
+    _ -> wait_budget()
+  }
+}
+
+// R2.11-D：确定性假时钟。stream 入口锚定 start、第一次预算推导与第一次
+// read 都读到 0；此后固定返回 5000ms，于是第二次预算/读看到已流逝 5000ms。
+// now_fn 在 stream actor 内同步执行，这里由专用 actor 应答，不依赖墙钟。
+type ClockNow {
+  ClockNow(reply : Pid)
+}
+
+fn clock_loop(n) {
+  match recv() {
+    ClockNow(p) -> {
+      let t = if n < 3 { 0 } else { 5000 }
+      let _ = send(p, t)
+      clock_loop(n + 1)
+    }
+  }
+}
+
+fn wait_clock() {
+  match recv() {
+    t -> t
+  }
+}
+
+fn clock_now(clock) {
+  let _ = send(clock, ClockNow(self()))
+  wait_clock()
+}
+
+// 预算向量只验证预算推导；read_fn 立即返回 timeout，避免真实等待和调度抖动。
+fn budget_read(probe, _sock, _n, ms) {
+  let _ = send(probe, ms)
+  result.Err("timeout")
+}
+
+fn budget_deps(key, chunk, total, probe, clock) {
+  types.LLMDeps(test_connect,
+    fn(c, n, ms) { budget_read(probe, c, n, ms) }, plain_write, plain_close,
+    fn(_ms) { 0 }, fn() { clock_now(clock) }, key, 0, chunk, total)
+}
+
+
+fn test_connect(_scheme, host, port, ms) {
+  let timeout = if ms > 0 { ms } else { 3000 }
+  match tcp.connect(host, port, timeout) {
+    result.Ok(c) -> result.Ok(types.Plain(c))
+    result.Err(_) -> result.Err("connect failed")
+  }
+}
+
+fn plain_read(sock, n, ms) {
+  match sock {
+    types.Plain(c) ->
+      if ms > 0 {
+        match tcp.read_timeout(c, n, ms) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("read failed")
+        }
+      } else {
+        match tcp.read(c, n) {
+          result.Ok(v) -> result.Ok(v)
+          result.Err(_) -> result.Err("read failed")
+        }
+      }
+    _ -> result.Err("read failed")
+  }
+}
+
+fn plain_write(sock, text, ms) {
+  match sock {
+    types.Plain(c) ->
+      if ms > 0 {
+        match tcp.write_timeout(c, text, ms) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
+          result.Err(_) -> result.Err("write failed")
+        }
+      } else {
+        match tcp.write(c, text) {
+          result.Ok(n) -> result.Ok(n)
+          result.Err(_) -> result.Err("write failed")
+        }
+      }
+    _ -> result.Err("write failed")
+  }
+}
+
+fn plain_close(sock) {
+  match sock {
+    types.Plain(c) -> match tcp.close(c) {
+      result.Ok(_) -> 0
+      result.Err(_) -> 0
+    }
+    _ -> 0
+  }
+}
+
+fn transport_deps(key, connect_fn) {
+  types.LLMDeps(connect_fn, plain_read, plain_write, plain_close,
+    fn(_ms) { 0 }, fn() { time.now_ms() }, key, 0, 0, 0)
+}
+
+// ---------- R2.11：流超时向量（头阶段 chunk 间隔 / 流中总时限） ----------
+
+// timeout_deps：真实 loopback + 注入 chunk/total 上限（真实时钟）。
+// plain_read 的 ms>0 分支走真实 tcp.read_timeout，超时→Err("timeout")。
+fn timeout_deps(key, chunk, total) {
+  types.LLMDeps(test_connect, plain_read, plain_write, plain_close, fn(_ms) { 0 },
+    fn() { time.now_ms() }, key, 0, chunk, total)
+}
+
+// run_timeout_vector：silent（头都不写，验证头阶段超时 + 整流重试）与
+// head-then-silent（写头+一帧后沉默，验证流中总时限终止）两种模式。
+fn run_timeout_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let mode = jstr(input, "mode")
+  let connects = if mode == "silent" { 2 } else { 1 }
+  let payload = if mode == "silent" { "" } else { file.read(jstr(input, "script_file")) }
+  let scripts = if mode == "silent" {
+    // 头超时重试一次，第二次也沉默：两条脚本、两个连接。
+    [fake.Script(200, "silent", ""), fake.Script(200, "silent", "")]
+  } else {
+    [fake.Script(200, mode, payload)]
+  }
+  fake.clear_log(log)
+  match fake.start(scripts, log, connects, self()) {
+    fake.FakeServer(port, pid) -> {
+      let deps = timeout_deps(key, jint(input, "chunkTimeoutMs"), jint(input, "totalTimeoutMs"))
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+      let req = request_with_base(input, base_url)
+      let _ = client.stream(req, self(), deps)
+      let run = collect(nil, nil, false, 5000)
+      fake.stop(pid)
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = check_requests(label, key, jint(expect, "requests"), records_from_log(log))
+            a + b + check_invariants(label, expect, run)
+    }
+  }
+}
+
+// 预算向量的 read_fn 立即超时，client 可能先于 fake server 写 JSONL 结束；
+// 轮询等待日志落盘（最多约 1s），requests 断言本身不放宽。
+fn wait_request_count(log, want, ticks) {
+  let n = list.length(records_from_log(log))
+  if n >= want || ticks <= 0 {
+    n
+  } else {
+    let _ = time.sleep(10)
+    wait_request_count(log, want, ticks - 1)
+  }
+}
+
+// run_budget_vector：R2.11-D 第二行——头阶段超时后仍有剩余预算时，
+
+// 第二条连接 read_fn 收到的 ms 必须是「总时限剩余」，不是重新计满的 chunk/total。
+// fake server 两次 silent；注入 read_fn 记录每次调用的 deadline。
+fn run_budget_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, "silent", ""),
+                  fake.Script(200, "silent", "")], log, 2, self()) {
+    fake.FakeServer(port, pid) -> {
+            let owner = self()
+      let probe = spawn(fn { budget_probe(owner, nil) })
+      let clock = spawn(fn { clock_loop(0) })
+      let deps = budget_deps(jstr(input, "apiKey"),
+        jint(input, "chunkTimeoutMs"), jint(input, "totalTimeoutMs"), probe, clock)
+
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+            let _ = client.stream(request_with_base(input, base_url), self(), deps)
+      let run = collect(nil, nil, false, 20000)
+      let _ = send(probe, 'flush)
+      let budgets = wait_budget()
+      let requests = wait_request_count(log, jint(expect, "requests"), 100)
+      fake.stop(pid)
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = harness.expect_int(str.concat(label, " http requests"),
+        requests, jint(expect, "requests"))
+
+      let first = if null?(budgets) { -1 } else { car(budgets) }
+      let tail = if null?(budgets) { nil } else { cdr(budgets) }
+      let second = if null?(tail) { -1 } else { car(tail) }
+      let c = harness.expect_int(str.concat(label, " first read budget"),
+        first, jint(expect, "firstReadMs"))
+      let d = harness.expect_bool(str.concat(label, " second read budget is remaining"),
+        second >= jint(expect, "secondReadMsMin") &&
+          second <= jint(expect, "secondReadMsMax"), true)
+      a + b + c + d + check_invariants(label, expect, run)
+    }
+  }
+}
+
+// run_write_no_read_vector：B2.1 故障对端(a)——accept 后永不读请求体。
+// 对端不记录请求，因此只断言事件、请求条数与「collect 未超时」。
+fn run_write_no_read_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, "no-read", ""),
+                  fake.Script(200, "no-read", "")], log, 2, self()) {
+    fake.FakeServer(port, pid) -> {
+      let deps = timeout_deps(jstr(input, "apiKey"),
+        jint(input, "chunkTimeoutMs"), jint(input, "totalTimeoutMs"))
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+      let _ = client.stream(request_with_base(input, base_url), self(), deps)
+      let run = collect(nil, nil, false, 5000)
+      fake.stop(pid)
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = harness.expect_int(str.concat(label, " http requests"),
+        list.length(records_from_log(log)), jint(expect, "requests"))
+      a + b + check_invariants(label, expect, run)
+    }
+  }
+}
+
+fn request_with_base(input, base_url) {
+
+  match request_from(input) {
+    types.LLMRequest(model, system, messages, tools, thinking, sid) ->
+    match model {
+      config.Model(id, provider, _, api, cw, mt, reasoning, fields, name) ->
+      types.LLMRequest(model: config.Model(id: id, provider: provider,
+        baseUrl: base_url, api: api, contextWindow: cw, maxTokens: mt,
+        reasoning: reasoning, input: fields, name: name),
+        system: system, messages: messages, tools: tools,
+        thinking: thinking, sessionId: sid)
+    }
+  }
+}
+
+fn run_transport_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, jstr(input, "mode"), payload)], log, 1, self()) {
+    fake.FakeServer(port, pid) -> {
+      let owner = self()
+      let probe = spawn(fn { connect_probe(owner, nil) })
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+      let connect_fn = fn(scheme, host, p, _ms) {
+        let _ = send(probe, ConnectCall(scheme, host, p))
+        // 向量只验证注入参数；HTTPS 的真实握手由 AC6 真实端点探针覆盖。
+        match tcp.connect("127.0.0.1", port, 3000) {
+          result.Ok(c) -> result.Ok(types.Plain(c))
+          result.Err(_) -> result.Err("connect failed")
+        }
+      }
+      let deps = transport_deps(key, connect_fn)
+      let req = request_with_base(input, base_url)
+      let _ = client.stream(req, self(), deps)
+      let run = collect(nil, nil, false, 5000)
+      send(probe, 'flush)
+      let calls = wait_calls()
+      fake.stop(pid)
+      let records = records_from_log(log)
+      let first = if null?(records) { json.JArr(nil) } else { car(records) }
+      let want_connect = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = harness.expect_str(str.concat(label, " request path"),
+        record_str(first, "path"), jstr(expect, "path"))
+      let c = harness.expect_str(str.concat(label, " session header"),
+        record_str(first, "x_opencode_session"), jstr(expect, "session"))
+      let d = harness.expect_list_str(str.concat(label, " connect call"), calls,
+        cons(want_connect, nil))
+      a + b + c + d + check_invariants(label, expect, run)
+    }
+  }
+}
+
+fn main() {
+
+
+  let sse_paths = [
+    "tests/vectors/llm/sse/simple-delta.json",
+    "tests/vectors/llm/sse/multi-line-data.json",
+    "tests/vectors/llm/sse/comment-and-blank.json",
+    "tests/vectors/llm/sse/tool-delta.json",
+    "tests/vectors/llm/sse/thinking.json",
+    "tests/vectors/llm/sse/malformed-3.json",
+    "tests/vectors/llm/sse/split-invariance.json",
+    "tests/vectors/llm/sse/cache-usage.json"
+  ]
+  let request_paths = [
+    "tests/vectors/llm/request/openai.json",
+    "tests/vectors/llm/request/anthropic.json",
+    "tests/vectors/llm/request/anthropic-messages.json",
+    "tests/vectors/llm/request/codex-responses.json",
+    "tests/vectors/llm/request/unknown-api.json"
+  ]
+  let error_paths = [
+    "tests/vectors/llm/error/rate-limit.json",
+    "tests/vectors/llm/error/rate-limit-exhaust.json",
+    "tests/vectors/llm/error/context-length.json",
+    "tests/vectors/llm/error/reasoning-required.json"
+  ]
+  let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, sse_paths)
+  let f2 = list.foldl(fn(n, p) { n + run_request(p) }, failures, request_paths)
+    let f3 = list.foldl(fn(n, p) { n + run_error(p) }, f2, error_paths)
+  let integration_paths = [
+    "tests/vectors/llm/error/rate-limit.json",
+    "tests/vectors/llm/error/rate-limit-exhaust.json",
+    "tests/vectors/llm/error/context-length.json",
+    "tests/vectors/llm/error/reasoning-required.json"
+  ]
+  let f4 = list.foldl(fn(n, p) { n + run_error_integration(p) }, f3, integration_paths)
+  let f5 = f4 + run_scripted_vector("tests/vectors/llm/error/mid-stream-eof.json", "eof")
+  let f6 = f5 + run_cancel("tests/vectors/llm/cancel.json")
+  let transport_paths = [
+    "tests/vectors/llm/transport/path.json",
+    "tests/vectors/llm/transport/opencode-session.json",
+    "tests/vectors/llm/transport/chunked.json"
+  ]
+  let f7 = list.foldl(fn(n, p) { n + run_transport_vector(p) }, f6, transport_paths)
+  let f8 = f7 + run_timeout_vector("tests/vectors/llm/transport/head-chunk-timeout.json")
+      let f9 = f8 + run_timeout_vector("tests/vectors/llm/transport/total-timeout.json")
+    let f10 = f9 + run_write_no_read_vector("tests/vectors/llm/transport/write-no-read-timeout.json")
+  let f11 = f10 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
+  let f12 = f11 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
+  let f13 = f12 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
+  if f13 == 0 {
+    print("PASS (32 llm vectors)")
+  } else {
+    // f13 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
+        print(str.concat("FAILURES: ", str.from_int(f13)))
+    harness.finish("llm", f13)
+  }
+}

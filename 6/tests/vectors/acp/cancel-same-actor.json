@@ -1,0 +1,31 @@
+{
+  "id": "acp/cancel-same-actor",
+  "module": "acp",
+  "source": "用户验收场景 + 规格推导：.pge/tasks/task-W4-4-switch.md AC1「cancel 中断后紧接一次 prompt 仍同一 actor、请求体无半截助手消息且工具调用不孤立」；.pge/w4-decisions.md D3（不新增 turn 级 cancel entry）、D5",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "sessionId": "sid-w44-cancel-5d27",
+    "system": "sys-w44-cancel",
+    "prompts": ["W44-CANCEL-FIRST-5d27", "W44-CANCEL-NEXT-5d27"],
+    "partial_text": "W44-CANCEL-FIRST-PARTIAL-5d27",
+    "llm_script": [
+      ["start", "text_delta:W44-CANCEL-FIRST-PARTIAL-5d27", "tool_call_delta:c1|read|{\"path\":\"a.txt\"}", "done:1:1"],
+      ["start", "text_delta:W44-CANCEL-NEXT-REPLY", "done:2:1"]
+    ],
+    "known_tools": ["read"],
+    "tools": [{"name": "read", "ok": true, "output": "W44-CANCEL-TOOL-OUTPUT"}],
+    "expected_concurrency": 1,
+    "release_order": [0],
+    "hold_tools": true
+  },
+  "expect": {
+    "llm_requests": 2,
+    "turn_ends": 2,
+    "pid_count": 1,
+    "cancel_records": 1,
+    "next_body_has_first_user": true,
+    "next_body_has_partial": false,
+    "tool_calls_balanced": true,
+    "wire_has_actor_pid": false
+  }
+}

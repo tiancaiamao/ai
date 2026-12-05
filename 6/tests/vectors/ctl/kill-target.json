@@ -1,0 +1,63 @@
+{
+  "id": "ctl/kill-target",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.9（从 id-file 取 pid/socket → shutdown → 等退出上限 5s → 必要时按 pid 杀 → release_slot → stopped；只作用于该 id，不再调用 tmux）；用户实测 2026-11-22（kill 打印 can't find session）；锚点 /Users/genius/project/ai/subcommand/kill/kill.go:37-72（waitForExit 5s、processAlive 后 killRun）",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "target": "run-A",
+    "other": "run-B",
+    "registry": {
+      "run-A": "running",
+      "run-B": "running"
+    },
+    "id_files": {
+      "/tmp/ai6-home/.ai/runs/run-A/run.json": "{\"id\":\"run-A\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"role\":\"coder\",\"name\":\"run-A\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-home/.ai/runs/run-B/run.json": "{\"id\":\"run-B\",\"pid\":9102,\"socket\":\"127.0.0.1:47002\",\"role\":\"coder\",\"name\":\"run-B\",\"createdAt\":\"t0\",\"status\":\"running\",\"finished_at\":0}"
+    },
+    "pid_state": "alive",
+    "wait_result": "alive",
+    "shutdown_request_id": 9,
+    "wait_limit_ms": 5000,
+    "alive_pids": [
+      "9101"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "shutdown_line": {
+      "id": 9,
+      "method": "shutdown",
+      "params": {}
+    },
+    "shutdown_socket": "127.0.0.1:47001",
+    "kill_pid": "9101",
+    "killed_pids": [
+      "9101",
+      "9101"
+    ],
+    "kill_signals": [
+      "TERM",
+      "KILL"
+    ],
+    "forbidden_call": "killtmux|",
+    "wait_calls": [
+      "9101|5000",
+      "9101|1000"
+    ],
+    "registry_after": {
+      "run-A": "killed",
+      "run-B": "running"
+    },
+    "registry_released": {
+      "run-B": "running"
+    },
+    "other_id_file_unchanged": true,
+    "shutdown_before_wait": true,
+    "wait_before_kill": true,
+    "kill_before_release": true
+  }
+}

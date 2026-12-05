@@ -1,0 +1,73 @@
+{
+  "id": "commands/model-align",
+  "module": "commands",
+  "source": "原项目 pkg/app/render.go:585-604（%-*s 按最长 provider/id 填充，name 空用 ID，[current] 行尾）；用户 R4 任务 2",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "models": [
+      {
+        "index": 0,
+        "ref": "a/b",
+        "name": "",
+        "current": true
+      },
+      {
+        "index": 1,
+        "ref": "ollama/qwen3.8-27b",
+        "name": "qwen3.8 27b",
+        "current": false
+      }
+    ],
+    "skills": [],
+    "session": {
+      "id": "s1"
+    },
+    "messages": [],
+    "stats": {
+      "tokensMax": 1
+    },
+    "steps": [
+      {
+        "line": "/model",
+        "outcome": "Reply",
+        "contains": [
+          "Available Models",
+          "0: a/b                - b [current]",
+          "1: ollama/qwen3.8-27b - qwen3.8 27b",
+          "Usage: /model <index>"
+        ],
+        "absent": [],
+        "order": []
+      }
+    ]
+  },
+  "expect": {
+    "catalog_names": [
+      "abort",
+      "compact",
+      "context",
+      "env",
+      "export_html",
+      "follow-up",
+      "fork",
+      "help",
+      "messages",
+      "model",
+      "new",
+      "quit",
+      "resume",
+      "rewind",
+      "session",
+      "set",
+      "show",
+      "skills",
+      "steer",
+      "thinking",
+      "toggle",
+      "trace-events"
+    ],
+    "available_last": "trace-events"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "transport/unix-close-removes-socket",
+  "module": "transport",
+  "source": "原版 pkg/ctl/run.go 正常退出移除 socket；task-W2-3-socket.md 目标 1",
+  "normalize": [],
+  "input": {
+    "close": "Server.close() 正常退出路径"
+  },
+  "expect": {
+    "file_exists_after_close": false
+  }
+}

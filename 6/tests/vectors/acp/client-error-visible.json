@@ -1,0 +1,18 @@
+{
+  "id": "acp/client-error-visible",
+  "module": "acp",
+  "source": "原源码 /Users/genius/project/ai/pkg/protocol/acp.go:760-789（_turn_end._meta.error）+ tests/acp_client_test.ta#case_compat 既有 failed turn end 映射 + .pge/eval-W3-1.md P1-1",
+  "normalize": [],
+  "input": {
+    "session_id": "s",
+    "error": "rate limit exceeded",
+    "stack": "rate_limit"
+  },
+  "expect": {
+    "error_lines": [],
+    "turn_end_lines": [
+      {"method": "update", "params": {"event": {"type": "TurnEnd", "reason": "error: rate limit exceeded"}, "seq": 2}}
+    ],
+    "turn_end": true
+  }
+}

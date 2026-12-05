@@ -1,0 +1,23 @@
+{
+  "id": "ctl/send-fire-and-forget",
+  "module": "ctl",
+  "source": "R5 原版实测：F-GS11-1 §5 + /Users/genius/project/ai/subcommand/send/send.go:88（非 --wait 成功入队后立即打印 message sent to run <id>，exit 0；命令失败时只回 error 帧）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "fire-forget-cli",
+    "send_text": "hello",
+    "run_id": "run-r5-42",
+    "request_id": 3,
+    "from_seq": 1
+  },
+  "expect": {
+    "prints": [
+      "message sent to run run-r5-42"
+    ],
+    "exit_code": 0,
+    "done": true,
+    "done_before_result": false
+  }
+}

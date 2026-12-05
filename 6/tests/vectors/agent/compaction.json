@@ -1,0 +1,350 @@
+{
+  "id": "agent/compaction",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/loop.go:210-212（pre-LLM compaction）、/Users/genius/project/ai/pkg/compact/compact.go:592-635（归档旧消息）、/Users/genius/project/ai/pkg/context/message.go:35-38,79-84,104（content block / timestamp / metadata.kind / entryId）、/Users/genius/project/ai/pkg/session/entries.go:28-31,91-103（summary 作为 user 消息）；规格推导 docs/modules/06-agent.md §5 R6.6、§7；docs/design/context-management.md I5/I9/I13/I14/A9；W6-D2/D4/D5；W11-3b：TextDelta→text_delta（C/llm，补 delta 字段）、tool.exec→tool_execution（X/tool，dur_ms→duration_ms），新增事件镜像（turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end，I/event）与诊断事件（tool_call_invalid_args/tool_call_unresolved/llm_response_json）；见 tests/ORIGIN.md W11-3b（llm_call 摘要补 model/input/output/total_tokens/duration_ms）",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-compaction",
+      "text": "question-before-compact",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "budget": {
+      "soft": 80000,
+      "hard": 200000
+    },
+    "tokens_by_call": [
+      10,
+      90000,
+      20
+    ],
+    "decide_script": [
+      "none",
+      "force",
+      "none"
+    ],
+    "compact_summary": "SUMMARY-ONLY",
+    "compact_messages": [
+      "SUMMARY-ONLY"
+    ],
+    "compact_tokens_before": 90000,
+    "compact_tokens_after": 100,
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "OLD-TOOL-RESULT"
+      },
+      {
+        "name": "read",
+        "ok": true,
+        "output": "OLD-TOOL-RESULT"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0,
+      1
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{}",
+        "done:1:1"
+      ],
+      [
+        "start",
+        "tool_call_delta:c2|read|{\"n\":2}",
+        "done:2:2"
+      ],
+      [
+        "start",
+        "text_delta:FINAL-ANSWER",
+        "done:3:3"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "CompactionStart",
+      "CompactionEnd",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|OLD-TOOL-RESULT",
+      "TokenUsage:1|1",
+      "CompactionStart",
+      "CompactionEnd:SUMMARY-ONLY",
+      "ToolStart:c2|read",
+      "ToolEnd:c2|true|OLD-TOOL-RESULT",
+      "TokenUsage:2|2",
+      "TextDelta:FINAL-ANSWER",
+      "TokenUsage:3|3",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_types": [
+      "msg",
+      "msg",
+      "msg",
+      "compact",
+      "msg",
+      "msg",
+      "msg"
+    ],
+    "wal_details": [
+      "user|question-before-compact||",
+      "assistant|||c1:read:{}",
+      "toolResult|OLD-TOOL-RESULT|c1|",
+      "|||",
+      "assistant|||c2:read:{\"n\":2}",
+      "toolResult|OLD-TOOL-RESULT|c2|",
+      "assistant|FINAL-ANSWER||"
+    ],
+    "compact_summaries": [
+      "SUMMARY-ONLY"
+    ],
+    "compact_archived": [
+      "question-before-compact",
+      "",
+      "OLD-TOOL-RESULT"
+    ],
+    "compact_archived_roles": [
+      "user",
+      "assistant",
+      "toolResult"
+    ],
+    "compact_archived_call_ids": [
+      "",
+      "",
+      "c1"
+    ],
+    "compact_archived_calls": [
+      "",
+      "c1:read:{}",
+      ""
+    ],
+    "compact_archived_block_types": [
+      "text",
+      "tool_call",
+      "text"
+    ],
+    "compact_archived_timestamps": [
+      "2026-11-21T00:00:00Z",
+      "2026-11-21T00:00:00Z",
+      "2026-11-21T00:00:00Z"
+    ],
+    "compact_archived_entry_ids": [
+      "archived-0",
+      "archived-1",
+      "archived-2"
+    ],
+    "compact_archived_kinds": [
+      "user",
+      "assistant",
+      "tool_result_archived"
+    ],
+    "check_events": [
+      "false|cold_start|-1|0|1|false|false|false|fake-model",
+      "false|compaction:pre_llm_threshold|-1|0|1|false|false|false|fake-model"
+    ],
+    "llm_call_events": [
+      "B|id-1-llm0|id-1|-|-|-|-|fake-model|-|-|-|-",
+      "E|id-1-llm0|id-1|false|cold_start|-|-|-|1|1|2|0",
+      "B|id-1-llm1|id-1|-|-|-|-|fake-model|-|-|-|-",
+      "E|id-1-llm1|id-1|false|compaction:pre_llm_threshold|-|-|-|2|2|4|0",
+      "B|id-1-llm2|id-1|-|-|-|-|fake-model|-|-|-|-",
+      "E|id-1-llm2|id-1|true|appended|-|-|-|3|3|6|0"
+    ],
+    "llm_calls": 3,
+    "llm_requests": [
+      [
+        "system|sys||",
+        "user|question-before-compact||"
+      ],
+      [
+        "system|sys||",
+        "user|SUMMARY-ONLY||"
+      ],
+      [
+        "system|sys||",
+        "user|SUMMARY-ONLY||",
+        "assistant|||c2:read:{\"n\":2}",
+        "toolResult|OLD-TOOL-RESULT|c2|"
+      ]
+    ],
+    "system_texts": [
+      "sys",
+      "sys",
+      "sys"
+    ],
+    "decide_calls": [
+      "10|0",
+      "90000|1",
+      "20|1"
+    ],
+    "decide_cfg": [
+      "soft=80000|hard=200000",
+      "soft=80000|hard=200000",
+      "soft=80000|hard=200000"
+    ],
+    "compact_calls": [
+      "3"
+    ],
+    "ask_calls": [],
+    "tool_calls": [
+      "read|{}",
+      "read|{\"n\":2}"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "done"
+    ],
+    "cancel_records": []
+  },
+  "failure_case": {
+    "source": "W6-D2 / context-management.md I5/A9：摘要失败内存 no-op，不替换上下文、不发成功事件、不写成功 WAL、不置 reset，turn 继续",
+    "input": {
+      "prompt": {
+        "sessionId": "s-compact-fail",
+        "text": "question-before-compact",
+        "role": "user",
+        "maxTurns": 0,
+        "source": "user"
+      },
+      "system": "sys",
+      "now": "2026-11-21T00:00:00Z",
+      "budget": {
+        "soft": 80000,
+        "hard": 200000
+      },
+      "tokens_by_call": [
+        10,
+        90000
+      ],
+      "decide_script": [
+        "none",
+        "force"
+      ],
+      "known_tools": [
+        "read"
+      ],
+      "tools": [
+        {
+          "name": "read",
+          "ok": true,
+          "output": "OLD-TOOL-RESULT"
+        }
+      ],
+      "expected_concurrency": 1,
+      "release_order": [
+        0
+      ],
+      "llm_script": [
+        [
+          "start",
+          "tool_call_delta:c1|read|{}",
+          "done:1:1"
+        ],
+        [
+          "start",
+          "text_delta:FINAL-ANSWER",
+          "done:2:2"
+        ]
+      ]
+    },
+    "expect": {
+      "events": [
+        "TurnStart",
+        "ToolStart",
+        "ToolEnd",
+        "TokenUsage",
+        "CompactionStart",
+        "TextDelta",
+        "TokenUsage",
+        "TurnEnd(done)"
+      ],
+      "event_details": [
+        "TurnStart",
+        "ToolStart:c1|read",
+        "ToolEnd:c1|true|OLD-TOOL-RESULT",
+        "TokenUsage:1|1",
+        "CompactionStart",
+        "TextDelta:FINAL-ANSWER",
+        "TokenUsage:2|2",
+        "TurnEnd:done"
+      ],
+      "wal_types": [
+        "msg",
+        "msg",
+        "msg",
+        "msg"
+      ],
+      "compact_summaries": [],
+      "llm_calls": 2,
+      "llm_requests": [
+        [
+          "system|sys||",
+          "user|question-before-compact||"
+        ],
+        [
+          "system|sys||",
+          "user|question-before-compact||",
+          "assistant|||c1:read:{}",
+          "toolResult|OLD-TOOL-RESULT|c1|"
+        ]
+      ],
+      "check_events": [
+        "false|cold_start|-1|0|1|false|false|false|fake-model"
+      ],
+      "turn_start_count": 1,
+      "turn_end_count": 1,
+      "turn_end_reasons": [
+        "done"
+      ]
+    }
+  },
+  "cap_case": {
+    "source": "W6-D5/G6.14：ai6 自加的 IPC 风险上限（非原版等价）；语料 median≈0.42MB/p95≈4.85MB，取 128 条 / 256KiB，保留最近尾部并在 archivedShard 元数据记总量",
+    "input": {
+      "prefix": "ARCHIVED-",
+      "repeat": 200,
+      "count": 200
+    },
+    "expect": {
+      "max_entries": 128,
+      "max_bytes": 262144,
+      "strategy": "keep_recent_tail"
+    }
+  }
+}

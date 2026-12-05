@@ -1,0 +1,50 @@
+{
+  "id": "ctl/protocol-cancel",
+  "module": "ctl",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.6（cancel → cancel(agent)，不改变已缓存事件）；锚点 /Users/genius/project/ai/docs/rpc-protocol.md 的 session/cancel",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "cancel-cli",
+    "request_id": 10,
+    "method": "cancel",
+    "params": {},
+    "events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TurnStart"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TextDelta",
+          "text": "partial"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "response": {
+      "id": 10,
+      "result": {
+        "cancelled": true
+      }
+    },
+    "agent_calls": [
+      "cancel"
+    ],
+    "cache_seqs": [
+      1,
+      2
+    ],
+    "cache_types": [
+      "TurnStart",
+      "TextDelta"
+    ],
+    "close_calls": 0
+  }
+}

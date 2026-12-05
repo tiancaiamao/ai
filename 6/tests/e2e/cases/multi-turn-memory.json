@@ -1,0 +1,16 @@
+{
+  "id": "multi-turn-memory",
+  "origin": "设计推导：自然使用第二形态——同一 session 多轮对话，第二轮引用第一轮上下文。验证 agent 外层 turn 循环与消息历史回喂（docs/modules/06-agent.md 外层契约）。",
+  "role": "coder",
+  "timeout_sec": 240,
+  "prompts": [
+    "请记住这个暗号：紫色河马42。只回复『已记住』，别的什么都不要说。",
+    "我刚才让你记的暗号是什么？原样回答。"
+  ],
+  "answer": {
+    "must_contain": ["紫色河马42"],
+    "must_not_contain": ["没有让你记", "不知道", "不记得"]
+  },
+  "tool_error_allowlist": [],
+  "max_tool_calls": 4
+}

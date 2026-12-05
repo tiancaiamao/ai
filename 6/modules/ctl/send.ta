@@ -1,0 +1,215 @@
+// modules/ctl/send.ta — send --wait 的客户端 actor（R7.5/R7.6）。
+// 独占「是否见 TurnEnd」与退出状态；连接 IO/计时全部经 CtlDeps 注入。
+
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/result" as result
+import "ai6:modules/agent/types" as types
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "ai6:modules/ctl/client" as client
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/types" as ctl
+
+pub type SendDisconnect { SendDisconnect }
+pub type SendProbe { SendProbe(reply : Pid) }
+pub type SendResult {
+  SendResult(code : Int, done : Bool, reason : String, error : String)
+}
+pub type SendReply { SendReply(result : SendResult) }
+
+const EXIT_OK = 0
+const EXIT_DISCONNECT = 1
+
+fn js(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+// subscribe 的响应（成功或 gap 错误）标志回放结束；之前的 update 属于历史缓存。
+fn is_subscribe_reply(line, id) {
+  match json.try_parse(line) {
+    result.Err(_) -> false
+    result.Ok(v) -> {
+      let raw = json.object_get(v, "id")
+      json.is_int(raw) && json.int_value(raw) == id
+    }
+  }
+}
+
+// 命令 handler 失败的 error 帧与 prompt 请求同 id；send 据此立即结束并 exit 1。
+fn is_prompt_error(line, id) {
+  match json.try_parse(line) {
+    result.Err(_) -> false
+    result.Ok(v) -> {
+      let raw = json.object_get(v, "id")
+      json.is_int(raw) && json.int_value(raw) == id &&
+        null?(json.object_get(v, "error")) == false
+    }
+  }
+}
+
+// prompt 失败的 error.message 逐字交给 CLI 写 stderr（原版 rpc_app 的错误文案）。
+fn error_message(line, id) {
+  match json.try_parse(line) {
+    result.Err(_) -> ""
+    result.Ok(v) -> {
+      let raw = json.object_get(v, "id")
+      if json.is_int(raw) == false || json.int_value(raw) != id {
+        ""
+      } else {
+        let err = json.object_get(v, "error")
+        if json.is_object(err) { js(err, "message", "") } else { "" }
+      }
+    }
+  }
+}
+
+// prompt 成功回执：id 对上且带 result（与 error 帧互斥）。
+// 非 --wait 客户端据此打印 `message sent to run <id>`（原版 send.go:88）。
+fn is_prompt_result(line, id) {
+  match json.try_parse(line) {
+    result.Err(_) -> false
+    result.Ok(v) -> {
+      let raw = json.object_get(v, "id")
+      json.is_int(raw) && json.int_value(raw) == id &&
+        null?(json.object_get(v, "result")) == false
+    }
+  }
+}
+
+fn send_line(deps, addr, line) {
+  let send = ctl.deps_send_line(deps)
+  send(addr, line)
+}
+
+// 输出经 CtlDeps 注入（与 watch 的 emit 同一接缝）：CLI 传 print，测试传 recorder。
+fn emit(deps, line) {
+  let output = ctl.deps_output(deps)
+  let _ = output(line)
+  0
+}
+
+// summary=true：不流式打印，只累计 assistant TextDelta，TurnEnd 后打印 trim 后的
+// 最终文本（锚点：原版 subcommand/send/send.go:110-161 currentText + finishSend）。
+// summary=false：每个 update 行经 output emit（与 watch 默认输出同一 NDJSON 形状）。
+// notified：非 --wait 为 false；prompt 成功回执到达后打印入队确认并置 true。
+fn loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
+    run_id, notified) {
+  receive {
+        client.ClientLine(line) -> {
+      // 同步斜杠命令的回放 update 先于 subscribe result 到达；这些行必须照常打印，
+      // 不能等 armed（原版实测命令输出在 stdout 完整可见，随后等 timeout）。
+            if is_subscribe_reply(line, subscribe_id) {
+        loop(deps, addr, code, done, true, subscribe_id, reason, summary, text,
+          run_id, notified)
+      } else if is_prompt_error(line, subscribe_id - 1) {
+                loop(deps, addr, 1, true, armed, subscribe_id,
+          error_message(line, subscribe_id - 1), summary, text, run_id, notified)
+      } else if is_prompt_result(line, subscribe_id - 1) && notified == false {
+        let _ = emit(deps, str.concat("message sent to run ", run_id))
+        loop(deps, addr, code, true, armed, subscribe_id, reason, summary, text,
+          run_id, true)
+      } else if done {
+        loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
+          run_id, notified)
+      } else {
+        match protocol.decode_update(line) {
+          result.Ok(entry) -> {
+            let event = protocol.entry_event(entry)
+            // 回放行照常打印，但订阅 reply 之前的状态变化不能当作本次 prompt 的结果。
+            let _ = if summary == false { emit(deps, line) } else { 0 }
+            match event {
+              types.TurnEnd(r) -> {
+                if armed {
+                  let _ = if summary {
+                    if str.length(str.trim(text)) > 0 { emit(deps, str.trim(text)) } else { 0 }
+                  } else { 0 }
+                  let exit_code = if str.index_of(r, "error:") == 0 { 1 } else { EXIT_OK }
+                  loop(deps, addr, exit_code, true, armed, subscribe_id, r, summary, text,
+                    run_id, notified)
+                } else {
+                  loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
+                    run_id, notified)
+                }
+              }
+              types.TextDelta(s) -> {
+                if armed {
+                  loop(deps, addr, code, done, armed, subscribe_id, reason, summary,
+                    str.concat(text, s), run_id, notified)
+                } else {
+                  loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
+                    run_id, notified)
+                }
+              }
+              _ -> loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
+                run_id, notified)
+            }
+          }
+          result.Err(_) -> loop(deps, addr, code, done, armed, subscribe_id, reason, summary,
+            text, run_id, notified)
+        }
+      }
+    }
+    SendDisconnect -> loop(deps, addr, EXIT_DISCONNECT, done, armed, subscribe_id, reason,
+      summary, text, run_id, notified)
+    SendProbe(reply) -> {
+            let err = if code == 1 && str.length(reason) > 0 &&
+        str.index_of(reason, "error:") != 0 { reason } else { "" }
+      let _ = send(reply, SendReply(SendResult(code : code, done : done, reason : reason,
+        error : err)))
+      loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
+        run_id, notified)
+    }
+    client.ClientTick -> loop(deps, addr, code, done, armed, subscribe_id, reason, summary,
+      text, run_id, notified)
+  }
+}
+
+pub fn start(addr, text, wait, summary, run_id, request_id, from_seq, deps) {
+  let prompt_params = obj([dict.Entry("text", json.JStr(text))])
+  // 先订阅再 prompt：只消费本次 prompt 引起的事件。liveOnly 明确要求服务端不回放历史，
+  // 否则上个 turn 的 TurnEnd 会被误当成 send --wait 的完成信号；watch 不传此字段。
+  let subscribe_params = obj([
+    dict.Entry("fromSeq", json.JInt(from_seq)),
+    dict.Entry("liveOnly", json.JBool(true))
+  ])
+  let _ = send_line(deps, addr, protocol.request_line(request_id + 1, "subscribe", subscribe_params))
+  let _ = send_line(deps, addr, protocol.request_line(request_id, "prompt", prompt_params))
+  if wait {
+    spawn(fn { loop(deps, addr, EXIT_DISCONNECT, false, false, request_id + 1, "", summary, "",
+      run_id, true) })
+  } else {
+    spawn(fn { loop(deps, addr, EXIT_OK, false, true, request_id + 1, "", summary, "",
+      run_id, false) })
+  }
+}
+
+pub fn is_done(pid) {
+  let _ = send(pid, SendProbe(self()))
+  match recv() {
+    SendReply(SendResult(_, done, _, _)) -> done
+  }
+}
+
+pub fn result(pid) {
+  let _ = send(pid, SendProbe(self()))
+  match recv() { SendReply(r) -> r }
+}
+
+pub fn result_code(r) {
+  match r { SendResult(code, _, _, _) -> code }
+}
+
+pub fn result_done(r) {
+  match r { SendResult(_, done, _, _) -> done }
+}
+
+pub fn result_reason(r) {
+  match r { SendResult(_, _, reason, _) -> reason }
+}
+
+pub fn result_error(r) {
+  match r { SendResult(_, _, _, error) -> error }
+}

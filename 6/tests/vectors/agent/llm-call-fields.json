@@ -1,0 +1,53 @@
+{
+  "id": "trace/llm-call-fields",
+  "module": "agent",
+  "source": "W11-3b E6 llm_call B/E 字段向量：原版 pkg/agent/llm_stream.go:98-108（B：model/provider/api/attempt/timeout_ms；ai6 无 attempt/timeout_ms，登记偏离）与 :200-233（E：input/output/total tokens、duration_ms、cache_read）；规则 docs/modules/08-trace.md R8.6/R8.20",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-llmcall",
+      "text": "usage probe",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [],
+    "tools": [],
+    "llm_script": [
+      [
+        "start",
+        "text_delta:done",
+        "done:3:4:7"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "TextDelta:done",
+      "TokenUsage:3|4",
+      "TurnEnd:done"
+    ],
+    "turn_end_reasons": [
+      "done"
+    ],
+    "llm_call_events": [
+      "B|id-1-llm0|id-1|-|-|-|-|fake-model|-|-|-|-",
+      "E|id-1-llm0|id-1|false|cold_start|-|7|-|3|4|7|0"
+    ],
+    "check_events": [
+      "false|cold_start|-1|0|1|false|false|false|fake-model"
+    ]
+  }
+}

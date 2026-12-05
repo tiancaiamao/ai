@@ -1,0 +1,14 @@
+{
+  "id": "acp/context-usage-update",
+  "module": "acp",
+  "source": "原源码 /Users/genius/project/ai/pkg/protocol/acp.go:673-685（usage_update.used=Usage.TotalTokens、size=ContextWindow()）；.pge/w3-decisions.md D19（W3-4a 引入独立 ContextUsage 并做 ACP 映射，stdout 字面行留 W3-4b）",
+  "normalize": [],
+  "input": {
+    "used": 123,
+    "size": 456
+  },
+  "expect": {
+    "variant": "usage_update",
+    "wire": "{\"sessionUpdate\":\"usage_update\",\"size\":456,\"used\":123}"
+  }
+}

@@ -1,0 +1,161 @@
+{
+  "id": "context/compact/history-not-recalled",
+  "module": "context",
+  "source": "原项目 /Users/genius/project/ai/pkg/compact/compact.go:434-500 Compact 只取 RecentMessages 的前缀做摘要、:475-505 新消息=summary+recent；/Users/genius/project/ai/pkg/context/constants.go:3-4 RecentMessagesKeep=5；/Users/genius/project/ai/pkg/session/entries.go:28-31,91-103 CompactionSummaryPrefix/Suffix 与 summaryMessage(role=user)；docs/modules/05-context.md §5 R5.5/R5.6/R5.8、§7",
+  "normalize": [
+    "sort:fields",
+    "script:llm=no-network",
+    "render:llm-message=role|text"
+  ],
+  "input": {
+    "system": "SYS",
+    "budget": {
+      "softThreshold": 10,
+      "hardLimit": 100,
+      "tierMedium": 50,
+      "tierHigh": 80,
+      "intervalLow": 15,
+      "intervalMedium": 10,
+      "intervalHigh": 7,
+      "keepRecent": 5
+    },
+    "messages": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "ask": [],
+    "summary": [
+      "SUMMARY-HISTORY"
+    ],
+    "checks": [
+      {
+        "tokens": 150,
+        "toolCalls": 0
+      }
+    ]
+  },
+  "expect": {
+    "decisions": [
+      "Force"
+    ],
+    "lastAskCounts": [
+      "0"
+    ],
+    "askPrompts": [],
+    "summaryCallCount": 1,
+    "summaryIncludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15",
+      "<agent:compact comment=",
+      "## Skills Loaded",
+      "## Behavioral Constraints",
+      "Keep under 800 tokens total",
+      "Do not use any tools. Respond with text only, not tool calls.",
+      "</agent:compact>"
+    ],
+    "summaryExcludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05"
+    ],
+    "events": [
+      "CompactionStart",
+      "CompactionEnd"
+    ],
+    "entries": [
+      "Compact|SUMMARY-HISTORY|snapshot-34.json|34|42"
+    ],
+    "compactKinds": [
+      "success"
+    ],
+    "summaryMessages": [
+      "user|The conversation history before this point was compacted into the following summary:\n\n<summary>\nSUMMARY-HISTORY\n</summary>"
+    ],
+    "finalIncludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05",
+      "SUMMARY-HISTORY"
+    ],
+    "finalExcludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "builtIncludes": [
+      "RECENT-01",
+      "RECENT-02",
+      "RECENT-03",
+      "RECENT-04",
+      "RECENT-05",
+      "SUMMARY-HISTORY"
+    ],
+    "builtExcludes": [
+      "OLD-01",
+      "OLD-02",
+      "OLD-03",
+      "OLD-04",
+      "OLD-05",
+      "OLD-06",
+      "OLD-07",
+      "OLD-08",
+      "OLD-09",
+      "OLD-10",
+      "OLD-11",
+      "OLD-12",
+      "OLD-13",
+      "OLD-14",
+      "OLD-15"
+    ],
+    "sessionLogIncludes": [],
+    "errorLeakFree": []
+  },
+  "comment": "20 条消息压缩：前 15 条 OLD-xx 只进 summary 请求、不召回；后 5 条 RECENT-xx 原样保留；summary 文本严格等于前缀+摘要+后缀。"
+}

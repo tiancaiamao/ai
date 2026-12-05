@@ -1,0 +1,75 @@
+{
+  "id": "hydrate/tool-pair",
+  "module": "agent/hydrate",
+  "source": "原版 /Users/genius/project/ai/pkg/context/message.go:34-42,120-145；/Users/genius/project/ai/pkg/context/conversion.go:18-113；ai6 写侧 modules/agent/loop.ta:404-420",
+  "normalize": [],
+  "input": {
+    "entries": [
+      {
+        "type": "message",
+        "id": "e3",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "checking"
+            },
+            {
+              "type": "toolCall",
+              "id": "call-1",
+              "name": "bash",
+              "arguments": {
+                "command": "echo hi"
+              }
+            }
+          ],
+          "timestamp": 100,
+          "stopReason": "tool_calls",
+          "api": "openai-completions",
+          "provider": "openai",
+          "model": "gpt",
+          "usage": {
+            "input": 1,
+            "output": 2,
+            "totalTokens": 3
+          }
+        }
+      },
+      {
+        "type": "message",
+        "id": "e4",
+        "parentId": "root",
+        "timestamp": "2026-09-05T23:54:34.797049Z",
+        "message": {
+          "role": "toolResult",
+          "content": [
+            {
+              "type": "text",
+              "text": "ok"
+            }
+          ],
+          "timestamp": 1,
+          "toolCallId": "call-1",
+          "toolName": "bash",
+          "isError": false,
+          "metadata": {
+            "kind": "tool_result"
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "signatures": [
+      "assistant|||call-1:bash:{\"command\":\"echo hi\"}|checking|stop=tool_calls|tool=|err=false/false|kind=message|summary=|unknown=0",
+      "toolResult|ok|call-1|||stop=|tool=bash|err=false/true|kind=message|summary=|unknown=0"
+    ],
+    "pairs": [
+      "call-1",
+      "call-1:ok"
+    ]
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "id": "ctl/id-resolution",
+  "module": "ctl",
+  "source": "原源码：/Users/genius/project/ai/subcommand/helpers/helpers.go:37-57（ResolveRunID：精确→前缀→no running run found matching）；/Users/genius/project/ai/subcommand/kill/kill.go:20-21（--force SIGKILL）；实测：/Users/genius/project/ai6/tests/e2e/FINDINGS.md F-GS1-3/F-GS1-11（显式 --id-file 的 run 对 --id 链不可见）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "explicit_file": "/tmp/debate/run-X.id",
+    "explicit_json": "{\"id\":\"run-X\",\"pid\":9101,\"socket\":\"127.0.0.1:47001\",\"role\":\"coder\",\"name\":\"run-X\",\"createdAt\":\"t0\"}",
+    "registry": {
+      "run-X": "running",
+      "run-alpha": "running",
+      "run-beta": "running",
+      "run-zebra": "running"
+    },
+    "cases": [
+      {
+        "name": "explicit",
+        "id": "",
+        "id_file": "/tmp/debate/run-X.id"
+      },
+      {
+        "name": "exact",
+        "id": "run-X",
+        "id_file": ""
+      },
+      {
+        "name": "prefix_ambiguous",
+        "id": "run-",
+        "id_file": ""
+      },
+      {
+        "name": "prefix_unique",
+        "id": "run-z",
+        "id_file": ""
+      },
+      {
+        "name": "no_match",
+        "id": "nope",
+        "id_file": ""
+      },
+      {
+        "name": "both",
+        "id": "run-X",
+        "id_file": "/tmp/debate/run-X.id"
+      }
+    ],
+    "id_files": {
+      "/tmp/ai6-home/.ai/runs/run-X/run.json": "{\"id\":\"run-X\",\"pid\":9101,\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-home/.ai/runs/run-alpha/run.json": "{\"id\":\"run-alpha\",\"pid\":9101,\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-home/.ai/runs/run-beta/run.json": "{\"id\":\"run-beta\",\"pid\":9101,\"status\":\"running\",\"finished_at\":0}",
+      "/tmp/ai6-home/.ai/runs/run-zebra/run.json": "{\"id\":\"run-zebra\",\"pid\":9101,\"status\":\"running\",\"finished_at\":0}"
+    }
+  },
+  "expect": {
+    "explicit_target_id": "run-X",
+    "explicit_file_readable": true,
+    "exact_target_id": "run-X",
+    "prefix_unique_target_id": "run-zebra",
+    "ambiguous_code": 1,
+    "ambiguous_needles": [
+      "run-alpha",
+      "run-beta"
+    ],
+    "no_match_code": 1,
+    "no_match_message": "no running run found matching \"nope\"",
+    "both_code": 2,
+    "force_kill_code": 0,
+    "force_killpid_calls": 1,
+    "force_shutdown_calls": 0,
+    "force_wait_calls": 0
+  }
+}

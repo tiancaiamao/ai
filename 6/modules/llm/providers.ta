@@ -1,0 +1,360 @@
+// modules/llm/providers.ta — P2-T2：请求体编码、错误分类与重试策略（纯函数层）。
+// R2.1/R2.2/R2.7/R2.8；不访问网络/文件/时间，凭据只由后续 stream actor 注入 HTTP 头。
+
+import "ai6:modules/config" as config
+import "ai6:modules/llm/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+
+fn put(d, k, v) { dict.insert(d, k, v) }
+fn text(s) { json.JStr(s) }
+fn obj(d) { json.JObj(d) }
+fn empty_obj() { obj(dict.str_new()) }
+
+// ---------- R2.1：api 别名与 WARN ----------
+
+fn known_api(api) {
+  api == "openai-completions" || api == "openai-responses" ||
+    api == "openai-codex-responses" || api == "anthropic" ||
+    api == "anthropic-messages"
+}
+
+pub fn request_warnings(api : String) -> List(String) {
+  if known_api(api) {
+    nil
+  } else {
+    cons(str.concat("WARN llm: unknown api ",
+      str.concat(api, ", using openai-completions serializer")), nil)
+  }
+}
+
+fn is_anthropic(api) {
+  api == "anthropic" || api == "anthropic-messages"
+}
+
+// ---------- OpenAI 兼容请求体 ----------
+
+fn openai_toolcall(tc) {
+  match tc {
+    types.ToolCall(id, name, args) -> {
+      let f = obj(put(put(dict.str_new(), "name", text(name)), "arguments", text(args)))
+      obj(put(put(put(dict.str_new(), "id", text(id)), "type", text("function")),
+        "function", f))
+    }
+  }
+}
+
+fn openai_msg(m) {
+  match m {
+    types.Message(role, content, tid, tcs, reasoning) -> {
+            let wire_role = if role == "toolResult" { "tool" } else { role }
+      let base = put(dict.str_new(), "role", text(wire_role))
+      let fields = if role == "assistant" {
+        let with_content = if content == "" { base } else { put(base, "content", text(content)) }
+        let with_reasoning = if reasoning == "" {
+          with_content
+        } else {
+          put(with_content, "reasoning_content", text(reasoning))
+        }
+        if null?(tcs) {
+          with_reasoning
+        } else {
+          put(with_reasoning, "tool_calls", json.JArr(list.map(openai_toolcall, tcs)))
+        }
+      } else if role == "tool" || role == "toolResult" {
+        put(put(base, "tool_call_id", text(tid)), "content", text(content))
+      } else {
+        put(base, "content", text(content))
+      }
+      obj(fields)
+    }
+  }
+}
+
+fn openai_tool(t) {
+  match t {
+    types.ToolSpec(name, description, schema) -> {
+      let f = obj(put(put(put(dict.str_new(), "name", text(name)),
+        "description", text(description)), "parameters", schema))
+      obj(put(put(dict.str_new(), "type", text("function")), "function", f))
+    }
+  }
+}
+
+fn thinking_obj(kind) { obj(put(dict.str_new(), "type", text(kind))) }
+
+// 与原版 buildThinkingParams 一致：zai/deepseek 额外带 thinking 对象，
+// 其余 OpenAI 兼容 provider 只带 reasoning_effort。
+fn openai_thinking(d, provider, reasoning, level) {
+  let object_provider = provider == "zai" || provider == "deepseek"
+  if reasoning == false || level == "" {
+    d
+  } else if level == "off" {
+    if object_provider { put(d, "thinking", thinking_obj("disabled")) } else { d }
+  } else if level == "minimal" && provider == "deepseek" {
+    put(d, "thinking", thinking_obj("disabled"))
+  } else {
+    let effort = if level == "xhigh" {
+      if provider == "deepseek" { "max" } else { "high" }
+    } else {
+      level
+    }
+    let next = put(d, "reasoning_effort", text(effort))
+    if object_provider { put(next, "thinking", thinking_obj("enabled")) } else { next }
+  }
+}
+
+fn encode_openai(req) {
+  match req {
+    types.LLMRequest(model, system, messages, tools, thinking, _) -> match model {
+      config.Model(id, provider, _, _, _, max_tokens, reasoning, _, _) -> {
+        let all_messages = if system == "" {
+          messages
+        } else {
+          cons(types.Message("system", system, "", nil, ""), messages)
+        }
+        let d0 = put(dict.str_new(), "model", text(id))
+        let d1 = put(d0, "messages", json.JArr(list.map(openai_msg, all_messages)))
+        let d2 = put(d1, "stream", json.JBool(true))
+        let d3 = put(d2, "stream_options",
+          obj(put(dict.str_new(), "include_usage", json.JBool(true))))
+        let d4 = if max_tokens > 0 { put(d3, "max_tokens", json.JInt(max_tokens)) } else { d3 }
+        let d5 = if null?(tools) {
+          d4
+        } else {
+          let with_tools = put(d4, "tools", json.JArr(list.map(openai_tool, tools)))
+          put(with_tools, "tool_choice", text("auto"))
+        }
+        json.write(obj(openai_thinking(d5, provider, reasoning, thinking)))
+      }
+    }
+  }
+}
+
+// ---------- Anthropic 请求体 ----------
+
+fn text_block(s) {
+  obj(put(put(dict.str_new(), "type", text("text")), "text", text(s)))
+}
+
+fn anthropic_toolcall(tc) {
+  match tc {
+    types.ToolCall(id, name, args) -> {
+      let input = match json.try_parse(args) {
+        result.Ok(v) -> v
+        result.Err(_) -> empty_obj()
+      }
+      obj(put(put(put(put(dict.str_new(), "type", text("tool_use")),
+        "id", text(id)), "name", text(name)), "input", input))
+    }
+  }
+}
+
+fn anthropic_tool(t) {
+  match t {
+    types.ToolSpec(name, description, schema) -> {
+      let s = if null?(schema) { empty_obj() } else { schema }
+      obj(put(put(put(dict.str_new(), "name", text(name)),
+        "description", text(description)), "input_schema", s))
+    }
+  }
+}
+
+type ToolGroup {
+  ToolGroup(blocks : List(json.Json), rest : List(types.Message))
+}
+
+// 原版把连续的 tool/toolResult 消息合并进一条 user message。
+fn collect_tools(messages, acc) {
+  match messages {
+    nil -> ToolGroup(list.reverse(acc), nil)
+    cons(m, rest) -> match m {
+      types.Message(role, content, tid, _, _) -> {
+        if role == "tool" || role == "toolResult" {
+          let block = obj(put(put(put(put(dict.str_new(), "type", text("tool_result")),
+            "tool_use_id", text(tid)), "content", text(content)),
+            "is_error", json.JBool(false)))
+          collect_tools(rest, cons(block, acc))
+        } else {
+          ToolGroup(list.reverse(acc), messages)
+        }
+      }
+    }
+  }
+}
+
+type AnthropicParts {
+  AnthropicParts(system : List(json.Json), messages : List(json.Json))
+}
+
+fn parts_sys(p) { match p { AnthropicParts(s, _) -> s } }
+fn parts_msgs(p) { match p { AnthropicParts(_, m) -> m } }
+
+fn assistant_blocks(content, tcs, acc) {
+  let with_text = if content == "" { acc } else { cons(text_block(content), acc) }
+  let all = list.foldl(fn(a, tc) { cons(anthropic_toolcall(tc), a) }, with_text, tcs)
+  list.reverse(all)
+}
+
+fn anthropic_msgs(messages, parts) {
+  match messages {
+    nil -> parts
+    cons(m, rest) -> match m {
+      types.Message(role, content, _, tcs, _) -> {
+        if role == "system" {
+          anthropic_msgs(rest, AnthropicParts(
+            list.append(parts_sys(parts), cons(text_block(content), nil)), parts_msgs(parts)))
+        } else if role == "tool" || role == "toolResult" {
+          match collect_tools(messages, nil) {
+            ToolGroup(blocks, remaining) -> {
+              let msg = obj(put(put(dict.str_new(), "role", text("user")),
+                "content", json.JArr(blocks)))
+              anthropic_msgs(remaining,
+                AnthropicParts(parts_sys(parts), cons(msg, parts_msgs(parts))))
+            }
+          }
+        } else if role == "user" {
+          let c = if content == "" { "..." } else { content }
+          let msg = obj(put(put(dict.str_new(), "role", text("user")), "content", text(c)))
+          anthropic_msgs(rest, AnthropicParts(parts_sys(parts), cons(msg, parts_msgs(parts))))
+        } else if role == "assistant" {
+          let msg = obj(put(put(dict.str_new(), "role", text("assistant")),
+            "content", json.JArr(assistant_blocks(content, tcs, nil))))
+          anthropic_msgs(rest, AnthropicParts(parts_sys(parts), cons(msg, parts_msgs(parts))))
+        } else {
+          anthropic_msgs(rest, parts)
+        }
+      }
+    }
+  }
+}
+
+fn encode_anthropic(req) {
+  match req {
+    types.LLMRequest(model, system, messages, tools, thinking, _) -> match model {
+      config.Model(id, _, _, _, _, max_tokens, _, _, _) -> {
+        let sys = if system == "" { nil } else { cons(text_block(system), nil) }
+        let parts = match anthropic_msgs(messages, AnthropicParts(sys, nil)) {
+          AnthropicParts(s, ms) -> AnthropicParts(s, list.reverse(ms))
+        }
+        let mt = if max_tokens > 0 { max_tokens } else { 65536 }
+        let d0 = put(dict.str_new(), "model", text(id))
+        let d1 = put(d0, "messages", json.JArr(parts_msgs(parts)))
+        let d2 = put(d1, "max_tokens", json.JInt(mt))
+        let d3 = put(d2, "stream", json.JBool(true))
+        let d4 = if null?(parts_sys(parts)) { d3 } else { put(d3, "system", json.JArr(parts_sys(parts))) }
+        // 设计 R2.2 要求 thinking 对象；原版 builder 无此字段，也不指定 budget_tokens。
+        let d5 = if thinking == "" || thinking == "off" {
+          d4
+        } else {
+          put(d4, "thinking", thinking_obj("enabled"))
+        }
+        let d6 = if null?(tools) {
+          d5
+        } else {
+          let with_tools = put(d5, "tools", json.JArr(list.map(anthropic_tool, tools)))
+          put(with_tools, "tool_choice", obj(put(dict.str_new(), "type", text("auto"))))
+        }
+        json.write(obj(d6))
+      }
+    }
+  }
+}
+
+// R2.1 的公开入口：encode_request 保持契约返回 JSON 文本，warnings 由数据返回。
+pub fn encode_request_with_warnings(api : String, req : types.LLMRequest) -> types.EncodedRequest {
+  let body = if is_anthropic(api) { encode_anthropic(req) } else { encode_openai(req) }
+  types.EncodedRequest(body, request_warnings(api))
+}
+
+pub fn encode_request(api : String, req : types.LLMRequest) -> String {
+  match encode_request_with_warnings(api, req) {
+    types.EncodedRequest(body, _) -> body
+  }
+}
+
+// ---------- R2.7 / R2.8：错误分类与重试策略 ----------
+
+fn contains(s, needle) { str.index_of(s, needle) >= 0 }
+
+fn any_needle(s, needles) {
+  list.foldl(fn(ok, n) { ok || contains(s, n) }, false, needles)
+}
+
+fn context_needles() {
+  ["context length", "context_length", "context window", "context_window",
+    "contextwindow", "maximum context", "max context", "context limit",
+    "too many tokens", "maximum number of tokens", "prompt is too long",
+    "prompt exceeds", "exceeds max length", "token limit exceeded",
+    "contextlength", "contextwindowexceeded", "finishreasonlength"]
+}
+
+fn rate_needles() {
+  ["rate limit", "too many requests", "status code: 429", "api error (429)",
+    "throttle", "quota exceeded"]
+}
+
+fn reasoning_required(s) {
+  if contains(s, "reasoning_content") == false && contains(s, "reasoning content required") == false {
+    false
+  } else if contains(s, "passed back") {
+    true
+  } else if contains(s, "non-thinking") || contains(s, "non thinking") {
+    false
+  } else {
+    contains(s, "thinking mode")
+  }
+}
+
+pub fn classify_error(status : Int, body : String) -> String {
+  let s = str.lower(str.trim(body))
+  if any_needle(s, context_needles()) {
+    "context_length"
+  } else if status == 429 || any_needle(s, rate_needles()) {
+    "rate_limit"
+  } else if reasoning_required(s) {
+    "reasoning_required"
+  } else {
+    "api"
+  }
+}
+
+pub fn is_retryable(kind : String, status : Int) -> Bool {
+  // 任务约束：401/403 不重试，即使 body 命中 rate-limit 关键词。
+  if status == 401 || status == 403 {
+    false
+  } else if kind == "context_length" {
+    false
+    } else if kind == "rate_limit" || kind == "reasoning_required" {
+    true
+  } else if kind == "timeout" {
+    // R2.11：读超时可重试（头阶段整流重试一次；流中超时不重试，
+    // 由 client 直接发 Error("timeout")，不走本函数）。
+    true
+  } else {
+    status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+  }
+}
+
+pub fn max_retries(kind : String) -> Int {
+  if kind == "rate_limit" {
+    8
+  } else if kind == "reasoning_required" {
+    2
+  } else {
+    1
+  }
+}
+
+fn pow2(n) {
+  if n <= 0 { 1 } else { 2 * pow2(n - 1) }
+}
+
+// n 是已重试次数（0 起）：首次重试延迟 = base_delay_ms。
+pub fn backoff_ms(base_delay_ms : Int, n : Int) -> Int {
+  base_delay_ms * pow2(n)
+}

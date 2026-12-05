@@ -1,0 +1,73 @@
+{
+  "id": "acp/replay-stop-reason-set",
+  "module": "acp",
+  "source": "裁定 .pge/w3-decisions.md D24：终态 stop/end_turn/length 视为 turn 收尾；tool_calls/toolUse 仅当该 turn 无悬挂工具调用时收尾。原版 /Users/genius/project/ai/pkg/protocol/acp.go:350-410 replayHistory 不发 _turn_end；合成帧是 ai6 扩展（非等价、ai6 推导），沿用 W3-4a 的 _turn_end 形状。悬挂判定复用 src/main.ta acp_dangling_calls。",
+  "normalize": [],
+  "cases": [
+    {
+      "id": "acp/replay-stop-reason/length",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "summarize"}]},
+        {"role": "assistant", "stopReason": "length", "content": [{"type": "text", "text": "cut off"}]}
+      ],
+      "expect_variants": ["user_message_chunk", "agent_message_chunk", "_turn_end", "available_commands_update"],
+      "turn_end": true
+    },
+    {
+      "id": "acp/replay-stop-reason/tool-calls-no-dangling",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "read it"}]},
+        {"role": "assistant", "stopReason": "tool_calls", "content": [
+          {"type": "toolCall", "id": "call-done", "name": "read", "arguments": {"path": "marker.py"}}
+        ]},
+        {"role": "toolResult", "toolCallId": "call-done", "toolName": "read", "content": [{"type": "text", "text": "MARKER"}]}
+      ],
+      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "_turn_end", "available_commands_update"],
+      "turn_end": true
+    },
+    {
+      "id": "acp/replay-stop-reason/tool-use-no-dangling",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "read it"}]},
+        {"role": "assistant", "stopReason": "toolUse", "content": [
+          {"type": "toolCall", "id": "call-use-done", "name": "read", "arguments": {"path": "marker.py"}}
+        ]},
+        {"role": "toolResult", "toolCallId": "call-use-done", "toolName": "read", "content": [{"type": "text", "text": "MARKER"}]}
+      ],
+      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "_turn_end", "available_commands_update"],
+      "turn_end": true
+    },
+    {
+      "id": "acp/replay-stop-reason/tool-calls-dangling",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "do it"}]},
+        {"role": "assistant", "stopReason": "tool_calls", "content": [
+          {"type": "toolCall", "id": "call-open", "name": "bash", "arguments": {"command": "ls"}}
+        ]}
+      ],
+      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "available_commands_update"],
+      "turn_end": false
+    },
+    {
+      "id": "acp/replay-stop-reason/tool-use-dangling",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "do it"}]},
+        {"role": "assistant", "stopReason": "toolUse", "content": [
+          {"type": "toolCall", "id": "call-use-open", "name": "bash", "arguments": {"command": "ls"}}
+        ]}
+      ],
+      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "available_commands_update"],
+      "turn_end": false
+    },
+    {
+      "id": "acp/replay-stop-reason/user-latest",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "first"}]},
+        {"role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "done"}]},
+        {"role": "user", "content": [{"type": "text", "text": "follow-up"}]}
+      ],
+      "expect_variants": ["user_message_chunk", "agent_message_chunk", "user_message_chunk", "available_commands_update"],
+      "turn_end": false
+    }
+  ]
+}

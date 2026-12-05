@@ -1,0 +1,57 @@
+{
+  "id": "llm/error/rate-limit",
+  "module": "llm",
+  "source": "原源码 /Users/genius/project/ai/pkg/llm/errors.go:104-119,129-174,197-214,277-323；/Users/genius/project/ai/pkg/agent/llm_retry.go:15-20,40-63,155-190；docs/modules/02-llm.md §5 R2.7-R2.8、§7",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "base_delay_ms": 1000,
+    "attempts": [
+      {
+        "status": 429,
+        "body": "{\"error\":{\"message\":\"Too Many Requests\"}}"
+      },
+      {
+        "status": 200,
+        "body": ""
+      }
+    ],
+    "classify_cases": [
+      {
+        "status": 400,
+        "body": "{\"error\":{\"message\":\"quota exceeded\"}}"
+      }
+    ],
+    "retryable_statuses": [
+      500,
+      502,
+      503,
+      504
+    ],
+    "not_retryable_statuses": [
+      401,
+      403
+    ]
+  },
+  "expect": {
+    "kind": "rate_limit",
+    "retry_count": 1,
+    "requests": 2,
+    "events": [
+      "request:429:rate_limit",
+      "retry:1:1000",
+      "request:200:api",
+      "done"
+    ],
+    "delays": [
+      1000
+    ],
+    "classify_kinds": [
+      "rate_limit"
+    ],
+    "retryable": true,
+    "not_retryable": true
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "config/override-path",
+  "module": "config",
+  "source": "原项目 pkg/config/config.go:183-190 ResolveConfigPath（AI_CONFIG_PATH 优先）；docs/modules/01-config.md §7",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"AI_CONFIG_PATH": "/tmp/ai6-config.json"},
+    "files": {
+      "/tmp/ai6-config.json": "{\"model\":{\"id\":\"x\"}}"
+    }
+  },
+  "expect": {
+    "model.id": "x",
+    "path_source": "override"
+  }
+}

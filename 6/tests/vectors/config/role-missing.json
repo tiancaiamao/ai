@@ -1,0 +1,15 @@
+{
+  "id": "config/role-missing",
+  "module": "config",
+  "source": "docs/modules/01-config.md §5 R1.10、§7；原项目 role-design.md（--role 不存在不回退）",
+  "normalize": ["sort:fields", "trim:trailing"],
+  "input": {
+    "env": {"HOME": "/home/ai6", "AI_ROLE": "nope"},
+    "files": {
+      "/home/ai6/.ai/config.json": "{}"
+    }
+  },
+  "expect": {
+    "error": "role not found: nope"
+  }
+}

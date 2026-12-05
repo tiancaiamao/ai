@@ -1,0 +1,48 @@
+{
+  "id": "ctl/r5c-shutdown-cancel",
+  "module": "ctl",
+  "source": "R5c D4：/abort、SIGTERM/kill、ACP cancel 共用 agent 取消收尾；原版 subcommand/run/run.go:366-378 收到 SIGTERM 先 cancel() 再退出；ai6 的 ai kill 走 ctl shutdown，忙时须先 CancelAgent 再等 TurnEnd 后 stop",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "client": "r5c-shutdown-cli",
+    "config": {
+      "busy-mode": "steer",
+      "steering-mode": "all",
+      "follow-up-mode": "all"
+    },
+    "steps": [
+      {
+        "event": "TurnStart"
+      },
+      {
+        "request": {
+          "id": 1,
+          "method": "shutdown",
+          "params": {}
+        }
+      },
+      {
+        "event": "TurnEnd",
+        "reason": "cancelled"
+      }
+    ]
+  },
+  "expect": {
+    "responses": [
+      {
+        "id": 1,
+        "result": {
+          "stopped": true
+        }
+      }
+    ],
+    "agent_calls": [
+      "cancel",
+      "turn"
+    ],
+    "close_calls": 1
+  }
+}

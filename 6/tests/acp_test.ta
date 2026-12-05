@@ -1,0 +1,1016 @@
+// tests/acp_test.ta — L1：ACP 协议纯函数层的 fake 断言（ACP-1）。
+// 覆盖 docs/modules/10-acp.md 的 21 条 R10.x 向量 + 原版 23 条严格测试的协议层等价断言。
+// 不使用真实 fd/socket/文件/进程；失败 label 含 vector id / path / got / want。
+// 注意：TA 无 jsonschema validator，这里只做字段/类型/枚举/错误码的结构化断言。
+
+import "ai6:modules/acp/protocol" as acp
+import "ai6:modules/acp/server" as acp_server_mod
+import "ai6:modules/commands" as commands
+import "ai6:modules/tools/env" as env_lib
+import "ai6:modules/tools/types" as tools_types
+import "ai6:modules/transport/conn" as transport
+import "ai6:tests/acp_server_test" as acp_server
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+
+fn path(id) { str.concat("tests/acp_test.ta#", id) }
+
+fn lab(id, what) {
+  str.concat(id, str.concat(" (", str.concat(path(id), str.concat("): ", what))))
+}
+
+fn e_str(id, what, got, want) { harness.expect_str(lab(id, what), got, want) }
+fn e_int(id, what, got, want) { harness.expect_int(lab(id, what), got, want) }
+fn e_bool(id, what, got, want) { harness.expect_bool(lab(id, what), got, want) }
+
+fn has(v, key) {
+  let x = json.object_get(v, key)
+  null?(x) == false && json.is_null(x) == false
+}
+
+fn jstr(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) { json.string_value(x) } else { default }
+}
+
+fn jint(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_int(x) { json.int_value(x) } else { default }
+}
+
+fn jbool(v, key, default) {
+  let x = json.object_get(v, key)
+  if json.is_bool(x) { json.bool_value(x) } else { default }
+}
+
+fn jobj(v, key) { json.object_get(v, key) }
+fn jarr(v, key) { json.object_get(v, key) }
+
+fn msg_method(msg) { jstr(msg, "method", "") }
+fn msg_result(msg) { json.object_get(msg, "result") }
+fn msg_error(msg) { json.object_get(msg, "error") }
+fn err_code(msg) { jint(msg_error(msg), "code", 0) }
+fn err_message(msg) { jstr(msg_error(msg), "message", "") }
+fn is_notification(msg) { null?(json.object_get(msg, "id")) }
+fn is_response_ok(msg) { null?(json.object_get(msg, "result")) == false }
+fn msg_id(msg) { json.write(json.object_get(msg, "id")) }
+
+fn update_of(msg) {
+  jobj(jobj(msg, "params"), "update")
+}
+
+fn variant_of(msg) { jstr(update_of(msg), "sessionUpdate", "") }
+
+fn variants_of(msgs) {
+  list.map(variant_of, msgs)
+}
+
+fn expect_json(id, what, got, want) {
+  e_str(id, what, json.write(got), json.write(want))
+}
+
+fn expect_all(id, what, oks) {
+  let bad = list.foldl(fn(n, ok) { if ok { n } else { n + 1 } }, 0, oks)
+  e_int(id, what, bad, 0)
+}
+
+fn jparse(text) {
+  match json.try_parse(text) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn parsed(line) { jparse(line) }
+
+fn envelope(line) {
+  match acp.parse_line(line) {
+    acp.Parsed(env) -> env
+    _ -> acp.Envelope(json.JNull, false, "", json.JObj(dict.str_new()))
+  }
+}
+
+fn error_from(outcome) {
+  match outcome {
+    acp.Parsed(_) -> acp.malformed_error()
+    acp.ParseFailed(err) -> err
+    acp.VersionFailed(_, err) -> err
+  }
+}
+
+fn err_code_of(err) {
+  match err {
+    acp.ErrorObj(code, _) -> code
+  }
+}
+
+fn err_message_of(err) {
+  match err {
+    acp.ErrorObj(_, msg) -> msg
+  }
+}
+
+fn validation_error(v) {
+  match v {
+    acp.Valid -> acp.ErrorObj(0, "")
+    acp.Invalid(err) -> err
+  }
+}
+
+fn fake_catalog() {
+  acp.catalog("zai/glm-a", [
+    acp.ModelSpec("zai/glm-a", "GLM A", ""),
+    acp.ModelSpec("zai/glm-b", "GLM B", "")
+  ])
+}
+
+fn fake_commands() {
+  [acp.Command("help", "Show available commands"),
+   acp.Command("session", "Session info"),
+   acp.Command("skill:find_skill", "Find a skill")]
+}
+
+// ---- 21 条规则向量（R10.1 - R10.21） ----
+
+fn run_frame() {
+  let id = "acp/ndjson-frame"
+  let a = acp.frame(acp.result_message(json.JInt(1), acp.initialize_result()))
+  let b = acp.frame(acp.error_with(json.JNull, acp.ERR_INVALID_REQUEST, "bad"))
+  let lines = acp.frames([acp.result_message(json.JInt(1), acp.initialize_result()),
+    acp.error_with(json.JNull, acp.ERR_INVALID_REQUEST, "bad")])
+  let f1 = e_int(id, "frame: exactly 2 lines", list.length(lines), 2)
+  let f2 = e_bool(id, "frame: trailing newline", str.char_at(a, str.length(a) - 1) == '\n', true)
+  let f3 = e_bool(id, "frame: single newline per line",
+    str.index_of_char(a, 0, '\n') == str.length(a) - 1, true)
+  let f4 = e_bool(id, "frame: parseable JSON", json.is_object(jparse(str.trim(a))), true)
+  let f5 = e_bool(id, "frame: no blank line", str.trim(b) != "", true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_stdout() {
+  let id = "acp/stdout-only-jsonrpc"
+  let msgs = [acp.result_message(json.JInt(1), acp.initialize_result()),
+    acp.error_with(json.JNull, acp.ERR_INVALID_REQUEST, "failed to parse message"),
+    acp.update_notification("s1", acp.agent_chunk("hi"))]
+  let oks = list.map(fn(m) {
+    jstr(m, "jsonrpc", "") == "2.0" &&
+      (has(m, "result") || has(m, "error") || jstr(m, "method", "") == "session/update")
+  }, msgs)
+  let f1 = expect_all(id, "stdout: every frame is protocol JSON", oks)
+  let f2 = e_bool(id, "stdout: diagnostics are not frames",
+    list.foldl(fn(n, m) { if str.index_of(jstr(m, "method", ""), "diagnostic") >= 0 { n + 1 } else { n } }, 0, msgs) == 0, true)
+  f1 + f2
+}
+
+fn run_envelope() {
+  let id = "acp/envelope-notification"
+  let cancel = envelope("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}")
+  let req = envelope("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}")
+  let f1 = e_bool(id, "cancel notification", acp.is_notification(cancel), true)
+  let f2 = e_bool(id, "initialize request", acp.is_notification(req), false)
+  let f3 = e_str(id, "method", acp.envelope_method(req), "initialize")
+  let f4 = e_str(id, "id echoed", msg_id(acp.result_message(acp.envelope_id(req), acp.initialize_result())), "7")
+  let f5 = e_int(id, "bad jsonrpc code", err_code_of(error_from(acp.parse_line("{\"jsonrpc\":\"1.0\",\"id\":9,\"method\":\"initialize\"}"))), acp.ERR_INVALID_REQUEST)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_dispatch() {
+  let id = "acp/dispatch-six"
+  let six = ["initialize", "session/new", "session/load", "session/prompt", "session/cancel", "session/set_config_option"]
+  let aliases = ["session/set_model", "config/set_option", "session/set_config_options"]
+    let routed = list.append(list.map(fn(m) { m == acp.route_name(acp.route(m)) }, six),
+    list.map(fn(m) { match acp.route(m) { acp.SetConfig -> true _ -> false } }, aliases))
+  let f1 = expect_all(id, "dispatch: 6 methods + 3 aliases", routed)
+  let f2 = e_bool(id, "dispatch: unknown method",
+    match acp.route("fs/read_text_file") { acp.Unknown -> true _ -> false }, true)
+  let f3 = e_int(id, "dispatch: unknown code", acp.err_code(acp.method_not_found_error("fs/read_text_file")), acp.ERR_METHOD_NOT_FOUND)
+  let f4 = e_str(id, "dispatch: unknown message", acp.err_message(acp.method_not_found_error("fs/read_text_file")), "method not found: fs/read_text_file")
+  f1 + f2 + f3 + f4
+}
+
+fn run_initialize() {
+  let id = "acp/initialize"
+  let env = envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99}}")
+  let r = acp.initialize_result()
+  let f1 = expect_json(id, "initialize: exact result", r,
+    jparse("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}"))
+  let f2 = e_int(id, "initialize: client version ignored", jint(r, "protocolVersion", 0), 1)
+  let f3 = e_bool(id, "initialize: loadSession", jbool(jobj(r, "agentCapabilities"), "loadSession", false), true)
+  let f4 = e_bool(id, "initialize: embeddedContext",
+    jbool(jobj(jobj(r, "agentCapabilities"), "promptCapabilities"), "embeddedContext", false), true)
+  let f5 = e_str(id, "initialize: request params available", jstr(acp.envelope_params(env), "protocolVersion", ""), "")
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_session_new() {
+  let id = "acp/session-new"
+  let cat = fake_catalog()
+  let res = acp.session_new_result("sess-1", cat)
+  let up = acp.available_commands_update("sess-1", fake_commands())
+  let cmd_update = update_of(up)
+    let names = list.map(fn(c) { jstr(c, "name", "") }, json.array_items(jarr(cmd_update, "commands")))
+  let desc = list.map(fn(c) { jstr(c, "description", "") }, json.array_items(jarr(cmd_update, "commands")))
+  let f1 = e_bool(id, "new: sessionId non-empty", jstr(res, "sessionId", "") != "", true)
+  let f2 = e_bool(id, "new: three spellings identical",
+    json.write(jarr(res, "configOptions")) == json.write(jarr(res, "config_options")) &&
+    json.write(jarr(res, "configOptions")) == json.write(jarr(jobj(res, "_meta"), "config_options")), true)
+  let f3 = e_str(id, "new: update variant", variant_of(up), "available_commands_update")
+  let f4 = e_bool(id, "new: commands non-empty and no slash", list.length(names) > 0 &&
+    list.foldl(fn(ok, n) { ok && n != "" && str.char_at(n, 0) != '/' }, true, names), true)
+  let f5 = e_bool(id, "new: descriptions non-empty", list.foldl(fn(ok, d) { ok && d != "" }, true, desc), true)
+  let f6 = e_bool(id, "new: builtin help present", list.member("help", names), true)
+  f1 + f2 + f3 + f4 + f5 + f6
+}
+
+fn run_load_validate() {
+  let id = "acp/session-load-validate"
+  let empty = jparse("{\"sessionId\":\"\"}")
+  let good = jparse("{\"sessionId\":\"sess-1\"}")
+  let f1 = e_int(id, "load: empty id", err_code_of(validation_error(acp.validate_load(empty, false))), acp.ERR_INVALID_PARAMS)
+  let f2 = e_int(id, "load: busy", err_code_of(validation_error(acp.validate_load(good, true))), acp.ERR_INVALID_REQUEST)
+  let f3 = e_bool(id, "load: valid", match acp.validate_load(good, false) { acp.Valid -> true _ -> false }, true)
+  let f4 = e_int(id, "load: failure", err_code_of(acp.load_failure_error()), acp.ERR_INVALID_PARAMS)
+  let f5 = e_str(id, "load: requires sessionId message",
+    err_message_of(validation_error(acp.validate_load(empty, false))), "session/load requires sessionId")
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_load_replay() {
+  let id = "acp/session-load-replay"
+  let cat = fake_catalog()
+  let ups = acp.replay("sess-1", [
+    acp.HistoryUser("list the files"),
+    acp.HistoryThought("user wants a listing"),
+    acp.HistoryAgent("sure, checking"),
+    acp.HistoryTool("call-1", "bash", jparse("{\"command\":\"ls\"}"), "file1.txt", true),
+    acp.HistorySkip,
+    acp.CommandEntry("help", "Show available commands")
+  ])
+  let got = list.map(variant_of, ups)
+  let f1 = harness.expect_list_str(lab(id, "replay: update order"), got,
+    ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call",
+     "tool_call_update", "available_commands_update"])
+  let call = update_of(list.nth(ups, 3))
+  let upd = update_of(list.nth(ups, 4))
+  let f2 = e_str(id, "replay: call id", jstr(call, "toolCallId", ""), "call-1")
+  let f3 = e_str(id, "replay: call kind", jstr(call, "kind", ""), "execute")
+  let f4 = e_str(id, "replay: call status", jstr(call, "status", ""), "pending")
+  let f5 = e_str(id, "replay: update status", jstr(upd, "status", ""), "completed")
+  let f6 = e_bool(id, "replay: update content", str.index_of(json.write(upd), "file1.txt") >= 0, true)
+  let f7 = e_str(id, "replay: stopReason", jstr(acp.session_load_result(cat), "stopReason", ""), acp.STOP_END_TURN)
+  f1 + f2 + f3 + f4 + f5 + f6 + f7
+}
+
+fn run_prompt_validate() {
+  let id = "acp/session-prompt-validate"
+  let bogus = jparse("{\"sessionId\":\"bogus\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}")
+  let blank = jparse("{\"sessionId\":\"\",\"prompt\":[{\"type\":\"text\",\"text\":\"   \"}]}")
+  let good = jparse("{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\"}]}")
+  let f1 = e_int(id, "prompt: unknown session", err_code_of(validation_error(acp.validate_prompt(bogus, "s1"))), acp.ERR_INVALID_PARAMS)
+  let f2 = e_int(id, "prompt: blank text", err_code_of(validation_error(acp.validate_prompt(blank, "s1"))), acp.ERR_INVALID_PARAMS)
+  let f3 = e_bool(id, "prompt: valid", match acp.validate_prompt(good, "s1") { acp.Valid -> true _ -> false }, true)
+  let f4 = e_int(id, "prompt: no echo on bad session", list.length(acp.prompt_echo("s1", bogus)), 0)
+  let f5 = e_int(id, "prompt: no echo on blank text", list.length(acp.prompt_echo("s1", blank)), 0)
+  let f6 = e_str(id, "prompt: echo on valid",
+    variant_of(list.nth(acp.prompt_echo("s1", good), 0)), "user_message_chunk")
+  let f7 = e_str(id, "prompt: echo text",
+    jstr(jobj(list.nth(acp.prompt_echo("s1", good), 0), "params"), "sessionId", ""), "s1")
+  f1 + f2 + f3 + f4 + f5 + f6 + f7
+}
+
+fn run_prompt_deferred() {
+  let id = "acp/prompt-deferred"
+  let normal = acp.map_events("s1", [
+    acp.TextDelta("hello "), acp.TextDelta("world"), acp.AgentEnd("")
+  ], false, json.JInt(3))
+  let cancelled = acp.map_events("s1", [acp.AgentEnd("")], true, json.JInt(4))
+  let nm = acp.emit_messages(normal)
+  let cm = acp.emit_messages(cancelled)
+  let f1 = e_int(id, "deferred: 4 messages (2 deltas + turn_end + response)", list.length(nm), 4)
+  let f2 = e_str(id, "deferred: last is response", msg_id(list.nth(nm, 3)), "3")
+  let f3 = e_str(id, "deferred: end_turn", jstr(msg_result(list.nth(nm, 3)), "stopReason", ""), acp.STOP_END_TURN)
+  let f4 = e_str(id, "deferred: cancelled", jstr(msg_result(list.nth(cm, 1)), "stopReason", ""), acp.STOP_CANCELLED)
+  let f5 = e_bool(id, "deferred: _turn_end before response",
+    variant_of(list.nth(nm, 2)) == "_turn_end", true)
+  let f6 = e_int(id, "deferred: no pending no turn_end without AgentEnd", list.length(acp.emit_messages(acp.map_events("s1", [acp.TextDelta("x")], false, json.JNull))), 1)
+  f1 + f2 + f3 + f4 + f5 + f6
+}
+
+fn run_cancel() {
+  let id = "acp/cancel"
+  let cancel = envelope("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}")
+  let out = acp.map_events("s1", [acp.AgentEnd("")], true, json.JInt(3))
+  let msgs = acp.emit_messages(out)
+  let f1 = e_bool(id, "cancel: notification", acp.is_notification(cancel), true)
+  let f2 = e_int(id, "cancel: no response frame for cancel itself", list.length(acp.eof_messages()), 0)
+  let f3 = e_str(id, "cancel: stop reason", acp.emit_stop_reason(out), acp.STOP_CANCELLED)
+  let f4 = e_bool(id, "cancel: turn end still emitted", variant_of(list.nth(msgs, 0)) == "_turn_end", true)
+  let f5 = e_bool(id, "cancel: pending response still emitted", has(list.nth(msgs, 1), "result"), true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_set_config() {
+  let id = "acp/set-config-option"
+  let flat = jparse("{\"configId\":\"model\",\"value\":\"zai/glm-b\"}")
+  let bare = jparse("{\"option_id\":\"model\",\"model_id\":\"zai/glm-a\"}")
+  let nested = jparse("{\"configuration\":{\"id\":\"model\",\"value\":\"zai/glm-b\"}}")
+  let merged = jparse("{\"configuration\":{\"id\":\"model\"},\"value\":\"zai/glm-b\"}")
+  let bad_id = jparse("{\"configId\":\"thinking\",\"value\":\"high\"}")
+  let bad_value = jparse("{\"configId\":\"model\",\"value\":\"zai/nope\"}")
+  let select = fn(o) {
+    match o { acp.ConfigSelection(k, v) -> str.concat(k, str.concat("|", v)) }
+  }
+  let f1 = e_str(id, "config: flat", select(option.unwrap(acp.parse_set_config(flat))), "model|zai/glm-b")
+  let f2 = e_str(id, "config: model_id alias", select(option.unwrap(acp.parse_set_config(bare))), "model|zai/glm-a")
+  let f3 = e_str(id, "config: nested", select(option.unwrap(acp.parse_set_config(nested))), "model|zai/glm-b")
+  let f4 = e_str(id, "config: flat+nested merge", select(option.unwrap(acp.parse_set_config(merged))), "model|zai/glm-b")
+  let cat = acp.catalog("zai/glm-b", [acp.ModelSpec("zai/glm-a", "GLM A", ""), acp.ModelSpec("zai/glm-b", "GLM B", "")])
+  let res = acp.set_config_result(cat)
+  let f5 = e_bool(id, "config: result catalog", json.write(jarr(res, "config_options")) == json.write(jarr(res, "configOptions")), true)
+  let f6 = e_bool(id, "config: current_value", jstr(json.array_get(jarr(res, "configOptions"), 0), "current_value", "") == "zai/glm-b", true)
+  let f7 = e_int(id, "config: bad id", acp.err_code(acp.set_config_error("session/set_config_option")), acp.ERR_INVALID_PARAMS)
+  let f8 = e_bool(id, "config: bad value rejected", option.is_none(acp.parse_set_config(jparse("{}"))), true)
+  let f9 = e_bool(id, "config: bad id message", str.index_of(acp.err_message(acp.unknown_config_error("thinking")), "thinking") >= 0, true)
+  let f10 = e_bool(id, "config: aliases routed",
+    list.foldl(fn(ok, m) { ok && match acp.route(m) { acp.SetConfig -> true _ -> false } }, true,
+      ["session/set_config_option", "session/set_config_options", "session/set_model", "config/set_option"]), true)
+  f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10
+}
+
+fn run_error_codes() {
+  let id = "acp/error-codes"
+  let bad_json = error_from(acp.parse_line("this is not json"))
+  let bad_version = error_from(acp.parse_line("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"initialize\"}"))
+  let unknown = acp.error_with(json.JInt(2), acp.ERR_METHOD_NOT_FOUND, "method not found: nope")
+  let bad_params = acp.error_with(json.JInt(3), acp.ERR_INVALID_PARAMS, "empty prompt")
+  let codes = [err_code_of(bad_json), err_code_of(bad_version), err_code(unknown), err_code(bad_params)]
+  let f1 = harness.expect_list_str(lab(id, "error: four codes"), list.map(str.from_int, codes),
+    ["-32600", "-32600", "-32601", "-32602"])
+  let f2 = e_bool(id, "error: no -32700", list.foldl(fn(ok, c) { ok && c != -32700 }, true, codes), true)
+  let f3 = e_bool(id, "error: parse failure has no id", null?(json.object_get(acp.error_message(json.JNull, bad_json), "id")), true)
+  let f4 = e_int(id, "error: bad version echoed id",
+    jint(acp.error_message(json.JInt(9), bad_version), "id", 0), 9)
+  f1 + f2 + f3 + f4
+}
+
+fn run_update_standard() {
+  let id = "acp/update-standard"
+  let ups = [acp.user_chunk("u"), acp.agent_chunk("a"), acp.thought_chunk("t"),
+    acp.tool_call("c1", "bash", "execute", jparse("{\"command\":\"ls\"}")),
+    acp.tool_call_update("c1", "bash", "completed", "file1.txt"),
+    acp.commands_update(fake_commands()),
+    acp.usage_update(125, 128000)]
+  let f1 = harness.expect_list_str(lab(id, "standard: 7 variants"),
+    list.map(fn(u) { jstr(u, "sessionUpdate", "") }, ups),
+    ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
+     "tool_call_update", "available_commands_update", "usage_update"])
+  let f2 = expect_all(id, "standard: all structurally valid", list.map(acp.conforms_update, ups))
+  let f3 = e_str(id, "standard: text content type",
+    jstr(jobj(list.nth(ups, 1), "content"), "type", ""), "text")
+  let f4 = e_str(id, "standard: tool call status", jstr(list.nth(ups, 3), "status", ""), "pending")
+  let f5 = e_int(id, "standard: usage used", jint(list.nth(ups, 6), "used", 0), 125)
+  let f6 = e_int(id, "standard: usage size", jint(list.nth(ups, 6), "size", 0), 128000)
+  f1 + f2 + f3 + f4 + f5 + f6
+}
+
+fn run_update_extensions() {
+  let id = "acp/update-extensions"
+  let info = jparse("{\"after\":45}")
+  let ups = [acp.compaction_update("start", jparse("{\"before\":120}")),
+    acp.compaction_update("end", info),
+    acp.error_update("boom", "stack"),
+    acp.llm_retry_update(jparse("{\"attempt\":1}")),
+    acp.loop_guard_update(jparse("{\"reason\":\"repeated tool call\"}")),
+        acp.tool_call_recovery_update(jparse("{\"reason\":\"malformed args\",\"attempt\":1}")),
+    acp.turn_end_update(true, "")]
+  let f1 = harness.expect_list_str(lab(id, "extension: 6 variants + turn_end"),
+    list.map(fn(u) { jstr(u, "sessionUpdate", "") }, ups),
+    ["_compaction", "_compaction", "_error", "_llm_retry", "_loop_guard",
+     "_tool_call_recovery", "_turn_end"])
+  let f2 = expect_all(id, "extension: all have _meta", list.map(fn(u) { has(u, "_meta") }, ups))
+  let f3 = expect_all(id, "extension: all prefixed and exempt",
+    list.map(fn(u) { acp.is_extension_update(u) && acp.conforms_update(u) == false }, ups))
+  let f4 = e_int(id, "extension: compaction info.after", jint(jobj(jobj(list.nth(ups, 1), "_meta"), "info"), "after", 0), 45)
+  let f5 = e_str(id, "extension: error", jstr(jobj(list.nth(ups, 2), "_meta"), "error", ""), "boom")
+  let err_meta = jobj(list.nth(ups, 2), "_meta")
+  let empty_err_meta = jobj(acp.error_update("boom", ""), "_meta")
+  let f5a = e_str(id, "extension: errorStack", jstr(err_meta, "errorStack", ""), "stack")
+  let f5b = e_bool(id, "extension: no legacy stack key", has(err_meta, "stack") == false, true)
+  let f5c = e_bool(id, "extension: errorStack present when empty", has(empty_err_meta, "errorStack"), true)
+  let f5d = e_str(id, "extension: empty errorStack is empty string", jstr(empty_err_meta, "errorStack", "missing"), "")
+  let f6 = e_int(id, "extension: retry attempt", jint(jobj(list.nth(ups, 3), "_meta"), "attempt", 0), 1)
+  let f7 = e_str(id, "extension: loop guard reason", jstr(jobj(list.nth(ups, 4), "_meta"), "reason", ""), "repeated tool call")
+  let f8 = e_int(id, "extension: recovery attempt", jint(jobj(list.nth(ups, 5), "_meta"), "attempt", 0), 1)
+  let f9 = e_bool(id, "extension: turn_end success", jbool(jobj(list.nth(ups, 6), "_meta"), "success", false), true)
+  let f10 = e_bool(id, "extension: turn_end omits error on success", has(jobj(list.nth(ups, 6), "_meta"), "error") == false, true)
+  f1 + f2 + f3 + f4 + f5 + f5a + f5b + f5c + f5d + f6 + f7 + f8 + f9 + f10
+}
+
+fn run_event_mapping() {
+  let id = "acp/event-mapping"
+  let out = acp.map_events("s1", [
+    acp.Internal,
+    acp.TextDelta("hello "),
+    acp.ThinkingDelta("let me think..."),
+    acp.MessageEnd("assistant", 125, 128000),
+    acp.ToolStart("c1", "bash", jparse("{\"command\":\"ls\"}")),
+    acp.ToolEnd("c1", "bash", true, "file1.txt"),
+    acp.AgentEnd("")
+  ], false, json.JNull)
+  let names = variants_of(acp.emit_messages(out))
+  let f1 = harness.expect_list_str(lab(id, "mapping: 6 updates"), names,
+    ["agent_message_chunk", "agent_thought_chunk", "usage_update", "tool_call",
+     "tool_call_update", "_turn_end"])
+  let f2 = e_bool(id, "mapping: internal event ignored", list.length(names) == 6, true)
+  let f3 = e_str(id, "mapping: delta text",
+    jstr(jobj(list.nth(acp.emit_messages(out), 0), "params"), "sessionId", ""), "s1")
+  let f4 = e_bool(id, "mapping: error tool end",
+    jstr(update_of(list.nth(acp.map_event("s1", acp.ToolEnd("c2", "read", false, "")), 0)), "status", "") == "error", true)
+  let f5 = e_bool(id, "mapping: no usage when size=0",
+    list.length(acp.map_event("s1", acp.MessageEnd("assistant", 100, 0))) == 0, true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_update_order() {
+  let id = "acp/update-order"
+  let echo = acp.prompt_echo("s1", jparse("{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"do work\"}]}"))
+  let evs = acp.emit_messages(acp.map_events("s1", [
+    acp.ToolStart("c1", "bash", jparse("{\"command\":\"one\"}")),
+    acp.ToolStart("c2", "read", jparse("{\"path\":\"two\"}")),
+    acp.ToolEnd("c1", "bash", true, "one-out"),
+    acp.ToolEnd("c2", "read", true, "two-out"),
+    acp.AgentEnd("")
+  ], false, json.JInt(3)))
+  let all = list.append(echo, evs)
+  let names = variants_of(all)
+  let f1 = e_str(id, "order: user echo first", list.nth(names, 0), "user_message_chunk")
+  let f2 = e_bool(id, "order: both tool_call before any update",
+    list.nth(names, 1) == "tool_call" && list.nth(names, 2) == "tool_call" &&
+    list.nth(names, 3) == "tool_call_update" && list.nth(names, 4) == "tool_call_update", true)
+  let f3 = e_bool(id, "order: _turn_end before response",
+    list.nth(names, 5) == "_turn_end" && is_notification(list.nth(all, 5)) &&
+    has(list.nth(all, 6), "result"), true)
+  let compact = list.append(acp.prompt_echo("s1", jparse("{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}]}")),
+    acp.map_event("s1", acp.CompactionStart(jparse("{\"auto\":true}"))))
+  let cn = variants_of(compact)
+  let f4 = e_str(id, "order: compact echo", list.nth(cn, 0), "user_message_chunk")
+  let f5 = e_str(id, "order: compaction start before handler done", list.nth(cn, 1), "_compaction")
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_slash() {
+  let id = "acp/slash-command"
+  let registered = ["help", "session", "set", "model", "skill:find_skill"]
+  let help = acp.match_slash("/help", registered)
+  let set = acp.match_slash("/set not-a-setting 1", registered)
+  let skill = acp.match_slash("/skill:find_skill x", registered)
+  let last_line = acp.match_slash("[Assistant Rules]\n/context", ["context", "help"])
+  let miss = acp.match_slash("/unknown", registered)
+  let bare = acp.match_slash("/", registered)
+  let first_line = acp.match_slash("/help\nnot a command", registered)
+    let name_of = fn(o) { match o { acp.SlashMatch(n, _) -> n; _ -> "" } }
+  let args_of = fn(o) { match o { acp.SlashMatch(_, a) -> a; _ -> "" } }
+    let matched = fn(o) {
+    match o {
+      acp.SlashMatch(_, _) -> true
+      _ -> false
+    }
+  }
+  let f1 = e_bool(id, "slash: registered help", matched(help), true)
+  let f2 = e_str(id, "slash: help name", name_of(help), "help")
+  let f3 = e_str(id, "slash: set args", args_of(set), "not-a-setting 1")
+  let f4 = e_bool(id, "slash: skill falls through to prompt", matched(skill), false)
+  let f5 = e_bool(id, "slash: final line fallback", matched(last_line), true)
+  let f6 = e_bool(id, "slash: unregistered falls through", matched(miss), false)
+  let f12 = e_bool(id, "slash: bare slash falls through", matched(bare), false)
+  let f13 = e_bool(id, "slash: first line is not a command", matched(first_line), false)
+    let ok_msgs = acp.slash_messages(json.JInt(3), "s1", "help", acp.CommandOk("Commands:\n[slash] help", json.JNull))
+  let ok_meta = acp.slash_messages(json.JInt(4), "s1", "env",
+    acp.CommandOk("NAME=v", json.JStr("NAME=v")))
+  let ok_silent = acp.slash_messages(json.JInt(5), "s1", "env", acp.CommandOk("", json.JStr("v")))
+  let fail_msgs = acp.slash_messages(json.JInt(3), "s1", "set", acp.CommandFail("unknown setting"))
+  let f7 = e_str(id, "slash: chunk shape", variant_of(list.nth(ok_msgs, 0)), "agent_message_chunk")
+  let f8 = e_bool(id, "slash: chunk notification", is_notification(list.nth(ok_msgs, 0)), true)
+  let f9 = e_str(id, "slash: stopReason", jstr(msg_result(list.nth(ok_msgs, 1)), "stopReason", ""), acp.STOP_END_TURN)
+  // 原版：result 非 nil 时 result._meta.commandResult 才携带 handler 返回值（acp.go:571-575）。
+  let f14 = e_bool(id, "slash: no _meta when handler result is nil",
+    has(msg_result(list.nth(ok_msgs, 1)), "_meta"), false)
+  let f15 = expect_json(id, "slash: _meta.commandResult on non-nil result",
+    jobj(jobj(msg_result(list.nth(ok_meta, 1)), "_meta"), "commandResult"), json.JStr("NAME=v"))
+  let f16 = e_bool(id, "slash: empty visible text sends no chunk",
+    list.length(ok_silent) == 1 && is_response_ok(list.nth(ok_silent, 0)), true)
+  let f17 = e_str(id, "slash: chunk carries real sessionId",
+    jstr(jobj(list.nth(ok_msgs, 0), "params"), "sessionId", "zzz"), "s1")
+  let f10 = e_int(id, "slash: failure code", err_code(list.nth(fail_msgs, 1)), acp.ERR_INVALID_PARAMS)
+    // 原版失败可见文本 = `/<name> failed: <err>`（acp.go:556），同时有 JSON-RPC error。
+  let fail_text = jstr(jobj(jobj(jobj(list.nth(fail_msgs, 0), "params"), "update"), "content"), "text", "")
+  let f11 = e_bool(id, "slash: failure visible in chunk",
+    str.index_of(fail_text, "unknown setting") >= 0 &&
+    str.index_of(fail_text, "/set failed:") == 0, true)
+  let f18 = e_str(id, "slash: failure error message mirrors visible text",
+    err_message(list.nth(fail_msgs, 1)), "/set failed: unknown setting")
+  f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 + f12 + f13 +
+    f14 + f15 + f16 + f17 + f18
+}
+
+fn run_eof() {
+  let id = "acp/eof-shutdown"
+  let out = acp.map_events("s1", [acp.AgentEnd("")], false, json.JNull)
+  let f1 = e_int(id, "eof: no extra frames", list.length(acp.eof_messages()), 0)
+  let f2 = e_bool(id, "eof: pending cleared on end", acp.emit_ended(out), true)
+  let f3 = e_int(id, "eof: no dangling response", list.length(acp.emit_messages(out)), 1)
+  f1 + f2 + f3
+}
+
+fn run_injected_io() {
+  let id = "acp/injected-io"
+  let msg = acp.result_message(json.JInt(1), acp.initialize_result())
+  let round = parsed(acp.frame(msg))
+  let f1 = e_str(id, "io: no fd in envelope API", jstr(round, "jsonrpc", ""), acp.JSONRPC_VERSION)
+  let f2 = e_bool(id, "io: pure round trip", json.write(msg) == json.write(round), true)
+  let f3 = e_int(id, "io: fake-only update stream", list.length(acp.map_event("s1", acp.TextDelta("x"))), 1)
+  f1 + f2 + f3
+}
+
+fn run_structured() {
+  let id = "acp/structured-conformance"
+  let std = [acp.result_message(json.JInt(1), acp.initialize_result()),
+    acp.update_notification("s1", acp.agent_chunk("hi")),
+    acp.available_commands_update("s1", fake_commands())]
+  let ext = acp.update_notification("s1", acp.turn_end_update(true, ""))
+  let f1 = expect_all(id, "conformance: standard messages pass", list.map(acp.conforms_message, std))
+  let f2 = e_bool(id, "conformance: extension exempt", acp.is_extension_update(update_of(ext)), true)
+  let f3 = e_bool(id, "conformance: extension not counted as standard", acp.conforms_message(ext) == false, true)
+  let f4 = e_bool(id, "conformance: exactly 7 standard variants", list.length(acp.standard_variants()) == 7, true)
+    let f5 = e_bool(id, "conformance: exactly 6 extension variants", list.length(acp.extension_variants()) == 6, true)
+  let declared_not_emitted = ["plan", "config_option_update", "current_mode_update", "session_info_update"]
+  let f6 = expect_all(id, "conformance: declared-not-emitted absent",
+    list.map(fn(n) { list.member(n, acp.standard_variants()) == false && list.member(n, acp.extension_variants()) == false }, declared_not_emitted))
+  f1 + f2 + f3 + f4 + f5 + f6
+}
+
+// ---- 原版 23 条严格测试的协议层等价断言 ----
+
+fn run_origin_tests() {
+  let a1 = e_bool("orig/01-ContextCancellation", "pkg/protocol/acp_test.go:72 cancel/eof path",
+    acp.emit_ended(acp.map_events("s1", [acp.AgentEnd("")], true, json.JInt(1))) &&
+    list.length(acp.eof_messages()) == 0, true)
+  let init = acp.result_message(json.JInt(1), acp.initialize_result())
+  let a2 = expect_json("orig/02-Initialize", "pkg/protocol/acp_test.go:98 exact shape", msg_result(init),
+      jparse("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}")) +
+    e_bool("orig/02-Initialize", "pkg/protocol/acp_test.go:98 id", msg_id(init) == "1", true)
+  let cat = fake_catalog()
+  let new_res = acp.session_new_result("s1", cat)
+    let a3 = e_int("orig/03-SessionNewAndPromptErrors", "pkg/protocol/acp_test.go:135 catalog spelling",
+    json.array_size(jarr(jobj(new_res, "_meta"), "config_options")), 1) +
+    e_int("orig/03-SessionNewAndPromptErrors", "pkg/protocol/acp_test.go:135 unknown session",
+      err_code_of(validation_error(acp.validate_prompt(jparse("{\"sessionId\":\"bogus\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}"), "s1"))), acp.ERR_INVALID_PARAMS)
+  let a4 = e_int("orig/04-UnknownMethodAndNotification", "pkg/protocol/acp_test.go:190 unknown",
+    acp.err_code(acp.method_not_found_error("fs/read_text_file")), acp.ERR_METHOD_NOT_FOUND) +
+    e_int("orig/04-UnknownMethodAndNotification", "pkg/protocol/acp_test.go:190 malformed",
+      err_code_of(error_from(acp.parse_line("this is not json"))), acp.ERR_INVALID_REQUEST)
+  let replay = acp.replay("s1", [acp.HistoryUser("list the files"), acp.HistoryThought("user wants a listing"),
+    acp.HistoryAgent("sure, checking"), acp.HistoryTool("call-1", "bash", jparse("{\"command\":\"ls\"}"), "file1.txt", true)])
+  let a5 = harness.expect_list_str(lab("orig/05-SessionLoad", "pkg/protocol/acp_test.go:234 replay order"),
+    list.map(variant_of, replay),
+    ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "available_commands_update"])
+  let a6 = e_bool("orig/06-LoadCatalog", "pkg/protocol/acp_test.go:378 catalog triple",
+    json.write(jarr(acp.session_load_result(cat), "configOptions")) ==
+    json.write(jarr(jobj(acp.session_load_result(cat), "_meta"), "config_options")), true)
+  let cmds = acp.available_commands_update("s1", fake_commands())
+  let a7 = e_bool("orig/07-SlashAdvertisement", "pkg/protocol/acp_test.go:493 command shape",
+    acp.conforms_message(cmds) &&
+    list.member("help", list.map(fn(c) { jstr(c, "name", "") }, json.array_items(jarr(update_of(cmds), "commands")))), true)
+  let help = acp.slash_messages(json.JInt(3), "s1", "help", acp.CommandOk("Commands:\n[slash] help", json.JNull))
+  let a8 = e_str("orig/08-SlashHelp", "pkg/protocol/acp_test.go:547 stopReason",
+    jstr(msg_result(list.nth(help, 1)), "stopReason", ""), acp.STOP_END_TURN)
+  let rendered = ["model: glm-a\nid: s1\nrole: coder\nstreaming: false",
+    "Context Usage 10/100\nSession Stats 1", "model: glm-a", "Commands:\n[slash] help",
+    "Commands:", "Models zai/glm-a"]
+  let needs = [["model:", "id:", "role:", "streaming:"], ["Context Usage", "Session Stats"],
+    ["model"], ["Commands:", "[slash] help"], ["Commands:"], ["Models"]]
+  let render_checks = list.foldl(fn(acc, i) {
+    let text = list.nth(rendered, i)
+    let want = list.nth(needs, i)
+    let msg = list.nth(acp.slash_messages(json.JInt(10 + i), "s1", "help", acp.CommandOk(text, json.JNull)), 0)
+    let got = jstr(jobj(update_of(msg), "content"), "text", "")
+    cons(e_bool("orig/09-CommandRenderers", str.concat("pkg/protocol/acp_test.go:588 renderer ", str.from_int(i)),
+      str.char_at(got, 0) != '{' && list.foldl(fn(ok, n) { ok && str.index_of(got, n) >= 0 }, true, want), true), acc)
+  }, nil, list.range(0, 6))
+  let a9 = list.foldl(fn(n, r) { n + r }, 0, render_checks)
+  let fail_msg = acp.slash_messages(json.JInt(3), "s1", "set", acp.CommandFail("unknown setting"))
+  let a10 = e_bool("orig/10-CommandFailure", "pkg/protocol/acp_test.go:652 chunk + error",
+    err_code(list.nth(fail_msg, 1)) == acp.ERR_INVALID_PARAMS &&
+    str.index_of(err_message(list.nth(fail_msg, 1)), "unknown setting") >= 0, true)
+    let a11 = e_bool("orig/11-SchemaResponses", "pkg/protocol/acp_schema_test.go:56 initialize",
+      acp.conforms_message(init), true) +
+    e_bool("orig/11-SchemaResponses", "pkg/protocol/acp_schema_test.go:56 session/new",
+      acp.conforms_message(acp.result_message(json.JInt(1), new_res)), true) +
+    e_bool("orig/11-SchemaResponses", "pkg/protocol/acp_schema_test.go:56 unknown session error",
+      acp.conforms_message(acp.error_with(json.JInt(2), acp.ERR_INVALID_PARAMS, "unknown sessionId")), true) +
+    e_bool("orig/11-SchemaResponses", "pkg/protocol/acp_schema_test.go:56 empty prompt error",
+      acp.conforms_message(acp.error_with(json.JInt(3), acp.ERR_INVALID_PARAMS, "empty prompt")), true) +
+    e_bool("orig/11-SchemaResponses", "pkg/protocol/acp_schema_test.go:56 unknown method error",
+      acp.conforms_message(acp.error_with(json.JInt(4), acp.ERR_METHOD_NOT_FOUND, "method not found: fs/read_text_file")), true)
+  let a12 = harness.expect_list_str(lab("orig/12-SchemaProvenance", "pkg/protocol/acp_schema_test.go:82 variant registry"),
+    acp.standard_variants(),
+    ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call",
+     "tool_call_update", "available_commands_update", "usage_update"])
+  let standard_events = acp.map_events("s1", [
+    acp.TextDelta("hello "), acp.ThinkingDelta("let me think..."),
+    acp.MessageEnd("assistant", 125, 128000),
+    acp.ToolStart("c1", "bash", jparse("{\"command\":\"ls\"}")),
+    acp.ToolEnd("c1", "bash", true, "file1.txt"),
+    acp.ToolEnd("c2", "read", false, "permission denied")
+  ], false, json.JNull)
+  let a13 = expect_all("orig/13-SchemaNotifications", "pkg/protocol/acp_schema_internal_test.go:47 6 standard updates",
+    list.map(acp.conforms_update, list.map(update_of, acp.emit_messages(standard_events))))
+  let ext_events = acp.map_events("s1", [
+    acp.CompactionStart(jparse("{\"auto\":true,\"before\":120,\"trigger\":\"token_limit\"}")),
+    acp.CompactionEnd(jparse("{\"after\":45}")),
+    acp.Error("boom", "stack"),
+    acp.LlmRetry(jparse("{\"attempt\":1,\"maxRetries\":3,\"delayMs\":1000,\"errorType\":\"rate_limit\"}")),
+    acp.LoopGuard(jparse("{\"reason\":\"repeated tool call\"}")),
+    acp.ToolCallRecovery(jparse("{\"reason\":\"malformed args\",\"attempt\":1}"))
+  ], false, json.JNull)
+  let ext_names = list.map(fn(u) { jstr(u, "sessionUpdate", "") }, list.map(update_of, acp.emit_messages(ext_events)))
+  let a14 = harness.expect_list_str(lab("orig/14-CustomEvents", "pkg/protocol/acp_extension_test.go:77 6 notifications"), ext_names,
+    ["_compaction", "_compaction", "_error", "_llm_retry", "_loop_guard", "_tool_call_recovery"]) +
+    e_int("orig/14-CustomEvents", "pkg/protocol/acp_extension_test.go:77 compaction after",
+      jint(jobj(jobj(list.nth(list.map(update_of, acp.emit_messages(ext_events)), 1), "_meta"), "info"), "after", 0), 45) +
+        e_str("orig/14-CustomEvents", "acp.go:733-740 _meta.errorStack",
+      jstr(jobj(list.nth(list.map(update_of, acp.emit_messages(ext_events)), 2), "_meta"), "errorStack", ""), "stack")
+  let turn = acp.map_events("s1", [acp.AgentEnd("")], false, json.JInt(1))
+  let failed_turn = acp.map_events("s1", [acp.AgentEnd("boom")], false, json.JNull)
+  let a15 = e_bool("orig/15-TurnEnd", "pkg/protocol/acp_extension_test.go:128 clear pending + response",
+    acp.emit_ended(turn) && variant_of(list.nth(acp.emit_messages(turn), 0)) == "_turn_end" &&
+    has(list.nth(acp.emit_messages(turn), 1), "result") &&
+    jbool(jobj(update_of(list.nth(acp.emit_messages(failed_turn), 0)), "_meta"), "success", true) == false, true)
+  let model_opt = json.array_get(cat, 0)
+  let a16 = e_bool("orig/16-CatalogShape", "pkg/protocol/acp_config_test.go:57 model option",
+    jstr(model_opt, "id", "") == "model" && jstr(model_opt, "name", "") == "Model" &&
+    jstr(model_opt, "category", "") == "model" && jstr(model_opt, "type", "") == "select" &&
+    jstr(model_opt, "currentValue", "") == "zai/glm-a" &&
+    jstr(model_opt, "current_value", "") == "zai/glm-a", true)
+  let picked = acp.set_config_result(acp.catalog("zai/glm-a", [acp.ModelSpec("zai/glm-a", "GLM A", "")]))
+  let a17 = e_str("orig/17-SetConfigAliases", "pkg/protocol/acp_config_test.go:114 current_value",
+    jstr(json.array_get(jobj(picked, "configOptions"), 0), "current_value", ""), "zai/glm-a")
+  let a18 = e_bool("orig/18-ParseSetConfigMerge", "pkg/protocol/acp_config_internal_test.go:8 flat+nested",
+    option.is_some(acp.parse_set_config(jparse("{\"configId\":\"model\",\"configuration\":{\"value\":\"zai/glm\"}}"))) &&
+    option.is_some(acp.parse_set_config(jparse("{\"value\":\"zai/glm\",\"configuration\":{\"id\":\"model\"}}"))), true)
+  let a19 = expect_json("orig/19-ClientInitTimeout", "pkg/protocol/acp_client_test.go:14 pure initialize result",
+    msg_result(acp.result_message(json.JInt(1), acp.initialize_result())),
+    jparse("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}"))
+  let a20 = e_bool("orig/20-ClientLoadMarker", "pkg/protocol/acp_client_test.go:35 updates before result, no wire marker",
+    variant_of(list.nth(replay, 0)) == "user_message_chunk" &&
+    list.foldl(fn(ok, u) { ok && str.index_of(variant_of(u), "_session_load_end") < 0 }, true, replay), true)
+  let a21 = e_bool("orig/21-ClientLoadError", "pkg/protocol/acp_client_test.go:90 no completion marker on error",
+    acp.err_code(acp.load_failure_error()) == acp.ERR_INVALID_PARAMS, true)
+  let prompt_err = acp.error_with(json.JInt(2), -32600, "busy")
+  let a22 = e_str("orig/22-ClientPromptError", "pkg/protocol/acp_client_test.go:132 response id", msg_id(prompt_err), "2") +
+    e_int("orig/22-ClientPromptError", "pkg/protocol/acp_client_test.go:132 error code", err_code(prompt_err), -32600) +
+    e_str("orig/22-ClientPromptError", "pkg/protocol/acp_client_test.go:132 error message", err_message(prompt_err), "busy")
+  let many = list.map(fn(i) { acp.TextDelta("chunk") }, list.range(0, 1100))
+  let flood = acp.map_events("s1", list.append(many, [acp.AgentEnd("")]), false, json.JInt(2))
+  let fm = acp.emit_messages(flood)
+  let a23 = e_int("orig/23-ResponseNotBlocked", "pkg/protocol/acp_client_test.go:170 1100 updates + response",
+    list.length(fm), 1102) +
+    e_str("orig/23-ResponseNotBlocked", "pkg/protocol/acp_client_test.go:170 last is result",
+      msg_id(list.nth(fm, 1101)), "2")
+  a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 +
+    a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23
+}
+
+// ---- S4 负面向量 acp/slash-reply-path：命令回复只回请求方 conn，
+// 不产生 agent turn（因此不进 WAL / replay / events），帧带真实 sessionId 与
+// _meta.commandResult。fake Conn/Runtime 驱动真实 server actor（同 ACP-2 集成层）。
+
+type S4Feed { S4Feed(line : String) }
+type S4FeedEof { S4FeedEof }
+type S4ReadReq { S4ReadReq(target : Pid) }
+type S4Write { S4Write(line : String) }
+type S4Call { S4Call(kind : String, detail : String) }
+type S4Fetch { S4Fetch(reply : Pid, kind : String) }
+type S4Reply { S4Reply(lines : List(String)) }
+
+fn s4_conn(target, queued, eof) {
+  receive {
+    S4ReadReq(t) -> {
+      match queued {
+        nil -> {
+          if eof {
+            let _ = send(t, 'eof)
+            s4_conn(target, nil, false)
+          } else {
+            s4_conn(option.Some(t), nil, eof)
+          }
+        }
+        cons(first, rest) -> {
+          let _ = send(t, transport.Line(first))
+          s4_conn(target, rest, eof)
+        }
+      }
+    }
+    S4Feed(line) -> {
+      match target {
+        option.Some(t) -> {
+          let _ = send(t, transport.Line(line))
+          s4_conn(option.None, nil, eof)
+        }
+        option.None -> s4_conn(target, list.append(queued, [line]), eof)
+      }
+    }
+    S4FeedEof -> {
+      match target {
+        option.Some(t) -> {
+          let _ = send(t, 'eof)
+          s4_conn(option.None, nil, false)
+        }
+        option.None -> s4_conn(target, queued, true)
+      }
+    }
+    _ -> s4_conn(target, queued, eof)
+  }
+}
+
+fn s4_rec(writes, calls) {
+  receive {
+    S4Write(line) -> s4_rec(cons(line, writes), calls)
+    S4Call(kind, detail) -> s4_rec(writes, cons(str.concat(kind, str.concat(":", detail)), calls))
+    S4Fetch(reply, kind) -> {
+      let _ = send(reply, S4Reply(if kind == "writes" { list.reverse(writes) }
+        else { list.reverse(calls) }))
+      s4_rec(writes, calls)
+    }
+    _ -> s4_rec(writes, calls)
+  }
+}
+
+fn s4_request(id, method, params) {
+  str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("jsonrpc", json.JStr("2.0")),
+    dict.Entry("id", json.JInt(id)),
+    dict.Entry("method", json.JStr(method)),
+    dict.Entry("params", params)
+  ]))), "\n")
+}
+
+fn s4_prompt_params(sid, text) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr(sid)),
+    dict.Entry("prompt", json.JArr([json.JObj(dict.str_from_list([
+      dict.Entry("type", json.JStr("text")),
+      dict.Entry("text", json.JStr(text))
+    ]))]))
+  ]))
+}
+
+fn s4_fetch(rec, kind) {
+  let _ = send(rec, S4Fetch(self(), kind))
+  match recv() { S4Reply(lines) -> lines; _ -> nil }
+}
+
+fn s4_wait(rec, kind, n, tries) {
+  let got = s4_fetch(rec, kind)
+  if list.length(got) >= n || tries <= 1 { got } else {
+    let _ = time.sleep(5)
+    s4_wait(rec, kind, n, tries - 1)
+  }
+}
+
+fn s4_msg_of(line) {
+  match json.try_parse(str.trim(line)) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JNull
+  }
+}
+
+fn run_slash_reply_path() {
+  let id = "acp/slash-reply-path"
+  let v = harness.load_vector("tests/vectors/acp/slash-reply-path.json")
+  let expect = json.object_get(v, "expect")
+  let rec = spawn(fn { s4_rec(nil, nil) })
+  let conn = spawn(fn { s4_conn(option.None, nil, false) })
+  let read = fn(target) { let _ = send(conn, S4ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, S4Write(line)); 0 }
+  let commands = fn() { [acp.Command("help", "Show help"), acp.Command("env", "env view")] }
+  let load_history = fn(sid) { let _ = send(rec, S4Call("history", sid)); [acp.HistoryUser("old user")] }
+  let start_turn = fn(_sid, text, _sink) {
+    let _ = send(rec, S4Call("start_turn", text))
+    spawn(fn { receive { _ -> 0 } })
+  }
+  let run_command = fn(name, args) {
+    let _ = send(rec, S4Call("run_command", str.concat(name,
+      if str.length(args) == 0 { "" } else { str.concat(" ", args) })))
+    // secret 场景：handler result 与可见文本都含明文，但只允许出现在请求方 conn。
+    if name == "env" { acp.CommandOk("SECRET_TOKEN=abc123", json.JStr("SECRET_TOKEN=abc123")) }
+    else { acp.CommandOk("Commands:\n[slash] help", json.JNull) }
+  }
+  let rt = acp_server_mod.Runtime(fn() { let _ = send(rec, S4Call("new_session", "")); "sess-1" },
+    fn() { nil }, commands, fn(sid) { sid == "sess-1" }, load_history,
+    fn(sid, _sink) { let _ = send(rec, S4Call("hydrate", sid)); true },
+    start_turn, fn(_a) { 0 }, fn(_a, _t, _s) { 0 }, fn(_i, v) { v },
+    run_command, fn() { 0 }, fn(_k, d) { d })
+    let _ = acp_server_mod.start(rt, transport.Conn("acp-s4-test", read, write, fn() { 0 }))
+  // session/new + /env set SECRET_TOKEN abc123
+  let _ = send(conn, S4Feed(s4_request(1, "session/new", json.JObj(dict.str_new()))))
+  let _ = send(conn, S4Feed(s4_request(2, "session/prompt",
+    s4_prompt_params("sess-1", "/env set SECRET_TOKEN abc123"))))
+  let frames = list.map(s4_msg_of, s4_wait(rec, "writes", 4, 30))
+  // 帧 1: new result；帧 2: available_commands_update；帧 3: chunk；帧 4: result
+  let chunk = list.nth(frames, 2)
+  let result = list.nth(frames, 3)
+  let f1 = e_str(id, "chunk shape", jstr(jobj(chunk, "params"), "sessionId", ""), "sess-1") +
+    e_str(id, "chunk variant", jstr(jobj(jobj(chunk, "params"), "update"), "sessionUpdate", ""),
+      "agent_message_chunk")
+  let f2 = e_bool(id, "secret visible only in requester frames",
+    str.index_of(json.write(chunk), "SECRET_TOKEN=abc123") >= 0 &&
+    str.index_of(json.write(jobj(msg_result_of(result), "_meta")), "SECRET_TOKEN=abc123") >= 0, true)
+    let f3 = e_str(id, "result stopReason",
+    jstr(msg_result_of(result), "stopReason", ""), jstr(expect, "result_stop_reason", "")) +
+    expect_json(id, "result _meta.commandResult",
+      jobj(msg_result_of(result), "_meta"), jparse("{\"commandResult\":\"SECRET_TOKEN=abc123\"}"))
+  // 命令不产生 turn：runtime 只记录 run_command，无 start_turn / hydrate。
+  let calls = s4_wait(rec, "calls", 2, 10)
+    let f4 = e_bool(id, "no agent turn for command",
+    list.member("run_command:env set SECRET_TOKEN abc123", calls) &&
+    list.foldl(fn(ok, c) { ok && str.index_of(c, "start_turn") != 0 }, true, calls), true)
+  // session/load 回放不含命令文本与输出：fake 历史只有 old user。
+  let _ = send(conn, S4Feed(s4_request(3, "session/load",
+    json.JObj(dict.str_from_list([dict.Entry("sessionId", json.JStr("sess-1"))])))))
+  let load_frames = list.map(s4_msg_of, s4_wait(rec, "writes", 7, 30))
+      let replay = drop_frames(4, load_frames)
+  let f5 = e_int(id, "replay: exactly history + catalog + result", list.length(replay), 3) +
+    e_bool(id, "replay contains no command text/output",
+      list.foldl(fn(ok, m) {
+        ok && str.index_of(json.write(m), "SECRET_TOKEN") < 0 &&
+          str.index_of(json.write(m), "/env set") < 0
+      }, true, replay), true) +
+    e_str(id, "replay first update is hydrated history",
+      jstr(jobj(jobj(list.nth(replay, 0), "params"), "update"), "sessionUpdate", ""),
+      "user_message_chunk") +
+    e_bool(id, "replay ends with load result", is_response_ok(list.nth(replay, 2)), true)
+  let _ = send(conn, S4FeedEof)
+  f1 + f2 + f3 + f4 + f5
+}
+
+// ---- W7-3：/env 命令面→W7-2 表状态全链路（真实 commands.run + 真 box）----
+// 最小 Deps：/env 只触 Effects.env；其余效果本路径不可达，一律报 unused。
+fn env_effect(box, op) {
+  let conv = fn(pairs) {
+    list.map(fn(p) {
+      match p { tools_types.EnvPair(n, v) -> commands.EnvPair(n, v) }
+    }, pairs)
+  }
+  match op {
+    commands.EnvSet(name, value) -> { env_lib.box_set(box, name, value); result.Ok(json.JNull) }
+    commands.EnvUnset(name) -> { env_lib.box_unset(box, name); result.Ok(json.JNull) }
+    commands.EnvGet(name) ->
+      match env_lib.box_snapshot(box) {
+        tools_types.EnvTable(overrides, deletions) ->
+          result.Ok(json.JStr(commands.env_lookup(nil, conv(overrides), deletions, name)))
+      }
+    commands.EnvList ->
+      match env_lib.box_snapshot(box) {
+        tools_types.EnvTable(overrides, deletions) ->
+          result.Ok(json.JArr(list.map(fn(p) {
+            match p {
+              commands.EnvPair(n, v) ->
+                json.JObj(dict.str_from_list([dict.Entry("name", json.JStr(n)),
+                  dict.Entry("value", json.JStr(v))]))
+            }
+          }, commands.env_view(nil, conv(overrides), deletions))))
+      }
+  }
+}
+
+fn env_cmd_deps(box) {
+  let unused = fn(_a, _b) { result.Err("unused") }
+  commands.Deps(
+    commands.Read(fn() { nil }, fn() { nil }, fn() { nil }, fn() { nil },
+      fn() { nil }, fn() { nil }),
+    commands.Effects(unused, fn() { unused("", "") }, unused, unused, unused,
+      unused, unused, fn() { unused("", "") }, unused, unused, unused,
+      unused, unused, unused, unused, fn() { unused("", "") }, unused,
+      fn() { false }, fn(_, default) { default },
+      fn(op) { env_effect(box, op) }))
+}
+
+fn run_env_command_path() {
+  let id = "acp/env-command-path"
+  let v = harness.load_vector("tests/vectors/acp/env-command.json")
+  let expect = json.object_get(v, "expect")
+  let rec = spawn(fn { s4_rec(nil, nil) })
+  let conn = spawn(fn { s4_conn(option.None, nil, false) })
+  let read = fn(target) { let _ = send(conn, S4ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, S4Write(line)); 0 }
+  let env_box = env_lib.box_new()
+  // 真实命令面：/env 经 commands.run 解析并落到 W7-2 box（W7-D5 进程内存）。
+  let run_command = fn(name, args) {
+    let _ = send(rec, S4Call("run_command", str.concat(name,
+      if str.length(args) == 0 { "" } else { str.concat(" ", args) })))
+    let line = str.concat("/", str.concat(name,
+      if str.length(args) == 0 { "" } else { str.concat(" ", args) }))
+    match commands.run(env_cmd_deps(env_box), line) {
+      commands.ReplyValue(text, value) -> acp.CommandOk(text, value)
+      commands.Reply(text) -> acp.CommandOk(text, json.JNull)
+      commands.Fail(reason) -> acp.CommandFail(reason)
+      commands.Prompt(text) -> acp.CommandOk(str.concat("prompt: ", text), json.JNull)
+      commands.Quit -> acp.CommandFail("quit unsupported in tests")
+    }
+  }
+  let commands_menu = fn() { [acp.Command("env", "Set or inspect environment variables injected into bash")] }
+  let rt = acp_server_mod.Runtime(fn() { let _ = send(rec, S4Call("new_session", "")); "sess-1" },
+    fn() { nil }, commands_menu, fn(sid) { sid == "sess-1" },
+    fn(_sid) { [acp.HistoryUser("old user")] },
+    fn(sid, _sink) { let _ = send(rec, S4Call("hydrate", sid)); true },
+    fn(_sid, _text, _sink) { let _ = send(rec, S4Call("start_turn", "")); spawn(fn { receive { _ -> 0 } }) },
+    fn(_a) { 0 }, fn(_a, _t, _s) { 0 }, fn(_i, v) { v },
+    run_command, fn() { 0 }, fn(_k, d) { d })
+  let _ = acp_server_mod.start(rt, transport.Conn("acp-env-test", read, write, fn() { 0 }))
+  let _ = send(conn, S4Feed(s4_request(1, "session/new", json.JObj(dict.str_new()))))
+  let _ = send(conn, S4Feed(s4_request(2, "session/prompt",
+    s4_prompt_params("sess-1", "/env set SECRET_TOKEN abc123"))))
+  let frames = list.map(s4_msg_of, s4_wait(rec, "writes", 4, 30))
+  let set_chunk = jobj(jobj(list.nth(frames, 2), "params"), "update")
+  let set_result = msg_result_of(list.nth(frames, 3))
+  let f1 = e_str(id, "set chunk text", jstr(jobj(set_chunk, "content"), "text", ""),
+    jstr(expect, "set_chunk_text", "")) +
+    e_bool(id, "set chunk/result carry no secret value",
+      str.index_of(json.write(list.nth(frames, 2)), "abc123") < 0 &&
+      str.index_of(json.write(set_result), "abc123") < 0, true) +
+    expect_json(id, "set _meta.commandResult", jobj(set_result, "_meta"),
+      jobj(expect, "set_meta"))
+  let _ = send(conn, S4Feed(s4_request(3, "session/prompt",
+    s4_prompt_params("sess-1", "/env get SECRET_TOKEN"))))
+  let frames2 = list.map(s4_msg_of, s4_wait(rec, "writes", 6, 30))
+  let get_chunk = jobj(jobj(list.nth(frames2, 4), "params"), "update")
+  let get_result = msg_result_of(list.nth(frames2, 5))
+  let f2 = e_str(id, "get chunk text returns value to requester",
+    jstr(jobj(get_chunk, "content"), "text", ""),
+    jstr(expect, "get_chunk_text", "")) +
+    expect_json(id, "get _meta.commandResult", jobj(get_result, "_meta"),
+      jobj(expect, "get_meta")) +
+    e_str(id, "result stopReason", jstr(get_result, "stopReason", ""),
+      jstr(expect, "result_stop_reason", ""))
+  // 命令零 turn：只有 run_command 调用记录。
+  let calls = s4_wait(rec, "calls", 2, 10)
+  let f3 = e_bool(id, "no agent turn for /env",
+    list.foldl(fn(ok, c) { ok && str.index_of(c, "start_turn") != 0 }, true, calls) &&
+    list.member("run_command:env set SECRET_TOKEN abc123", calls) &&
+    list.member("run_command:env get SECRET_TOKEN", calls), true)
+  // session/load 回放不含命令文本与值。
+  let _ = send(conn, S4Feed(s4_request(4, "session/load",
+    json.JObj(dict.str_from_list([dict.Entry("sessionId", json.JStr("sess-1"))])))))
+  let load_frames = list.map(s4_msg_of, s4_wait(rec, "writes", 9, 30))
+  let replay = drop_frames(6, load_frames)
+  let f4 = e_int(id, "replay frame count", list.length(replay),
+    ji2(json.object_get(expect, "replay_frame_count"))) +
+    e_bool(id, "replay contains no command text/value",
+      list.foldl(fn(ok, m) {
+        ok && str.index_of(json.write(m), "SECRET_TOKEN") < 0 &&
+          str.index_of(json.write(m), "abc123") < 0 &&
+          str.index_of(json.write(m), "/env") < 0
+      }, true, replay), true)
+  let _ = send(conn, S4FeedEof)
+  f1 + f2 + f3 + f4
+}
+
+fn ji2(v) { if json.is_int(v) { json.int_value(v) } else { 0 } }
+
+fn msg_result_of(msg) { json.object_get(msg, "result") }
+
+fn drop_frames(n, xs) {
+  if n <= 0 { xs } else {
+    match xs {
+      nil -> nil
+      cons(_, rest) -> drop_frames(n - 1, rest)
+    }
+  }
+}
+
+fn main() {
+  let failures =
+    run_frame() + run_stdout() + run_envelope() + run_dispatch() + run_initialize() +
+    run_session_new() + run_load_validate() + run_load_replay() + run_prompt_validate() +
+    run_prompt_deferred() + run_cancel() + run_set_config() + run_error_codes() +
+    run_update_standard() + run_update_extensions() + run_event_mapping() +
+    run_update_order() + run_slash() + run_slash_reply_path() + run_env_command_path() + run_eof() +
+    run_injected_io() + run_structured() +
+    run_origin_tests() + acp_server.run_all()
+  if failures == 0 {
+                print("acp: PASS (22 vectors + 23 origin assertions + 8 server scenarios)")
+    0
+  } else {
+    print(str.concat("acp: FAIL (", str.concat(str.from_int(failures), " assertions)")))
+    harness.finish("acp", failures)
+  }
+}

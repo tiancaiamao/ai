@@ -1,0 +1,39 @@
+{
+  "id": "ctl/send-replayed-turnend",
+  "module": "ctl",
+  "source": "L3 回归：`subscription_from` 无 --session 时为 1，subscribe 会把整段历史回放给 send；原版 subcommand/send/send.go:115-146 只消费本次 prompt 之后的 update。历史（含 TurnEnd）不得出现在 send stdout，也不得产生完成信号。",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "request_id": 1,
+    "from_seq": 1,
+    "client": "send-client",
+    "send_text": "SECOND PROMPT L3",
+    "seed_events": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "TextDelta",
+          "text": "OLD-TURN-DONE"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "TurnEnd",
+          "reason": "OLD-REASON"
+        }
+      }
+    ],
+    "new_delta": "SECOND-TURN-DONE",
+    "new_reason": "done"
+  },
+  "expect": {
+    "history_not_printed": true,
+    "pending_after_subscribe": true,
+    "done_after_new_turnend": true,
+    "final_reason": "done",
+    "exit_code": 0
+  }
+}
