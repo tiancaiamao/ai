@@ -45,3 +45,36 @@ jobs:
           name: coverage
           path: coverage.out
           retention-days: 7
+
+  # 6/ tinyactor 侧门禁（W15）：checkout pinned ref 的 tinyactor 并构建工具链，
+  # 再跑 6/ 的 vendor + 单测 + 场景门 + 离线 smoke。
+  # check-real / test-e2e / test-corpus 不进 CI（真实模型 / 真实 HOME 语料）。
+  ta-tests:
+    name: Tinyactor (6/) Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ai
+        uses: actions/checkout@v4
+
+      - name: Checkout tinyactor (pinned ref, same as 6/tinyactor.deps)
+        uses: actions/checkout@v4
+        with:
+          repository: tiancaiamao/tinyactor
+          ref: ai6-baseline-2026-12-01
+          path: tinyactor
+
+      - name: Build tinyactor toolchain
+        run: make -C tinyactor
+
+      - name: Vendor pinned deps
+        run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+
+      - name: Run ta tests
+        run: make -C 6 test TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+
+      - name: Run scenario tests
+        run: make -C 6 test-scenarios TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+
+      - name: Run offline smoke
+        run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor

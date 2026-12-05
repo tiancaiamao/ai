@@ -56,6 +56,75 @@
   端点不可达的可观察行为；无 key 判定需要 provider→key 来源映射（auth.json/env），
   留待另案，不在本任务冒充已覆盖。
 
+## W15：门禁去 python3 化 + 工具链解析契约（origin_check.ta / corpus_list.ta）
+
+来源：`.pge/tasks/task-W15.md`（T2/T3）+ `.pge/w15-decisions.md` 范围裁定
+「Makefile 门禁 origin-check / rule-vector-check 及 L1 路径必须去 python3」。
+本节属 ai6 自身测试门禁约定，不涉及与原版 ai 的行为等价性。
+
+### 机器门实现迁移（T3）
+
+- `make origin-check` / `make rule-vector-check` 由内联 python3 +
+  `tests/rule_vector_check.py` 改为运行 `tests/origin_check.ta`（入口
+  `$(TA) run tests/origin_check.ta .`，`ORIGIN_MD` 可覆盖负例演练文件）。
+  W9-1 语义逐条等价迁移：向量必填字段、ORIGIN 同 ID 条目、重复 ID、反向清单覆盖、
+  幽灵引用（含清单规则在归属文档的存在性）、G9.6 来源纪律（占位符判定、
+  来源类别关键词）。违规文案与退出码契约与 python 版一致（FAIL 时违规明细走
+  stdout——ta 无 stderr 原语，见 tinyactor `docs/ux-log.md` 登记；门禁只看退出码）。
+- `tests/rule_vector_check.py` 保留为**差异验证 oracle**（仅供
+  「ta 版 vs python 版」变异演练对照，不再是门禁路径；后续清理任务可删）。
+- 等价性验证（2026-12-05，基线 `fd49675`）：双实现 PASS 输出一致
+  （360 vectors / 104 manifest rules / 104 covered）；5 组变异演练
+  （删向量必填字段 / 删 ORIGIN 条目 / 幽灵引用 R6.999 / 占位符 source /
+  删唯一覆盖向量）两版违规列表逐字一致，FAIL 退出码均为 1。
+- `make test-corpus` 的采样清单构建由 Makefile 内联 python3 迁移为
+  `tests/corpus_list.ta`（`$HOME/.ai/sessions` 一/两层 glob、`compactions/`
+  存在性、<2MiB 过滤、路径排序、`[::20][:24]` 采样）；`AI6_CORPUS_LIST`
+  显式指定清单时跳过生成。同日验证：两实现 count=24 / candidates=617，
+  清单文件逐字节一致。
+
+### 工具链解析契约（T2）
+
+- `6/Makefile` 的 `TA` 与 `6/bin/ai` 的安装根解析同序（契约来源：tinyactor #575；
+  `#575` 指该 PR 引入的 tavm 安装根布局）：
+  1. 显式 `TA=`（Makefile）/ `TINYACTOR_HOME`（两者）；
+  2. PATH 上的 `tinyactor` / `tavm`；
+  3. vendor 树内自举产物 `vendor/tinyactor/tinyactor` / `vendor/tinyactor/tavm`
+     （`toolchain` order-only 目标按需在 vendor 树内 `make` 自举，TA 来自
+     安装根/PATH 时为 no-op）。
+  全缺 → make 解析期 `$(error)` 带 bootstrap 指引；bin/ai 报错同样给指引。
+- Makefile `export TINYACTOR_HOME`：命令行传入的安装根必须传达到 recipe 子进程
+  （bin/ai、daily_smoke.sh 同序解析），否则 fresh 环境 `make smoke` 找不到 tavm。
+- `tests/gate-integrity.sh` 的 tinyactor 源码树定位同契约：`TINYACTOR_HOME`
+  优先，回退 `../tinyactor`，皆缺时报错退出。
+- `make test` / `test-scenarios` 前置 `mkdir -p tests/tmp`：该目录被 gitignore，
+  acp_client 等测试的 socket 路径依赖它存在（fresh clone 首跑暴露）。
+
+### CI（T4）
+
+- `.github/workflows/ci.yml` 新增 `ta-tests` job：checkout ai + checkout
+  tinyactor（pinned ref）→ `make -C tinyactor` 构建工具链 →
+  `make -C 6 vendor test test-scenarios smoke TINYACTOR_HOME=...`。
+  check-real / test-e2e / test-corpus 不进 CI（真实模型 / 真实 HOME 语料）。
+
+### 遗留 python3（范围裁定保留）
+
+`tests/e2e/run_cases.py`（L3 真模型 runner）、`tests/daily_smoke.sh` /
+`tests/real_smoke.sh` 等 L3 shell harness 内嵌 python、
+`tests/gate-integrity.sh` 的 `inject()` 静态解析，本任务不迁移。
+CI ta-tests job 中 `test`（经 `test-e2e-skip-gate` → `run_cases.py` SKIP 契约模式）
+与 `smoke`（`daily_smoke.sh` 内嵌 `smoke_helper.py`：fake LLM 服务器、端口/进程
+管理、WAL/trace/usage 断言）仍执行 python3；ubuntu runner 预装满足，非故障，
+彻底消除待后续专项任务。
+
+### gate-integrity 的 macOS bash 3.2 规避（LC_ALL=C）
+
+`tests/gate-integrity.sh` 含多字节（中文）文案，macOS `/bin/sh`（bash 3.2.57，
+EOL）的 UTF-8 解析缺陷下会出现中段伪 syntax error / 无输出停滞（`sh -n` 全文
+静态解析反而通过；Linux bash 5 无此问题，CI 不受影响）。本机规避：
+`LC_ALL=C bash tests/gate-integrity.sh`（实测 32/32 PASS rc=0）。
+来源：实测（W15 两次独立观察，Generator/Evaluator 各一）。
+
 ## W9-3：L2 场景补全——steer / follow-up / 前缀冻结组合（G9.5）
 
 来源：`.pge/tasks/task-W9-3.md`（基线 `fca884f`，实施于 `acd0543` 工作树）+

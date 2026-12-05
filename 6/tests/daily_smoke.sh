@@ -551,9 +551,11 @@ def postcheck(port, pid, registry_path, idfile_path, kill_log_path):
         stop('PID still alive after kill: ' + str(pid))
     except ProcessLookupError:
         print('PID-GONE:' + str(pid))
-    reg = json.load(open(registry_path, encoding='utf-8'))
-    if reg.get(os.environ.get('SMOKE_RUN_ID', '')) != 'killed':
-        stop('registry not killed: got=%r' % reg)
+    # W13-R：registry.json 已退役（src 不读不写）；kill 的落盘标记是每 run 的
+    # status.json（runs/<run_dir_name>/status.json，短 id 目录名 == id）。
+    st = json.load(open(registry_path, encoding='utf-8'))
+    if st.get('status') != 'killed':
+        stop('status.json not killed: got=%r' % st)
     with open(idfile_path, 'rb') as src:
         idfile_bytes = src.read()
     want_id = os.environ.get('SMOKE_RUN_ID', '').encode()
@@ -566,7 +568,7 @@ def postcheck(port, pid, registry_path, idfile_path, kill_log_path):
     if 'tmux' in kill_output or "can't find session" in kill_output:
         stop('kill output has tmux noise: ' + repr(kill_output))
     print('KILL-OUTPUT-NO-TMUX')
-    print('KILL-CLEAN-OK registry=killed pid-gone port-closed')
+    print('KILL-CLEAN-OK status=killed pid-gone port-closed')
 
 
 argv = sys.argv[1:]
@@ -847,7 +849,7 @@ PY
   echo "  second turn done: seq $FIRST_MAX -> $LAST_MAX"
 
   # ---------- 5. kill ----------
-  echo "STEP 5/8: kill 清理进程/端口/registry（无 tmux 噪音）"
+  echo "STEP 5/8: kill 清理进程/端口/status 标记（无 tmux 噪音）"
   local kill_code
   kill_code=$(run_cli 20 "$WORK/kill.log" "$WORK/kill.exit" \
     "$AI" kill --id "$RUN_ID")
@@ -856,7 +858,7 @@ PY
     die "kill exit: got=$kill_code want=0"
   fi
   python3 "$HELPER" postcheck "$PORT_NUM" "$SPID" \
-    "$HOME_DIR/.ai/runs/registry.json" "$IDFILE" "$WORK/kill.log"
+    "$HOME_DIR/.ai/runs/$RUN_ID/status.json" "$IDFILE" "$WORK/kill.log"
   SERVE_PID=""
 
   # ---------- 6. 产物检查 ----------
@@ -970,7 +972,7 @@ JSON
     die "cold kill exit: got=$cold_kill_code want=0"
   fi
   SMOKE_RUN_ID="$COLD_RUN_ID" python3 "$HELPER" postcheck "$COLD_PORT_NUM" "$COLD_SPID" \
-    "$COLD_HOME/.ai/runs/registry.json" "$COLD_IDFILE" "$WORK/cold-kill.log"
+    "$COLD_HOME/.ai/runs/$COLD_RUN_ID/status.json" "$COLD_IDFILE" "$WORK/cold-kill.log"
   COLD_SERVE_PID=""
 
   # STEP 8/8: W7 secret 注入 E2E（W9-5-fix）。自包含真实进程 case：独立临时 HOME +
