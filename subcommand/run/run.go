@@ -455,7 +455,7 @@ func RunSubcommand(binPath string) {
 		fmt.Fprintf(os.Stderr, "error: failed to start serve process: %v\n", err)
 		os.Exit(1)
 	}
-	sp.meta, err = waitForRunMeta(idFile.Name(), sp, 60*time.Second)
+	sp.meta, err = waitForRunMeta(serveErrorLogHint, idFile.Name(), sp, 60*time.Second)
 	if err != nil {
 		sp.stop()
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -498,12 +498,13 @@ func RunSubcommand(binPath string) {
 
 // waitForRunMeta polls the id file written by the serve process, then loads
 // the run meta. It fails fast if the serve process exits during startup.
-func waitForRunMeta(idFile string, sp *serveProcess, timeout time.Duration) (*tui.RunMeta, error) {
+// hint points at where the caller's serve flavor logs diagnostics.
+func waitForRunMeta(hint string, idFile string, sp *serveProcess, timeout time.Duration) (*tui.RunMeta, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
 		case <-sp.exited:
-			return nil, fmt.Errorf("serve process exited during startup (see %s)", serveErrorLogHint)
+			return nil, fmt.Errorf("serve process exited during startup (see %s)", hint)
 		default:
 		}
 		data, err := os.ReadFile(idFile)
@@ -518,7 +519,7 @@ func waitForRunMeta(idFile string, sp *serveProcess, timeout time.Duration) (*tu
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return nil, fmt.Errorf("timed out waiting for serve process to start (see %s)", serveErrorLogHint)
+	return nil, fmt.Errorf("timed out waiting for serve process to start (see %s)", hint)
 }
 
 // serveErrorLogHint points users at where serve startup errors are logged.
@@ -568,9 +569,10 @@ func startServeProcess(binPath string, cfg ServeConfig, idFile string) (*servePr
 
 // serveProcess tracks the detached serve subprocess.
 type serveProcess struct {
-	cmd    *exec.Cmd
-	meta   *tui.RunMeta
-	exited chan struct{}
+	cmd        *exec.Cmd
+	meta       *tui.RunMeta
+	exited     chan struct{}
+	stderrFile *os.File
 }
 
 // stop signals the serve process to shut down (SIGTERM, then SIGKILL) and
