@@ -15,15 +15,23 @@ import "tinyactor:lib/option"
 import "tinyactor:lib/result"
 import "tinyactor:lib/str"
 import "tinyactor:lib/tcp"
+import "tinyactor:lib/timer"
 import "tinyactor:lib/time"
 import "tinyactor:lib/down" as down
+
+// 有界同步收口（健壮性补强）：对外同步 API 都带唯一 tag + timer 兜底超时，
+// conns/ctl actor 死亡或无响应时调用方得到 -1，不永久阻塞。tag = time.now_ms()：
+// 超时至少消耗 timeout 毫秒，下次调用 tag 严格更大，迟到消息不会串扰。
+const ACK_TIMEOUT_MS = 5000
 
 // 对外句柄：listener 控制器 + 连接注册表。
 pub type Transport { Transport(ctl : Pid, conns : Pid) }
 
-type TReserve { TReserve(reply : Pid) }
-type TBind { TBind(addr : String, server : Pid, reply : Pid) }
-type TStop { TStop(reply : Pid) }
+type TReserve { TReserve(tag : Int, reply : Pid) }
+type TPort { TPort(tag : Int, port : Int) }
+type TBind { TBind(addr : String, server : Pid, tag : Int, reply : Pid) }
+type TStop { TStop(tag : Int, reply : Pid) }
+type TCode { TCode(tag : Int, code : Int) }
 type TAccept { TAccept }
 type TAcceptStop { TAcceptStop }
 type TListenerClosed { TListenerClosed }
@@ -32,23 +40,25 @@ type TPending { TPending(port : Int, conn : tcp.TcpConn) }
 type TListener { TListener(port : Int, conn : tcp.TcpConn, accept : Pid) }
 
 type TTrack { TTrack(id : String, conn : tcp.TcpConn, dest : TDest) }
-type TConnect { TConnect(id : String, conn : tcp.TcpConn, dest : TDest, reply : Pid) }
-type TConnectAck { TConnectAck() }
+type TConnect { TConnect(id : String, conn : tcp.TcpConn, dest : TDest, tag : Int, reply : Pid) }
+type TConnectAck { TConnectAck(tag : Int) }
 type TUntrack { TUntrack(id : String) }
 type TClientDisconnect { TClientDisconnect(tag : String) }
 type TRoute { TRoute(tag : String, line : String) }
 type TRegister { TRegister(tag : String, pid : Pid) }
 type TCloseConn { TCloseConn(id : String) }
-type TWriteLine { TWriteLine(id : String, line : String, reply : Pid) }
+type TWriteLine { TWriteLine(id : String, line : String, tag : Int, reply : Pid) }
 type TWriterLine { TWriterLine(line : String) }
 type TWriterStop { TWriterStop() }
-type TWriteAck { TWriteAck(n : Int) }
+type TWriteAck { TWriteAck(tag : Int, n : Int) }
 type TWriteFailed { TWriteFailed(id : String) }
-type TWriteFailures { TWriteFailures(reply : Pid) }
-type TWriteFailuresReply { TWriteFailuresReply(n : Int) }
-type TCloseAll { TCloseAll(reply : Pid) }
-type TCount { TCount(reply : Pid) }
-type TCountReply { TCountReply(n : Int) }
+type TWriteFailures { TWriteFailures(tag : Int, reply : Pid) }
+type TWriteFailuresReply { TWriteFailuresReply(tag : Int, n : Int) }
+type TCloseAll { TCloseAll(tag : Int, reply : Pid) }
+type TCloseAllAck { TCloseAllAck(tag : Int) }
+type TCount { TCount(tag : Int, reply : Pid) }
+type TCountReply { TCountReply(tag : Int, n : Int) }
+type AckTimeout { AckTimeout(tag : Int) }
 
 type TDest { TServerDest(pid : Pid); TClientDest(tag : String) }
 type TTarget { TTarget(pid : Pid, pending : List(String)) }
@@ -151,38 +161,38 @@ fn bind_addr(addr, server_pid, conns, ctl_pid, pending, listener) {
 
 fn ctl_loop(conns, pending, listener, next) {
   receive {
-    TReserve(reply) -> {
+    TReserve(tag, reply) -> {
       let _ = close_option_conn(pending)
       match reserve_port(next) {
         option.Some(p) -> {
           let port = match p { TPending(n, _) -> n }
-          let _ = send(reply, port)
+          let _ = send(reply, TPort(tag, port))
           ctl_loop(conns, option.Some(p), listener, port + 1)
         }
         option.None -> {
-          let _ = send(reply, -1)
+          let _ = send(reply, TPort(tag, -1))
           ctl_loop(conns, option.None, listener, next)
         }
       }
     }
-    TBind(addr, srv, reply) -> {
+    TBind(addr, srv, tag, reply) -> {
       let bound = bind_addr(addr, srv, conns, self(), pending, listener)
       match bound {
         option.None -> {
-          let _ = send(reply, 2)
+          let _ = send(reply, TCode(tag, 2))
           ctl_loop(conns, option.None, listener, next)
         }
         option.Some(conn) -> {
           let self_pid = self()
           let accept = spawn(fn { accept_loop(conn, conns, self_pid, srv) })
           let _ = send(accept, TAccept)
-          let _ = send(reply, 0)
+          let _ = send(reply, TCode(tag, 0))
           ctl_loop(conns, option.None, option.Some(TListener(port_of(addr), conn, accept)), next)
         }
       }
     }
     TListenerClosed -> ctl_loop(conns, pending, option.None, next)
-    TStop(reply) -> {
+    TStop(tag, reply) -> {
       match listener {
         option.Some(TListener(_, conn, accept)) -> {
           let _ = tcp.close(conn)
@@ -191,11 +201,14 @@ fn ctl_loop(conns, pending, listener, next) {
         option.None -> 0
       }
       let _ = close_option_conn(pending)
-      let _ = send(conns, TCloseAll(self()))
-      match recv() {
-        TCloseAll(_) -> 0
+      let stop_tag = time.now_ms()
+      let _ = send(conns, TCloseAll(stop_tag, self()))
+      let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(stop_tag))
+      receive {
+        TCloseAllAck(t) when t == stop_tag -> { let _ = timer.cancel(tref); 0 }
+        AckTimeout(t) when t == stop_tag -> 0
       }
-      let _ = send(reply, 0)
+      let _ = send(reply, TCode(tag, 0))
       ctl_loop(conns, option.None, option.None, next)
     }
   }
@@ -314,12 +327,12 @@ fn conns_loop(conns, targets, writers, watched, failures) {
       conns_loop(dict.insert(conns, id, conn), targets,
         dict.insert(writers, id, writer), dict.insert(watched, str.from_int(ref), id), failures)
     }
-    TConnect(id, conn, dest, reply) -> {
+    TConnect(id, conn, dest, tag, reply) -> {
       let conns_pid = self()
       let _ = spawn(fn { reader_loop(id, conn, dest, conns_pid, bufio.reader_new_fd(conn_fd(conn))) })
       let writer = spawn(fn { writer_loop(conn, conns_pid, id) })
       let ref = monitor(writer)
-      let _ = send(reply, TConnectAck())
+      let _ = send(reply, TConnectAck(tag))
       conns_loop(dict.insert(conns, id, conn), targets,
         dict.insert(writers, id, writer), dict.insert(watched, str.from_int(ref), id), failures)
     }
@@ -377,23 +390,23 @@ fn conns_loop(conns, targets, writers, watched, failures) {
       }
       conns_loop(dict.remove(conns, id), targets, stop_writer(writers, id), watched, failures)
     }
-        TWriteLine(id, line, reply) -> {
+        TWriteLine(id, line, tag, reply) -> {
       let next_failures = match dict.get(writers, id) {
         option.Some(writer) -> {
           // 只确认入队：conns_loop 不做 socket 写，不会把广播方拖进背压。
           let _ = send(writer, TWriterLine(line))
-          let _ = send(reply, TWriteAck(str.length(line)))
+          let _ = send(reply, TWriteAck(tag, str.length(line)))
           failures
         }
         option.None -> {
           // writer 已停/已死：显式回负，不能让广播方以为这行送到了。
-          let _ = send(reply, TWriteAck(-1))
+          let _ = send(reply, TWriteAck(tag, -1))
           failures + 1
         }
       }
       conns_loop(conns, targets, writers, watched, next_failures)
     }
-    TCloseAll(reply) -> {
+    TCloseAll(tag, reply) -> {
       list.each(fn(key) {
         match dict.get(conns, key) {
           option.Some(conn) -> { let _ = tcp.close(conn); 0 }
@@ -401,15 +414,15 @@ fn conns_loop(conns, targets, writers, watched, failures) {
         }
       }, dict.keys(conns))
       list.each(fn(id) { let _ = stop_writer(writers, id); 0 }, dict.keys(writers))
-      let _ = send(reply, TCloseAll(reply))
+      let _ = send(reply, TCloseAllAck(tag))
       conns_loop(dict.str_new(), targets, dict.str_new(), dict.str_new(), failures)
     }
-    TWriteFailures(reply) -> {
-      let _ = send(reply, TWriteFailuresReply(failures))
+    TWriteFailures(tag, reply) -> {
+      let _ = send(reply, TWriteFailuresReply(tag, failures))
       conns_loop(conns, targets, writers, watched, failures)
     }
-    TCount(reply) -> {
-      let _ = send(reply, TCountReply(dict.size(conns)))
+    TCount(tag, reply) -> {
+      let _ = send(reply, TCountReply(tag, dict.size(conns)))
       conns_loop(conns, targets, writers, watched, failures)
     }
   }
@@ -437,21 +450,36 @@ fn conns_of(t) {
 }
 
 pub fn reserve(t) {
+  let tag = time.now_ms()
   let reply = self()
-  let _ = send(pid_of(t), TReserve(reply))
-  match recv() { port -> port }
+  let _ = send(pid_of(t), TReserve(tag, reply))
+  let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+  receive {
+    TPort(p, port) when p == tag -> { let _ = timer.cancel(tref); port }
+    AckTimeout(t) when t == tag -> -1
+  }
 }
 
 pub fn listen(t, addr, srv) {
+  let tag = time.now_ms()
   let reply = self()
-  let _ = send(pid_of(t), TBind(addr, srv, reply))
-  match recv() { code -> code }
+  let _ = send(pid_of(t), TBind(addr, srv, tag, reply))
+  let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+  receive {
+    TCode(p, code) when p == tag -> { let _ = timer.cancel(tref); code }
+    AckTimeout(t) when t == tag -> -1
+  }
 }
 
 pub fn stop(t) {
+  let tag = time.now_ms()
   let reply = self()
-  let _ = send(pid_of(t), TStop(reply))
-  match recv() { code -> code }
+  let _ = send(pid_of(t), TStop(tag, reply))
+  let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+  receive {
+    TCode(p, code) when p == tag -> { let _ = timer.cancel(tref); code }
+    AckTimeout(t) when t == tag -> -1
+  }
 }
 
 pub fn connect(t, addr, tag) {
@@ -461,9 +489,21 @@ pub fn connect(t, addr, tag) {
     result.Ok(conn) -> {
       let id = conn_id(conn)
       let reply = self()
+      let ack_tag = time.now_ms()
       // 先等 writer 登记完成：send_line 必须能在第一条请求到达时看到它。
-      let _ = send(conns_of(t), TConnect(id, conn, TClientDest(tag), reply))
-      receive { TConnectAck() -> ctl.Socket(id) }
+      let _ = send(conns_of(t), TConnect(id, conn, TClientDest(tag), ack_tag, reply))
+      let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(ack_tag))
+      receive {
+        TConnectAck(p) when p == ack_tag -> {
+          let _ = timer.cancel(tref)
+          ctl.Socket(id)
+        }
+        AckTimeout(p) when p == ack_tag -> {
+          // 注册可能迟到，但连接不再可用：关掉避免泄漏。
+          let _ = tcp.close(conn)
+          ctl.Socket("")
+        }
+      }
     }
   }
 }
@@ -491,11 +531,17 @@ fn write_once(fd, text) {
 pub fn send_line(t, id, line) {
   if common.starts_with(id, "tcp-") {
     // 排队到该连接的 writer actor：慢订阅者的背压不会阻塞广播方。
-    // 返回 >=0 表示已入队，<0 表示目标 writer 不存在/已停，广播方必须能看见。
+    // 返回 >=0 表示已入队，<0 表示目标 writer 不存在/已停/无响应，广播方必须能看见。
+    let tag = time.now_ms()
     let reply = self()
-    let _ = send(conns_of(t), TWriteLine(id, str.concat(line, "\n"), reply))
-    // receive 是选择性收：同连接其他消息留在邮箱，不会被当成写回执吞掉。
-    receive { TWriteAck(n) -> n }
+    let _ = send(conns_of(t), TWriteLine(id, str.concat(line, "\n"), tag, reply))
+    let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+    // receive 是选择性收（类型 + tag 守卫）：同连接其他消息与上次超时调用的迟到
+    // 回执留在邮箱，不会被当成写回执吞掉；conns actor 死亡时 timer 兜底返回 -1。
+    receive {
+      TWriteAck(p, n) when p == tag -> { let _ = timer.cancel(tref); n }
+      AckTimeout(p) when p == tag -> -1
+    }
   } else {
     // kill/shutdown 只有 id-file 里的地址，没有当前连接的 socket id。
     match tcp.connect("127.0.0.1", port_of(id), CONNECT_TIMEOUT_MS) {
@@ -511,9 +557,14 @@ pub fn send_line(t, id, line) {
 
 // 写失败 / writer 死亡 / 目标不存在都会累计在这里，供调用方轮询或打日志。
 pub fn write_failures(t) {
+  let tag = time.now_ms()
   let reply = self()
-  let _ = send(conns_of(t), TWriteFailures(reply))
-  receive { TWriteFailuresReply(n) -> n }
+  let _ = send(conns_of(t), TWriteFailures(tag, reply))
+  let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+  receive {
+    TWriteFailuresReply(p, n) when p == tag -> { let _ = timer.cancel(tref); n }
+    AckTimeout(p) when p == tag -> -1
+  }
 }
 
 pub fn close_line(t, id) {
@@ -522,13 +573,22 @@ pub fn close_line(t, id) {
 }
 
 pub fn close_all(t) {
-  let reply = self()
-  let _ = send(conns_of(t), TCloseAll(reply))
-  match recv() { _ -> 0 }
+  let tag = time.now_ms()
+  let _ = send(conns_of(t), TCloseAll(tag, self()))
+  let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+  receive {
+    TCloseAllAck(p) when p == tag -> { let _ = timer.cancel(tref); 0 }
+    AckTimeout(p) when p == tag -> -1
+  }
 }
 
 pub fn conn_count(t) {
+  let tag = time.now_ms()
   let reply = self()
-  let _ = send(conns_of(t), TCount(reply))
-  match recv() { TCountReply(n) -> n }
+  let _ = send(conns_of(t), TCount(tag, reply))
+  let tref = timer.send_after(self(), ACK_TIMEOUT_MS, AckTimeout(tag))
+  receive {
+    TCountReply(p, n) when p == tag -> { let _ = timer.cancel(tref); n }
+    AckTimeout(p) when p == tag -> -1
+  }
 }

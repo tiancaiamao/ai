@@ -1,0 +1,20 @@
+{
+  "id": "ctl/watchdog-crash-log",
+  "module": "ctl",
+  "source": "规格推导/设计推导：ai6 健壮性补强（偏离登记见 ORIGIN.md hangfix）——serve stderr 常被丢弃，actor 崩溃零取证（2026-02 PID 55423）；关键 actor DOWN 须落盘 crash.log",
+  "normalize": [],
+  "input": {
+    "watch": [
+      "crasher",
+      "quitter"
+    ],
+    "exits": [
+      "crash",
+      "normal"
+    ]
+  },
+  "expect": [
+    "watchdog crasher exited reason=crash:",
+    "watchdog quitter exited reason=normal"
+  ]
+}

@@ -4,12 +4,24 @@
 
 import "ai6:modules/transport/conn" as conn
 import "ai6:modules/transport/framing" as framing
+import "tinyactor:lib/down" as down
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/option" as option
+import "tinyactor:lib/timer" as timer
+import "tinyactor:lib/time" as time
 
-pub type Hub { Hub(conn : conn.Conn, pid : Pid) }
+// 有界同步收口（健壮性补强）：所有到 Hub actor 的同步往返都带唯一 tag，调用方用
+// timer 兜底超时（CallTimeout），写路径另由 watch_loop 看护（写卡死/写 actor 崩溃
+// 都在 WRITE_STALL_MS 内回 WriteReply(-1)）。原版 Go 实现靠 goroutine + OS 缓冲
+// 天然有界；ai6 actor 模型下同步 receive 无界会永久卡死整条 ACP 链，必须有界。
+// tag = time.now_ms()：一次超时至少消耗 timeout 毫秒，下一次调用的 tag 严格更大，
+// 迟到消息不会与新调用串扰（receive 带 when tag 守卫，非本回合消息留在邮箱）。
+const DEFAULT_WRITE_STALL_MS = 10000
+const DEFAULT_CALL_TIMEOUT_MS = 15000
+
+pub type Hub { Hub(conn : conn.Conn, pid : Pid, call_timeout_ms : Int) }
 
 type Slot { Slot(idx : Int, id : String, c : conn.Conn, alive : Bool) }
 type Route { Route(uid : Int, idx : Int, orig : json.Json, load : Bool) }
@@ -17,51 +29,58 @@ type LoadState { LoadState(uid : Int, idx : Int, updates : List(String), aborted
 type State {
   State(slots : List(Slot), routes : List(Route), next : Int,
     target : option.Option(Pid), queued : List(String), closed : Bool, removed : List(String),
-    active : option.Option(LoadState))
+    active : option.Option(LoadState), stall : Int)
 }
 
-type AddReq { AddReq(c : conn.Conn, reply : Pid) }
-type AddReply { AddReply(idx : Int) }
+type AddReq { AddReq(c : conn.Conn, tag : Int, reply : Pid) }
+type AddReply { AddReply(idx : Int, tag : Int) }
 type Inbound { Inbound(idx : Int, text : String) }
 type Eof { Eof(idx : Int) }
-type ReadReq { ReadReq(target : Pid, reply : Pid) }
-type WriteReq { WriteReq(frame : String, reply : Pid) }
-type RemovedReq { RemovedReq(reply : Pid) }
-type CloseReq { CloseReq(reply : Pid) }
-type Ack { Ack }
-type WriteReply { WriteReply(code : Int) }
-type RemovedReply { RemovedReply(ids : List(String)) }
+type ReadReq { ReadReq(target : Pid, tag : Int, reply : Pid) }
+type WriteReq { WriteReq(frame : String, tag : Int, reply : Pid) }
+type RemovedReq { RemovedReq(tag : Int, reply : Pid) }
+type CloseReq { CloseReq(tag : Int, reply : Pid) }
+type Ack { Ack(tag : Int) }
+type WriteReply { WriteReply(tag : Int, code : Int) }
+type RemovedReply { RemovedReply(t : Int, ids : List(String)) }
 type Target { Target(idx : Int, c : conn.Conn, text : String) }
 type WriteResult { WriteResult(idx : Int, code : Int) }
-type WriteDone { WriteDone(results : List(WriteResult), reply : Pid) }
+type WriteDone { WriteDone(tag : Int, results : List(WriteResult)) }
+type Writing { Writing(idx : Int) }
+type Wrote { Wrote(idx : Int, code : Int) }
+type ApplyResults { ApplyResults(results : List(WriteResult)) }
+type FailSlots { FailSlots(idxs : List(Int)) }
+type CallTimeout { CallTimeout(tag : Int) }
+type WriteTimeout { WriteTimeout(tag : Int) }
 type Routed { Routed(state : State, code : Int, items : List(Target)) }
 
-fn initial_state() {
-  State(nil, nil, 0, option.None, nil, false, nil, option.None)
+fn initial_state(stall) {
+  State(nil, nil, 0, option.None, nil, false, nil, option.None, stall)
 }
 
-fn mk_state(slots, routes, next, target, queued, closed, removed, active) {
-  State(slots, routes, next, target, queued, closed, removed, active)
+fn mk_state(slots, routes, next, target, queued, closed, removed, active, stall) {
+  State(slots, routes, next, target, queued, closed, removed, active, stall)
 }
 
 // 除主动切换 load 状态的分支外，其余状态转换都保留当前 activeLoad。
 fn keep(s, slots, routes, next, target, queued, closed, removed) {
-  mk_state(slots, routes, next, target, queued, closed, removed, st_active(s))
+  mk_state(slots, routes, next, target, queued, closed, removed, st_active(s), st_stall(s))
 }
 
 fn with_active(s, active) {
   mk_state(st_slots(s), st_routes(s), st_next(s), st_target(s), st_queued(s),
-    st_closed(s), st_removed(s), active)
+    st_closed(s), st_removed(s), active, st_stall(s))
 }
 
-fn st_slots(s) { match s { State(a, _, _, _, _, _, _, _) -> a } }
-fn st_routes(s) { match s { State(_, a, _, _, _, _, _, _) -> a } }
-fn st_next(s) { match s { State(_, _, a, _, _, _, _, _) -> a } }
-fn st_target(s) { match s { State(_, _, _, a, _, _, _, _) -> a } }
-fn st_queued(s) { match s { State(_, _, _, _, a, _, _, _) -> a } }
-fn st_closed(s) { match s { State(_, _, _, _, _, a, _, _) -> a } }
-fn st_removed(s) { match s { State(_, _, _, _, _, _, a, _) -> a } }
-fn st_active(s) { match s { State(_, _, _, _, _, _, _, a) -> a } }
+fn st_slots(s) { match s { State(a, _, _, _, _, _, _, _, _) -> a } }
+fn st_routes(s) { match s { State(_, a, _, _, _, _, _, _, _) -> a } }
+fn st_next(s) { match s { State(_, _, a, _, _, _, _, _, _) -> a } }
+fn st_target(s) { match s { State(_, _, _, a, _, _, _, _, _) -> a } }
+fn st_queued(s) { match s { State(_, _, _, _, a, _, _, _, _) -> a } }
+fn st_closed(s) { match s { State(_, _, _, _, _, a, _, _, _) -> a } }
+fn st_removed(s) { match s { State(_, _, _, _, _, _, a, _, _) -> a } }
+fn st_active(s) { match s { State(_, _, _, _, _, _, _, a, _) -> a } }
+fn st_stall(s) { match s { State(_, _, _, _, _, _, _, _, a) -> a } }
 
 fn load_uid_of(text) {
   let v = json.parse(text)
@@ -215,21 +234,91 @@ fn fail_slot(s, idx) {
 
 // 写操作交给独立 actor：Conn.write_line 内部有 recv()，若直接在 Hub actor 里调用，
 // 会抢走 Hub 邮箱里的 Inbound/ReadReq 等消息（load 期间尤其明显）。
-fn write_items(items, acc) {
-  if null?(items) { list.reverse(acc) } else {
+fn write_once(items, watch, tag, acc) {
+  if null?(items) {
+    let _ = send(watch, WriteDone(tag, list.reverse(acc)))
+    0
+  } else {
     match car(items) {
       Target(idx, c, text) -> {
+        // 逐目标上报进度：卡死超时才能精确定位是哪条连接卡住，只关它一个 slot
+        // （写失败隔离 R10.21 不扩大到同批写成功的健康连接）。
+        let _ = send(watch, Writing(idx))
         let code = conn.write_line(c, text)
-        write_items(cdr(items), cons(WriteResult(idx, code), acc))
+        let _ = send(watch, Wrote(idx, code))
+        write_once(cdr(items), watch, tag, cons(WriteResult(idx, code), acc))
       }
     }
   }
 }
 
-fn write_once(items, hub_pid, reply) {
-  let results = write_items(items, nil)
-  let _ = send(hub_pid, WriteDone(results, reply))
-  0
+// watch_loop：单次写的有界收口。write_once 崩溃（DOWN）或对端卡死（stall 超时）
+// 都必须在有限时间给调用方回 WriteReply(-1)，绝不永久阻塞；卡死超时只关卡住的
+// slot（卡死的 fd 不再可用，也解除被卡住的 write_once）。写已完成但 watch_loop
+// 已退出的迟到消息自然丢弃（dead pid 收信静默）。
+fn watch_loop(items, hub_pid, tag, reply, stall_ms) {
+  let me = self()
+  let wpid = spawn(fn { write_once(items, me, tag, nil) })
+  let ref = monitor(wpid)
+  let tref = timer.send_after(self(), stall_ms, WriteTimeout(tag))
+  watch_recv(hub_pid, tag, reply, tref, option.None, nil, nil)
+}
+
+// watch 状态：writing = 正在写的目标（顺序写，最多一个）；wrote = 已完成目标；
+// results = 已完成目标的写结果（超时/崩溃时把已完成前缀交给 hub 记账）。
+fn watch_recv(hub_pid, tag, reply, tref, writing, wrote, results) {
+  receive {
+    Writing(idx) -> watch_recv(hub_pid, tag, reply, tref, option.Some(idx), wrote, results)
+    Wrote(idx, code) -> watch_recv(hub_pid, tag, reply, tref, option.None,
+      cons(idx, wrote), cons(WriteResult(idx, code), results))
+    WriteDone(t, r) -> {
+      let _ = timer.cancel(tref)
+      let _ = send(reply, WriteReply(t, result_code(r)))
+      let _ = send(hub_pid, ApplyResults(r))
+      0
+    }
+    down.Down(_, _, _) -> {
+      // ref 是本次 spawn 的唯一 monitor，Down 只能来自 write_once 崩溃
+      // （正常退出先发 WriteDone，走不到这里）。
+      let _ = timer.cancel(tref)
+      let _ = send(reply, WriteReply(tag, -1))
+      let _ = send(hub_pid, ApplyResults(list.reverse(results)))
+      // 崩溃发生在正在写的目标上（Writing 已发、Wrote 未达）：该 slot 留着
+      // 会让之后每次广播都在同一连接上重复崩溃，与超时分支同样 fail 它。
+      match stuck_idx(writing, wrote) {
+        option.None -> 0
+        option.Some(idx) -> {
+          let _ = send(hub_pid, FailSlots([idx]))
+          0
+        }
+      }
+    }
+    WriteTimeout(_) -> {
+      // 卡死目标 = writing 中尚未出现在 wrote 的那一个（顺序写保证最多一个）；
+      // 只 fail 该 slot，已完成前缀照常记账。
+      let _ = timer.cancel(tref)
+      let _ = send(reply, WriteReply(tag, -1))
+      let _ = send(hub_pid, ApplyResults(list.reverse(results)))
+      match stuck_idx(writing, wrote) {
+        option.None -> 0
+        option.Some(idx) -> {
+          let _ = send(hub_pid, FailSlots([idx]))
+          0
+        }
+      }
+    }
+  }
+}
+
+fn stuck_idx(writing, wrote) {
+  match writing {
+    option.None -> option.None
+    option.Some(idx) -> if list.member(idx, wrote) { option.None } else { option.Some(idx) }
+  }
+}
+
+fn fail_slots(s, idxs) {
+  if null?(idxs) { s } else { fail_slots(fail_slot(s, car(idxs)), cdr(idxs)) }
 }
 
 fn apply_results(s, results) {
@@ -373,10 +462,10 @@ fn route_out(s, text) {
 
 fn loop(s) {
   receive {
-    AddReq(c, reply) -> {
+    AddReq(c, tag, reply) -> {
       let idx = list.length(st_slots(s))
       let slots = list.append(st_slots(s), [Slot(idx, slot_id(c), c, true)])
-            let _ = send(reply, AddReply(idx))
+      let _ = send(reply, AddReply(idx, tag))
       loop(keep(s, slots, st_routes(s), st_next(s), st_target(s), st_queued(s),
         st_closed(s), st_removed(s)))
     }
@@ -413,8 +502,8 @@ fn loop(s) {
         st_target(s), st_queued(s), st_closed(s), removed)
       loop(abort_active(s1, idx))
     }
-    ReadReq(target, reply) -> {
-      let _ = send(reply, Ack)
+    ReadReq(target, tag, reply) -> {
+      let _ = send(reply, Ack(tag))
       if st_closed(s) {
         let _ = send(target, 'eof)
         loop(s)
@@ -427,36 +516,34 @@ fn loop(s) {
         }
       }
     }
-    WriteReq(frame, reply) -> {
+    WriteReq(frame, tag, reply) -> {
       match route_out(s, framing.frame_text(frame)) {
         Routed(s1, code, items) -> {
           if null?(items) {
-            let _ = send(reply, WriteReply(code))
+            let _ = send(reply, WriteReply(tag, code))
             loop(s1)
           } else {
             let me = self()
-            let _ = spawn(fn { write_once(items, me, reply) })
+            let _ = spawn(fn { watch_loop(items, me, tag, reply, st_stall(s)) })
             loop(s1)
           }
         }
       }
     }
-    WriteDone(results, reply) -> {
-      let _ = send(reply, WriteReply(result_code(results)))
-      loop(apply_results(s, results))
-    }
-    RemovedReq(reply) -> {
-      let _ = send(reply, RemovedReply(st_removed(s)))
+    ApplyResults(results) -> loop(apply_results(s, results))
+    FailSlots(idxs) -> loop(fail_slots(s, idxs))
+    RemovedReq(tag, reply) -> {
+      let _ = send(reply, RemovedReply(tag, st_removed(s)))
       loop(s)
     }
-    CloseReq(reply) -> {
+    CloseReq(tag, reply) -> {
       let s1 = keep(s, st_slots(s), st_routes(s), st_next(s), st_target(s), st_queued(s),
         true, st_removed(s))
       match st_target(s1) {
         option.Some(t) -> let _ = send(t, 'eof)
         option.None -> 0
       }
-      let _ = send(reply, Ack)
+      let _ = send(reply, Ack(tag))
       loop(s1)
     }
     _ -> loop(s)
@@ -464,51 +551,92 @@ fn loop(s) {
 }
 
 pub fn new() {
-  let pid = spawn(fn { loop(initial_state()) })
-  // 所有同步收口都按回复类型选择性接收：调用方邮箱里可能同时有 agent 事件，
-  // 裸 recv() 会把事件当回复摘走。不匹配的回复留在邮箱里，绝不静默丢弃。
+  new_with_timeouts(DEFAULT_WRITE_STALL_MS, DEFAULT_CALL_TIMEOUT_MS)
+}
+
+// 测试可用更短的超时阈值；生产路径走 new() 的默认值。
+pub fn new_with_timeouts(write_stall_ms, call_timeout_ms) {
+  let pid = spawn(fn { loop(initial_state(write_stall_ms)) })
+  // 所有同步收口都按回复类型 + tag 选择性接收：调用方邮箱里可能同时有 agent 事件
+  // 与上一次超时调用的迟到消息，裸 recv() 会把事件当回复摘走。不匹配的消息留在
+  // 邮箱里，绝不静默丢弃；timer 兜底保证 Hub actor 死亡时调用方不会永久阻塞。
   let read = fn(target) {
-    let _ = send(pid, ReadReq(target, self()))
-    receive { Ack -> 0 }
+    let tag = time.now_ms()
+    let _ = send(pid, ReadReq(target, tag, self()))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
+    receive {
+      Ack(t) when t == tag -> { let _ = timer.cancel(tref); 0 }
+      CallTimeout(t) when t == tag -> -1
+    }
   }
   let write = fn(frame) {
-    let _ = send(pid, WriteReq(frame, self()))
-    receive { WriteReply(code) -> code }
+    let tag = time.now_ms()
+    let _ = send(pid, WriteReq(frame, tag, self()))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
+    receive {
+      WriteReply(t, code) when t == tag -> { let _ = timer.cancel(tref); code }
+      CallTimeout(t) when t == tag -> -1
+    }
   }
   let close = fn() {
-    let _ = send(pid, CloseReq(self()))
-    receive { Ack -> 0 }
+    let tag = time.now_ms()
+    let _ = send(pid, CloseReq(tag, self()))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
+    receive {
+      Ack(t) when t == tag -> { let _ = timer.cancel(tref); 0 }
+      CallTimeout(t) when t == tag -> -1
+    }
   }
-  Hub(conn.Conn("hub", read, write, close), pid)
+  Hub(conn.Conn("hub", read, write, close), pid, call_timeout_ms)
 }
 
 pub fn add_conn(h, c) {
-  match h { Hub(_, pid) -> {
-    let _ = send(pid, AddReq(c, self()))
-    receive { AddReply(idx) -> {
-      // 读注册在 add_conn 返回前完成，避免调用方立即 feed 时丢帧。
-      let fp = spawn(fn { forward_loop(idx, c, pid) })
-      let read = conn.read_line(c)
-      let _ = read(fp)
-      idx
-    } }
+  match h { Hub(_, pid, call_timeout_ms) -> {
+    let tag = time.now_ms()
+    let _ = send(pid, AddReq(c, tag, self()))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
+    receive {
+      AddReply(idx, t) when t == tag -> {
+        let _ = timer.cancel(tref)
+        // 读注册在 add_conn 返回前完成，避免调用方立即 feed 时丢帧。
+        let fp = spawn(fn { forward_loop(idx, c, pid) })
+        let read = conn.read_line(c)
+        let _ = read(fp)
+        idx
+      }
+      CallTimeout(t) when t == tag -> {
+        // Hub 死亡或无响应：注册可能迟到发生，但调用方（accept_loop）会关闭该
+        // 连接，写失败经 fail_slot 收尾，不留泄漏。
+        -1
+      }
+    }
   } }
 }
 
 pub fn conn_of(h) {
-  match h { Hub(c, _) -> c }
+  match h { Hub(c, _, _) -> c }
 }
 
 pub fn removed(h) {
-  match h { Hub(_, pid) -> {
-    let _ = send(pid, RemovedReq(self()))
-    receive { RemovedReply(ids) -> ids }
+  match h { Hub(_, pid, call_timeout_ms) -> {
+    let tag = time.now_ms()
+    let _ = send(pid, RemovedReq(tag, self()))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
+    receive {
+      RemovedReply(t, ids) when t == tag -> { let _ = timer.cancel(tref); ids }
+      CallTimeout(t) when t == tag -> nil
+    }
   } }
 }
 
 pub fn close(h) {
-  match h { Hub(_, pid) -> {
-    let _ = send(pid, CloseReq(self()))
-    receive { Ack -> 0 }
+  match h { Hub(_, pid, call_timeout_ms) -> {
+    let tag = time.now_ms()
+    let _ = send(pid, CloseReq(tag, self()))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
+    receive {
+      Ack(t) when t == tag -> { let _ = timer.cancel(tref); 0 }
+      CallTimeout(t) when t == tag -> -1
+    }
   } }
 }

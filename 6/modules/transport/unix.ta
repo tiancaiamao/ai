@@ -170,8 +170,11 @@ fn accept_loop(fd, h) {
     cfd when int?(cfd) && cfd >= 0 -> {
       // 立即 EOF 的连接也会走到这里：pump 关掉它，Hub 只标记该 slot 死亡，
       // 不会给上游 ACP server 发 eof；accept 循环继续接收后续客户端。
+      // add_conn 有界收口：Hub 死亡/无响应时返回 -1，此时只丢弃该连接并继续
+      // accept，绝不让 accept 循环永久阻塞或退出（健壮性补强，ORIGIN.md hangfix）。
       let c = conn_of_fd(cfd)
-      let _ = hub.add_conn(h, c)
+      let added = hub.add_conn(h, c)
+      if added < 0 { let _ = conn.close(c) } else { 0 }
       accept_loop(fd, h)
     }
     nil -> accept_loop(fd, h)

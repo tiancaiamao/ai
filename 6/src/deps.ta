@@ -252,6 +252,10 @@ fn llm_close(sock) {
 pub fn agent_of(rd) {
   match rd { RealDeps(_, _, a, _, _, _, _, _, _, _, _, _) -> a }
 }
+// ctl server actor（legacy loopback 控制面）：watchdog monitor 用。
+pub fn server_of(rd) {
+  match rd { RealDeps(_, _, _, s, _, _, _, _, _, _, _, _) -> s }
+}
 pub fn home_of(rd) {
   match rd { RealDeps(_, _, _, _, _, h, _, _, _, _, _, _) -> h }
 }
