@@ -1040,7 +1040,11 @@ fn run_vector(path) {
 
   if harness.vector_id(v) == "tools/skill-stats-selection" {
     run_stats_vector(path)
-  } else if harness.vector_id(v) == "tools/find-skill/rank" {
+    } else if harness.vector_id(v) == "tools/find-skill/rank" ||
+     harness.vector_id(v) == "tools/find-skill/skill-index" ||
+     harness.vector_id(v) == "tools/find-skill/index-missing" {
+    // W14-fix：三个 find-skill 向量都是 cases 型，统一走 run_rank_vector；
+    // 不路由会掉进 run_steps 空 registry 分支空转通过。
     run_rank_vector(path)
   } else if harness.vector_id(v) == "tools/concurrency/peak" ||
      harness.vector_id(v) == "tools/concurrency/queue-timeout" {
@@ -1096,9 +1100,11 @@ fn main() {
     cons("tests/vectors/tools/change-workspace/basic.json",
     cons("tests/vectors/tools/concurrency/peak.json",
     cons("tests/vectors/tools/concurrency/queue-timeout.json",
-    cons("tests/vectors/tools/find-skill/rank.json",
+        cons("tests/vectors/tools/find-skill/rank.json",
+    cons("tests/vectors/tools/find-skill/skill-index.json",
+    cons("tests/vectors/tools/find-skill/index-missing.json",
     cons("tests/vectors/tools/skill-stats-selection.json",
-      nil))))))))))))))))))))))))))))))
+            nil))))))))))))))))))))))))))))))))
     let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths) +
     run_env_checks() + run_sudo_checks() + run_sudo_runtime_checks(0)
   if failures == 0 {

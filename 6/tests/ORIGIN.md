@@ -232,7 +232,9 @@ docs/modules 现有 160 条 distinct 规则中，清单纳入 95 条；其余 65
 | ` tools/path/escape ` | 模块文档| ` docs/modules/03-tools.md ` §5 / §6 R3.3 （解析后必须在允许根目录内）| ` trim : trailing ` | ` tests/vectors/tools/path/escape.json ` | ` .. / .. / etc/passwd ` 归一为` / etc/passwd ` 后越界；` fs_calls=[] ` 、` proc_calls=[] ` 证明没有读写或进程调用|
 | ` tools/find-skill/query-load ` | 原源码+ 模块文档| ` / Users/genius/project/ai/pkg/tools/find_skill.go : 102 -176, 259 -281, 315 -327 ` ；skill 字段来自` modules/config.ta : 21 -24 ` ；` docs/modules/03-tools.md ` §5 / §6 R3.10/R3.12 | ` trim : trailing ` | ` tests/vectors/tools/find-skill/query-load.json ` | 6 个查询覆盖name/description/aliases/keywords/useWhen/categories ；搜索结果含` Path : ` 行与尾部load 提示（:270-281 ）；`load=true` 的 location header 与 frontmatter 保留由 `tools/find-skill/rank` 覆盖，本向量只断言全文；全程无ProcCall |
 | ` tools/find-skill/search-output ` | 原源码| ` / Users/genius/project/ai/pkg/tools/find_skill.go : 259 -281 ` （限5 条、` - name : desc ` + ` Path : ` 行、无FilePath 时` ( from index …) ` 标记、尾部提示行）| ` trim : trailing ` | ` tests/vectors/tools/find-skill/search-output.json ` | 7 个skill / 6 命中验证限5 条与输出格式；无path 条目验证` ( from index …) ` 标记。按 W5-D5 / P13 已改为 7 级 relevance rank + 稳定并列 + 上限 5；字典序仅为旧实现的非等价偏离，已撤销。150 rune 描述截断未实现（TA 无rune 截断原语，保留全文）。发现路径：AionUi 接入session a1795694347275-0 中模型因缺提示行而未能加载subagent 技能，用户问题未被回答 |
-| `tools/find-skill/rank` | 原源码 + 规格推导（P13/A7/W5-D5） | `/Users/genius/project/ai/pkg/tools/find_skill.go:113-140,160-196,209-227,245-287,305-367`；`docs/design/prompt-injection.md:130-143`（排序行「数字越小越相关」）；`.pge/w5-decisions.md` W5-D5；W5-2 `modules/tools/skill_stats.ta:record_usage` | `trim:trailing` | `tests/vectors/tools/find-skill/rank.json` | 18 个案例覆盖 exact/alias/keyword/category/use_when/description/name 子串 7 级 rank、大小写不敏感、同 rank 稳定保留输入顺序、上限 5、缺失 query 精确报错、无结果固定文案、name 单独提示、load 已加载 skill 的 location header + 全文与磁盘回退保留 frontmatter，并断言 search/load 经 W5-2 stats 增加 usage 计数。W5-3b 补入 2 条：`rank-direction-lower-rank-first-across-layers` 用单个 query 同时命中 alias(rank 1) 与 description(rank 5)，断言低 rank 在前并钉死「数字越小越相关」方向（原 16 case 全为单层命中，无法捕获整体优先级取负）；`pathless-from-index-marker` 恢复无 path skill 的 `(from index — skill may not be currently loaded)` 逐条标记断言，并断言该条目不记 usage、同 query 命中的已加载条目正常记 usage（来源 `find_skill.go:270-281` 与既有 `tools/find-skill/search-output` 来源登记）。**按契约实现，非偏离**：排序不再是名字典序（旧 `search-output` 向量的字典序期望已由本向量取代）。 |
+| `tools/find-skill/skill-index` | 原源码 + 实测 | `/Users/genius/project/ai/pkg/tools/find_skill.go:44-49`（默认路径 `$HOME/.ai/skill-index.json`）、`175-244`（Phase1 direct 命中登记 directMatches 并跳过 Phase2 重排名；Phase2 按 aliases(rank1)/keywords(rank2)/categories(rank3)/use_when(rank4) OR 单 token 匹配；未加载条目以无 path 形式返回）、`384-402`（loadSkillIndex）；index 条目内容摘自真实 `~/.ai/skill-index.json` 的 subagent/tmux/agent-browser 条目（2026-11 实读：subagent frontmatter description 无 "subagent" 字样，纯 frontmatter 匹配搜不到，任务书 W14 根因）；任务书 W14 V1-V4/V6 | `trim:trailing` | `tests/vectors/tools/find-skill/skill-index.json` | 8 个 case（W14-fix-round1 起：`tools/find-skill/skill-index` 与 `index-missing` 在 tools_test 的 dispatch 显式路由到 cases 型 runner `run_rank_vector`，此前误入通用 `run_steps` 分支空转通过，Evaluator 判 FAIL 后修复）：`subagent` 经 index keywords 命中（V1）、中文别名 `子代理` 与多词别名 `多 agent` 经 aliases 命中（V2，`matchTokens` 任一 token 命中即 true）、`pane` 经 tmux index keywords 命中（V3）、`browser automation screenshot` 经 frontmatter description 全 token 直配 rank5 且不被 Phase2 重排名（V4 回归）、`load=true name=code-rag` 按名加载不变（V4 回归）、仅存在于 index 的 `ones` 输出 `(from index — skill may not be currently loaded)` 且不记 usage（V6）；`browser automation cli` 同时命中已加载 agent-browser 的 desc 全 token 直配(rank5)与 index alias(本应 rank1)，断言整段输出顺序为 use_when rank4 的 index-only `shell-tools` 在前、agent-browser 保持 rank5 在后（若 Phase2 重排名则 alias rank1 会使 agent-browser 排到最前，断言 FAIL）——V4「直配不被 Phase2 重排名」的可观察等价 case（`find_skill.go:175-196,259-261`）；每个 search case 断言恰好一次 `read:$HOME/.ai/skill-index.json`。**机制偏离（登记）**：原版在 `NewFindSkillTool` 构造时读一次 index，ai6 无构造 seam，改为 search 分支经注入 Fs 惰性读一次，路径与读取失败降级语义一致。 |
+| `tools/find-skill/index-missing` | 原源码 | `/Users/genius/project/ai/pkg/tools/find_skill.go:384-402`（loadSkillIndex 读不到返回 nil 即静默跳过 Phase2，不报错；坏 JSON 同路径降级，由 config_test 的 parse_skill_index 单测覆盖）；任务书 W14 V5 | `trim:trailing` | `tests/vectors/tools/find-skill/index-missing.json` | index 文件缺失时 search 不报错，frontmatter description 匹配路径不受影响，仍恰好一次 index 读调用（返回 nil 后降级为无 index）。 |
+| `tools/find-skill/rank` | 原源码 + 规格推导（P13/A7/W5-D5） | `/Users/genius/project/ai/pkg/tools/find_skill.go:113-140,160-196,209-227,245-287,305-367`；`docs/design/prompt-injection.md:130-143`（排序行「数字越小越相关」）；`.pge/w5-decisions.md` W5-D5；W5-2 `modules/tools/skill_stats.ta:record_usage` | `trim:trailing` | `tests/vectors/tools/find-skill/rank.json` | 18 个案例覆盖 exact/alias/keyword/category/use_when/description/name 子串 7 级 rank、大小写不敏感、同 rank 稳定保留输入顺序、上限 5、缺失 query 精确报错、无结果固定文案、name 单独提示、load 已加载 skill 的 location header + 全文与磁盘回退保留 frontmatter，并断言 search/load 经 W5-2 stats 增加 usage 计数。W5-3b 补入 2 条：`rank-direction-lower-rank-first-across-layers` 用单个 query 同时命中 alias(rank 1) 与 description(rank 5)，断言低 rank 在前并钉死「数字越小越相关」方向（原 16 case 全为单层命中，无法捕获整体优先级取负）；`pathless-from-index-marker` 恢复无 path skill 的 `(from index — skill may not be currently loaded)` 逐条标记断言，并断言该条目不记 usage、同 query 命中的已加载条目正常记 usage（来源 `find_skill.go:270-281` 与既有 `tools/find-skill/search-output` 来源登记）。W14 更新：aliases/keywords/categories/use_when 数据源从 `input.skills` 字段改为真实形状的 `skill-index.json` fixture（`$HOME/.ai/skill-index.json`），`index-only` 条目移出 skills 列表、只存在于 index；search case 的 `fs_calls` 相应断言一次 index 读。18 个 case 的输出/排序/usage 期望在 Phase1(0/6/5)+Phase2(1-4) 两层语义下逐条复核不变（`rank-direction-lower-rank-first-across-layers` 的 alias(1) 先于 desc(5) 与原版双层语义一致，单函数合并 rank 已撤销）。**按契约实现，非偏离**：排序不再是名字典序（旧 `search-output` 向量的字典序期望已由本向量取代）。 |
 | ` tools/find/basic ` | * * 设计推导* * | ` docs/modules/03-tools.md ` §5 find 参数表（pattern/path/filePattern/limit ）与§6 find 调用约束；原项目无同名工具| ` trim : trailing ` | ` tests/vectors/tools/find/basic.json ` | 设计推导：` find < path> - type f - name < pattern>[- path < filePattern>] ` 经注入Proc 调用，` limit ` 在输出归一层截断；不启动真实find |
 | ` tools/change-workspace ` | * * 设计推导* * | ` docs/modules/03-tools.md ` §5 （只返回新cwd ，workspace 状态由ctl 层持有）；原项目` pkg/tools/change_workspace.go ` 仅作参数名/ 相对路径解析锚点| ` trim : trailing ` | ` tests/vectors/tools/change-workspace/basic.json ` | 设计推导：ai6 不在此工具内改进程cwd 、不解析symlink 、不查git root ；只返回解析后的新cwd 文本，环境切换留给ctl |
 
@@ -2038,3 +2040,47 @@ modules/llm（AC4 范围外）。
 | `ctl/kill-acp`、`ctl/kill-acp-write-failure`、`ctl/kill-layers`、`ctl/kill-cancel-converged`、`ctl/kill-force`、`ctl/no-tmux-dependency` | 规格推导 + 用户决定 | 原版 kill 只写 run.json 终态；无中央索引 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/*.json`、`tests/ctl_test.ta#run_kill_acp`/`run_no_tmux` | `registry_after` 删除，改为：registry.json 与播种一致 + 目标 `run.json` status=killed（权威终态断言不弱于旧缓存断言）。 |
 | `ctl/registry-lost-entry-reachable` | 用户验收场景（R2 更正） + 用户决定 | 可达性只依赖 `runs/*/run.json` 扫描（原版行为） | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/registry-lost-entry-reachable.json`、`tests/ctl_test.ta#run_registry_lost_entry` | `registry_after` 删除，改为：registry.json 与播种一致 + 目标 run.json=killed；ls/resolve/kill 可达性断言不变。 |
 | `ctl/registry-concurrent-merge` | 实测 + 用户决定 | W13-R 后语义：两个并发 serve 各自只写自己的 run.json + status.json，互不覆盖；registry.json 整文件读改写丢条目的旧病灶随索引退役消失 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/registry-concurrent-merge.json`、`tests/ctl_test.ta#run_registry_concurrent` | 向量文件仅改 `source` 描述；断言（两 run 合并视图 id/status 均 running，来自 `scan_raw`）不变。 |
+
+## W14 — find_skill 接入 skill-index.json（Phase2 检索）
+
+背景：run6 实测 `find_skill` 搜不到 subagent/tmux 技能。根因是原版 Go 的两阶段检索
+（Phase1 对已加载技能的 name/description 做 AND 全 token 匹配，rank 0/6/5；Phase2 读
+`~/.ai/skill-index.json`，对未被 Phase1 直接命中的条目按 aliases/keywords/categories/
+use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` 全仓无 skill-index
+引用，`rank_of` 的 rank 1-4 数据源恒为空（死代码）。纯 frontmatter 技能（如 subagent，
+其 frontmatter description 无 "subagent" 字样）因此永远搜不到。
+
+实现锚点：`find_skill.go:44-49`（默认路径 `$HOME/.ai/skill-index.json`）、`175-244`
+（两阶段 + directMatches 跳过）、`384-402`（loadSkillIndex 缺文件/坏 JSON 返回 nil 静默
+跳过 Phase2）。
+
+- 新增 `modules/config.ta` 纯函数 `skill_index_path` / `parse_skill_index`（坏 JSON 返回
+  nil，不报错；条目映射为 path 为空的 Skill，不进 system prompt 候选集），config 单测
+  覆盖坏 JSON / 形状不符 / 字段映射 / 默认路径规则。
+- `modules/tools/skills.ta` 的单函数 `rank_of` 撤销，改为 Phase1（`direct_rank`）+
+  Phase2（`index_rank`）两层；Phase1 直接命中者不进 Phase2 重排名，与原版一致——任务书
+  第 3 点指出的问题（同技能同时可取 rank1 与 rank5 时误取 rank1）由此对齐，非偏离。
+- **机制偏离（登记）**：原版在 `NewFindSkillTool` 构造时读一次 index；ai6 无构造 seam，
+  改为 search 分支经注入 Fs 惰性读一次，路径与失败降级语义一致（见
+  `tools/find-skill/skill-index` 条目内注）。
+- 休眠向量 `tools/find-skill/query-load`、`tools/find-skill/search-output` 未执行
+  （断言已由 `tools/find-skill/rank` 取代，见既有登记），其 `input.skills` 内的
+  aliases/keywords 字段在新语义下不再参与 search，仅存档不再代表可执行期望。
+
+### W14-fix-round1（Evaluator 复审两项违反的修复）
+
+- **A 空转向量**：`tools/find-skill/skill-index` 与 `tools/find-skill/index-missing`
+  此前未在 `run_vector` 的 dispatch 路由到 cases 型 runner，落入通用 `run_steps` 分支
+  （空 registry 报 `unknown tool`、`expect_bool(false, nil)` 空转通过），7 个 case 一条
+  都没跑。修复后统一走 `run_rank_vector`，V1-V6 与新增 V4 等价 case
+  （`v4c-direct-desc-kept-over-index-alias`，见 skill-index 条目）真实执行；自证：临时
+  改错一条断言确认 FAIL 再还原。首次真实执行暴露 `v4b-load-by-name-unchanged` 的期望
+  output 缺 location header（向量数据未经执行验证时写错）；按原版已验证格式
+  （rank.json `load-loaded-skill-with-location-header`，`find_skill.go` loadSkill 输出
+  `> Skill location: <path>` + `> Replace {baseDir} …` + 空行 + 文件原文）修正期望，
+  非改断言迁就实现。config_test 的 `skill_index_path` 断言由长度比较改为
+  `expect_str` 完整值。
+- **B 文档未更新**：补 `docs/modules/03-tools.md` R3.12（删「按名字字典序」偏离陈述，
+  改为双层 relevance rank + index 惰性读语义）、R3.10 向量映射行；
+  `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
+  降级）与规则→向量覆盖表行。

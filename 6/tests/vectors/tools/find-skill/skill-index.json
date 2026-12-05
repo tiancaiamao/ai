@@ -1,0 +1,199 @@
+{
+  "id": "tools/find-skill/skill-index",
+  "module": "tools",
+  "source": "原源码 /Users/genius/project/ai/pkg/tools/find_skill.go:44-49（默认路径 $HOME/.ai/skill-index.json）、175-244（Phase1 direct 命中不进 Phase2 重排名；Phase2 按 aliases/keywords/categories/use_when OR 单 token 匹配；未加载条目以无 path 形式返回）、384-402（loadSkillIndex）；index 条目内容摘自真实 ~/.ai/skill-index.json 的 subagent/tmux/agent-browser 条目（2026-11 实读）；任务书 W14 V1-V6",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "cwd": "/workspace",
+    "timeoutSec": 120,
+    "maxChars": 10000,
+    "roleTools": [],
+    "allowedRoots": [
+      "/workspace"
+    ],
+    "homeDir": "/home/tester",
+    "clock": 7,
+    "files": {
+      "/skills/subagent/SKILL.md": "---\nname: subagent\n---\n# subagent\n",
+      "/skills/tmux/SKILL.md": "---\nname: tmux\n---\n# tmux\n",
+      "/skills/agent-browser/SKILL.md": "---\nname: agent-browser\n---\n# agent-browser\n",
+      "/skills/code-rag/SKILL.md": "---\nname: code-rag\n---\n# code-rag\n",
+      "/home/tester/.ai/skill-index.json": "{\"version\": 1, \"entries\": [{\"name\": \"subagent\", \"description\": \"Generic guide for controlling subagents with ai serve/send/watch/kill; shared spawn/cleanup lifecycle referenced by all subagent-based skills.\", \"aliases\": [\"子代理\", \"sub-agent\", \"spawn agent\", \"多 agent\", \"ai serve\"], \"keywords\": [\"subagent\", \"serve\", \"send\", \"watch\", \"kill\", \"spawn\", \"tmux\", \"background\"], \"use_when\": [\"spawning and controlling subagents\", \"building multi-agent workflows\"], \"categories\": [\"orchestration\"]}, {\"name\": \"tmux\", \"description\": \"Use tmux for background tasks, TUI testing, and debugging layouts: full observability and direct interaction instead of background bash.\", \"aliases\": [\"terminal multiplexer\", \"后台任务\", \"tmux session\", \"终端复用\"], \"keywords\": [\"tmux\", \"session\", \"pane\", \"attach\", \"detach\", \"background\", \"TUI\"], \"use_when\": [\"running long builds or servers in the background\", \"testing TUI applications\"], \"categories\": [\"system\", \"development\"]}, {\"name\": \"agent-browser\", \"description\": \"Browser automation CLI for public pages, screenshots and DOM extraction.\", \"aliases\": [\"browser automation\", \"web automation\", \"headless browser\"], \"keywords\": [\"navigate\", \"click\", \"screenshot\", \"DOM\"], \"use_when\": [\"screenshotting or scraping a public page\"], \"categories\": [\"browser\", \"automation\"]}, {\"name\": \"ones\", \"description\": \"ONES open API explorer for project management entities.\", \"aliases\": [\"ONES API\"], \"keywords\": [\"ones\", \"project management\"], \"use_when\": [\"querying ONES work items\"], \"categories\": [\"development\"]}, {\"name\": \"shell-tools\", \"description\": \"Shell command helpers for building CLI tools.\", \"aliases\": [\"shell helpers\"], \"keywords\": [\"cli\", \"shell\"], \"use_when\": [\"writing cli utilities\"], \"categories\": [\"development\"]}]}"
+    },
+    "skills": [
+      {
+        "name": "subagent",
+        "description": "所有需要子 agent 的技能都应参考此技能，而非重复定义 serve/send/watch/kill 生命周期。",
+        "path": "/skills/subagent/SKILL.md"
+      },
+      {
+        "name": "tmux",
+        "description": "Use tmux for background tasks, TUI testing, and debugging layouts.",
+        "path": "/skills/tmux/SKILL.md"
+      },
+      {
+        "name": "agent-browser",
+        "description": "Browser automation CLI for public pages, screenshots and DOM extraction.",
+        "path": "/skills/agent-browser/SKILL.md"
+      },
+      {
+        "name": "code-rag",
+        "description": "Search and read code by keyword.",
+        "path": "/skills/code-rag/SKILL.md"
+      }
+    ],
+    "cases": [
+      {
+        "name": "v1-index-keyword-subagent",
+        "args": {
+          "query": "subagent"
+        },
+        "expect": {
+          "ok": true,
+          "output_contains": [
+            "- subagent:",
+            "Path: /skills/subagent/SKILL.md",
+            "Use find_skill with name=<skill_name> and load=true to read the full skill."
+          ],
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "subagent": 1
+          }
+        }
+      },
+      {
+        "name": "v2-index-alias-chinese",
+        "args": {
+          "query": "子代理"
+        },
+        "expect": {
+          "ok": true,
+          "output_contains": [
+            "- subagent:",
+            "Path: /skills/subagent/SKILL.md"
+          ],
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "subagent": 1
+          }
+        }
+      },
+      {
+        "name": "v2b-index-alias-multitoken",
+        "args": {
+          "query": "多 agent"
+        },
+        "expect": {
+          "ok": true,
+          "output_contains": [
+            "- subagent:",
+            "Path: /skills/subagent/SKILL.md"
+          ],
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "subagent": 1
+          }
+        }
+      },
+      {
+        "name": "v3-index-keyword-tmux",
+        "args": {
+          "query": "pane"
+        },
+        "expect": {
+          "ok": true,
+          "output_contains": [
+            "- tmux:",
+            "Path: /skills/tmux/SKILL.md"
+          ],
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "tmux": 1
+          }
+        }
+      },
+      {
+        "name": "v4-regression-frontmatter-desc-direct",
+        "args": {
+          "query": "browser automation screenshot"
+        },
+        "expect": {
+          "ok": true,
+          "output_contains": [
+            "- agent-browser:",
+            "Path: /skills/agent-browser/SKILL.md"
+          ],
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "agent-browser": 1
+          }
+        }
+      },
+      {
+        "name": "v4b-load-by-name-unchanged",
+        "args": {
+          "name": "code-rag",
+          "load": true
+        },
+        "expect": {
+          "ok": true,
+          "output": "> Skill location: /skills/code-rag\n> Replace {baseDir} in the content below with that directory.\n\n---\nname: code-rag\n---\n# code-rag\n",
+          "fs_calls": [
+            "read:/skills/code-rag/SKILL.md"
+          ],
+          "counts": {
+            "code-rag": 1
+          }
+        }
+      },
+      {
+        "name": "v6-index-only-marker",
+        "args": {
+          "query": "ones"
+        },
+        "expect": {
+          "ok": true,
+          "output_contains": [
+            "- ones: ONES open API explorer for project management entities.\n  (from index — skill may not be currently loaded)"
+          ],
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "ones": 0,
+            "subagent": 0
+          }
+        }
+      },
+      {
+        "name": "v4c-direct-desc-kept-over-index-alias",
+        "args": {
+          "query": "browser automation cli"
+        },
+        "expect": {
+          "ok": true,
+          "output": "- shell-tools: Shell command helpers for building CLI tools.\n  (from index — skill may not be currently loaded)\n- agent-browser: Browser automation CLI for public pages, screenshots and DOM extraction.\n  Path: /skills/agent-browser/SKILL.md\nUse find_skill with name=<skill_name> and load=true to read the full skill.",
+          "fs_calls": [
+            "read:/home/tester/.ai/skill-index.json"
+          ],
+          "counts": {
+            "agent-browser": 1,
+            "shell-tools": 0
+          }
+        }
+      }
+    ]
+  }
+}
