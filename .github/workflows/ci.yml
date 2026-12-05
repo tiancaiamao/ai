@@ -67,14 +67,33 @@ jobs:
       - name: Build tinyactor toolchain
         run: make -C tinyactor
 
+      # 安装根契约（tinyactor #573 / PR #575）：分发单位是安装根——tavm /
+      # tinyactor / lib/*.so / lib/*.ta / lib/bootstrap.tabc 必须同树配套，
+      # 且 bootstrap.tabc 最后拷（种子必须比 lib/bootstrap/*.ta 新），否则
+      # checkout 的 mtime 偏斜会让 ensure_tavm_driver 在运行期触发 driver
+      # seed 自重建，而裸 clone 里重建解析模块需要 vendor/ → 直接失败。
+      # 注：pinned ref ai6-baseline-2026-12-01（fd49675）早于 #573 的
+      # `make install PREFIX` 目标（随 PR #575 合入 main），故这里按
+      # install recipe 的同一拷贝顺序复刻安装根；pin 升级越过 #573 后
+      # 可换回 `make -C tinyactor install PREFIX=$GITHUB_WORKSPACE/ta-home`。
+      # 裸 clone 只用于构建，不作为 TINYACTOR_HOME。
+      - name: Assemble install root (ta-home)
+        run: |
+          mkdir -p ta-home/lib/bootstrap
+          cp tinyactor/tavm tinyactor/tinyactor ta-home/
+          for f in tinyactor/lib/*.so; do [ -e "$f" ] && cp "$f" ta-home/lib/; done
+          cp tinyactor/lib/*.ta ta-home/lib/
+          cp tinyactor/lib/bootstrap/*.ta ta-home/lib/bootstrap/
+          cp tinyactor/lib/bootstrap.tabc ta-home/lib/
+
       - name: Vendor pinned deps
-        run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+        run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
       - name: Run ta tests
-        run: make -C 6 test TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+        run: make -C 6 test TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
       - name: Run scenario tests
-        run: make -C 6 test-scenarios TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+        run: make -C 6 test-scenarios TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
       - name: Run offline smoke
-        run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/tinyactor
+        run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
