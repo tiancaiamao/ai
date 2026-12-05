@@ -1,0 +1,25 @@
+{
+  "id": "acp/model-switch-derived-deps",
+  "module": "acp",
+  "source": "实测缺陷：src/main.ta set_config_option 路径 SetModelDeps 基座用装配期静态 deps（agent_deps_of），recompute 派生字段（system/tool_specs/budget）不随新模型更新；src/deps.ta agent_deps_current 注释（W3-1b）已指明活跃 deps 应从 wrapper 取（depref 初值即如此，main.ta acp_runtime）；原版逐请求 GetModel 语义 /Users/genius/project/ai/pkg/agent/loop.go:32；任务书 W13-M 目标 3",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "model_value": "p2/m2",
+    "static": {
+      "system": "static-build-default-system",
+      "known_tools": [],
+      "llm_script": ["start", "text_delta:W13-DERIVED-REPLY", "done:9:1"]
+    },
+    "wrapper": {
+      "system": "wrapper-recomputed-system",
+      "known_tools": [],
+      "llm_script": ["start", "text_delta:W13-DERIVED-REPLY", "done:9:1"]
+    }
+  },
+  "expect": {
+    "llm_requests": 1,
+    "static_llm_requests": 0,
+    "request_body_model": "m2",
+    "request_body_system": "wrapper-recomputed-system"
+  }
+}

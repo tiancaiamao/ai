@@ -1,7 +1,7 @@
 {
   "id": "ctl/serve-stale-view",
   "module": "ctl",
-  "source": "用户机器实测：~/.ai/runs/registry.json 中 status=running 的历史条目 PID 已死；读视图应视为 stale 且不写回缓存。原版无并发准入闸门（grep 证据见 ctl/no-run-limit）。原 R7.10/R7.11 的「serve 启动时收敛并释放槽」已撤销。",
+  "source": "用户机器实测：~/.ai/runs/registry.json 中 status=running 的历史条目 PID 已死；读视图应视为 stale 且不写回缓存。原版无并发准入闸门（grep 证据见 ctl/no-run-limit）。原 R7.10/R7.11 的「serve 启动时收敛并释放槽」已撤销。；W13-R（用户明确决定）：registry.json 中央索引退役（原版 Go grep 0 命中），serve 不读不写 registry.json，视图只来自 runs/*/run.json 扫描",
   "normalize": [
     "sort:fields",
     "trim:trailing"
@@ -33,14 +33,6 @@
   },
   "expect": {
     "code": 0,
-    "registry_after": {
-      "run-s1": "failed",
-      "run-s2": "failed",
-      "run-s3": "failed",
-      "run-s4": "failed",
-      "run-s5": "failed",
-      "run-new": "running"
-    },
     "view_after": {
       "run-s1": "failed",
       "run-s2": "failed",

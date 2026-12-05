@@ -1528,9 +1528,13 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
   idleState, cfg, agentBox) {
   let idleDeps = idle_deps_of(deps, cfg)
   receive {
-    SetAgentModel(model, key) -> {
+        SetAgentModel(model, key) -> {
       let _ = api_key_set(key_holder, key)
-      wrapper_loop(recompute(deps, model), holder, active, key_holder, busy, pendingFollow,
+      let next_deps = recompute(deps, model)
+      // W13-M：常驻 actor 的 deps 快照同步更新（与 ACP reuse actor 同根源）；
+      // 不中断在途 turn，下一条 prompt 即用新模型。
+      if null?(active) { 0 } else { agent_loop.update_deps(active, next_deps) }
+      wrapper_loop(next_deps, holder, active, key_holder, busy, pendingFollow,
         recompute, idleState, cfg, agentBox)
     }
     AgentSessionSwitch(_sid) ->

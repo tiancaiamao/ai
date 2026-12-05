@@ -40,6 +40,9 @@ type AgentControl {
   ToolReadyPid(pid : Pid)
   RecoveryAsk(reply : Pid)
   RecoveryAnswer(allowed : Bool)
+  // W13-M：装配层切模型后投递活跃 deps；对齐原版 GetModel() 逐请求回读语义
+  // （pkg/agent/loop.go:32 每次请求前取模型），消除 actor spawn 时的模型快照。
+  DepsSet(next : types.Deps)
   MetaAsk(reply : Pid)
   // W6-FINAL/F1：测试观测点，只读外层持有的消息（隐藏标记保留）。
   MessagesAsk(reply : Pid)
@@ -626,6 +629,16 @@ fn os_set_fingerprint(st, fp) {
     OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
       messages, seq, traceId, turnSpan, recovered, hydrated, meta, _) ->
       OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+  }
+}
+
+// W13-M：只换 deps（模型/派生字段），不动会话状态（messages/queue/cancel 语义）。
+fn os_set_deps(st, next) {
+  match st {
+    OuterState(_, sink, queue, cancelled, running, inner, streams, tools,
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp) ->
+      OuterState(next, sink, queue, cancelled, running, inner, streams, tools,
         messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
   }
 }
@@ -1647,6 +1660,8 @@ fn outer_loop(st: OuterState) {
       if os_cancelled(st) { notify_cancel(pid) } else { 0 }
       outer_loop(os_set_streams(st, list.append(os_streams(st), cons(pid, nil))))
     }
+    // W13-M：切模型后装配层投递新 deps；在途 turn 不中断，下一 turn 生效。
+    DepsSet(next) -> outer_loop(os_set_deps(st, next))
     FingerprintUpdate(fp) -> outer_loop(os_set_fingerprint(st, option.Some(fp)))
     ToolReadyPid(pid) -> {
       if os_cancelled(st) { notify_cancel(pid) } else { 0 }
@@ -1730,6 +1745,9 @@ pub fn spawn_idle(deps, sink) -> Pid {
     outer_loop(base)
   })
 }
+
+// W13-M：给常驻 actor 更新 deps（模型切换）；不中断在途 turn，排队 prompt 用新 deps。
+pub fn update_deps(agent, d) { let _ = send(agent, DepsSet(d)); 0 }
 
 // 机械保险：一次跑完 OuterState 全部 14 个字段的 getter 与最终值断言。
 // 该 probe 不覆盖每个 setter 路径；逐 setter 覆盖见 outer_state_setters_probe。

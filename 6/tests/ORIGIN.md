@@ -119,16 +119,9 @@ docs/modules 现有 160 条 distinct 规则中，清单纳入 95 条；其余 65
 | ` agent/text-only ` | 原源码| ` / Users/genius/project/ai/pkg/agent/event.go : 60 -67 ` 事件名；` docs/modules/06-agent.md ` §7 | ` drop : ts `, ` sort : fields ` | ` tests/vectors/agent/text-only.json ` | 依据设计§5 P0 Feature 4 (1) ：纯文本回复仅一个TurnEnd ，WAL 含user+assistant |
 | ` ctl/flags ` | 原源码| ` / Users/genius/project/ai/subcommand/run/watch_model.go : 413 -415 ` 、` / Users/genius/project/ai/subcommand/send/send.go : 24 ` | ` sort : fields ` | ` tests/vectors/ctl/flags.json ` | 现有CLI 接受` - - pretty ` / ` - - timeout ` ；未知flag 报错|
 | `ctl/serve-idfile` | 原源码 + 用户验收场景 | `/Users/genius/project/ai/subcommand/run/run.go:352-353`（id-file 写 `id+"\n"`）；B1 Bug 3（2026-11-28 实测 `ID=$(cat $ID_FILE)` 互操作失败） | `sort:fields`, `replace:HOME`, `trim:trailing` | `tests/vectors/ctl/serve-idfile.json` | B1 起公开 id-file 与原版逐字对齐；ai6 控制面元数据拆到 `<run_dir>/run.json`（socket/pid/role 等），是有意拆分而非等价：原版元数据文件名同为 run.json。 |
-| `ctl/no-run-limit` | 原源码 + 实测 | 原版源码 grep（`pkg`/`subcommand`/`cmd` 中 `max 5 concurrent runs`、`MAX_RUNS`、`concurrent runs`、`acquire_slot` 均 0 命中，exit=1）；用户机器实测（`~/.ai/runs/registry.json` 5381 条、29 条 running，`bin/ai serve` exit=2 + `limit reached: max 5 concurrent runs`，id-file 未写） | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/no-run-limit.json` | registry 历史 running 不是准入闸门；7 个 serve 全部成功且缓存历史状态不变。B1 round 3 恢复 R7.11 后口径改为 live+subagent，本向量仍成立。 |
-| `ctl/limit-6` | 规格推导 | `docs/design/agent-control.md` C12/O16/A5；`docs/design/GAPS.md` G3.7；`AGENTS.md`「Subagent 纪律」；B1-eval E4 裁定建议 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6.json` | B1 round 3 恢复：5 个 stopped 的 subagent run 依次启动后变 live，第 6 个 exit=2、stderr 固定、不写 id-file/registry。原版无等价上限，属 ai6 超集非等价。 |
-| `ctl/limit-6-live-subagent` | 规格推导 | 同上；B1-eval E4「只数 PID 存活且带 subagent 标记的 run」 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6-live-subagent.json` | 5 个 live+subagent + 新 run = 6，拒绝且不产生 id-file/listen/registry 写入；断言逐项读取 subagent 标记。 |
-| `ctl/limit-6-live-no-subagent` | 规格推导 | C12 对象是 subagent；B1-eval E4 真机 24 live run 中带标记仅 2 个 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6-live-no-subagent.json` | 6 个 PID 存活但无 subagent 标记的 run 不触发闸门；第 7 个 serve 正常写 id-file。 |
-| `ctl/limit-6-stale-plus-live` | 规格推导 | R7.10 只读 stale 视图 + C12；B1-eval E4 真机缓存口径 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6-stale-plus-live.json` | 20 个 PID 已死的 running 只算 stale，2 个 live+subagent 不挡第 3 槽；视图正确且不写历史状态。 |
-| `ctl/limit-6-cache-rebuild-missing` | 规格推导 | `docs/modules/07-ctl-subagent.md` §4「registry.json 只是可丢弃索引缓存」；B1-eval E4 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6-cache-rebuild-missing.json` | registry 文件缺失时从 status.json/run.json/subagent 重建，允许启动并写回缓存。 |
-| `ctl/limit-6-cache-rebuild-truncated` | 规格推导 | 同上；registry.json 半截 JSON 必须被当作空缓存而非准入依据 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6-cache-rebuild-truncated.json` | 截断缓存同样允许启动；视图与缺失场景一致，证明缓存可重建。 |
-| `ctl/limit-6-after-release` | 规格推导 | C12/O16 的可释放性；B1-eval E4 无损方案 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6-after-release.json` | 撤掉 5 个 live subagent 中一个标记后计数降到 4，新 run 被允许；断言只读取剩余 4 个标记。 |
+| `ctl/no-run-limit` | 原源码 + 实测 + 用户决定 | 原版源码 grep（`pkg`/`subcommand`/`cmd` 中 `max 5 concurrent runs`、`MAX_RUNS`、`concurrent runs`、`acquire_slot` 均 0 命中，exit=1）；用户机器实测（`~/.ai/runs` ~5952 个历史 run 目录时 `bin/ai serve` 启动 ~3.6s，干净 HOME 仅 ~69ms，唯一变量是 run 目录数）；W12-1（本次会话）用户明确决定移除 ai6 自加的 ≤5 并发闸门 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/no-run-limit.json`、`tests/ctl_test.ta#run_no_run_limit` | W12-1 强化：7 个历史 run 均为 PID 存活且带 `subagent` 标记的 live subagent run，7 个新 serve 仍全部成功（code=0、7 个 id-file 写入、无 `limit reached` 文案）、缓存历史状态不变，且启动调用序中无 runs 目录 `list` 扫描（`register_run` 增量写缓存，启动与历史 run 数量解耦）。原 `ctl/limit-6*` 7 个向量随闸门移除一并删除，规则非 weaken 而是整体移除（见 W12-1 小节）。 |
 
-| ` ctl/registry-isolation ` | 规格推导| ` docs/design.md ` §4.1 / §4.2 、` docs/modules/07-ctl-subagent.md ` §5 R7.12 ；锚点原版` subcommand/run/tui/meta.go : 47 -67 ` （` ~ / . ai/runs ` ）| ` sort : fields `, ` replace : HOME `, ` trim : trailing ` | ` tests/vectors/ctl/registry-isolation.json ` | 有意偏离：ai6 只读` ~ / . ai/runs ` ；断言旧` ~ / . ai/runs ` 零fs/proc/socket 访问，旧文件内容不变 A2 就地更新：base 从 `~/.ai6` 切到 `~/.ai`，fixture/期望路径随新 base 改变，行为断言不变。 |
+| ` ctl/registry-isolation ` | 规格推导| ` docs/design.md ` §4.1 / §4.2 、` docs/modules/07-ctl-subagent.md ` §5 R7.12 ；锚点原版` subcommand/run/tui/meta.go : 47 -67 ` （` ~ / . ai/runs ` ）；W12-1 断言反转：启动不再扫描 runs 目录 | ` sort : fields `, ` replace : HOME `, ` trim : trailing ` | ` tests/vectors/ctl/registry-isolation.json ` | 有意偏离：ai6 只读` ~ / . ai/runs ` ；断言旧` ~ / . ai/runs ` 零fs/proc/socket 访问，旧文件内容不变。W12-1 起断言 serve 启动调用序中**无** runs 目录 `list` 扫描（`register_run` 增量写缓存，启动与历史 run 数解耦）。A2 就地更新：base 从 `~/.ai6` 切到 `~/.ai`，fixture/期望路径随新 base 改变，行为断言不变。 |
 | ` ctl/tmux-naming ` | 规格推导| 原版` skills/subagent/SKILL.md ` 的` agent- $ RUN_ID-* ` 命名纪律；` docs/modules/07-ctl-subagent.md ` §5 R7.12 （slug `[a-z0-9-] ` ）| ` sort : fields `, ` trim : trailing ` | ` tests/vectors/ctl/tmux-naming.json ` | slug 规则来自设计；空格丢弃而非替换；断言fake proc 的argv 与slug 字符集合法性|
 | `acp/watch-seq` | 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:616-653` `followWatch`（每 update `seq++`、结束无条件 stderr `__seq:%d` 单行）；`docs/design/agent-control.md` §3.3 C8/D5/D9 | `drop:ts`, `sort:fields` | `tests/vectors/acp/watch-seq.json` | 断言 from_seq 起点接续（行内 seq 从 from_seq+1 起）与结束 `__seq` 终值单调递增。非等价/推导：①`__seq` 只在 watch 结束 stderr 输出单行（契约 C8/D5/D9「不每行输出一个」+原版 :652），任务书 C「每条事件行带单调递增的 __seq 输出」解释为「每条事件行使 seq 计数递增」——原版 ACPUpdate 无 Seq 字段，envelope 不落 seq；②跨 follow 接续的持久起点 `run.json` 的 `watchSeq` 字段是 ai6 推导（原版 fromSeq CLI 恒 0），依据任务书 C/向量 4「不倒退不重复」指 seq 值。 |
 | `agent/events-mirror` | 原源码 | `/Users/genius/project/ai/subcommand/run/run.go:380-419` `mirror`（只镜像 `_turn_end`、每 turn 恰一次）；`/Users/genius/project/ai/subcommand/run/acp.go:776-778` `meta`（success=Error==""）；`docs/modules/06-agent.md` §3 TurnEnd 不变量 | `drop:ts`, `sort:fields` | `tests/vectors/agent/events-mirror.json` | 断言每次 TurnEnd 恰好一次镜像回调（`events_mirror_calls: ["true:"]` 单元素=恰一次）。error/cancelled/max_turns 的映射由 `tests/vectors/ctl/events-since-seq.json` 的 mirror_reason_cases 覆盖（推导依据同该条目）。 |
@@ -239,7 +232,9 @@ docs/modules 现有 160 条 distinct 规则中，清单纳入 95 条；其余 65
 | ` tools/path/escape ` | 模块文档| ` docs/modules/03-tools.md ` §5 / §6 R3.3 （解析后必须在允许根目录内）| ` trim : trailing ` | ` tests/vectors/tools/path/escape.json ` | ` .. / .. / etc/passwd ` 归一为` / etc/passwd ` 后越界；` fs_calls=[] ` 、` proc_calls=[] ` 证明没有读写或进程调用|
 | ` tools/find-skill/query-load ` | 原源码+ 模块文档| ` / Users/genius/project/ai/pkg/tools/find_skill.go : 102 -176, 259 -281, 315 -327 ` ；skill 字段来自` modules/config.ta : 21 -24 ` ；` docs/modules/03-tools.md ` §5 / §6 R3.10/R3.12 | ` trim : trailing ` | ` tests/vectors/tools/find-skill/query-load.json ` | 6 个查询覆盖name/description/aliases/keywords/useWhen/categories ；搜索结果含` Path : ` 行与尾部load 提示（:270-281 ）；`load=true` 的 location header 与 frontmatter 保留由 `tools/find-skill/rank` 覆盖，本向量只断言全文；全程无ProcCall |
 | ` tools/find-skill/search-output ` | 原源码| ` / Users/genius/project/ai/pkg/tools/find_skill.go : 259 -281 ` （限5 条、` - name : desc ` + ` Path : ` 行、无FilePath 时` ( from index …) ` 标记、尾部提示行）| ` trim : trailing ` | ` tests/vectors/tools/find-skill/search-output.json ` | 7 个skill / 6 命中验证限5 条与输出格式；无path 条目验证` ( from index …) ` 标记。按 W5-D5 / P13 已改为 7 级 relevance rank + 稳定并列 + 上限 5；字典序仅为旧实现的非等价偏离，已撤销。150 rune 描述截断未实现（TA 无rune 截断原语，保留全文）。发现路径：AionUi 接入session a1795694347275-0 中模型因缺提示行而未能加载subagent 技能，用户问题未被回答 |
-| `tools/find-skill/rank` | 原源码 + 规格推导（P13/A7/W5-D5） | `/Users/genius/project/ai/pkg/tools/find_skill.go:113-140,160-196,209-227,245-287,305-367`；`docs/design/prompt-injection.md:130-143`（排序行「数字越小越相关」）；`.pge/w5-decisions.md` W5-D5；W5-2 `modules/tools/skill_stats.ta:record_usage` | `trim:trailing` | `tests/vectors/tools/find-skill/rank.json` | 18 个案例覆盖 exact/alias/keyword/category/use_when/description/name 子串 7 级 rank、大小写不敏感、同 rank 稳定保留输入顺序、上限 5、缺失 query 精确报错、无结果固定文案、name 单独提示、load 已加载 skill 的 location header + 全文与磁盘回退保留 frontmatter，并断言 search/load 经 W5-2 stats 增加 usage 计数。W5-3b 补入 2 条：`rank-direction-lower-rank-first-across-layers` 用单个 query 同时命中 alias(rank 1) 与 description(rank 5)，断言低 rank 在前并钉死「数字越小越相关」方向（原 16 case 全为单层命中，无法捕获整体优先级取负）；`pathless-from-index-marker` 恢复无 path skill 的 `(from index — skill may not be currently loaded)` 逐条标记断言，并断言该条目不记 usage、同 query 命中的已加载条目正常记 usage（来源 `find_skill.go:270-281` 与既有 `tools/find-skill/search-output` 来源登记）。**按契约实现，非偏离**：排序不再是名字典序（旧 `search-output` 向量的字典序期望已由本向量取代）。 |
+| `tools/find-skill/skill-index` | 原源码 + 实测 | `/Users/genius/project/ai/pkg/tools/find_skill.go:44-49`（默认路径 `$HOME/.ai/skill-index.json`）、`175-244`（Phase1 direct 命中登记 directMatches 并跳过 Phase2 重排名；Phase2 按 aliases(rank1)/keywords(rank2)/categories(rank3)/use_when(rank4) OR 单 token 匹配；未加载条目以无 path 形式返回）、`384-402`（loadSkillIndex）；index 条目内容摘自真实 `~/.ai/skill-index.json` 的 subagent/tmux/agent-browser 条目（2026-11 实读：subagent frontmatter description 无 "subagent" 字样，纯 frontmatter 匹配搜不到，任务书 W14 根因）；任务书 W14 V1-V4/V6 | `trim:trailing` | `tests/vectors/tools/find-skill/skill-index.json` | 8 个 case（W14-fix-round1 起：`tools/find-skill/skill-index` 与 `index-missing` 在 tools_test 的 dispatch 显式路由到 cases 型 runner `run_rank_vector`，此前误入通用 `run_steps` 分支空转通过，Evaluator 判 FAIL 后修复）：`subagent` 经 index keywords 命中（V1）、中文别名 `子代理` 与多词别名 `多 agent` 经 aliases 命中（V2，`matchTokens` 任一 token 命中即 true）、`pane` 经 tmux index keywords 命中（V3）、`browser automation screenshot` 经 frontmatter description 全 token 直配 rank5 且不被 Phase2 重排名（V4 回归）、`load=true name=code-rag` 按名加载不变（V4 回归）、仅存在于 index 的 `ones` 输出 `(from index — skill may not be currently loaded)` 且不记 usage（V6）；`browser automation cli` 同时命中已加载 agent-browser 的 desc 全 token 直配(rank5)与 index alias(本应 rank1)，断言整段输出顺序为 use_when rank4 的 index-only `shell-tools` 在前、agent-browser 保持 rank5 在后（若 Phase2 重排名则 alias rank1 会使 agent-browser 排到最前，断言 FAIL）——V4「直配不被 Phase2 重排名」的可观察等价 case（`find_skill.go:175-196,259-261`）；每个 search case 断言恰好一次 `read:$HOME/.ai/skill-index.json`。**机制偏离（登记）**：原版在 `NewFindSkillTool` 构造时读一次 index，ai6 无构造 seam，改为 search 分支经注入 Fs 惰性读一次，路径与读取失败降级语义一致。 |
+| `tools/find-skill/index-missing` | 原源码 | `/Users/genius/project/ai/pkg/tools/find_skill.go:384-402`（loadSkillIndex 读不到返回 nil 即静默跳过 Phase2，不报错；坏 JSON 同路径降级，由 config_test 的 parse_skill_index 单测覆盖）；任务书 W14 V5 | `trim:trailing` | `tests/vectors/tools/find-skill/index-missing.json` | index 文件缺失时 search 不报错，frontmatter description 匹配路径不受影响，仍恰好一次 index 读调用（返回 nil 后降级为无 index）。 |
+| `tools/find-skill/rank` | 原源码 + 规格推导（P13/A7/W5-D5） | `/Users/genius/project/ai/pkg/tools/find_skill.go:113-140,160-196,209-227,245-287,305-367`；`docs/design/prompt-injection.md:130-143`（排序行「数字越小越相关」）；`.pge/w5-decisions.md` W5-D5；W5-2 `modules/tools/skill_stats.ta:record_usage` | `trim:trailing` | `tests/vectors/tools/find-skill/rank.json` | 18 个案例覆盖 exact/alias/keyword/category/use_when/description/name 子串 7 级 rank、大小写不敏感、同 rank 稳定保留输入顺序、上限 5、缺失 query 精确报错、无结果固定文案、name 单独提示、load 已加载 skill 的 location header + 全文与磁盘回退保留 frontmatter，并断言 search/load 经 W5-2 stats 增加 usage 计数。W5-3b 补入 2 条：`rank-direction-lower-rank-first-across-layers` 用单个 query 同时命中 alias(rank 1) 与 description(rank 5)，断言低 rank 在前并钉死「数字越小越相关」方向（原 16 case 全为单层命中，无法捕获整体优先级取负）；`pathless-from-index-marker` 恢复无 path skill 的 `(from index — skill may not be currently loaded)` 逐条标记断言，并断言该条目不记 usage、同 query 命中的已加载条目正常记 usage（来源 `find_skill.go:270-281` 与既有 `tools/find-skill/search-output` 来源登记）。W14 更新：aliases/keywords/categories/use_when 数据源从 `input.skills` 字段改为真实形状的 `skill-index.json` fixture（`$HOME/.ai/skill-index.json`），`index-only` 条目移出 skills 列表、只存在于 index；search case 的 `fs_calls` 相应断言一次 index 读。18 个 case 的输出/排序/usage 期望在 Phase1(0/6/5)+Phase2(1-4) 两层语义下逐条复核不变（`rank-direction-lower-rank-first-across-layers` 的 alias(1) 先于 desc(5) 与原版双层语义一致，单函数合并 rank 已撤销）。**按契约实现，非偏离**：排序不再是名字典序（旧 `search-output` 向量的字典序期望已由本向量取代）。 |
 | ` tools/find/basic ` | * * 设计推导* * | ` docs/modules/03-tools.md ` §5 find 参数表（pattern/path/filePattern/limit ）与§6 find 调用约束；原项目无同名工具| ` trim : trailing ` | ` tests/vectors/tools/find/basic.json ` | 设计推导：` find < path> - type f - name < pattern>[- path < filePattern>] ` 经注入Proc 调用，` limit ` 在输出归一层截断；不启动真实find |
 | ` tools/change-workspace ` | * * 设计推导* * | ` docs/modules/03-tools.md ` §5 （只返回新cwd ，workspace 状态由ctl 层持有）；原项目` pkg/tools/change_workspace.go ` 仅作参数名/ 相对路径解析锚点| ` trim : trailing ` | ` tests/vectors/tools/change-workspace/basic.json ` | 设计推导：ai6 不在此工具内改进程cwd 、不解析symlink 、不查git root ；只返回解析后的新cwd 文本，环境切换留给ctl |
 
@@ -536,7 +531,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
   - * * 根目录* * ：原版` subcommand/run/tui/meta.go : 47 -67 ` 用` ~ / . ai/runs ` ；ai6 只读` ~ / . ai/runs ` ，旧目录零访问（` ctl/registry-isolation ` ）。
   - * * 副作用边界* * ：ctl 模块不打开文件、不监听端口、不启动进程；fs/proc/time/ids/port/listen 全部经` CtlDeps ` 注入，` tests/ctl_test.ta ` 的单一fake recorder 记录调用序，L1 不sleep 、不真实占用端口。
   - * * registry API 形状* * ：【B2 已撤销上限部分】设计§3 契约写` acquire_slot(reg, id) -> Result(Unit, String) ` ；B1 前 ai6 误扩成` MAX_RUNS=5 ` 与拒绝文案，B2 按原版行为撤销。现在只保留` register_run(deps, id) ` 写 status.json + cache；` mark_stopped(deps, id) ` 仍写 stopped ，` release_slot ` 仍从缓存移除本 run。此为撤销偏离后的最终形状，不是与原版逐行等价。
-  - * * 并发上限归属* * ：【B2 已撤销】旧` MAX_RUNS=5 ` 与文案` limit reached : max 5 concurrent runs ` 来自早期把 subagent 编排纪律误扩成产品规则；原版 Go 源码 zero grep hits，用户真机 5381 条缓存导致 ai6 起不来。来源与证据见文末 B2 小节与` ctl/no-run-limit ` 。
+  - * * 并发上限归属* * ：【W12-1 已整体移除】旧` MAX_RUNS=5 ` 与文案` limit reached : max 5 concurrent runs ` 来自早期把 subagent 编排纪律误扩成产品规则；原版 Go 源码 zero grep hits，用户真机 5381 条缓存导致 ai6 起不来。B2 曾把它收窄为 live+subagent ≤5，W12-1 按用户明确决定整体移除（启动与历史 run 数量解耦，`register_run` 增量写缓存）。来源与证据见文末 B2 小节、W12-1 小节与` ctl/no-run-limit ` 。
 
   P5-T1b 新增向量（控制协议与subscribe/watch ，沿用T1a 的TCP loopback 传输层偏离记录）：
 
@@ -942,18 +937,28 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 
 | 向量 ID | 来源类型 | 来源 | 归一化规则 | 对应向量文件 / 断言位置 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| `ctl/no-run-limit` | 原源码 + 实测 | 原版 grep 0 命中；真机 5381 条缓存导致启动失败 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/no-run-limit.json`、`tests/ctl_test.ta#run_no_run_limit` | 7 个 serve 全部 code=0、7 个 id-file 写入、无拒绝文案、历史 running 不被缓存改写。 |
-| `ctl/limit-6` 与 6 个新向量 | 规格推导 | 恢复 `docs/design/agent-control.md` C12/O16/A5、`docs/design/GAPS.md` G3.7；B1-eval E4 无损方案 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/limit-6*.json`、`tests/ctl_test.ta#run_limit6,#run_limit_gate` | 5 live+subagent 时第 6 个 exit=2 且零写入；6 live 无 subagent / 20 stale+2 live / 缓存缺失或截断 / 撤掉一个标记后都放行。 |
+| `ctl/no-run-limit` | 原源码 + 实测 | 原版 grep 0 命中；真机 5381 条缓存导致启动失败；W12-1 强化 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/no-run-limit.json`、`tests/ctl_test.ta#run_no_run_limit` | W12-1 强化：7 个历史 run 均为 PID 存活且带 `subagent` 标记的 live subagent run，7 个 serve 仍全部 code=0、7 个 id-file 写入、无拒绝文案、历史状态不被改写，且启动调用序中无 runs 目录 `list` 扫描（count_prefix==0）。 |
+| `ctl/limit-6*`（7 个向量，已删） | 规格推导 | 原 B1 round 3 契约 C12/O16/A5、G3.7 | —— | —— | 【W12-1 已删除】`tests/vectors/ctl/limit-6*.json` 7 个向量、`run_limit6`/`run_limit_gate` 及其 helpers（`last_prefix_at`/`last_prefix`/`after_prefix`/`no_forbidden_stderr`/`marker_read_checks`）随闸门移除一并删除；规则是整体移除而非 weaken，理由见下方 W12-1 小节。 |
 | `ctl/serve-stale-view`（替换旧 `ctl/serve-stale-convergence`） | 实测 | 真机 running 条目 PID 已死；read-only 过滤不写回 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-stale-view.json`、`tests/ctl_test.ta#run_serve_stale` | `registry.load` 视图 stale；status.json/registry.json 对历史项零写入。 |
 | `ctl/serve-unknown-pid-view`（替换旧 `ctl/serve-unknown-pid-keeps-slot`） | 实测 | 缺 run.json/pid 时不能确认死亡 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-unknown-pid-view.json`、`tests/ctl_test.ta#run_unknown_pid_slot` | 未知 PID 视图仍 running；只标确认死亡的 stale；新 run 正常启动。 |
 
-`docs/modules/07-ctl-subagent.md` 在 B1 round 3 恢复 R7.11、`ctl/limit-6` 向量行与「并发上限 ≤5」的模块 done 判据；并发闸门只数 live+subagent，不读 registry running 计数。R7.12 仅保留 socket 短路径规则，与并发上限无关，未改其语义。`docs/design/**` 全程未改，仍是现行契约（C12/O16/A5/G3.7），不存在「历史描述不作为现行规则」。
+`docs/modules/07-ctl-subagent.md` 在 B1 round 3 曾恢复 R7.11、`ctl/limit-6` 向量行与「并发上限 ≤5」的模块 done 判据（当时只数 live+subagent，不读 registry running 计数）；W12-1 再次改写这三处为「已移除」口径（R7.11 条目本身保留在文档中，语义标注为已移除）。R7.12 仅保留 socket 短路径规则，与并发上限无关，未改其语义。`docs/design/**` 现行契约 C12/O16/A5/G3.7 已在 W12-1 同步标注移除。以下 W12-1 小节是当前生效口径。
+## W12-1 — 移除 live subagent ≤5 并发闸门 / serve 启动不再全盘 scan_raw（B2 后续）
+
+**用户决定来源**：本次会话（W12-1 任务书）用户明确决定移除 ai6 自加的「live subagent ≤5」并发闸门，并消除 `serve` 启动路径对 `~/.ai/runs/*` 的全盘 `scan_raw`。动机：真机 `~/.ai/runs` ~5952 个历史 run 目录时 `bin/ai serve` 启动 ~3.6s（其中闸门扫描占绝对主体），干净 HOME 仅 ~69ms；且原版无任何并发上限证据。移除后回归原版行为（无上限），`register_run` 改为增量写缓存。
+
+**代码改动**：`modules/ctl/registry.ta` 删除 `MAX_LIVE_SUBAGENTS`/`has_subagent_marker`/`live_subagent`/`live_subagent_count`/`acquire_slot`；`register_run` 改为读既有 `registry.json` → `try_parse` → 非对象/缺失视为空缓存 → `set_status(cached, id, "running")` → `save_cache`，不再 `scan_raw`。`modules/ctl/serve.ta` 的 `start_after_input` 删除 `acquire_slot` 分支，任意数量 live subagent 放行。`scan_raw` 本身保留（仍服务 `ls`/`resolve`/`--since`/`kill` 的列全与对账），`load`/`all_ids`/`reconcile_one`/`mark_status`/`release_slot` 未动。
+
+**实测证据（真实 HOME /Users/genius，~5952 个 run 目录）**：`register_run` 前的启动到 run.json 写出 0.16–0.21s（对照干净 HOME 38–50ms；改动前同一路径 ~3.6s）。合成对照实验：0 与 6000 个空 run 目录的启动耗时完全一致（均 ~38ms），证明启动耗时与历史 run 数量解耦；真实 HOME 剩余 ~120ms 来自 skills/config 等与 runs 无关的加载，不在本任务范围。
+
+**测试面**：删除 `tests/vectors/ctl/limit-6*.json` 7 个向量与 `run_limit6`/`run_limit_gate` 及 helpers；`run_serve_idfile` 改为「no startup run scan」断言；`run_registry_isolation` 改为 `contains_call(...list|runs_root) == false`；`run_no_run_limit` 增加「no startup run scan」count_prefix==0 并把 7 个历史 run 全部强化为 PID 存活 + `subagent` 标记的 live subagent run；PASS 计数 38 → 54 vectors。
+
 B2 附属断言调整（同一撤销）：
 
 | 向量 ID | 来源类型 | 来源 | 归一化规则 | 对应向量文件 / 断言位置 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | `ctl/kill-stale` | 实测 + 规则推导 | read-only `registry.load()` 不再由 `ls` 收敛缓存 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/kill-stale.json`、`tests/ctl_test.ta#run_kill_stale` | `registry_after_ls` 从 `run-A=stale` 改为保持 `running`；视图仍打印 stale，kill 仍写 stopped。 |
-| `ctl/serve-idfile` | 规则推导 + B1 round 3 | `serve` 在 listen 前读 registry 只为 live+subagent 准入；登记本 run 仍在 listen 之后 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-idfile.json`、`tests/ctl_test.ta#run_serve_idfile` | 断言从「registry read after listen」改回「registry read before listen」，但语义不再是缓存计数闸门。 |
+| `ctl/serve-idfile` | 规则推导 + W12-1 | `serve` 启动路径不再读/扫 runs 目录（`register_run` 增量写缓存）；登记本 run 仍在 listen 之后 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-idfile.json`、`tests/ctl_test.ta#run_serve_idfile` | W12-1 断言改为「no startup run scan」：启动调用序中 runs 目录 `list` 出现位置 `pos_prefix(...) < 0`（不出现）。B1 round 3 的「registry read before listen」断言随闸门移除废止。 |
 | `real/smoke-session-selection` | B1 eval E4 Risks#2（实测假红） | 旧脚本用「mtime 窗口 + WAL body 含 run id」选中并发 agent 的 session；B1 round 3 改为本仓库 sanitized session 根 + 本轮独占 `mktemp` 目标路径作唯一 marker | 无（候选必须唯一） | `tests/real_smoke.sh#main` | 不删除任何既有会话；run id 不再是判据。 |
 | `real/smoke-tmpdir-normalize` | 实测假红（B1 round 3 独立 smoke-real 首跑/复跑） | macOS `TMPDIR=/var/folders/.../T/` 拼接后目标路径含 `T//...`，真模型 `read` 报 `invalid path argument`、文件未改；改为先剥尾部 `/` 再 `mktemp` | 无（路径单斜杠） | `tests/real_smoke.sh#TMP_ROOT` | 与 `real/smoke-session-selection` 同为 harness 脆弱性修复；不改产品路径语义。 |
 
@@ -1187,7 +1192,16 @@ B2 附属断言调整（同一撤销）：
 | 修复 | `src/deps.ta`：wrapper actor 新增 `AgentDepsAsk` 查询（对齐既有 `AgentBusyAsk` 模式）与 `agent_deps_current(rd)`；`src/main.ta` `acp_runtime` 的初始 `agent_deps` 由 `agent_deps_of`（build 快照）改为 `agent_deps_current`（wrapper 当前值，含 `--model` 应用后的模型）。 |
 | 性质 | 行为修复（对齐原版语义：原版 `serve --model` 即全局切活跃模型，`pkg/app/rpc_app.go` ResolveModelOption）；修复后实验 A 复跑：trace 请求体 `mimo-v2.6-pro`、`ToolStart/ToolEnd(bash ok)`、`TurnEnd done`（`/tmp/w31b-probe-a2.log`）。 |
 | 测试缝 | **无独立 L1 向量**：wrapper_loop 为私有、tests 无 RealDeps 构造先例；按裁定不做实现改造，取证见 L3 `make smoke-real`（`tests/real_smoke.sh` 的 marker 工具链断言 = 真实模型 tool call 行为向量）+ 上述最小实验日志。项目同类先例：见本文件 W2-3/W3-1 补充段（「取证见 L3 日志」）。 |
-| 未修（同根源，登记不修） | ① `/model` 斜杠命令切换后已注册的 reuse actor 仍持旧 deps（actor 复用带模型快照）；② ACP `set_config_option` 切模型只影响其后新建 actor。二者均不影响本棒门禁（smoke-real 首 turn 建 actor 时模型已正确），留 W3-3/W3-4 与后续棒处理。 |
+| 未修（同根源，登记不修→W13-M 已修） | ① `/model` 斜杠命令切换后已注册的 reuse actor 仍持旧 deps（actor 复用带模型快照）；② ACP `set_config_option` 切模型只影响其后新建 actor；③ `SetModelDeps` 基座用装配期静态 deps（派生字段不随 recompute 更新）。三者均已于 W13-M 兑现修复（见下节「W13-M」与向量 `acp/model-switch-reuse`、`acp/model-switch-derived-deps`），来源 = 原版 GetModel 逐请求语义（pkg/agent/loop.go:32）+ 用户验收场景（切换后 `transport read failed`）。 |
+### W13-M：`/model` 切换后常驻 actor 的 deps 快照修复（逐请求 GetModel 语义）
+
+修复机制：外层 agent loop 新增 `DepsSet` 消息与 `os_set_deps`（只换 deps，不动 messages/queue/cancel 语义，TurnEnd/cancel/排队/hydrate 不变）；`src/main.ta` `acp_reuse_start_one` reuse 分支在 probe/enqueue 前投递 `agent_loop.update_deps(pid, 活跃 deps)`；`set_config_option` 路径 `SetModelDeps` 基座改用 `deps.agent_deps_current(rd)`（与 depref 初值同源）；wrapper `SetAgentModel` 臂同步转发 DepsSet 给常驻 actor（serve/TUI 同根源）。等价于原版 `GetModel()` 每请求回读：模型在每次 LLM 请求层面生效，连接目标（client.ta `connect` 从 req.model 取 baseUrl）与共享 key_holder 的新 provider key 重新对齐，消除「旧 endpoint + 错配 key」→ `transport read failed`。
+
+| 向量 | 来源类型 | 来源 / 锚点 | 归一化 | 测试入口 | 断言与偏离说明 |
+| --- | --- | --- | --- | --- | --- |
+| `acp/model-switch-reuse` | 用户验收场景 + 原源码 | 用户报告：`/model` 切换后同 session 下一条消息报 `ai: error: transport read failed`（旧模型 base_url + 新 provider api_key 错配）；原版 `/Users/genius/project/ai/pkg/agent/loop.go:32`（每请求 `GetModel()` 回读，`pkg/agent/agent.go:145,572`）无 actor 级模型快照；本文件 W3-1b「登记不修」①②欠账；任务书 W13-M | drop:ts, sort:fields | `tests/acp_wiring_test.ta#run_model_switch_reuse`；`tests/vectors/acp/model-switch-reuse.json` | 同 sid 常驻 actor 完成第一 turn 后切模型（deps A→B），reuse broker 第二次 start_turn 必须先向常驻 actor 投递新 deps：第二轮请求体 `model` 必须是 B，actor pid 不变（单一常驻 actor，上下文保留），且第二轮请求体仍含第一轮 user+assistant。回退 `modules/agent/loop.ta` 的 DepsSet/os_set_deps 或 `src/main.ta` reuse 分支的 update_deps 投递，此向量红（第二轮 model 仍是 A）。**非等价**：不断言真实网络 RST/key 错配行为；错配链由 deps 联动更新消除，可观察面选请求体 model 与 actor pid 稳定性。 |
+| `acp/model-switch-derived-deps` | 实测缺陷 + 原源码 | `src/main.ta` `set_config_option` 路径 `SetModelDeps(with_model(agent_deps_of(rd), m))` 基座是装配期静态 deps；`src/deps.ta` `agent_deps_current` 注释（W3-1b）已指明活跃 deps 应从 wrapper 取（depref 初值即如此） | trim:trailing | `tests/acp_wiring_test.ta#run_model_switch_derived`；`tests/vectors/acp/model-switch-derived-deps.json` | 真 `acp_runtime` + 假 wrapper（持有与静态 deps 不同 system 的活跃 deps）：`set_model("p2/m2")` 后 turn 请求体 `model` 必须是 `m2`，且 system 消息必须来自 wrapper 活跃 deps（recompute 后派生字段），而非装配期静态 deps。回退 `src/main.ta` set_model 基座为 `agent_deps_of` 时此向量红（请求由静态 deps 承载，system 停在静态值）。**非等价**：fake wrapper 用 `with_model` 模拟 recompute，只区分 system 来源；不逐字段断言 tool_specs/budget recompute。 |
+
 ### W3-3：`send --wait` 完成标准 + `kill` 三层 fallback
 
 | 向量 | 来源类型 | 来源 / 锚点 | 归一化 | 测试入口 | 断言与偏离说明 |
@@ -2007,3 +2021,66 @@ modules/llm（AC4 范围外）。
   （llm_stream.go:149/167），ai6 用 `chars`（本片段长度）+`delta`；理由：
   chunk 索引在 agent consume 层不可观测（原文在 HTTP 流层，AC4 禁改
   modules/llm），R8.4 已钉 `chars` 契约，此处补偏离列表登记。
+
+## W13-R — 移除 ai6 自造的 `registry.json` 中央索引（W12-1 后续）
+
+**用户决定来源**：本会话（W13-R 任务书）用户明确决定去掉 ai6 自造的 `registry.json`。证据链：原版 Go（`/Users/genius/project/ai` 非 `6/` 目录）全量 grep `registry.json` 0 命中——原版 `ls`（`subcommand/ls/ls.go:15-80`）、`FindByPrefix`（`subcommand/run/tui/meta.go:80`）、`ResolveRunID`（`subcommand/helpers/helpers.go:40`）全部扫 `runs/*/run.json` 做前缀匹配与列全，没有中央索引文件；状态存 `run.json` 的 `status` 字段（`tui/meta.go:31`、`run.go:190 writeFinalMeta`），原版也没有 `status.json`。`registry.json` 是 ai6 相对原版凭空增加的中心索引，且是启动慢的根因之一：`register_run` 读+解析+重写整个文件（实测 5785 条、100KB → ~335ms，O(n) 于历史 run 数）。动机：启动性能 + 对齐原版。
+
+**代码改动**：`modules/ctl/registry.ta` 删除 `save_cache`/`set_status`/`empty`；`register_run` 只写自己的 `status.json`（不再读/写 `registry.json`）；`mark_status`/`reconcile_one` 移除 `save_cache` 调用（保留对 `run.json` 的权威写穿与 `status.json` 写入）；`release_slot` 保留为空操作（槽位概念已随 W12-1 移除，kill.ta 调用点不跨文件改）。`paths.registry_path` 保留但生产代码零调用（仅测试用于断言「不触碰」）。磁盘上已存在的 `~/.ai/runs/registry.json` 是用户历史数据，代码不再读写但不删除。`status.json` 不在本次范围：`list.ta` 用它追加 ` acp`/` legacy` 传输标记，有真实消费者。
+
+| 向量 ID | 来源类型 | 来源 | 归一化规则 | 对应向量文件 / 断言位置 | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| `ctl/serve-stale-view` | 实测 + 原版锚点 + 用户决定 | 原版 grep `registry.json` 0 命中（`ls.go`/`meta.go`/`helpers.go` 全扫 `runs/*/run.json`）；W13-R 用户明确决定 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-stale-view.json`、`tests/ctl_test.ta#run_serve_stale` | 断言改为：serve 全程零 `registry.json` 访问（read/write），registry.json 内容与播种一致（历史数据不动）；视图断言 `view_after` 不变（只来自 run.json 扫描）；PID 死写穿 `run.json` 断言不变。删除 `registry_after` 缓存断言。 |
+| `ctl/serve-unknown-pid-view` | 实测 + 原版锚点 + 用户决定 | 同上 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-unknown-pid-view.json`、`tests/ctl_test.ta#run_unknown_pid_slot` | 同 `ctl/serve-stale-view`：registry.json 零访问 + 内容不变；`view_after`/写穿断言不变。 |
+| `ctl/no-run-limit` | 原源码 + 实测 + 用户决定 | W13-R：registry.json 退役（原版 grep 0 命中） | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/no-run-limit.json`、`tests/ctl_test.ta#run_no_run_limit` | 「historical cache status preserved」改为「registry.json untouched by serve」：启动后 registry.json 与播种逐字一致；7 serve 全放行 + 无 runs 目录 `list` 扫描断言不变。 |
+| `ctl/serve-idfile` | 原源码 + 用户决定 | W13-R：启动契约 = run.json + status.json，无中央索引 | `sort:fields`, `replace:HOME`, `trim:trailing` | `tests/vectors/ctl/serve-idfile.json`、`tests/ctl_test.ta#run_serve_idfile` | 新增可观察向量断言：serve 启动零 `registry.json` 访问；`status.json` 写入且 `{id,status:running}` 正确；`ls`（走 `scan_raw`）能列出新 run；随后 `mark_stopped` 后 id-file 不变。W12-1 的「no startup run scan」断言保留。 |
+| `ctl/registry-isolation` | 规格推导 + 用户决定 | W13-R：新 HOME 启动不再产生 registry.json 写入 | `sort:fields`, `replace:HOME`, `trim:trailing` | `tests/vectors/ctl/registry-isolation.json`、`tests/ctl_test.ta#run_registry_isolation` | 断言反转：「new registry write」→「no registry.json access on serve start」。旧目录零访问断言不变。 |
+| `ctl/kill-target` | 规格推导 + 原版锚点 + 用户决定 | 原版 `killRun` 写 run.json 终态（`run.go:190`）；无中央索引可释放 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/kill-target.json`、`tests/ctl_test.ta#run_kill_target` | `registry_after`/`registry_released` 删除，改为：kill 全程 registry.json 与播种一致；目标 `run.json` status=killed、另一 run 不动；顺序断言 kill → run.json 状态写。 |
+| `ctl/kill-stale` | 实测 + 用户决定 | W13-R：stale 收敛只写穿 run.json（failed→killed） | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/kill-stale.json`、`tests/ctl_test.ta#run_kill_stale` | `registry_after_ls`→`status_after_ls`（run.json=failed，写穿断言保留）、`registry_after`→`status_after_kill`（run.json=killed）；registry.json 全程不被 ls/kill 修改。 |
+| `ctl/kill-acp`、`ctl/kill-acp-write-failure`、`ctl/kill-layers`、`ctl/kill-cancel-converged`、`ctl/kill-force`、`ctl/no-tmux-dependency` | 规格推导 + 用户决定 | 原版 kill 只写 run.json 终态；无中央索引 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/*.json`、`tests/ctl_test.ta#run_kill_acp`/`run_no_tmux` | `registry_after` 删除，改为：registry.json 与播种一致 + 目标 `run.json` status=killed（权威终态断言不弱于旧缓存断言）。 |
+| `ctl/registry-lost-entry-reachable` | 用户验收场景（R2 更正） + 用户决定 | 可达性只依赖 `runs/*/run.json` 扫描（原版行为） | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/registry-lost-entry-reachable.json`、`tests/ctl_test.ta#run_registry_lost_entry` | `registry_after` 删除，改为：registry.json 与播种一致 + 目标 run.json=killed；ls/resolve/kill 可达性断言不变。 |
+| `ctl/registry-concurrent-merge` | 实测 + 用户决定 | W13-R 后语义：两个并发 serve 各自只写自己的 run.json + status.json，互不覆盖；registry.json 整文件读改写丢条目的旧病灶随索引退役消失 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/registry-concurrent-merge.json`、`tests/ctl_test.ta#run_registry_concurrent` | 向量文件仅改 `source` 描述；断言（两 run 合并视图 id/status 均 running，来自 `scan_raw`）不变。 |
+
+## W14 — find_skill 接入 skill-index.json（Phase2 检索）
+
+背景：run6 实测 `find_skill` 搜不到 subagent/tmux 技能。根因是原版 Go 的两阶段检索
+（Phase1 对已加载技能的 name/description 做 AND 全 token 匹配，rank 0/6/5；Phase2 读
+`~/.ai/skill-index.json`，对未被 Phase1 直接命中的条目按 aliases/keywords/categories/
+use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` 全仓无 skill-index
+引用，`rank_of` 的 rank 1-4 数据源恒为空（死代码）。纯 frontmatter 技能（如 subagent，
+其 frontmatter description 无 "subagent" 字样）因此永远搜不到。
+
+实现锚点：`find_skill.go:44-49`（默认路径 `$HOME/.ai/skill-index.json`）、`175-244`
+（两阶段 + directMatches 跳过）、`384-402`（loadSkillIndex 缺文件/坏 JSON 返回 nil 静默
+跳过 Phase2）。
+
+- 新增 `modules/config.ta` 纯函数 `skill_index_path` / `parse_skill_index`（坏 JSON 返回
+  nil，不报错；条目映射为 path 为空的 Skill，不进 system prompt 候选集），config 单测
+  覆盖坏 JSON / 形状不符 / 字段映射 / 默认路径规则。
+- `modules/tools/skills.ta` 的单函数 `rank_of` 撤销，改为 Phase1（`direct_rank`）+
+  Phase2（`index_rank`）两层；Phase1 直接命中者不进 Phase2 重排名，与原版一致——任务书
+  第 3 点指出的问题（同技能同时可取 rank1 与 rank5 时误取 rank1）由此对齐，非偏离。
+- **机制偏离（登记）**：原版在 `NewFindSkillTool` 构造时读一次 index；ai6 无构造 seam，
+  改为 search 分支经注入 Fs 惰性读一次，路径与失败降级语义一致（见
+  `tools/find-skill/skill-index` 条目内注）。
+- 休眠向量 `tools/find-skill/query-load`、`tools/find-skill/search-output` 未执行
+  （断言已由 `tools/find-skill/rank` 取代，见既有登记），其 `input.skills` 内的
+  aliases/keywords 字段在新语义下不再参与 search，仅存档不再代表可执行期望。
+
+### W14-fix-round1（Evaluator 复审两项违反的修复）
+
+- **A 空转向量**：`tools/find-skill/skill-index` 与 `tools/find-skill/index-missing`
+  此前未在 `run_vector` 的 dispatch 路由到 cases 型 runner，落入通用 `run_steps` 分支
+  （空 registry 报 `unknown tool`、`expect_bool(false, nil)` 空转通过），7 个 case 一条
+  都没跑。修复后统一走 `run_rank_vector`，V1-V6 与新增 V4 等价 case
+  （`v4c-direct-desc-kept-over-index-alias`，见 skill-index 条目）真实执行；自证：临时
+  改错一条断言确认 FAIL 再还原。首次真实执行暴露 `v4b-load-by-name-unchanged` 的期望
+  output 缺 location header（向量数据未经执行验证时写错）；按原版已验证格式
+  （rank.json `load-loaded-skill-with-location-header`，`find_skill.go` loadSkill 输出
+  `> Skill location: <path>` + `> Replace {baseDir} …` + 空行 + 文件原文）修正期望，
+  非改断言迁就实现。config_test 的 `skill_index_path` 断言由长度比较改为
+  `expect_str` 完整值。
+- **B 文档未更新**：补 `docs/modules/03-tools.md` R3.12（删「按名字字典序」偏离陈述，
+  改为双层 relevance rank + index 惰性读语义）、R3.10 向量映射行；
+  `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
+  降级）与规则→向量覆盖表行。

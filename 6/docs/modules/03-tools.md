@@ -111,10 +111,10 @@ fn truncate(s: String, maxChars: Int) -> String
 | R3.7 | `tools/read/range` |
 | R3.8 | `tools/edit/ambiguous`, `tools/edit/multiedit-atomic` |
 | R3.9 | `tools/grep/literal` |
-| R3.10 | `tools/find-skill/query-load`, `tools/find-skill/search-output` |
+| R3.10 | `tools/find-skill/rank`, `tools/find-skill/skill-index`, `tools/find-skill/index-missing`（休眠向量 `query-load`/`search-output` 的字典序期望已被 rank 取代，见 ORIGIN） |
 | R3.11 | `tools/unknown`, `tools/specs-sorted` |
 
-- **R3.12** `find_skill` 搜索模式输出与原版对齐：每条 `- <name>: <desc>`，有 path 追加 `  Path: <path>` 行，无 path 打 `  (from index — skill may not be currently loaded)`；排序后限 5 条（ai6 按名字字典序，原版按 relevance rank，登记为偏离）；末尾附提示行 `Use find_skill with name=<skill_name> and load=true to read the full skill.`（缺此提示会让模型拿不到加载入口，转向翻文件系统，真实验证见 AionUi 接入 session）。锚点：原版 `pkg/tools/find_skill.go:259-281`。
+- **R3.12** `find_skill` 搜索模式输出与原版对齐：每条 `- <name>: <desc>`，有 path 追加 `  Path: <path>` 行，无 path 打 `  (from index — skill may not be currently loaded)`；排序与原版同为双层 relevance rank（旧的「名字字典序」偏离已撤销）：Phase1 对已加载 skill 做 exact=0 / desc 全 token=5 / name 全 token=6 直配，命中者登记 direct 名单、Phase2 不再重排名；Phase2 对未直配条目按 `$HOME/.ai/skill-index.json` 的 aliases=1 / keywords=2 / categories=3 / use_when=4 做 OR 单 token 匹配，index 独有条目以无 path 形式返回且不记 usage；index 在 search 分支经注入 Fs 惰性读一次，读失败 / 坏 JSON 静默降级为无 index（原版在构造时读一次，机制偏离登记于 ORIGIN）；排序后限 5 条，末尾附提示行 `Use find_skill with name=<skill_name> and load=true to read the full skill.`（缺此提示会让模型拿不到加载入口，转向翻文件系统，真实验证见 AionUi 接入 session）。锚点：原版 `pkg/tools/find_skill.go:44-49,175-287,384-402`。
 - **R3.13** 参数校验错误文案与原版逐字对齐（2026-11-26 E2E 实跑发现：ai6 自拟 `read: missing string parameter 'path'` 类文案，模型误用参数时收到与原版不同的报错）：read/change_workspace `invalid path argument`（read.go:104 / change_workspace.go:50）、grep `invalid pattern argument`（grep.go:76）、bash `invalid command argument`（bash.go:117-119）、write `invalid arguments`（write.go:55）、edit `path/oldText/newText must be a string`（edit.go:61/66/74）；find_skill `query parameter is required` 已对齐；find（ai6 自有）保留 `find: missing string parameter 'pattern'`。
 
 ## 8. 与原版的锚点

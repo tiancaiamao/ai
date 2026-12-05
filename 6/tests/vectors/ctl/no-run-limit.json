@@ -1,7 +1,7 @@
 {
   "id": "ctl/no-run-limit",
   "module": "ctl",
-  "source": "原源码 grep（/Users/genius/project/ai/pkg、subcommand、cmd 无 MAX_RUNS / concurrent runs / acquire_slot / limit reached: max）+ 用户机器实测（~/.ai/runs/registry.json 5381 条、29 条 running；ai6 serve 退出码 2 报 limit reached: max 5 concurrent runs，原版无此限制）",
+  "source": "原源码 grep（/Users/genius/project/ai/pkg、subcommand、cmd 无 MAX_RUNS / concurrent runs / acquire_slot / limit reached: max）+ 用户机器实测（~/.ai/runs/registry.json 5381 条、29 条 running；ai6 serve 退出码 2 报 limit reached: max 5 concurrent runs，原版无此限制）；W12-1（本次会话用户明确决定）：移除 ai6 自加的 live+subagent ≤5 并发闸门（实测 ~5950 历史 run 目录时全盘 scan_raw 使 serve 启动 ~3.6s vs 干净 HOME 69ms），本向量强化：7 个历史 run 均为 PID 存活且带 subagent 标记的 live subagent run，7 个新 serve 仍全部放行，且启动调用序中无 runs 目录 list 扫描；W13-R（用户明确决定）：registry.json 中央索引退役，serve 启动不读不写 registry.json（原版 grep 0 命中）",
   "normalize": [
     "sort:fields",
     "replace:HOME",
@@ -54,7 +54,14 @@
       "/home/ai6-nolimit/.ai/runs/hist-4/run.json": "{\"id\":\"hist-4\",\"pid\":5000,\"status\":\"running\",\"finished_at\":0}",
       "/home/ai6-nolimit/.ai/runs/hist-5/run.json": "{\"id\":\"hist-5\",\"pid\":5000,\"status\":\"running\",\"finished_at\":0}",
       "/home/ai6-nolimit/.ai/runs/hist-6/run.json": "{\"id\":\"hist-6\",\"pid\":5000,\"status\":\"running\",\"finished_at\":0}",
-      "/home/ai6-nolimit/.ai/runs/hist-7/run.json": "{\"id\":\"hist-7\",\"pid\":5000,\"status\":\"running\",\"finished_at\":0}"
+      "/home/ai6-nolimit/.ai/runs/hist-7/run.json": "{\"id\":\"hist-7\",\"pid\":5000,\"status\":\"running\",\"finished_at\":0}",
+      "/home/ai6-nolimit/.ai/runs/hist-1/subagent": "",
+      "/home/ai6-nolimit/.ai/runs/hist-2/subagent": "",
+      "/home/ai6-nolimit/.ai/runs/hist-3/subagent": "",
+      "/home/ai6-nolimit/.ai/runs/hist-4/subagent": "",
+      "/home/ai6-nolimit/.ai/runs/hist-5/subagent": "",
+      "/home/ai6-nolimit/.ai/runs/hist-6/subagent": "",
+      "/home/ai6-nolimit/.ai/runs/hist-7/subagent": ""
     }
   },
   "expect": {
@@ -69,7 +76,6 @@
     ],
     "id_file_writes": 7,
     "forbidden_stderr": "limit reached: max 5 concurrent runs",
-    "registry_file": "/home/ai6-nolimit/.ai/runs/registry.json",
-    "historical_status": "running"
+    "registry_file": "/home/ai6-nolimit/.ai/runs/registry.json"
   }
 }

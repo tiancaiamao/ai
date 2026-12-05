@@ -1865,6 +1865,9 @@ fn acp_reuse_start_one(registry, agent_deps, sid, text, sink) {
   let prompt = agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp")
   if option.is_some(found) {
     let pid = option.unwrap(found)
+    // W13-M：常驻 actor 复用前先同步当前活跃 deps（模型逐请求生效）；
+    // 在途 turn 不中断，随后 probe/enqueue 的 prompt 全部落在新 deps 上。
+    let _ = agent_loop.update_deps(pid, agent_deps)
         match agent_loop.try_prompt_if_idle_timed(pid, prompt) {
       agent_loop.ProbeAccepted -> pid
       // 忙时拒绝：排到同一常驻 actor 的队列，保持与外部语义「prompt 依次执行」一致。
@@ -2268,7 +2271,9 @@ pub fn acp_runtime(rd, owner) {
       option.Some(m) -> {
         let _ = deps.set_agent_model(rd, m, acp_io.log)
         let _ = deps.command_set_model(rd, m)
-        let _ = send(depref, SetModelDeps(deps.with_model(deps.agent_deps_of(rd), m)))
+        // W13-M：with_model 基座必须是 wrapper 当前 deps（agent_deps_current），
+        // 否则 recompute 后的派生字段（system/tool_specs/budget）仍停在装配期静态 deps。
+        let _ = send(depref, SetModelDeps(deps.with_model(deps.agent_deps_current(rd), m)))
         value
       }
       option.None -> value

@@ -75,6 +75,7 @@ fn visible_tools(cfg: Config) -> List(String)    // role.tools 中为 true 的�
 - **R1.13** 文件缺失、provider 缺失或 entry 无可用 key 时返回 `Err`：信息只含 provider、provider 专属环境变量名与 auth 路径，绝不含 key 值。
 - **R1.14** 无 auth entry 时回退 `<PROVIDER>_API_KEY`，再回退 ai6 既有的 `AI_API_KEY`（fake 测试注入方式）。
 - **R1.15** `AI_API_KEY_SOURCE=env` 时 env 优先于 auth.json；auth 为空仍可回退 env。
+- **R1.16** `skill_index_path(home)` 返回 `<home>/.ai/skill-index.json`；`parse_skill_index(text)` 在坏 JSON、`entries` 非数组或数组为空时返回 nil（静默降级，对齐原版 `loadSkillIndex` 缺文件/坏 JSON 返回 nil 的语义，find_skill 层降级为无 index，不报错）；条目按 name/description/aliases/keywords/use_when/categories 解析为 `path=""`、`source="index"` 的 Skill，`use_when` 映射为 `useWhen`，保持数组顺序。向量：config_test.ta 单测（parse_skill_index 三分支 + skill_index_path 完整值）+ `tools/find-skill/skill-index`、`tools/find-skill/index-missing`。
 
 对应向量：`auth/string-entry`, `auth/object-entry`, `auth/key-over-token`, `auth/case-insensitive`, `auth/missing-file`, `auth/missing-provider`, `auth/env-source`, `auth/env-fallback`, `auth/ai-api-key-compat`。运行 `make test-module M=auth`。
 
@@ -110,6 +111,7 @@ fn visible_tools(cfg: Config) -> List(String)    // role.tools 中为 true 的�
 | R1.7–R1.8 | `config/skill-frontmatter` |
 | R1.9 | `config/role-whitelist` |
 | R1.10 | `config/role-missing` |
+| R1.16 | config_test.ta 单测（`parse_skill_index` / `skill_index_path`）+ `tools/find-skill/skill-index`, `tools/find-skill/index-missing` |
 
 ## 8. 与原版的锚点
 

@@ -1,7 +1,7 @@
 {
   "id": "ctl/kill-target",
   "module": "ctl",
-  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.9（从 id-file 取 pid/socket → shutdown → 等退出上限 5s → 必要时按 pid 杀 → release_slot → stopped；只作用于该 id，不再调用 tmux）；用户实测 2026-11-22（kill 打印 can't find session）；锚点 /Users/genius/project/ai/subcommand/kill/kill.go:37-72（waitForExit 5s、processAlive 后 killRun）",
+  "source": "规格推导：docs/modules/07-ctl-subagent.md §5 R7.9（从 id-file 取 pid/socket → shutdown → 等退出上限 5s → 必要时按 pid 杀 → release_slot → stopped；只作用于该 id，不再调用 tmux）；用户实测 2026-11-22（kill 打印 can't find session）；锚点 /Users/genius/project/ai/subcommand/kill/kill.go:37-72（waitForExit 5s、processAlive 后 killRun）；W13-R：release_slot/registry.json 缓存退役，kill 只写 run.json（killed）与 status.json",
   "normalize": [
     "sort:fields",
     "trim:trailing"
@@ -48,16 +48,10 @@
       "9101|5000",
       "9101|1000"
     ],
-    "registry_after": {
-      "run-A": "killed",
-      "run-B": "running"
-    },
-    "registry_released": {
-      "run-B": "running"
-    },
     "other_id_file_unchanged": true,
     "shutdown_before_wait": true,
     "wait_before_kill": true,
-    "kill_before_release": true
+    "target_status_after": "killed",
+    "other_status_after": "running"
   }
 }

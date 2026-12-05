@@ -408,6 +408,33 @@ fn load_skills(fs, env) {
     list.append(head, list.reverse(scan_warnings(scanned))))
 }
 
+// ---------- skill-index.json（W14 Phase2 检索） ----------
+
+// 原版 NewFindSkillTool 的默认索引路径：$HOME/.ai/skill-index.json（find_skill.go:44-49）。
+pub fn skill_index_path(home) {
+  path.join(path.join(home, ".ai"), "skill-index.json")
+}
+
+// index 条目解析成 path 为空的 Skill：只为 find_skill 的 Phase2 提供
+// aliases/keywords/categories/use_when 与 name/description，不进 system prompt 候选集。
+// 坏 JSON 或形状不符一律返回 nil —— 对齐原版 loadSkillIndex 解析失败返回 nil 即静默
+// 跳过 Phase2（find_skill.go:384-402），不得报错。
+pub fn parse_skill_index(text) {
+  match json.try_parse(text) {
+    result.Err(_) -> nil
+        result.Ok(root) ->
+            list.reverse(list.foldl(fn(acc, item) {
+        cons(Skill(name: common.json_str(item, "name", ""),
+          description: common.json_str(item, "description", ""), path: "",
+          aliases: common.json_strings(json.object_get(item, "aliases")),
+          keywords: common.json_strings(json.object_get(item, "keywords")),
+          useWhen: common.json_strings(json.object_get(item, "use_when")),
+          categories: common.json_strings(json.object_get(item, "categories")),
+                    pinned: false, source: "index", disableModelInvocation: false), acc)
+      }, nil, json.array_items(json.object_get(root, "entries"))))
+  }
+}
+
 // ---------- role / agent.yaml ----------
 
 fn default_role(skills) {

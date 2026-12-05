@@ -244,6 +244,25 @@ fn run_vector(path) {
 }
 
 fn main() {
+  // W14：skill-index.json 解析单测（来源 find_skill.go:384-402 / SkillIndexEntry json tag）。
+  // 坏 JSON 静默降级为 nil（不报错）；条目按 name/description/aliases/keywords/
+  // use_when/categories 映射成 path 为空的 Skill，参与 find_skill Phase2 检索。
+  let index_fails =
+    harness.check("parse_skill_index bad json -> nil",
+      null?(config.parse_skill_index("{\"entries\": [oops"))) +
+    harness.check("parse_skill_index non-object entries -> nil",
+      null?(config.parse_skill_index("{\"entries\": \"nope\"}"))) +
+        harness.expect_list_str("parse_skill_index entry field mapping",
+      list.map(fn(s) {
+        match s {
+          config.Skill(n, d, p, a, k, u, c, _, _, _) ->
+            str.join([n, d, p, str.join(a, ","), str.join(k, ","),
+              str.join(u, ","), str.join(c, ",")], "|")
+        }
+      }, config.parse_skill_index("{\"version\":1,\"entries\":[{\"name\":\"subagent\",\"description\":\"generic guide\",\"aliases\":[\"子代理\"],\"keywords\":[\"subagent\"],\"use_when\":[\"spawning subagents\"],\"categories\":[\"orchestration\"]}]}")),
+      ["subagent|generic guide||子代理|subagent|spawning subagents|orchestration"]) +
+        harness.expect_str("skill_index_path default rule",
+      config.skill_index_path("/home/u"), "/home/u/.ai/skill-index.json")
   let paths = [
     "tests/vectors/config/override-path.json",
     "tests/vectors/config/default-path.json",
@@ -262,7 +281,8 @@ fn main() {
     "tests/vectors/config/model-display-name.json",
     "tests/vectors/config/role-model-thinking.json"
   ]
-  let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths)
+    let failures = index_fails +
+    list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths)
     if failures == 0 {
     print("PASS (16 config vectors)")
   } else {

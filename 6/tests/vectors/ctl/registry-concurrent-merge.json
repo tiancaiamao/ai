@@ -1,7 +1,7 @@
 {
   "id": "ctl/registry-concurrent-merge",
   "module": "ctl",
-  "source": "实测（orchestrator 并发 serve 复现）：两个 serve 各自整文件读改写 registry.json，后启动者覆盖先启动者条目。改为每 run 一个 status.json + registry.json 原子缓存，终态必须两条都在。",
+  "source": "实测（orchestrator 并发 serve 复现）：两个 serve 并发启动，各自只写自己的 run.json + status.json，互不覆盖（W13-R 前曾整文件读改写 registry.json 导致后启动者覆盖先启动者条目）。registry.json 退役后（原版无中央索引），两个 run 的可见性只来自 runs/*/run.json 扫描，终态必须两条都在。",
   "normalize": [
     "sort:fields",
     "trim:trailing"

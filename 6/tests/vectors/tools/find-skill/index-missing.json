@@ -1,0 +1,50 @@
+{
+ "id": "tools/find-skill/index-missing",
+ "module": "tools",
+ "source": "原源码 /Users/genius/project/ai/pkg/tools/find_skill.go:384-402（loadSkillIndex 读不到返回 nil 即跳过 Phase2，静默降级不报错；坏 JSON 同路径，由 config_test 的 parse_skill_index 单测覆盖）；任务书 W14 V5",
+ "normalize": [
+  "trim:trailing"
+ ],
+ "input": {
+  "cwd": "/workspace",
+  "timeoutSec": 120,
+  "maxChars": 10000,
+  "roleTools": [],
+  "allowedRoots": [
+   "/workspace"
+  ],
+  "homeDir": "/home/tester",
+  "clock": 7,
+  "files": {
+   "/skills/weather/SKILL.md": "---\nname: weather\n---\n# weather\n"
+  },
+  "skills": [
+   {
+    "name": "weather",
+    "description": "Weather forecasts and current conditions",
+    "path": "/skills/weather/SKILL.md"
+   }
+  ],
+  "cases": [
+   {
+    "name": "v5-missing-index-degrades-quietly",
+    "args": {
+     "query": "weather forecasts"
+    },
+    "expect": {
+     "ok": true,
+     "output_contains": [
+      "- weather: Weather forecasts and current conditions\n  Path: /skills/weather/SKILL.md"
+     ],
+     "fs_calls": [
+      "read:/home/tester/.ai/skill-index.json"
+     ],
+     "counts": {
+      "weather": 1
+     }
+    },
+    "index_file_present": false
+   }
+  ]
+ }
+}

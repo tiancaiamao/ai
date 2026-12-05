@@ -1,0 +1,25 @@
+{
+  "id": "acp/model-switch-reuse",
+  "module": "acp",
+  "source": "用户验收场景：/model 切换后同 session 下一条消息报 transport read failed（旧模型 base_url + 新 provider api_key 错配）；原版逐请求 GetModel 语义 /Users/genius/project/ai/pkg/agent/loop.go:32 与 pkg/agent/agent.go:145,572（每次 LLM 请求前回读模型，无 actor 级快照）；tests/ORIGIN.md W3-1b「登记不修」①②欠账（reuse actor 持旧 deps）；任务书 W13-M 目标 1/2",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "sessionId": "sid-w13-model-reuse",
+    "system": "sys-w13-model",
+    "prompts": ["W13-FIRST-QUESTION", "W13-SECOND-AFTER-SWITCH"],
+    "model_a_id": "fake-model",
+    "model_b_id": "fake-model-b",
+    "llm_script": [
+      ["text_delta:W13-FIRST-REPLY", "done:11:1"],
+      ["text_delta:W13-SECOND-REPLY", "done:22:1"]
+    ]
+  },
+  "expect": {
+    "llm_requests": 2,
+    "pid_count": 1,
+    "first_body_model": "fake-model",
+    "second_body_model": "fake-model-b",
+    "second_body_has_first_user": true,
+    "second_body_has_first_assistant": true
+  }
+}

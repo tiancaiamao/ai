@@ -1,6 +1,9 @@
 // modules/ctl/serve.ta — serve 启动顺序（R7.1/R7.2/R7.11/R7.12）。
-// parse flag → 读 input-file → live+subagent 准入 → mkdir → listen → 写 id-file → 登记 registry。
-// 原版无并发 run 上限；这里 ≤5 是 ai6 运维超集，只数 PID 存活且带 subagent 标记的 run。
+// parse flag → 读 input-file → mkdir → listen → 写 id-file → 写 run.json + status.json。
+// 原版无并发 run 上限；ai6 曾自加 ≤5 live subagent 准入（acquire_slot），
+// W12-1 按用户明确决定移除：任意数量的 live subagent 都允许启动。
+// W13-R：启动不读、不写 registry.json（原版无中央索引，registry.register_run
+// 只写自己的 status.json），启动耗时与历史 run 数量完全解耦。
 
 
 import "tinyactor:lib/dict" as dict
@@ -110,44 +113,41 @@ type StartOutcome {
 }
 
 fn start_after_input(f, deps, id_file, id, name, role, input_text) {
-  match registry.acquire_slot(deps) {
-    result.Err(msg) -> StartOutcome(ctl.err_result(2, msg), option.None)
-    result.Ok(_) -> {
-      let fs = ctl.deps_fs(deps)
-      let home = ctl.deps_home(deps)
-      let dir = paths.run_dir(home, id)
-      let _ = ctl.fs_mkdir_p(fs, dir)
-            let port = ctl.deps_port(deps)
-            let addr = paths.socket_address(port)
-      // reserve_port 耗尽返回 -1；net_listen(-1) 会落到 65535，必须在 listen 前显式失败。
-      let code = if port <= 0 { 2 } else { ctl.deps_listen(deps, addr) }
-      if code != 0 {
-
-        StartOutcome(ctl.err_result(2, str.concat("listen failed: ", addr)), option.None)
-      } else {
-        let created_at = ctl.deps_now(deps)
-        // 每 run 一个稳定且非空的 sessionId：初始 prompt 与 server 后续 prompt 共用。
-        let session_id = str.concat("session-", str.concat(id, str.concat("-", created_at)))
-        // 与路径无关：id-file 按原版写纯 id + "\n"（run.go:352-353）；控制面元数据另写 run.json。
-        let content = str.concat(id, "\n")
-        let _ = ctl.fs_write(fs, id_file, content)
-        let pid = ctl.deps_new_pid(deps)
-                let meta = json.write(idfile_json(deps, id, pid, addr,
-          role, name, session_id))
-        // 显式 --id-file 也写注册副本：send/watch/kill 的 registry 解析全链可达（F-GS1-3）。
-        let registered = str.concat(dir, "/run.json")
-        let _ = ctl.fs_write(fs, registered, meta)
-        // 登记自己的 running 状态；准入已在最前面完成，这里不改写历史 run 的状态。
-        let _ = registry.register_run(deps, id)
-        StartOutcome(ctl.ok_result(id, content, addr, dir, session_id), input_text)
-      }
-    }
+  // W12-1：不再有 ≤5 live subagent 准入闸门（原版行为）；直接进入启动序。
+  let fs = ctl.deps_fs(deps)
+  let home = ctl.deps_home(deps)
+  let dir = paths.run_dir(home, id)
+  let _ = ctl.fs_mkdir_p(fs, dir)
+  let port = ctl.deps_port(deps)
+  let addr = paths.socket_address(port)
+  // reserve_port 耗尽返回 -1；net_listen(-1) 会落到 65535，必须在 listen 前显式失败。
+  let code = if port <= 0 { 2 } else { ctl.deps_listen(deps, addr) }
+  if code != 0 {
+    StartOutcome(ctl.err_result(2, str.concat("listen failed: ", addr)), option.None)
+  } else {
+    let created_at = ctl.deps_now(deps)
+    // 每 run 一个稳定且非空的 sessionId：初始 prompt 与 server 后续 prompt 共用。
+    let session_id = str.concat("session-", str.concat(id, str.concat("-", created_at)))
+    // 与路径无关：id-file 按原版写纯 id + "\n"（run.go:352-353）；控制面元数据另写 run.json。
+    let content = str.concat(id, "\n")
+    let _ = ctl.fs_write(fs, id_file, content)
+    let pid = ctl.deps_new_pid(deps)
+    let meta = json.write(idfile_json(deps, id, pid, addr,
+      role, name, session_id))
+    // 显式 --id-file 也写注册副本：send/watch/kill 的 registry 解析全链可达（F-GS1-3）。
+    let registered = str.concat(dir, "/run.json")
+    let _ = ctl.fs_write(fs, registered, meta)
+    // 登记自己的 running 状态（只写 status.json）；不读、不写 registry.json，
+    // 也不改写历史 run 的任何状态（W13-R，原版无中央索引）。
+    let _ = registry.register_run(deps, id)
+    StartOutcome(ctl.ok_result(id, content, addr, dir, session_id), input_text)
   }
 }
 
 
 // `ai acp` 的注册副本：与 serve 共用 run.json 形制，但没有 legacy loopback 监听，
-// 所以 `socket` 留空，`acpSocket` 指向真实 UDS；status.json 仍由 registry 写。
+// 所以 `socket` 留空，`acpSocket` 指向真实 UDS；status.json 仍由 registry 写
+//（W13-R：registry.json 已退役，不再有中央索引写入）。
 pub fn register_acp_run(deps, id, acp_socket, role, name, created_at) {
   let fs = ctl.deps_fs(deps)
   let dir = paths.run_dir(ctl.deps_home(deps), id)
