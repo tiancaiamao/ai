@@ -96,4 +96,7 @@ jobs:
         run: make -C 6 test-scenarios TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
       - name: Run offline smoke
+        # W15-fix3: slow-runner scaling knob for turn-completion timeouts (default 1 locally).
+        env:
+          AI6_SMOKE_SLOW: '8'
         run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home

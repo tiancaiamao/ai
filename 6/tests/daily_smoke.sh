@@ -78,6 +78,14 @@ assert_not_contains() {
   echo "  ok $3: absent $2"
 }
 
+# W15-fix3：慢 runner（CI）时限旋钮。AI6_SMOKE_SLOW=<正整数倍率> 缩放所有
+# 「等待 agent turn 完成 / 进程就绪」类时限；未设 = 1，所有现值（20s / 5s /
+# run_cli 40/20 / seq 50·100 / wait-port 10 / idfile 15）逐字不变。
+# 不变量：外层 run_cli 上限与内层 --timeout 同倍率缩放，恒保持外层 > 内层
+# （内层未超时外层先杀的局面不会出现）。断言与超时后的失败语义不在此列。
+AI6_SMOKE_SLOW="${AI6_SMOKE_SLOW:-1}"
+smoke_tmo() { echo $(( $1 * AI6_SMOKE_SLOW )); }
+
 # run_cli <timeout-sec> <log-file> <exit-file> <command...>
 
 # 用 Python 子进程超时，避免快/慢 LLM 或断连时 smoke 永久卡住。
@@ -89,6 +97,9 @@ run_cli() {
 }
 
 main() {
+  case "$AI6_SMOKE_SLOW" in
+    ''|*[!0-9]*|0) die "AI6_SMOKE_SLOW must be a positive integer, got: '$AI6_SMOKE_SLOW'" ;;
+  esac
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/ai6-smoke.XXXXXX")
   trap cleanup EXIT INT TERM
   local HOME_DIR="$WORK/home" CFG="$WORK/config.json" REPO="$WORK/repo"
@@ -374,7 +385,8 @@ def check_original_history(wal_path):
     proc = subprocess.run([ORIGINAL_HISTORY, 'history', 'list',
                            '--session', os.path.dirname(wal_path),
                            '--json', '--limit', '20', '--oldest-first'],
-                          capture_output=True, text=True, timeout=20)
+                          capture_output=True, text=True,
+                          timeout=20 * int(os.environ.get('AI6_SMOKE_SLOW', '1')))
     after = time.time()
     if proc.returncode != 0:
         stop('original history list failed: code=%d stderr=%r' % (proc.returncode, proc.stderr[:400]))
@@ -628,7 +640,7 @@ PY
   python3 "$HELPER" llm "$LLM_PORT" "$WORK/fake_llm.json" "$WORK/llm_requests.jsonl" \
     > "$WORK/llm.log" 2>&1 &
   LLM_PID=$!
-  python3 "$HELPER" wait-port "$LLM_PORT" 10
+  python3 "$HELPER" wait-port "$LLM_PORT" "$(smoke_tmo 10)"
   echo "  fake LLM up: pid=$LLM_PID log=$WORK/llm.log"
 
   # ---------- 2. serve ----------
@@ -656,9 +668,9 @@ JSON
   ) > "$WORK/serve.log" 2>&1 &
   SERVE_PID=$!
   local PORT SPID PORT_NUM
-  PORT=$(python3 "$HELPER" idfile "$IDFILE" socket 15)
+  PORT=$(python3 "$HELPER" idfile "$IDFILE" socket "$(smoke_tmo 15)")
   PORT_NUM=${PORT##*:}
-  SPID=$(python3 "$HELPER" idfile "$IDFILE" pid 15)
+  SPID=$(python3 "$HELPER" idfile "$IDFILE" pid "$(smoke_tmo 15)")
   echo "  serve up: id=$RUN_ID pid=$SPID socket=$PORT"
 
   # D20：pid_start_time 必须写出（原版 meta.go 用 LC_TIME=C 解析 ps lstart）。
@@ -682,8 +694,8 @@ PY
   # ---------- 3. watch 第一轮 ----------
   echo "STEP 3/8: watch --follow 断言工具名与 TurnEnd"
   local watch_code
-  watch_code=$(run_cli 40 "$WORK/watch.log" "$WORK/watch.exit" \
-    "$AI" watch --id-file "$IDFILE" --follow --timeout 20s)
+  watch_code=$(run_cli "$(smoke_tmo 40)" "$WORK/watch.log" "$WORK/watch.exit" \
+    "$AI" watch --id-file "$IDFILE" --follow --timeout "$(smoke_tmo 20)s")
   if [ "$watch_code" != 0 ]; then
     echo "WATCH output: $(cat "$WORK/watch.log")" >&2
     die "watch exit: got=$watch_code want=0"
@@ -717,14 +729,14 @@ PY
   python3 "$HELPER" fake-acp-usage "$FAKE_USAGE_DIR" "$FAKE_USAGE_VECTOR" \
     > "$WORK/usage-fake-server.log" 2>&1 &
   FAKE_ACP_PID=$!
-  for _i in $(seq 1 50); do
+  for _i in $(seq 1 "$(smoke_tmo 50)"); do
     [ -f "$FAKE_USAGE_DIR/ready" ] && break
     sleep 0.1
   done
   [ -f "$FAKE_USAGE_DIR/ready" ] || die "fake ACP not ready: $(cat "$WORK/usage-fake-server.log")"
   local fake_usage_code
-  fake_usage_code=$(run_cli 20 "$WORK/usage-fake.log" "$WORK/usage-fake.exit" \
-    "$AI" watch --id-file "$FAKE_USAGE_DIR/run.json" --follow --timeout 5s)
+  fake_usage_code=$(run_cli "$(smoke_tmo 20)" "$WORK/usage-fake.log" "$WORK/usage-fake.exit" \
+    "$AI" watch --id-file "$FAKE_USAGE_DIR/run.json" --follow --timeout "$(smoke_tmo 5)s")
   if [ "$fake_usage_code" != 0 ]; then
     echo "FAKE ACP WATCH output: $(cat "$WORK/usage-fake.log")" >&2
     die "fake ACP watch exit: got=$fake_usage_code want=0"
@@ -775,7 +787,7 @@ while time.time() < deadline:
 srv.close()
 PY
   local LISTENER_PID=$!
-  for _ in $(seq 1 50); do [ -S "$FAKE_SOCK" ] && break; sleep 0.1; done
+  for _ in $(seq 1 "$(smoke_tmo 50)"); do [ -S "$FAKE_SOCK" ] && break; sleep 0.1; done
   [ -S "$FAKE_SOCK" ] || die "counting listener did not start at $FAKE_SOCK"
   # 完成态 run：run.json 的 acpSocket 指向计数 socket，证明 --since 不碰 ACP 也能读。
   local SINCE_RUN="SINCE-RUN-$$" SINCE_DIR="$HOME_DIR/.ai/runs/SINCE-RUN-$$"
@@ -788,7 +800,7 @@ PY
     > "$SINCE_DIR/events.jsonl"
   local SINCE_SIZE SINCE_CODE
   SINCE_SIZE=$(wc -c < "$SINCE_DIR/events.jsonl" | tr -d ' ')
-  SINCE_CODE=$(run_cli 20 "$WORK/since.log" "$WORK/since.exit" \
+  SINCE_CODE=$(run_cli "$(smoke_tmo 20)" "$WORK/since.log" "$WORK/since.exit" \
     "$AI" watch --id-file "$SINCE_IDFILE" --since 0)
   if [ "$SINCE_CODE" != 0 ]; then
     die "watch --since exit: got=$SINCE_CODE want=0 output=$(cat "$WORK/since.log" 2>/dev/null)"
@@ -805,7 +817,7 @@ PY
   echo "  ok watch --since did not touch ACP socket: connections=$SOCK_CONNS"
   # 向量 3：文件未增长时只输出 __offset，不重播事件。
   local NOTGROWN_CODE
-  NOTGROWN_CODE=$(run_cli 20 "$WORK/since2.log" "$WORK/since2.exit" \
+  NOTGROWN_CODE=$(run_cli "$(smoke_tmo 20)" "$WORK/since2.log" "$WORK/since2.exit" \
     "$AI" watch --id-file "$SINCE_IDFILE" --since "$SINCE_SIZE")
   if [ "$NOTGROWN_CODE" != 0 ]; then
     die "watch --since (not grown) exit: got=$NOTGROWN_CODE want=0"
@@ -816,8 +828,8 @@ PY
   assert_contains "$WORK/since2.log" "__offset:$SINCE_SIZE" 'watch --since not-grown __offset'
   # --follow 优先（原版 watch_model.go:436 先于 :460）：同给 --since 时不走字节旁路。
   local BOTH_CODE
-  BOTH_CODE=$(run_cli 20 "$WORK/since3.log" "$WORK/since3.exit" \
-    "$AI" watch --id-file "$SINCE_IDFILE" --since 0 --follow --timeout 5s)
+  BOTH_CODE=$(run_cli "$(smoke_tmo 20)" "$WORK/since3.log" "$WORK/since3.exit" \
+    "$AI" watch --id-file "$SINCE_IDFILE" --since 0 --follow --timeout "$(smoke_tmo 5)s")
   if [ "$BOTH_CODE" = 0 ] || grep -Fq '__offset:' "$WORK/since3.log"; then
     die "watch --since --follow: got exit=$BOTH_CODE want!=0 and no __offset (follow must win)"
   fi
@@ -832,7 +844,7 @@ PY
   echo "  ok mirror isolated: events lines=$EV_LINES wal lines=$WAL_LINES"  # ---------- 4. send 第二轮 ----------
   echo "STEP 4/8: send --wait 第二个 prompt（新 TurnEnd，非回放）"
   local send_code
-  send_code=$(run_cli 40 "$WORK/send.log" "$WORK/send.exit" \
+  send_code=$(run_cli "$(smoke_tmo 40)" "$WORK/send.log" "$WORK/send.exit" \
     "$AI" send --id-file "$IDFILE" --wait 'SECOND PROMPT L3')
   if [ "$send_code" != 0 ]; then
     echo "SEND output: $(cat "$WORK/send.log")" >&2
@@ -851,7 +863,7 @@ PY
   # ---------- 5. kill ----------
   echo "STEP 5/8: kill 清理进程/端口/status 标记（无 tmux 噪音）"
   local kill_code
-  kill_code=$(run_cli 20 "$WORK/kill.log" "$WORK/kill.exit" \
+  kill_code=$(run_cli "$(smoke_tmo 20)" "$WORK/kill.log" "$WORK/kill.exit" \
     "$AI" kill --id "$RUN_ID")
   if [ "$kill_code" != 0 ]; then
     echo "KILL output: $(cat "$WORK/kill.log")" >&2
@@ -898,7 +910,7 @@ PY
   python3 "$HELPER" llm "$COLD_LLM_PORT" "$WORK/cold-llm.json" "$WORK/cold-llm-requests.jsonl" \
     > "$WORK/cold-llm.log" 2>&1 &
   COLD_LLM_PID=$!
-  python3 "$HELPER" wait-port "$COLD_LLM_PORT" 10
+  python3 "$HELPER" wait-port "$COLD_LLM_PORT" "$(smoke_tmo 10)"
   mkdir -p "$COLD_HOME/.ai/roles/coder" "$COLD_HOME/.ai/runs" "$COLD_TMUX_TMP" "$COLD_REPO"
   printf 'version: 1\nname: coder\n' > "$COLD_HOME/.ai/roles/coder/agent.yaml"
   cat > "$COLD_CFG" <<JSON
@@ -917,12 +929,12 @@ JSON
   ) > "$WORK/cold-serve.log" 2>&1 &
   COLD_SERVE_PID=$!
   local COLD_PORT COLD_PORT_NUM COLD_SPID COLD_MAX
-  COLD_PORT=$(python3 "$HELPER" idfile "$COLD_IDFILE" socket 15)
+  COLD_PORT=$(python3 "$HELPER" idfile "$COLD_IDFILE" socket "$(smoke_tmo 15)")
   COLD_PORT_NUM=${COLD_PORT##*:}
-  COLD_SPID=$(python3 "$HELPER" idfile "$COLD_IDFILE" pid 15)
+  COLD_SPID=$(python3 "$HELPER" idfile "$COLD_IDFILE" pid "$(smoke_tmo 15)")
   # watch 先于任何 prompt 订阅：若空缓存仍报 gap，watch 会立刻退出并写下 exit-file。
-  python3 "$HELPER" runcli 40 "$WORK/cold-watch.exit" "$WORK/cold-watch.log" \
-    "$AI" watch --id-file "$COLD_IDFILE" --follow --pretty --timeout 20s \
+  python3 "$HELPER" runcli "$(smoke_tmo 40)" "$WORK/cold-watch.exit" "$WORK/cold-watch.log" \
+    "$AI" watch --id-file "$COLD_IDFILE" --follow --pretty --timeout "$(smoke_tmo 20)s" \
     >/dev/null 2>&1 &
   COLD_WATCH_PID=$!
   sleep 1
@@ -936,19 +948,19 @@ JSON
   fi
   assert_not_contains "$WORK/cold-cache-empty.log" '"code":"gap"' 'cold empty cache subscribe not gap'
   local cold_send_code
-  cold_send_code=$(run_cli 40 "$WORK/cold-send.log" "$WORK/cold-send.exit" \
+  cold_send_code=$(run_cli "$(smoke_tmo 40)" "$WORK/cold-send.log" "$WORK/cold-send.exit" \
     "$AI" send --id-file "$COLD_IDFILE" --wait 'Read a.txt, then edit the marker in a.txt.')
   if [ "$cold_send_code" != 0 ]; then
     echo "COLD SEND output: $(cat "$WORK/cold-send.log")" >&2
     die "cold send --wait exit: got=$cold_send_code want=0"
   fi
-  for _i in $(seq 1 100); do
+  for _i in $(seq 1 "$(smoke_tmo 100)"); do
     [ -f "$WORK/cold-watch.exit" ] && break
     sleep 0.2
   done
   if [ ! -f "$WORK/cold-watch.exit" ]; then
     COLD_WATCH_PID=""
-    die "cold watch did not finish after TurnEnd: got=timeout want=exit 0 within 20s"
+    die "cold watch did not finish after TurnEnd: got=timeout want=exit 0 within $(smoke_tmo 20)s"
   fi
   local cold_watch_code
   cold_watch_code=$(cat "$WORK/cold-watch.exit")
@@ -965,7 +977,7 @@ JSON
     python3 "$HELPER" check-usage "$WORK/cold-watch.log" 'cold watch' legacy "$FAKE_USAGE_VECTOR"
   assert_contains "$COLD_REPO/a.txt" 'COLD-AFTER' 'cold edited file marker'
   local cold_kill_code
-  cold_kill_code=$(run_cli 20 "$WORK/cold-kill.log" "$WORK/cold-kill.exit" \
+  cold_kill_code=$(run_cli "$(smoke_tmo 20)" "$WORK/cold-kill.log" "$WORK/cold-kill.exit" \
     "$AI" kill --id "$COLD_RUN_ID")
   if [ "$cold_kill_code" != 0 ]; then
     echo "COLD KILL output: $(cat "$WORK/cold-kill.log")" >&2
