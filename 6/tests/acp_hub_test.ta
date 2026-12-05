@@ -17,6 +17,8 @@ import "tinyactor:lib/time" as time
 type ReadDone { ReadDone(tag : String, text : String) }
 type RpcWrite { RpcWrite(frame : String) }
 type RpcDone { RpcDone(code : Int, order : List(String)) }
+// 永不发送的消息类型：stall 测试里让 fake write 永久阻塞。
+type StallNever { StallNever }
 
 
 fn jstr(v, key, default) {
@@ -328,11 +330,41 @@ fn case_mailbox_rpc_events(path) {
 
 }
 
+// 健壮性补强 R10.26/R10.27：对端卡死（不读 socket，VM 重放 net.write 永久挂起）时，
+// 写必须在 WRITE_STALL_MS 内返回 -1（不永久阻塞上游 ACP server），卡死 slot 被移除，
+// 健康连接不受影响；后续请求仍正常路由。
+fn test_write_stall_bounded() {
+  let v = harness.load_vector("tests/vectors/hub/write-stall-bounded.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new_with_timeouts(300, 1000)
+  let b = attach(h, "B")
+  // 卡死连接：write 永不返回（StallNever 无人发送），模拟 EAGAIN 无限重放。
+  let stuck = conn.Conn("stall", fn(_target) { 0 },
+    fn(_frame) { receive { StallNever -> 0 } }, fn() { 0 })
+  let _ = hub.add_conn(h, stuck)
+    let code = write_hub(h, update("s"))
+  let removed = wait_removed(h, "stall", 100)
+  let removed_all = hub.removed(h)
+  let writes_b = fake_conn.wait_writes(b, 1, 200)
+  feed_line(b, req("after", "9", "B"))
+  let mb = hub_text(read_inbound(h))
+  harness.check("stall: vector id",
+      harness.vector_id(v) == "transport/hub-write-stall-bounded") +
+    harness.expect_int("stall: bounded write result", code,
+      json.int_value(json.object_get(expect, "write_result"))) +
+    harness.expect_bool("stall: stuck slot removed", removed,
+      json.bool_value(json.object_get(expect, "stuck_removed"))) +
+        harness.expect_bool("stall: healthy conn not removed", list.member("B", removed_all), false) +
+    harness.expect_str("stall: healthy conn unaffected", str.join(writes_b, "|"),
+      jstr(expect, "frame", "")) +
+    harness.expect_str("stall: routing still works", req_who(mb), "B")
+}
+
 fn main() {
   let failed = test_response_routing() + test_broadcast_notification() + test_load_success() +
     test_load_failure_broadcasts() + test_load_disconnect_drops() + test_close_unblocks_read() +
-    test_write_failure_isolation() + case_mailbox_rpc_events("tests/vectors/acp/mailbox-rpc-events.json")
-
+    test_write_failure_isolation() + test_write_stall_bounded() +
+    case_mailbox_rpc_events("tests/vectors/acp/mailbox-rpc-events.json")
 
   if failed != 0 { harness.finish("acp_hub", failed) } else { print("acp_hub: PASS") }
 }

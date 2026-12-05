@@ -1,0 +1,69 @@
+// tests/watchdog_test.ta — 健壮性补强：watchdog 把关键 actor 退出（含崩溃与 normal）
+// 追加到 crash.log。崩溃 actor 用 1/0 触发 DOWN(crash:...)；正常退出产生 DOWN(normal)。
+// 断言只锁 watchdog 的格式前缀，不锁 VM reason 字符串本身。
+
+import "ai6:modules/ctl/watchdog" as watchdog
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+type Poison { Poison }
+
+fn contains(s, needle) {
+  list.length(str.split(s, needle)) >= 2
+}
+
+fn wait_log(log_path, needle, tries) {
+  if tries == 0 { false } else {
+    let text = file.read_range(log_path, 0, 65536)
+    if contains(text, needle) {
+      true
+    } else {
+      let _ = time.sleep(10)
+      wait_log(log_path, needle, tries - 1)
+    }
+  }
+}
+
+fn main() {
+  let v = harness.load_vector("tests/vectors/ctl/watchdog-crash-log.json")
+  let expect = json.object_get(v, "expect")
+  let log_path = str.concat("/tmp/ai6-watchdog-test-", str.concat(str.from_int(time.now_ms()), ".log"))
+  let _ = file.remove(log_path)
+  let crasher = spawn(fn {
+    // 先存活一段再收 Poison：保证 watchdog.start 的 monitor 在目标死亡前注册
+    // （单线程调度下 spawn 后立即退出/崩溃会变成 DOWN(noproc)，测不到真实路径）。
+    let _ = time.sleep(50)
+    receive {
+      Poison -> {
+        let x = 1 / 0
+        x
+      }
+    }
+  })
+  let quitter = spawn(fn { let _ = time.sleep(50); 0 })
+  let log = fn(line) {
+    let _ = file.append(log_path, str.concat(line, "\n"))
+    0
+  }
+  let _ = watchdog.start(log, [watchdog.Watch("crasher", crasher), watchdog.Watch("quitter", quitter)])
+  let _ = time.sleep(10)
+  let _ = send(crasher, Poison)
+  let needles = list.map(fn(x) {
+    if json.is_string(x) { json.string_value(x) } else { "" }
+  }, json.array_items(expect))
+    let failed = list.foldl(fn(acc, n) {
+    acc + harness.expect_bool("watchdog: crash.log contains", wait_log(log_path, n, 100), true)
+  }, 0, needles)
+  let text = file.read_range(log_path, 0, 65536)
+  let failed = failed +
+    harness.check("watchdog: vector id",
+      harness.vector_id(v) == "ctl/watchdog-crash-log") +
+    harness.expect_bool("watchdog: log has crash reason", contains(text, "reason=crash:"), true) +
+    harness.expect_bool("watchdog: log has normal exit", contains(text, "reason=normal"), true)
+  let _ = file.remove(log_path)
+  if failed != 0 { harness.finish("watchdog", failed) } else { print("watchdog: PASS") }
+}

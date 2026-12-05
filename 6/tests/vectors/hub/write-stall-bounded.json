@@ -1,0 +1,20 @@
+{
+  "id": "transport/hub-write-stall-bounded",
+  "module": "transport",
+  "source": "规格推导/设计推导：ai6 健壮性补强（偏离登记见 ORIGIN.md hangfix）——actor 模型下无界同步 receive 永久卡死 ACP 链（2026-02 PID 55423 事故）；原版 Go goroutine + OS 缓冲天然有界，无对应原版行为",
+  "normalize": [],
+  "input": {
+    "conn_ids": [
+      "stall",
+      "B"
+    ],
+    "stuck_conn": "stall",
+    "method": "session/update",
+    "write_stall_ms": 300
+  },
+  "expect": {
+    "write_result": -1,
+    "stuck_removed": true,
+    "frame": "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\"}}}\n"
+  }
+}

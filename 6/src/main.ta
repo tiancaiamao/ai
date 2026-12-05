@@ -20,6 +20,7 @@ import "ai6:modules/ctl/resolve" as resolve
 import "ai6:modules/ctl/send" as sendctl
 import "ai6:modules/ctl/serve" as servectl
 import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/ctl/watchdog" as watchdog
 import "ai6:modules/session/actor" as session_actor
 import "ai6:modules/session/format" as session_format
 import "ai6:modules/session/history" as history
@@ -1375,6 +1376,26 @@ fn fail_with(code, msg) {
   code
 }
 
+// watchdog 日志：crash.log 追加 + stderr。crash.log 是最可靠的取证点（trace actor
+// 可能先死，stderr 可能被重定向到 /dev/null）；每行带毫秒时间戳，格式可 grep。
+fn crash_logger(dir) {
+  let log_path = path.join(dir, "crash.log")
+  fn(line) {
+    let _ = file.append(log_path,
+      str.concat(str.concat(str.from_int(time.now_ms()), " "), str.concat(line, "\n")))
+    acp_io.log(line)
+  }
+}
+
+// serve 关键 actor 清单：任一退出（含 normal）都记入 crash.log，卡死/崩溃可定位。
+fn core_watches(rd, h, s, acp_pid) {
+  let hub_pid = match h { hub.Hub(_, p) -> p }
+  let acceptor = match s { unix.Server(_, _, _, acc) -> acc }
+  [watchdog.Watch("hub", hub_pid), watchdog.Watch("acp-server", acp_pid),
+    watchdog.Watch("unix-acceptor", acceptor), watchdog.Watch("ctl-server", deps.server_of(rd)),
+    watchdog.Watch("agent", deps.agent_of(rd))]
+}
+
 // serve 的 ACP socket：Hub 只复用 W2-2 路由，协议层仍是同一套 acp_server。
 // legacy loopback 控制面继续由 ctl server 提供，二者并存（W2-4 之前不改 CLI）。
 fn serve_acp_socket(rd, dir) {
@@ -1388,7 +1409,8 @@ fn serve_acp_socket(rd, dir) {
     }
     result.Ok(s) -> {
       let rt = acp_runtime(rd, self())
-      let _ = acp_server.start(rt, hub.conn_of(h))
+      let acp_pid = acp_server.start(rt, hub.conn_of(h))
+      let _ = watchdog.start(crash_logger(dir), core_watches(rd, h, s, acp_pid))
       let code = deps.wait_stop(rd)
       let _ = unix.close(s)
       code
@@ -2324,7 +2346,8 @@ fn acp_register_and_listen(rd) {
     }
     result.Ok(s) -> {
       let rt = acp_runtime(rd, self())
-      let _ = acp_server.start(rt, hub.conn_of(h))
+      let acp_pid = acp_server.start(rt, hub.conn_of(h))
+      let _ = watchdog.start(crash_logger(dir), core_watches(rd, h, s, acp_pid))
       option.Some(s)
     }
   }
