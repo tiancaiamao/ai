@@ -9,9 +9,11 @@ import "ai6:modules/transport/hub" as hub
 import "tinyactor:lib/file" as file
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/net" as net
+import "tinyactor:lib/os" as os
 import "tinyactor:lib/option" as option
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
 
 pub type Server {
   Server(fd : Int, path : String, closer : Pid, acceptor : Pid)
@@ -159,18 +161,58 @@ pub fn connect(path, ms) {
 fn accept_loop(fd, h) {
   // net.accept 会在无连接时让 VM 挂起本 actor 等 fd；不能套 receive 等消息，
   // 否则连接到达时没人调用 accept。停止由 close(fd) 唤醒 accept 返回 -1 完成。
+  // -1 有两种来源：EBADF（监听 fd 已关 = 正常关停，退出）；其余（如 macOS UDS
+  // 上客户端在 accept 前 RST 触发的 ECONNABORTED）是瞬时错误——直接退出会让
+  // gateway 永久失聪（后续连接进 backlog 无人 accept），必须重试；连续失败
+  // 超限则以崩溃收场，把报告写进 stderr 而不是无声消失。
   let accepted = net.accept(fd)
   match accepted {
     cfd when int?(cfd) && cfd >= 0 -> {
       // 立即 EOF 的连接也会走到这里：pump 关掉它，Hub 只标记该 slot 死亡，
       // 不会给上游 ACP server 发 eof；accept 循环继续接收后续客户端。
+      // add_conn 有界收口：Hub 死亡/无响应时返回 -1，此时只丢弃该连接并继续
+      // accept，绝不让 accept 循环永久阻塞或退出（健壮性补强，ORIGIN.md hangfix）。
       let c = conn_of_fd(cfd)
-      let _ = hub.add_conn(h, c)
+      let added = hub.add_conn(h, c)
+      if added < 0 { let _ = conn.close(c) } else { 0 }
       accept_loop(fd, h)
     }
     nil -> accept_loop(fd, h)
-    -1 -> 0
+    -1 -> if net.errno() == 9 {
+      // EBADF：closer 已 net.close 监听 fd，这是关停路径。
+      0
+    } else {
+      accept_retry(fd, h, 1)
+    }
     _ -> accept_loop(fd, h)
+  }
+}
+
+// 瞬时 accept 错误的有界重试：每次退避 20ms，连续失败超限则写 stderr 并退出
+// VM——宁可让 TUI 看到 serve 死掉，也不能回到无声悬挂。上限按 errno 区分：
+// EMFILE(23)/ENFILE(24) 是进程 fd 枯竭，turn 进行中可能持续数十秒而既有连接
+// 仍正常工作，给约 45s 宽限（递归深度 = 计数上限，VM 无尾调用优化，必须保持
+// 有界）；其余瞬时错误维持 250 次（约 5s）。
+fn accept_retry(fd, h, failures) {
+  let errno = net.errno()
+  let cap = if errno == 23 || errno == 24 { 2250 } else { 250 }
+  if failures > cap {
+    let _ = file.write("/dev/stderr", str.concat(
+      "ai6 unix accept_loop: giving up after consecutive accept errors (last errno=",
+      str.concat(str.from_int(errno), ")\n")))
+    os.exit(1)
+  } else {
+    let _ = time.sleep(20)
+    match net.accept(fd) {
+      cfd when int?(cfd) && cfd >= 0 -> {
+        let c = conn_of_fd(cfd)
+        let _ = hub.add_conn(h, c)
+        accept_loop(fd, h)
+      }
+      nil -> accept_retry(fd, h, failures + 1)
+      -1 -> if net.errno() == 9 { 0 } else { accept_retry(fd, h, failures + 1) }
+      _ -> accept_retry(fd, h, failures + 1)
+    }
   }
 }
 

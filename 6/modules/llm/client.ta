@@ -463,12 +463,16 @@ fn attempt_request(req, caller, deps, attempt, start) {
       send(caller, types.Error("timeout", "total timeout"))
       true
     } else {
-      // 连接上限 3s（与原实现一致），但不得超过总时限剩余。
+            // 连接上限 3s（与原实现一致），但不得超过总时限剩余。
       let connect_ms = if budget <= 0 { 0 } else if budget < 3000 { budget } else { 3000 }
       match connect(req, deps, connect_ms) {
-        result.Err(_) -> {
-          send(caller, types.Error("transport", "connect failed"))
-          true
+        result.Err(reason) -> {
+          // connect 失败发生在任何 delta 发射之前，可整流重试（与写超时同理）；
+          // 对齐原版 agent 层 auto-retry（agent.go SetAutoRetry/LLMRetryInfo）
+          // 对瞬态连接故障的容错：单次 connect 失败不再杀死整个 turn。
+          // 重试耗尽后 Error("transport", reason) 带适配层给出的具体原因
+          //（dns/refused/timeout/errno，见 deps.ta connect_reason）。
+          retry("transport", 0, reason, deps, req, caller, attempt, start)
         }
         result.Ok(conn) -> {
           match socket_write(deps, conn, http_request(req, deps), budget) {

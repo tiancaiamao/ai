@@ -192,6 +192,7 @@ docs/modules 现有 160 条 distinct 规则中，清单纳入 95 条；其余 65
 
 | ` ctl/registry-isolation ` | 规格推导| ` docs/design.md ` §4.1 / §4.2 、` docs/modules/07-ctl-subagent.md ` §5 R7.12 ；锚点原版` subcommand/run/tui/meta.go : 47 -67 ` （` ~ / . ai/runs ` ）；W12-1 断言反转：启动不再扫描 runs 目录 | ` sort : fields `, ` replace : HOME `, ` trim : trailing ` | ` tests/vectors/ctl/registry-isolation.json ` | 有意偏离：ai6 只读` ~ / . ai/runs ` ；断言旧` ~ / . ai/runs ` 零fs/proc/socket 访问，旧文件内容不变。W12-1 起断言 serve 启动调用序中**无** runs 目录 `list` 扫描（`register_run` 增量写缓存，启动与历史 run 数解耦）。A2 就地更新：base 从 `~/.ai6` 切到 `~/.ai`，fixture/期望路径随新 base 改变，行为断言不变。 |
 | ` ctl/tmux-naming ` | 规格推导| 原版` skills/subagent/SKILL.md ` 的` agent- $ RUN_ID-* ` 命名纪律；` docs/modules/07-ctl-subagent.md ` §5 R7.12 （slug `[a-z0-9-] ` ）| ` sort : fields `, ` trim : trailing ` | ` tests/vectors/ctl/tmux-naming.json ` | slug 规则来自设计；空格丢弃而非替换；断言fake proc 的argv 与slug 字符集合法性|
+| `ctl/watchdog-crash-log` | 规格推导（ai6 健壮性补强，偏离登记） | 2026-02 PID 55423 事故：serve stderr 被重定向 /dev/null，关键 actor（hub/acp-server/ctl-server/agent/unix-acceptor）死亡零取证；原版 Go 无此问题（pprof/日志体系不同） | 无 | `tests/vectors/ctl/watchdog-crash-log.json`；`tests/watchdog_test.ta#main` | watchdog monitor 关键 actor，DOWN（含 normal）逐条追加 `<run_dir>/crash.log`（毫秒时间戳前缀）并写 stderr；断言 crash 与 normal 两种 reason 都落盘。 |
 | `acp/watch-seq` | 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:616-653` `followWatch`（每 update `seq++`、结束无条件 stderr `__seq:%d` 单行）；`docs/design/agent-control.md` §3.3 C8/D5/D9 | `drop:ts`, `sort:fields` | `tests/vectors/acp/watch-seq.json` | 断言 from_seq 起点接续（行内 seq 从 from_seq+1 起）与结束 `__seq` 终值单调递增。非等价/推导：①`__seq` 只在 watch 结束 stderr 输出单行（契约 C8/D5/D9「不每行输出一个」+原版 :652），任务书 C「每条事件行带单调递增的 __seq 输出」解释为「每条事件行使 seq 计数递增」——原版 ACPUpdate 无 Seq 字段，envelope 不落 seq；②跨 follow 接续的持久起点 `run.json` 的 `watchSeq` 字段是 ai6 推导（原版 fromSeq CLI 恒 0），依据任务书 C/向量 4「不倒退不重复」指 seq 值。 |
 | `agent/events-mirror` | 原源码 | `/Users/genius/project/ai/subcommand/run/run.go:380-419` `mirror`（只镜像 `_turn_end`、每 turn 恰一次）；`/Users/genius/project/ai/subcommand/run/acp.go:776-778` `meta`（success=Error==""）；`docs/modules/06-agent.md` §3 TurnEnd 不变量 | `drop:ts`, `sort:fields` | `tests/vectors/agent/events-mirror.json` | 断言每次 TurnEnd 恰好一次镜像回调（`events_mirror_calls: ["true:"]` 单元素=恰一次）。error/cancelled/max_turns 的映射由 `tests/vectors/ctl/events-since-seq.json` 的 mirror_reason_cases 覆盖（推导依据同该条目）。 |
 | `ctl/events-since-seq` | 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:495-555` `machineWatch`（stat+seek+ReadString 到 EOF 原样打印、末尾 `__offset`、offset>size 不报错）；`/Users/genius/project/ai/subcommand/run/run.go:380-419` `mirror`（agent_end 四字段 JSON）；`/Users/genius/project/ai/subcommand/run/acp.go:776-778` `meta`（success=Error==""） | `sort:fields`, `drop:ts` | `tests/vectors/ctl/events-since-seq.json` | machine_read 三组边角（缺失报错 exit 1／空文件 `__offset:0`／offset 超 EOF 输出 `<offset>`）与尾残行拼 `__offset` 的字面形态逐条对齐 `machineWatch`。非等价/推导：①镜像映射表 ai6 reason→(success,error)：done/max_turns/cancelled→(true,"")，error→(false,"error")——ai6 链路缺失错误文本，原版 meta 只有 success/error 两字段；②warn 文案 `error: cannot open events file: <path>` 与原版 Go `%v` 错误串不同；③原版 Seek 失败分支（`error: seek failed`）在 ai6 不可达（offset>=0 恒成功）故不实现。 |
@@ -1143,6 +1144,7 @@ B2 附属断言调整（同一撤销）：
 | `transport/hub-load-disconnect-drops` | 原版测试 | `/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubLoadDisconnectDropsReplay` | 无 | `tests/vectors/hub/load-disconnect-drops.json`；`tests/acp_hub_test.ta#test_load_disconnect_drops` | 发起 load 的连接中途 EOF 后，缓冲 update 与 response 都不得重放到其他连接；该连接进入 removed 列表。 |
 | `transport/hub-close-unblocks-read` | 原版测试 | `/Users/genius/project/ai/pkg/transport/hub_test.go:TestHubCloseUnblocksRead` | 无 | `tests/vectors/hub/close-unblocks-read.json`；`tests/acp_hub_test.ta#test_close_unblocks_read` | Close 必须让阻塞中的 ReadMessage 收到 eof（原版 io.EOF），且 close 返回 0。 |
 | `transport/hub-write-failure-isolation` | 规格推导 + 原源码 | 任务书 W2-2 行为 4；`/Users/genius/project/ai/pkg/transport/hub.go:broadcast/routeResponse/removeConn` | 无 | `tests/vectors/hub/write-failure-isolation.json`；`tests/acp_hub_test.ta#test_write_failure_isolation` | 写失败返回 -1、失败连接被移除且不再收到帧；其他连接仍收广播和后续 response。原版仅 slog 记录，ai6 用 `hub.removed` 暴露同一事实。 |
+| `transport/hub-write-stall-bounded` | 规格推导（ai6 健壮性补强，偏离登记） | 2026-02 PID 55423 卡死事故：hub `write` 同步收口无界，`write_once` 卡在对端不读的 socket 时上游 ACP server actor 永久阻塞；原版 Go goroutine + OS 缓冲天然有界，无对应原版行为 | 无 | `tests/vectors/hub/write-stall-bounded.json`；`tests/acp_hub_test.ta#test_write_stall_bounded` | 对端卡死时写在 `WRITE_STALL_MS` 内返回 -1，卡死 slot 被 fail_slot 移除，健康连接不受影响，后续请求仍正常路由。 |
 ## W2-3 — run 目录 Unix socket 与 `ai acp` 注册
 
 | 向量 ID | 来源类型 | 来源 | 归一化规则 | 对应向量文件 / 断言位置 | 备注 |
@@ -2151,7 +2153,7 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
   `expect_str` 完整值。
 - **B 文档未更新**：补 `docs/modules/03-tools.md` R3.12（删「按名字字典序」偏离陈述，
   改为双层 relevance rank + index 惰性读语义）、R3.10 向量映射行；
-  `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
+    `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
   降级）与规则→向量覆盖表行。
 
 ## W15-fix4：ACP watch live 事件推送缺口（smoke 侧规避登记）
@@ -2174,3 +2176,89 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
   `modules/acp/server.ta`（State 增加订阅集 + 事件 fan-out）与 serve 进程内
   legacy turn 事件源汇入（`rt_start_turn` sink 之外的事件通路），改动面中等，
   需独立任务书。
+
+## FIX-OBSERVED — connect 重试与 trace 落盘时机（运行事故 run a1796471943638 驱动）
+
+事故证据：session `session-a1796458346137…`（run `a1796471943638-73652-1`，trace.jsonl +
+events.jsonl 在 `~/.ai/runs/a1796471943638-73652-1/`）。两处故障：① 12:09:51Z 已成功
+22 次 LLM 调用 + 24 次工具执行的 turn 在第 23 次 `connect()` 失败（3s 连接上限内未完成）
+即整 turn 终态 `Error("transport","connect failed")`，无任何重试，UI 层收到
+`ai: error: connect failed` + `ai: turn failed: connect failed`；② trace actor 只在
+`turn E` flush 且全量覆盖写（`src/deps.ta prod_emit_step`），进程 12:38 中途死亡时
+末 turn 的 24 次 llm_call span 全部丢失（trace.jsonl 止于上一 turn），死因无从取证。
+
+### 修复 1：connect 失败整流重试 + 错误文案带原因（R2.9b）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `llm/transport/connect-retry` | 运行事故 + 原源码 | 运行事故 run a1796471943638（12:09:51Z 单次 connect 抖动杀死 4m19s turn）；原版 agent 层 auto-retry `/Users/genius/project/ai/pkg/agent/agent.go` SetAutoRetry + `pkg/agent/llm_retry.go`（瞬态 LLM 错误自动重试，ta 版此前缺失该容错路径）；错误文案锚原版 `pkg/llm/client.go:197-201`（DNS/连接错误可诊断文案）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | 首次 connect 注入失败（refused 原因文案）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰好 2 次、HTTP 请求只落 1 条（重试发生在请求体写出之前，对端只见 1 次请求） | `tests/vectors/llm/transport/connect-retry.json` |
+
+实现锚点：`modules/llm/client.ta` attempt_request 的 connect 臂改走 `retry("transport",…)`
+（connect 失败时尚无任何 delta 发射，与头阶段超时同属可整流范畴）；`modules/llm/providers.ta`
+is_retryable 增加 `transport` 类（上限走默认 1 次）；`src/deps.ta connect_reason` 把
+`tcp.NetErr`（`ConnErr('dns_error/'refused/'timeout/'error)` / `IoErr(errno)`，vendor
+tcp.ta 三段式非阻塞 connect 的可区分失败符号）映射为带 host:port/errno 的具体文案，
+替换原先压扁原因的 `"connect failed"`。读/写中途的 transport 错误不变（已有 delta，
+不可整流，仍按 R2.9 终态）。UI 双重播报（`_error` + `_turn_end` 带 error）经核对原版
+`pkg/protocol/acp.go:732-781` 同构，**不改**（等价行为）；本修复使其尽量不触达用户。
+
+### 修复 2：trace jsonl 逐条 append 持久（R8.5 修订）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `trace/flush-order` | 规格推导（R8.5 修订）+ 运行事故 | `docs/modules/08-trace.md` §5 R8.5（修订后：jsonl 逐条 append、flush 只整体导出 perfetto）；运行事故 run a1796471943638（turn 边界 flush 下进程中途崩溃丢失整个 turn 的 trace） | `replace:ts=quote` | emit 即 `append:trace.jsonl`；flush 只 `write:trace.perfetto.json`；jsonl 最终内容与旧语义逐字节一致；两次 flush 后两文件可解析 | `tests/vectors/trace/flush-order.json` |
+| `trace/write-fail` | 原源码 + 规格推导（失败点移位） | 原 `pkg/traceevent/buffer.go:188-219`（写失败可观察、actor 继续接收）；R8.5 修订后失败点在逐条 append：失败行丢弃、无 buffer 重试语义（trace 尽力而为 §6），**偏离原版「buffer 不清空可重试」**——ai6 无 buffer，append 一次失败该行即失；后续 append 不受影响 | `replace:ts=quote` | 首次 append 失败 → `WARN trace append failed` 恰好 1 条；第二次 append 正常；jsonl 只含成功行；两次 flush 照常导出 perfetto | `tests/vectors/trace/write-fail.json` |
+| `trace/per-run-isolation` | 规格推导 + 实测（R8.5 修订重录期望） | 同上既有条目（多 run 各自写自己的 trace.jsonl）；调用序列按新语义重录：emit→append、flush→perfetto 整体写 | — | run 隔离不变；`a_calls`/`b_calls` 为 append×emit + write×flush | `tests/vectors/trace/per-run-isolation.json` |
+| `trace/cancel-turn-pair` | 用户验收场景 + 规格推导（R8.5 修订重录期望） | 同上既有条目（取消 turn B/E 配平）；调用序列按新语义重录 | — | B/E 配平、reason=cancelled、jsonl 逐字节不变；calls 为 3 append + 1 perfetto write | `tests/vectors/trace/cancel-turn-pair.json` |
+
+机制变更：`modules/trace/actor.ta` 的 `Fs(write)` 扩为 `Fs(write, append)`；Emit/Begin/End
+处理时即 append jsonl（失败 WARN 不中断）；`log_text` O(n²) 累积与 flush 全量覆盖写 jsonl
+一并移除；flush 只重导出 perfetto（可由 jsonl 重建，崩溃丢失可接受）。flush 触发点
+（`src/deps.ta prod_emit_step`，turn E）不变，R8.17 的 flush 时序契约不受影响。
+
+### FIX-OBSERVED 补充（review #458 记录）
+
+1. **compact summary 请求复用 transport 重试**：`modules/context/compact.ta` 的
+   `is_retryable` 转发 `providers.is_retryable`，因此 `transport` 类加入后，摘要
+   请求遇到流中 EOF/TLS 错误也会重试（attempt < 3，每次新 stream actor、丢弃已
+   收到的部分文本）。这是本次改动的**伴生行为变化**而非原版等价推导，登记于此；
+   行为安全（无状态破坏）且方向与原版 auto-retry 一致，暂不加测试向量。
+2. **trace 逐条 append 的 fsync 代价（已知，未修）**：vendor `lib/file.c file_append`
+   为 `O_APPEND + write + fsync + close`，trace 逐事件 append 意味着每个 delta 一次
+   fsync（agent loop 在 span_end/flush 回执处同步等待排空）。本次修复只要求
+   **进程级**持久（写缓存即够，机器崩溃丢 trace 可接受），fsync 属超供；根因是
+   TinyActor 缺非 fsync 的 append 原语，已记 `tinyactor/docs/ux-log.md`，待补
+   原语后切换。
+3. **connect-retry 向量的盲区（后续项）**：重试耗尽路径（两次 connect 均败 →
+   `Error("transport", <原因>)`、无 `done`）与 `connect_reason` 的 dns/timeout/
+   errno 分支无向量覆盖；当前文案分支仅 refused 被测。
+
+## hangfix — 健壮性补强：有界同步收口 + 关键 actor 看门狗（偏离登记）
+
+背景：2026-02 生产卡死事故（PID 55423，run `a1796466830494-55423-1`）。agent loop 正常，
+unix control.sock → accept_loop → hub → ACP server 链死透；进程 stderr → /dev/null，
+崩溃零取证。根因类：hub `write` 同步往返的 `receive { WriteReply }` 无界阻塞——
+实际写由 `spawn(write_once)` 执行，对端不读时 VM 重放 `net.write` 永久挂起，
+`WriteDone` 永不到达，上游 ACP server actor 永久卡死，后续所有 inbound 堆积。
+原版 Go 不存在此类问题（goroutine 泄漏由 runtime 日志暴露，OS 写缓冲天然有界），
+故本次全部为 **ai6 有意偏离（健壮性补强）**，不是与原版等价声明：
+
+- **hub / transport 全部同步往返有界化**：每个往返带唯一 tag（`time.now_ms()`，
+  超时消耗保证下一次 tag 严格更大）+ timer 兜底超时 + 类型/tag 双守卫选择性 receive。
+  调用方在有限时间内必得回执（成功码或 -1），不再可能永久阻塞。涉及
+  `modules/transport/hub.ta`（write/read/close/add_conn/removed + 写路径 watch_loop）、
+  `src/transport.ta`（send_line/connect/reserve/listen/stop/write_failures/close_all/conn_count）。
+- **写路径 watch_loop**：每次写 spawn 看护 actor（monitor write_once + stall 计时器）；
+  写 actor 崩溃（DOWN）或对端卡死（超时）都在 `WRITE_STALL_MS`（默认 10s）内回 -1，
+  卡死超时另让 hub fail_slot 关闭涉及连接（fd 已不可用，也解除被卡的 write_once）。
+  迟到的 WriteDone/Down 因 watch_loop 已退出而自然丢弃，不留泄漏。
+- **unix accept_loop 容错**：`hub.add_conn` 有界收口返回 -1 时只关闭该连接并继续
+  accept，accept 循环永不永久阻塞、不退出。
+- **watchdog 可观测性**：`modules/ctl/watchdog.ta` monitor serve 装配的关键 actor
+  （hub / acp-server / unix-acceptor / ctl-server / agent），任何 DOWN（含 normal 退出）
+  追加一行到 `<run_dir>/crash.log`（毫秒时间戳前缀，`file.append`）并写 stderr。
+  normal 退出也记录：关闭时 acceptor/server 的 normal DOWN 就是 shutdown 时间线证据。
+    事故复盘时 crash.log 是最可靠取证点（trace actor 可能先死、stderr 可能被丢弃）。
+
+新向量：`transport/hub-write-stall-bounded`、`ctl/watchdog-crash-log`（来源均为
+事故推导，非原版行为）。测试阈值用 `hub.new_with_timeouts` 注入，生产默认值不变。

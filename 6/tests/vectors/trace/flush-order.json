@@ -1,7 +1,7 @@
 {
   "id": "trace/flush-order",
   "module": "trace",
-  "source": "规格推导：docs/modules/08-trace.md §4（flush 后文件立即可读）、§5 R8.5（先 jsonl 后 perfetto 整体覆盖写）、§7；任务约束「写入调用顺序可观察且两个文件可读」",
+  "source": "规格推导：docs/modules/08-trace.md §4（flush 后文件立即可读；R8.5 修订后 jsonl 逐条 append 持久、flush 只整体导出 perfetto）、§5；运行事故 run a1796471943638（turn 边界 flush 下进程中途崩溃丢失整个 turn 的 trace）",
   "normalize": [
     "replace:ts=quote (TA 48-bit Int: 解析 Perfetto 前把微秒整数 token 加引号，原始字节另由 perfetto 断言)"
   ],
@@ -59,9 +59,10 @@
   },
   "expect": {
     "calls": [
-      "write:/run/trace/flush-order/trace.jsonl",
+      "append:/run/trace/flush-order/trace.jsonl",
+      "append:/run/trace/flush-order/trace.jsonl",
       "write:/run/trace/flush-order/trace.perfetto.json",
-      "write:/run/trace/flush-order/trace.jsonl",
+      "append:/run/trace/flush-order/trace.jsonl",
       "write:/run/trace/flush-order/trace.perfetto.json"
     ],
     "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a\",\"phase\":\"I\",\"traceId\":\"tr-3\",\"spanId\":\"s1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"b\",\"phase\":\"I\",\"traceId\":\"tr-3\",\"spanId\":\"s2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"c\",\"phase\":\"I\",\"traceId\":\"tr-3\",\"spanId\":\"s3\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":3}}\n",

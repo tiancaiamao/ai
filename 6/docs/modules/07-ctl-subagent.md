@@ -93,6 +93,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 
 - **R7.19** 广播投递失败必须可观测且不得阻断其他订阅者：`server.send_line` 必须把 `deps_send_line` 的返回值向上传播；任一订阅者写失败（负值）时，server 累加累计失败数并经注入的 `ops.warn` 向 **stderr（fd 2）** 打一条 warn，内容含 run/session 标识与本次失败订阅者数。**严禁写 stdout**：`send --wait` 的 stdout 必须保持逐行可解析 NDJSON。失败订阅者不得被记为「已送达」，但广播必须继续把该行发给其余订阅者，包括 `TurnEnd`（B2 的存活性不回退）。向量：`cli/delivery-failure-observable`。
 - **R7.20** legacy ctl 上的斜杠命令回复遵守 S4/I8（Q10 收紧）：`Reply`/`Fail`/`Quit` 的回复**只写发起请求的那条连接**（`Reply`→result（handler 返回 JSON object 则透传，否则 `{"queued":true}`）、`Fail`→`error{code="command_failed"}`），不 append 进 `ServerState.entries` ring、不 `broadcast` 给其他订阅者；secret 明文因此不出现在可 fetch 缓存或旁落订阅者。未注册 `/xxx` 仍按普通 prompt 排队（allow-list 回退语义不变，G7.6）。向量：`tests/ctl_commands_test.ta`（entries ring 计数不变、watcher 无命令帧、失败文本只在请求方 conn）。
+- **R7.21** 健壮性补强（偏离登记 hangfix）：`modules/ctl/watchdog.ta` monitor serve 装配的关键 actor（hub / acp-server / unix-acceptor / ctl-server / agent），任何 DOWN（含 normal 退出）追加一行到 `<run_dir>/crash.log`（毫秒时间戳前缀）并写 stderr；副作用经注入 `log_line`，模块自身零 IO。向量：`ctl/watchdog-crash-log`。
 
 
 ## 6. 错误与边界
@@ -156,6 +157,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 | R7.18 | `cli/backpressure-other-subscriber-still-served`, `cli/backpressure-broadcaster-not-blocked`, `cli/three-subscriber-backpressure`, `cli/writer-stop-visible`, `acp/send-wait-turn-end` |
 | R7.19 | `cli/delivery-failure-observable` |
 | R7.20 | `tests/ctl_commands_test.ta`（S4：entries ring 不变、watcher 无命令帧、失败文本只在请求方 conn） |
+| R7.21 | `ctl/watchdog-crash-log` |
 
 
 ## 8. 与原版的锚点

@@ -834,6 +834,10 @@ type ConnectCall {
   ConnectCall(scheme : String, host : String, port : Int)
 }
 
+// R2.9b：flaky connect 注入的计数器消息。
+type ConnectCount { ConnectCount(reply : Pid) }
+type AttemptNo { AttemptNo(n : Int) }
+
 type ConnectCalls {
   ConnectCalls(calls : List(String))
 }
@@ -1111,6 +1115,76 @@ fn run_write_no_read_vector(path) {
   }
 }
 
+// R2.9b：connect 首次注入失败（带原因文案）→ 整流重试 → 第二次成功；
+// 流完整收尾（无 error 终态），connect 恰好调用 2 次，HTTP 请求只落 1 条。
+fn run_connect_retry_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, "sse", payload)], log, 1, self()) {
+    fake.FakeServer(port, pid) -> {
+      let owner = self()
+      let probe = spawn(fn { connect_probe(owner, nil) })
+      let cnt = spawn(fn { connect_count(0) })
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+      let connect_fn = fn(scheme, host, p, _ms) {
+        let _ = send(cnt, ConnectCount(self()))
+        let n = receive {
+          AttemptNo(n) -> n
+        }
+        let _ = send(probe, ConnectCall(scheme, host, p))
+        if n == 0 {
+          // 首次失败：文案与 deps.ta connect_reason 的 refused 分支同构。
+          result.Err(str.concat("tcp connect failed: connection refused: ",
+            str.concat(host, str.concat(":", str.from_int(p)))))
+        } else {
+          match tcp.connect("127.0.0.1", p, 3000) {
+            result.Ok(c) -> result.Ok(types.Plain(c))
+            result.Err(_) -> result.Err("tcp connect failed")
+          }
+        }
+      }
+      let deps = transport_deps(key, connect_fn)
+      let req = request_with_base(input, base_url)
+      let _ = client.stream(req, self(), deps)
+      let run = collect(nil, nil, false, 5000)
+      send(probe, 'flush)
+      let calls = wait_calls()
+      fake.stop(pid)
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = harness.expect_int(str.concat(label, " http requests"),
+        list.length(records_from_log(log)), jint(expect, "requests"))
+      let want = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
+      // review #458 P3：connects 计数不再硬编码，由向量 expect.connects 驱动。
+      let n = jint(expect, "connects")
+      let c = harness.expect_list_str(str.concat(label, " connect call"), calls,
+        rep_str(want, n))
+      a + b + c + check_invariants(label, expect, run)
+    }
+  }
+}
+
+// 构造 n 个相同元素的期望列表（向量 connects 驱动，见 run_connect_retry_vector）。
+fn rep_str(x, n) {
+  if n <= 0 { nil } else { cons(x, rep_str(x, n - 1)) }
+}
+
+fn connect_count(n) {
+  receive {
+    ConnectCount(reply) -> {
+      let _ = send(reply, AttemptNo(n))
+      connect_count(n + 1)
+    }
+  }
+}
+
 fn request_with_base(input, base_url) {
 
   match request_from(input) {
@@ -1218,16 +1292,19 @@ fn main() {
   let f7 = list.foldl(fn(n, p) { n + run_transport_vector(p) }, f6, transport_paths)
   let f8 = f7 + run_timeout_vector("tests/vectors/llm/transport/head-chunk-timeout.json")
       let f9 = f8 + run_timeout_vector("tests/vectors/llm/transport/total-timeout.json")
-    let f10 = f9 + run_write_no_read_vector("tests/vectors/llm/transport/write-no-read-timeout.json")
-  let f11 = f10 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
-  let f12 = f11 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
-  let f13 = f12 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
-  if f13 == 0 {
-    print("PASS (32 llm vectors)")
+      let f10 = f9 + run_write_no_read_vector("tests/vectors/llm/transport/write-no-read-timeout.json")
+  let f11 = f10 + run_connect_retry_vector("tests/vectors/llm/transport/connect-retry.json")
+  let f12 = f11 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
+  let f13 = f12 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
+  let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
+  if f14 == 0 {
+    print("PASS (33 llm vectors)")
   } else {
-    // f13 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // f14 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
-        print(str.concat("FAILURES: ", str.from_int(f13)))
-    harness.finish("llm", f13)
+        print(str.concat("FAILURES: ", str.from_int(f14)))
+    // P1 修复（review #458）：必须传最后一个累加器 f13→f14，否则只有 f14
+    // 那一项失败时进程仍退出 0，CI 不会变红。
+    harness.finish("llm", f14)
   }
 }

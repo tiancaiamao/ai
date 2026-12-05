@@ -1,6 +1,13 @@
 // modules/trace/actor.ta — 单 owner actor：唯一持有事件顺序、span 表与两个输出文件
-// 文本的地方。emit 只投递消息，不阻塞调用方；flush 同步等待两次写入完成。
-// 文件写、now、new_id、WARN 全部由 deps 注入；不 import 任何业务模块，不起真实 IO。
+// 文本的地方。emit 只投递消息，不阻塞调用方；jsonl 逐条 append 落盘，flush 同步
+// 等待 perfetto 导出完成后回执。文件写、now、new_id、WARN 全部由 deps 注入；
+// 不 import 任何业务模块，不起真实 IO。
+//
+// R8.5（修订）：jsonl 在 EmitMsg/BeginMsg/EndMsg 处理时即 append 持久，
+// flush 不再重写 jsonl（旧语义「turn 边界整体覆盖写」下，进程在 turn 中途
+// 崩溃会丢掉整个 turn 的 trace —— run a1796471943638 实证：末 turn 24 次
+// llm_call span 全部随崩溃丢失）。perfetto 仍在 flush 时全量导出，
+// 可由 jsonl 重建，崩溃丢失可接受。
 
 import "ai6:modules/trace/perfetto" as perfetto
 import "ai6:modules/trace/types" as types
@@ -11,7 +18,7 @@ import "tinyactor:lib/path" as path
 import "tinyactor:lib/str" as str
 
 // Fs 只需要 write(path, content) -> Int（0 成功）；目录由调用方在 start 前创建。
-pub type Fs { Fs(write) }
+pub type Fs { Fs(write, append) }
 
 pub type TraceDeps {
   TraceDeps(now, newId, fs : Fs, warn)
@@ -45,7 +52,13 @@ fn deps_new_id(deps) {
 
 fn deps_write(deps, file, text) {
   match deps {
-    TraceDeps(_, _, Fs(write), _) -> write(file, text)
+    TraceDeps(_, _, Fs(write, _), _) -> write(file, text)
+  }
+}
+
+fn deps_append(deps, file, text) {
+  match deps {
+    TraceDeps(_, _, Fs(_, append), _) -> append(file, text)
   }
 }
 
@@ -87,12 +100,8 @@ fn valid_parent(spans, parent) {
   }
 }
 
-fn flush_files(deps, dir, events, log_text, reply) {
-  let jpath = jsonl_path(dir)
-  let jcode = deps_write(deps, jpath, log_text)
-  let _ = if jcode == 0 { 0 } else {
-    deps_warn(deps, str.concat("WARN trace flush failed: ", jpath))
-  }
+// flush 只导出 perfetto；jsonl 已在每条事件处理时 append 持久（R8.5 修订）。
+fn flush_files(deps, dir, events, reply) {
   let ppath = perfetto_path(dir)
   let pcode = deps_write(deps, ppath, perfetto.to_perfetto(events))
   let _ = if pcode == 0 { 0 } else {
@@ -101,13 +110,15 @@ fn flush_files(deps, dir, events, log_text, reply) {
   send(reply, 'flushed)
 }
 
-fn owner(deps, dir, traceId, events, log_text, spans) {
+fn owner(deps, dir, traceId, events, spans) {
   receive {
     EmitMsg(e) -> {
       let next = normalize_event(deps, traceId, e)
-      let line = types.to_jsonl(next)
-      owner(deps, dir, traceId, list.append(events, cons(next, nil)),
-        str.concat(log_text, line), spans)
+      let jcode = deps_append(deps, jsonl_path(dir), types.to_jsonl(next))
+      let _ = if jcode == 0 { 0 } else {
+        deps_warn(deps, str.concat("WARN trace append failed: ", jsonl_path(dir)))
+      }
+      owner(deps, dir, traceId, list.append(events, cons(next, nil)), spans)
     }
     BeginMsg(name, category, parent, reply) -> {
       let sid = deps_new_id(deps)
@@ -116,29 +127,35 @@ fn owner(deps, dir, traceId, events, log_text, spans) {
         SpanInfo(name, category, real_parent, 0))
       let e = stamp(deps, traceId,
         types.event("", name, "B", traceId, sid, real_parent, category, dict.str_new()))
+      let jcode = deps_append(deps, jsonl_path(dir), types.to_jsonl(e))
+      let _ = if jcode == 0 { 0 } else {
+        deps_warn(deps, str.concat("WARN trace append failed: ", jsonl_path(dir)))
+      }
       let _ = send(reply, BeginReply(sid))
-      owner(deps, dir, traceId, list.append(events, cons(e, nil)),
-        str.concat(log_text, types.to_jsonl(e)), next_spans)
+      owner(deps, dir, traceId, list.append(events, cons(e, nil)), next_spans)
     }
     EndMsg(sid, fields) -> {
       match dict.get(spans, sid) {
         option.Some(SpanInfo(name, category, parent, ended)) -> {
           if ended != 0 {
-            owner(deps, dir, traceId, events, log_text, spans)
+            owner(deps, dir, traceId, events, spans)
           } else {
             let e = stamp(deps, traceId,
               types.event("", name, "E", traceId, sid, parent, category, fields))
             let next_spans = dict.insert(spans, sid, SpanInfo(name, category, parent, 1))
-            owner(deps, dir, traceId, list.append(events, cons(e, nil)),
-              str.concat(log_text, types.to_jsonl(e)), next_spans)
+            let jcode = deps_append(deps, jsonl_path(dir), types.to_jsonl(e))
+            let _ = if jcode == 0 { 0 } else {
+              deps_warn(deps, str.concat("WARN trace append failed: ", jsonl_path(dir)))
+            }
+            owner(deps, dir, traceId, list.append(events, cons(e, nil)), next_spans)
           }
         }
-        _ -> owner(deps, dir, traceId, events, log_text, spans)
+        _ -> owner(deps, dir, traceId, events, spans)
       }
     }
     FlushMsg(reply) -> {
-      let _ = flush_files(deps, dir, events, log_text, reply)
-      owner(deps, dir, traceId, events, log_text, spans)
+      let _ = flush_files(deps, dir, events, reply)
+      owner(deps, dir, traceId, events, spans)
     }
   }
 }
@@ -146,7 +163,7 @@ fn owner(deps, dir, traceId, events, log_text, spans) {
 pub fn start(dir, deps) {
   // traceId 在调用方生成，避免 actor 启动时与业务消息竞争 fake 的回复通道。
   let trace_id = deps_new_id(deps)
-  let pid = spawn(fn { owner(deps, dir, trace_id, nil, "", dict.str_new()) })
+  let pid = spawn(fn { owner(deps, dir, trace_id, nil, dict.str_new()) })
   TraceActor(pid)
 }
 

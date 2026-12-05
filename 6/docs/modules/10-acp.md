@@ -82,6 +82,8 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | R10.19 | 发起 load 的连接 EOF/写失败时，activeLoad 标记 aborted、缓冲丢弃；`hub.removed` 可观察到该连接 id | `transport/hub-load-disconnect-drops` |
 | R10.20 | `close` 让阻塞中的读取收到 `'eof`（对应原版 `io.EOF`），idempotent | `transport/hub-close-unblocks-read` |
 | R10.21 | 单连接写失败只移除该连接（`code=-1`），不影响其他连接的广播/response；失败原因以 `hub.removed` 暴露 | `transport/hub-write-failure-isolation` |
+| R10.26 | 健壮性补强（偏离登记 hangfix）：对端卡死（不读 socket，VM 重放 `net.write` 永久挂起）时，写在 `WRITE_STALL_MS`（默认 10s）内返回 -1，不永久阻塞上游 ACP server；卡死 slot 被 fail_slot 移除，健康连接不受影响，后续请求仍正常路由 | `transport/hub-write-stall-bounded` |
+| R10.27 | 健壮性补强（偏离登记 hangfix）：hub 与 transport 所有同步往返带唯一 tag + timer 兜底；hub/ctl actor 死亡或无响应时调用方在有限时间得 -1（read/write/close/add_conn/removed/send_line/connect/reserve/listen/stop 等），永不永久阻塞 | `transport/hub-write-stall-bounded`（timer 兜底路径同型） |
 
 ## 16. W2-3：run 目录 `control.sock`（可观察边界）
 
