@@ -21,7 +21,7 @@ import "tinyactor:lib/time" as time
 const DEFAULT_WRITE_STALL_MS = 10000
 const DEFAULT_CALL_TIMEOUT_MS = 15000
 
-pub type Hub { Hub(conn : conn.Conn, pid : Pid) }
+pub type Hub { Hub(conn : conn.Conn, pid : Pid, call_timeout_ms : Int) }
 
 type Slot { Slot(idx : Int, id : String, c : conn.Conn, alive : Bool) }
 type Route { Route(uid : Int, idx : Int, orig : json.Json, load : Bool) }
@@ -42,7 +42,7 @@ type RemovedReq { RemovedReq(tag : Int, reply : Pid) }
 type CloseReq { CloseReq(tag : Int, reply : Pid) }
 type Ack { Ack(tag : Int) }
 type WriteReply { WriteReply(tag : Int, code : Int) }
-type RemovedReply { RemovedReply(ids : List(String)) }
+type RemovedReply { RemovedReply(t : Int, ids : List(String)) }
 type Target { Target(idx : Int, c : conn.Conn, text : String) }
 type WriteResult { WriteResult(idx : Int, code : Int) }
 type WriteDone { WriteDone(tag : Int, results : List(WriteResult)) }
@@ -283,7 +283,15 @@ fn watch_recv(hub_pid, tag, reply, tref, writing, wrote, results) {
       let _ = timer.cancel(tref)
       let _ = send(reply, WriteReply(tag, -1))
       let _ = send(hub_pid, ApplyResults(list.reverse(results)))
-      0
+      // 崩溃发生在正在写的目标上（Writing 已发、Wrote 未达）：该 slot 留着
+      // 会让之后每次广播都在同一连接上重复崩溃，与超时分支同样 fail 它。
+      match stuck_idx(writing, wrote) {
+        option.None -> 0
+        option.Some(idx) -> {
+          let _ = send(hub_pid, FailSlots([idx]))
+          0
+        }
+      }
     }
     WriteTimeout(_) -> {
       // 卡死目标 = writing 中尚未出现在 wrote 的那一个（顺序写保证最多一个）；
@@ -525,7 +533,7 @@ fn loop(s) {
     ApplyResults(results) -> loop(apply_results(s, results))
     FailSlots(idxs) -> loop(fail_slots(s, idxs))
     RemovedReq(tag, reply) -> {
-      let _ = send(reply, RemovedReply(st_removed(s)))
+      let _ = send(reply, RemovedReply(tag, st_removed(s)))
       loop(s)
     }
     CloseReq(tag, reply) -> {
@@ -579,14 +587,14 @@ pub fn new_with_timeouts(write_stall_ms, call_timeout_ms) {
       CallTimeout(t) when t == tag -> -1
     }
   }
-  Hub(conn.Conn("hub", read, write, close), pid)
+  Hub(conn.Conn("hub", read, write, close), pid, call_timeout_ms)
 }
 
 pub fn add_conn(h, c) {
-  match h { Hub(_, pid) -> {
+  match h { Hub(_, pid, call_timeout_ms) -> {
     let tag = time.now_ms()
     let _ = send(pid, AddReq(c, tag, self()))
-    let tref = timer.send_after(self(), DEFAULT_CALL_TIMEOUT_MS, CallTimeout(tag))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
     receive {
       AddReply(idx, t) when t == tag -> {
         let _ = timer.cancel(tref)
@@ -606,26 +614,26 @@ pub fn add_conn(h, c) {
 }
 
 pub fn conn_of(h) {
-  match h { Hub(c, _) -> c }
+  match h { Hub(c, _, _) -> c }
 }
 
 pub fn removed(h) {
-  match h { Hub(_, pid) -> {
+  match h { Hub(_, pid, call_timeout_ms) -> {
     let tag = time.now_ms()
     let _ = send(pid, RemovedReq(tag, self()))
-    let tref = timer.send_after(self(), DEFAULT_CALL_TIMEOUT_MS, CallTimeout(tag))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
     receive {
-      RemovedReply(ids) -> { let _ = timer.cancel(tref); ids }
+      RemovedReply(t, ids) when t == tag -> { let _ = timer.cancel(tref); ids }
       CallTimeout(t) when t == tag -> nil
     }
   } }
 }
 
 pub fn close(h) {
-  match h { Hub(_, pid) -> {
+  match h { Hub(_, pid, call_timeout_ms) -> {
     let tag = time.now_ms()
     let _ = send(pid, CloseReq(tag, self()))
-    let tref = timer.send_after(self(), DEFAULT_CALL_TIMEOUT_MS, CallTimeout(tag))
+    let tref = timer.send_after(self(), call_timeout_ms, CallTimeout(tag))
     receive {
       Ack(t) when t == tag -> { let _ = timer.cancel(tref); 0 }
       CallTimeout(t) when t == tag -> -1
