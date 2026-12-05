@@ -2167,15 +2167,31 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
   legacy `send`）完全不进任何 ACP 连接。watch follow 因此只能干等到 `--timeout`。
 - **影响面**：外部 ACP 客户端 attach 到运行中 session 时同理收不到 live 事件。
   legacy ctl 路由不受影响（ctl broker 广播）。
-- **smoke 侧规避**（tests/daily_smoke.sh，W15-fix4）：STEP 3 watch 前轮询等待首轮
-  turn 的 `agent_end` 落 WAL 再连接，被测语义与 legacy 路由对齐（断言的帧来自
-  replay）。断言本身零改动。
-- **实现侧后续任务**（未做，非本轮范围）：ACP server 需要连接级订阅/广播机制——
-  load 过某 session 的连接注册为订阅者，agent 事件（无论 turn 由 ACP prompt 还是
-  legacy ctl 发起）广播给订阅者；TurnEnd 后保持订阅（follow 语义）。涉及
-  `modules/acp/server.ta`（State 增加订阅集 + 事件 fan-out）与 serve 进程内
-  legacy turn 事件源汇入（`rt_start_turn` sink 之外的事件通路），改动面中等，
-  需独立任务书。
+- **本轮已修**（实现侧，W15-fix4）：
+  1. **事件镜像**（`src/main.ta` `acp_event_mirror_loop` + `deps.ctl_server_pid_of`）：
+     ACP 发起 turn 的事件经常驻镜像 actor 双写——转发 acp_server（原语义不变）+
+     以 `ServerEvent` 汇入 ctl server（与 legacy turn 同一汇入点
+     `holder_loop.deliver_event`），ctl 总线（subscribe/broadcast、cache-second
+     探针、legacy watch）恢复可见。`agent/loop.ta` 增 `SinkSet`/`update_sink`：
+     常驻 agent 复用（`acp_reuse_start_one` found 分支）不再沿用首轮固化 sink。
+     ctl_srv 为 nil（L1 测试装配）时跳过投递，与 `holder_loop` 同纪律。
+  2. **空会话可 load**（`src/main.ta` `has_session`）：idle serve 的
+     messages.jsonl 惰性落盘前不存在，本 serve 自建 session（deps.session_id）
+     直接放行，ACP cold attach 不再立即 load error。
+  3. **收尾竞态**（`modules/acp/client.ta`）：finish_watch 的 `conn.close` 后 pump
+     投 `'eof`，watch_loop/send_loop 的 receive 无 catch-all，`'eof` 卡队首令主进程
+     `client_fetch` 永远收不到 probe 应答（CLI 悬挂被外层强杀，exit=1 假象）——
+     两 loop 显式吞 `'eof`。`open()` 握手成功即 `timer.cancel` 撤
+     `'acp_handshake_timeout`（裸 recv() 的 client_fetch 对队首残留消息 match
+     失败即崩溃，同根因），`client_fetch(_count)` 改扫描式 receive 兜底。
+- **smoke 侧对齐**（tests/daily_smoke.sh）：STEP 3 watch 前轮询等待首轮 turn 的
+  `agent_end` 落 WAL 再连接，被测语义与 legacy 路由一致（断言的帧来自 replay）。
+  断言零改动。tests/sudo_env_smoke.sh 的 watch-nopw 与 send 对调（原顺序依赖
+  legacy fromSeq 过滤，ACP 全量回放会把 pw turn 的 TurnEnd 误当完成信号），
+  事件流断言逐字不变。
+- **仍开放**（后续任务）：第三方 ACP 连接 attach 到**进行中** session 的 live
+  fanout——事件已在 ctl 总线（本轮镜像），ACP server 侧订阅 + fanout 未做；
+  现由 smoke 侧「等收口再 watch」规避。
 
 ## FIX-OBSERVED — connect 重试与 trace 落盘时机（运行事故 run a1796471943638 驱动）
 

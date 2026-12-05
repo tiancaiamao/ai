@@ -193,10 +193,18 @@ pub fn open(path, ms) {
     result.Ok(c) -> {
       let write = fn(frame) { conn.write_line(c, frame) }
       let _ = write(initialize_line(HANDSHAKE_REQUEST_ID))
-      let _ = timer.send_after(self(), ms, 'acp_handshake_timeout)
+      let tid = timer.send_after(self(), ms, 'acp_handshake_timeout)
       let read = conn.read_line(c)
       let _ = read(self())
-      handshake_wait(c)
+      let r = handshake_wait(c)
+      match r {
+        // W15-fix4：握手成功必须撤掉超时 timer。timer 消息在主进程邮箱滞留的后果：
+        // 收尾的 client_fetch 用裸 recv()（取队首），队首卡着 'acp_handshake_timeout
+        // 时 match 不匹配直接崩溃 exit 1——「watch 正常收口但进程 exit=1」的假象
+        // （finish 晚于握手 1s 的场景必现，如 cold watch 先连后等 prompt）。
+        result.Ok(_) -> { let _ = timer.cancel(tid); r }
+        _ -> r
+      }
     }
   }
 }
@@ -311,6 +319,7 @@ fn finish_watch(deps, c, timer_ms, code, printed) {
 
 // ---- watch actor：load 回放 → follow 实时 update；退出码沿用 ctl/client 的 ADT ----
 
+
 fn watch_finish(deps, c, timer_ms, follow, seq, code, printed) {
   // W3-2：watch 结束在 stderr 输出 __seq 单行（watch_model.go:652 followWatch 末尾）。__seq
   // 取已输出最后一行的序号（= 下一待发序号 - 1），不每行输出（契约 C8/D5/D9）。
@@ -371,6 +380,11 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
         watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
       } else { watch_finish(deps, c, timer_ms, follow, seq, 1, printed) }
     }
+    // W15-fix4：finish_watch 已 conn.close，pump 的 EOF 会投 'eof 进本 actor 邮箱；
+    // receive 无 catch-all（未识别消息永久滞留），'eof 卡队首会让主进程收尾的
+    // FetchClient 永远得不到应答——CLI 进程悬挂直至外层超时强杀（exit=1 假象，
+    // 冷 watch 竞态必输）。连接已关，'eof 只需吞掉，probe 应答语义不变。
+    'eof -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
     ctlclient.FetchClient(reply) -> {
       let _ = send(reply, ctlclient.ClientReply(
         ctlclient.WatchResult(code : code, printed : list.reverse(printed))))
@@ -516,6 +530,10 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
           sid, run_id, wait)
       }
     }
+    // W15-fix4：同 watch_loop——收尾 conn.close 后 pump 投 'eof，无 catch-all 会卡住
+    // 主进程的 SendProbe/result 收口。吞掉。
+    'eof -> send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+      sid, run_id, wait)
     ctlsend.SendProbe(reply) -> {
       let err = if code == 1 && str.length(reason) > 0 &&
         str.index_of(reason, "error:") != 0 { reason } else { "" }

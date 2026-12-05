@@ -1505,15 +1505,18 @@ fn real_serve_started(f, rd, args, run_id) {
 fn client_fetch(pid) {
 
   let _ = send(pid, client.FetchClient(self()))
-  match recv() {
+  receive {
     client.ClientReply(client.WatchResult(code, _)) -> code
+    // W15-fix4：跳过无关消息（如握手 timer 的竞态残留），只认 probe 应答。
+    _ -> client_fetch(pid)
   }
 }
 
 fn client_fetch_count(pid) {
   let _ = send(pid, client.FetchClient(self()))
-  match recv() {
+  receive {
     client.ClientReply(client.WatchResult(_, printed)) -> list.length(printed)
+    _ -> client_fetch_count(pid)
   }
 }
 
@@ -1891,6 +1894,9 @@ fn acp_reuse_start_one(registry, agent_deps, sid, text, sink) {
     // W13-M：常驻 actor 复用前先同步当前活跃 deps（模型逐请求生效）；
     // 在途 turn 不中断，随后 probe/enqueue 的 prompt 全部落在新 deps 上。
     let _ = agent_loop.update_deps(pid, agent_deps)
+    // W15-fix4：常驻 actor 的 sink 固化在首轮创建时；复用必须换成本次的
+    // 事件镜像，否则后续 turn 的事件既不进本轮 acp_server 也不进 ctl 总线。
+    let _ = agent_loop.update_sink(pid, sink)
         match agent_loop.try_prompt_if_idle_timed(pid, prompt) {
       agent_loop.ProbeAccepted -> pid
       // 忙时拒绝：排到同一常驻 actor 的队列，保持与外部语义「prompt 依次执行」一致。
@@ -1943,16 +1949,27 @@ pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
 // sink 直连 acp_server 时，legacy ctl 事件总线（ServerEvent → broadcast，cache-second
 // 探针与 legacy watch 的数据源）看不到该 turn 的任何事件——serve --input-file 与
 // legacy send 的 turn 都经 holder_loop.deliver_event 汇入同一总线，唯 ACP 路径缺失。
-// 镜像 actor 把每条事件双写：原样转发 acp_server（ACP 连接侧语义不变），并作为
-// ServerEvent 汇入 ctl server（与 legacy turn 同一汇入点）。ServerAck 由本 actor 吞掉。
-fn acp_event_mirror_loop(sink, ctl_srv) {
+// 镜像 actor 常驻、目标可重定（MirrorSink）：每条事件双写——原样转发当前 acp_server
+// sink（ACP 连接侧语义不变），并作为 ServerEvent 汇入 ctl server（与 legacy turn
+// 同一汇入点 holder_loop.deliver_event）。ServerAck 由本 actor 吞掉。
+type MirrorSink { MirrorSink(sink : Pid) }
+
+fn acp_event_mirror_loop(ctl_srv, cur) {
   receive {
+    MirrorSink(sink) -> acp_event_mirror_loop(ctl_srv, sink)
     agent_types.TurnEventValue(event) -> {
-      let _ = send(sink, agent_types.TurnEventValue(event))
-      let _ = send(ctl_srv, ctl_server.ServerEvent(event, self()))
-      acp_event_mirror_loop(sink, ctl_srv)
+      let _ = send(cur, agent_types.TurnEventValue(event))
+      // ctl_srv 可为 nil（L1 测试装配 RealDeps 用 nil 占位；与 holder_loop 同纪律）：
+      // send(nil) 会让本 actor 死亡并吞掉后续所有事件的转发。
+      let _ = if null?(ctl_srv) {
+        0
+      } else {
+        let _ = send(ctl_srv, ctl_server.ServerEvent(event, self()))
+        0
+      }
+      acp_event_mirror_loop(ctl_srv, cur)
     }
-    ctl_server.ServerAck(_) -> acp_event_mirror_loop(sink, ctl_srv)
+    ctl_server.ServerAck(_) -> acp_event_mirror_loop(ctl_srv, cur)
   }
 }
 
@@ -2277,8 +2294,19 @@ pub fn acp_runtime(rd, owner) {
     sid
   }
   let has_session = fn(sid) {
-    // deps.session_root 已是 <home>/.ai/sessions/<git-root>，不要再当 git root 传一次。
-    file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
+    // W15-fix4：idle serve（无 prompt）的 messages.jsonl 惰性落盘前不存在；本进程
+    // 自建的当前 session（sid_box 持有）必须视为可 load，否则 ACP cold attach 立即
+    // 收到 load error、watch --follow 秒退（CI cold 场景炸：exit 2 vs want alive）。
+    // 非 当前 session 仍按磁盘全量判断。deps.session_root 已是
+    // <home>/.ai/sessions/<git-root>，不要再当 git root 传一次。
+    // 注意数据源：real_serve_started 已把 ctl 记录的 session 写进 deps 的 sid_box
+    // （deps.session_id），而 acp_runtime 自己的 sids box 只有 session/new 才置值——
+    // idle serve 时为空，不能用。
+    if deps.session_id(rd) == sid {
+      true
+    } else {
+      file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
+    }
   }
   let history = fn(sid) {
     let _ = send(sids, SetSid(sid))
@@ -2297,13 +2325,14 @@ pub fn acp_runtime(rd, owner) {
     acp_load_hydrate(acp_current_model_deps(depref), acp_registry, load_sid, sink, state)
   }
   let cmd_deps = deps.command_deps_of(rd)
+  let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
   let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
     // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
     // acp_event_mirror_loop。
-    let mirror = spawn(fn { acp_event_mirror_loop(sink, deps.ctl_server_pid_of(rd)) })
+    let _ = send(acp_mirror, MirrorSink(sink))
     acp_real_start_turn_reuse_broker(acp_broker, acp_current_model_deps(depref),
-      prompt_sid, expanded, mirror)
+      prompt_sid, expanded, acp_mirror)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {
