@@ -1,36 +1,70 @@
 {
   "id": "trace/write-fail",
   "module": "trace",
-  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/buffer.go:188-219（Flush 写失败返回 error 但 buffer 不清空，后续可重试）；规格推导：docs/modules/08-trace.md §5 R8.7、§6（尽力而为），任务约束「WARN 可观察、emit 不抛、actor 继续接收」",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/buffer.go:188-219（写失败返回 error 但后续可继续、actor 不中断）；docs/modules/08-trace.md §5 R8.7、§6（尽力而为）；R8.5 修订后 jsonl 失败点在逐条 append：失败行丢弃、无 buffer 重试语义（偏离原版「buffer 不清空可重试」，见 ORIGIN.md FIX-OBSERVED）；运行事故 run a1796471943638",
   "normalize": [
     "replace:ts=quote (TA 48-bit Int: 解析 Perfetto 前把微秒整数 token 加引号)"
   ],
   "input": {
     "dir": "/run/trace/write-fail",
-    "ids": ["tr-4"],
+    "ids": [
+      "tr-4"
+    ],
     "times": [
       "2026-11-21T00:00:00.000Z",
       "2026-11-21T00:00:00.010Z"
     ],
-    "failing": ["/run/trace/write-fail/trace.jsonl"],
+    "failing": [
+      "/run/trace/write-fail/trace.jsonl"
+    ],
     "ops": [
-      {"op": "emit", "name": "first", "phase": "I", "spanId": "s1", "parentSpanId": "", "category": "event", "fields": {"n": 1}},
-      {"op": "flush"},
-      {"op": "emit", "name": "second", "phase": "I", "spanId": "s2", "parentSpanId": "", "category": "event", "fields": {"n": 2}},
-      {"op": "flush"}
+      {
+        "op": "emit",
+        "name": "first",
+        "phase": "I",
+        "spanId": "s1",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "n": 1
+        }
+      },
+      {
+        "op": "flush"
+      },
+      {
+        "op": "emit",
+        "name": "second",
+        "phase": "I",
+        "spanId": "s2",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "n": 2
+        }
+      },
+      {
+        "op": "flush"
+      }
     ]
   },
   "expect": {
     "warn_count": 1,
-    "warn_text": "WARN trace flush failed: /run/trace/write-fail/trace.jsonl",
+    "warn_text": "WARN trace append failed: /run/trace/write-fail/trace.jsonl",
     "calls": [
-      "write:/run/trace/write-fail/trace.jsonl",
+      "append:/run/trace/write-fail/trace.jsonl",
       "write:/run/trace/write-fail/trace.perfetto.json",
-      "write:/run/trace/write-fail/trace.jsonl",
+      "append:/run/trace/write-fail/trace.jsonl",
       "write:/run/trace/write-fail/trace.perfetto.json"
     ],
-    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"first\",\"phase\":\"I\",\"traceId\":\"tr-4\",\"spanId\":\"s1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"second\",\"phase\":\"I\",\"traceId\":\"tr-4\",\"spanId\":\"s2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
-    "names": ["first", "second"],
-    "ts": ["1795219200000000", "1795219200010000"]
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"second\",\"phase\":\"I\",\"traceId\":\"tr-4\",\"spanId\":\"s2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
+    "names": [
+      "first",
+      "second"
+    ],
+    "ts": [
+      "1795219200000000",
+      "1795219200010000"
+    ]
   }
 }

@@ -1,0 +1,34 @@
+{
+  "id": "llm/transport/connect-retry",
+  "module": "llm",
+  "source": "运行事故 run a1796471943638：12:09:51Z 单次 connect 抖动在已成功 22 次 LLM 调用 + 24 次工具执行的 turn 尾部失败，整个 turn 以 error 终态（UI 可见 ai: error: connect failed / ai: turn failed: connect failed）；原版 agent 层 auto-retry 语义 /Users/genius/project/ai/pkg/agent/agent.go SetAutoRetry + pkg/agent/llm_retry.go 对瞬态连接故障自动重试；docs/modules/02-llm.md R2.9b",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "script_file": "tests/vectors/llm/responses/connect-retry.sse"
+  },
+  "expect": {
+        "requests": 1,
+    "connects": 2,
+    "connect": "http|127.0.0.1|<PORT>",
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "done"
+    ]
+  }
+}

@@ -57,9 +57,9 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 - **R8.2** `span_begin` 生成 spanId、发 `B`；`span_end` 发 `E` 并带上传入 fields；父子通过 `parentSpanId` 关联。
 - **R8.3** `span_begin/end` 用于 turn 与 compaction；单次工具调用用 `X`（complete）事件，包含 `duration_ms` 字段（W11-3b E7：原 `dur_ms` 改名对齐原版）。
 - **R8.4** delta 事件为 `C`（counter）、category=`llm`：`text_delta`/`thinking_delta` fields `chars`（本片段长度）+ `delta`（本片段逐字原文，W11-3b E3 改名并补字段，锚 pkg/agent/llm_stream.go:149/167）；`tool_call_delta` fields `content_index`/`tool_call_id`/`tool_name`（锚 :186）。
-- **R8.5** `flush` 先刷 `trace.jsonl`，再写 `trace.perfetto.json`（整体覆盖写）；两步都成功后才返回。
+- **R8.5**（修订，R8.5-D）每条事件（emit/`B`/`E`）处理时即逐条 append 到 `trace.jsonl`（append 失败输出 WARN、事件丢弃，尽力而为）；`flush` 只整体写 `trace.perfetto.json`（可由 jsonl 重建）后返回。修订原因：旧「turn 边界整体覆盖写 jsonl」下，进程在 turn 中途崩溃会丢掉整个 turn 的 trace（运行事故 run a1796471943638：末 turn 24 次 llm_call span 随崩溃丢失），且每次 flush 全量重写随 run 时长 O(n²) 增长。
 - **R8.6** Perfetto 输出结构：`{"traceEvents":[{"name","cat","ph","ts","pid":1,"tid":1,["dur"],["s"],"args"}],"displayTimeUnit":"ms"}`；`ts` 为注入时间换算的微秒整数；每事件含 `cat`（category 字符串）；X 事件含 `dur`（毫秒字段 ×1000 微秒；读 `duration_ms`，回退 ai6 自有的 `dur_ms`）；I 事件含 `"s":"t"`（原版 perfetto.go:66-108）。
-- **R8.7** 文件写失败：输出一条 stderr WARN，业务事件流不受影响；trace actor 继续接收事件（尽力而为）。
+- **R8.7** 文件写失败：输出一条 stderr WARN，业务事件流不受影响；trace actor 继续接收事件（尽力而为）。R8.5 修订后 jsonl 的失败点在逐条 append：失败的那一行丢弃（无 buffer 重试语义，trace 本身尽力而为），后续 append 不受影响。
 - **R8.8** 不实现 `metrics` category；若收到该 category，降级为 `log` 并输出 WARN（避免旧调用方崩溃）。
 - **R8.9** 每个 turn（无论 `done` / `cancelled` / `max_turns` / 错误退出）必须恰好发一个 `turn E`；`E` 的 `fields.reason` 记录收尾原因。被取消的 turn 同样发 `E`，保证 flush 不被后续 turn 的存在与否决定。
 - **R8.10** 单次工具调用在**完成时**发 `tool_execution X`（W11-3b E7 改名）：`fields` 含 `duration_ms`（注入时钟的结束时间减开始时间，毫秒）、`name`、`tool_call_id`；调用失败（非法参数/未知名）另加 `ok:false`。取消路径只发 `tool.cancel X`，不再重复发 `tool_execution`。
@@ -109,7 +109,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 | R8.2 | `trace/span-parent` |
 | R8.3 | `trace/phase-x`, `trace/span-parent` |
 | R8.4 | `trace/counter` |
-| R8.5 | `trace/flush-order` |
+| R8.5 | `trace/flush-order`, `trace/per-run-isolation` |
 | R8.6 | `trace/perfetto-shape`, `trace/perfetto-fields` |
 | R8.7 | `trace/write-fail` |
 | R8.8 | `trace/metrics-degraded` |

@@ -335,6 +335,11 @@ pub fn is_retryable(kind : String, status : Int) -> Bool {
     // R2.11：读超时可重试（头阶段整流重试一次；流中超时不重试，
     // 由 client 直接发 Error("timeout")，不走本函数）。
     true
+  } else if kind == "transport" {
+    // connect 失败整流重试（尚无任何 delta 发射）；重试上限走默认 1，
+    // 耗尽后 client 以 Error("transport", <原因>) 终止。写/读中途的
+    // transport 错误不走本函数（已有 delta，不可整流）。
+    true
   } else {
     status == 429 || status == 500 || status == 502 || status == 503 || status == 504
   }

@@ -7,22 +7,67 @@
     "runs": [
       {
         "dir": "/run/trace/run-a",
-        "ids": ["tr-a"],
-        "times": ["2026-11-21T00:00:00.000Z", "2026-11-21T00:00:00.010Z"],
+        "ids": [
+          "tr-a"
+        ],
+        "times": [
+          "2026-11-21T00:00:00.000Z",
+          "2026-11-21T00:00:00.010Z"
+        ],
         "ops": [
-          {"op": "emit", "name": "a1", "phase": "I", "spanId": "sa1", "parentSpanId": "", "category": "event", "fields": {"n": 1}},
-          {"op": "flush"},
-          {"op": "emit", "name": "a2", "phase": "I", "spanId": "sa2", "parentSpanId": "", "category": "event", "fields": {"n": 2}},
-          {"op": "flush"}
+          {
+            "op": "emit",
+            "name": "a1",
+            "phase": "I",
+            "spanId": "sa1",
+            "parentSpanId": "",
+            "category": "event",
+            "fields": {
+              "n": 1
+            }
+          },
+          {
+            "op": "flush"
+          },
+          {
+            "op": "emit",
+            "name": "a2",
+            "phase": "I",
+            "spanId": "sa2",
+            "parentSpanId": "",
+            "category": "event",
+            "fields": {
+              "n": 2
+            }
+          },
+          {
+            "op": "flush"
+          }
         ]
       },
       {
         "dir": "/run/trace/run-b",
-        "ids": ["tr-b"],
-        "times": ["2026-11-21T00:00:00.020Z"],
+        "ids": [
+          "tr-b"
+        ],
+        "times": [
+          "2026-11-21T00:00:00.020Z"
+        ],
         "ops": [
-          {"op": "emit", "name": "b1", "phase": "I", "spanId": "sb1", "parentSpanId": "", "category": "event", "fields": {"n": 3}},
-          {"op": "flush"}
+          {
+            "op": "emit",
+            "name": "b1",
+            "phase": "I",
+            "spanId": "sb1",
+            "parentSpanId": "",
+            "category": "event",
+            "fields": {
+              "n": 3
+            }
+          },
+          {
+            "op": "flush"
+          }
         ]
       }
     ]
@@ -31,13 +76,13 @@
     "a_jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a1\",\"phase\":\"I\",\"traceId\":\"tr-a\",\"spanId\":\"sa1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"a2\",\"phase\":\"I\",\"traceId\":\"tr-a\",\"spanId\":\"sa2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
     "b_jsonl": "{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"b1\",\"phase\":\"I\",\"traceId\":\"tr-b\",\"spanId\":\"sb1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":3}}\n",
     "a_calls": [
-      "write:/run/trace/run-a/trace.jsonl",
+      "append:/run/trace/run-a/trace.jsonl",
       "write:/run/trace/run-a/trace.perfetto.json",
-      "write:/run/trace/run-a/trace.jsonl",
+      "append:/run/trace/run-a/trace.jsonl",
       "write:/run/trace/run-a/trace.perfetto.json"
     ],
     "b_calls": [
-      "write:/run/trace/run-b/trace.jsonl",
+      "append:/run/trace/run-b/trace.jsonl",
       "write:/run/trace/run-b/trace.perfetto.json"
     ]
   }
