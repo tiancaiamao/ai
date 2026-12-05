@@ -25,7 +25,7 @@
 | C9 | **slash 是统一控制面**：只有首 token 命中已注册命令才走命令路径；`/skill:<name>` 绕过拦截、走 prompt 展开；失败同时回可见 chunk 与 JSON-RPC error。 | `pkg/protocol/acp.go:464-481`、`pkg/protocol/acp.go:532-534`、`pkg/protocol/acp.go:550-575` |
 | C10 | **`agent_end` 只表示当前 turn 完成，进程不退出**；进程最终状态由信号处理/致命错误写 `run.json`，清理由 `ai kill` 负责。 | `subcommand/run/run.go:383-390`、`subcommand/run/run.go:391-419` |
 | C11 | **多客户端语义**：notification 广播、response 按 id 回原连接、`session/load` replay 只回请求连接；CLI 的 `watch` 与 `send` 因此能同时看同一 turn。 | `pkg/transport/hub.go:17-21`、`pkg/transport/hub.go:172-188`、`pkg/transport/hub.go:207-235`（协议细节见 `rpc-protocol.md` §6） |
-| C12 | **并发 subagent ≤ 5**，第 6 个在注册前拒绝；这是 ai6 的运维约束（原版无此代码证据），见 §10 A5。 | `AGENTS.md`「Subagent 纪律」、ai6 `modules/ctl/registry.ta:12` |
+| C12 | 【W12-1 已移除】~~并发 subagent ≤ 5，第 6 个在注册前拒绝~~。此约束是 ai6 自加的运维超集（原版无此代码证据），实测 ~5950 个历史 run 目录时启动路径全盘 `scan_raw` 使 `serve` 启动 ~3.6s（干净 HOME 仅 ~69ms），用户明确决定移除：任意数量的 live subagent 都允许启动，启动与历史 run 数量解耦。 | `tests/ORIGIN.md` B1/B2 与 W12-1 条目、ai6 `modules/ctl/registry.ta` |
 
 ---
 
@@ -167,7 +167,7 @@ WAL 落最终消息 → 内部 TurnEnd(reason) → ACP `_turn_end` → session/p
 2. **派活**：主 agent 用 `ai send "<text>"` 发 prompt；`/steer` / `/follow-up` / `/abort` 也是普通 prompt 文本（§5），人类与 agent 的操作路径一致（`analysis/ai-agent-control.md` §A D3）。
 3. **观察**：`ai watch --since 0` 取一次性历史，`ai watch --follow` 取 live ACP stream；后者以 `_turn_end` 为完成信号（`subcommand/run/watch_model.go:503-532`、`subcommand/run/watch_model.go:627-653`）。
 4. **清理**：`ai kill` 按 §3.4 顺序；每个子 agent 结束时都要 kill，只清理属于自己的 run id（AGENTS.md「Subagent 纪律」）。
-5. **上限**：同时运行 ≤ 5（provider 限流），第 6 个在写 id-file / 注册前拒绝；这是 ai6 运维约束，原版无等价实现证据（C12、§10 A5）。
+5. 【W12-1 已移除】~~上限：同时运行 ≤ 5（provider 限流），第 6 个在写 id-file / 注册前拒绝~~。无并发 run 上限（原版行为）；`register_run` 增量写 registry.json 缓存，启动不做 runs 目录全盘扫描。
 6. 一个 run 的 session 文件不共享给两个 `serve`；`ls` 按 cwd / id 区分（`analysis/ai-agent-control.md` §6 边界）。
 
 ---
@@ -214,7 +214,7 @@ Q2 已拍板，迁移契约如下（协议面见 `rpc-protocol.md` §7）：
 | O13 | `/steer ""` 报错；已有 pending 且 one-at-a-time 时再 `/steer` 报错 | slash 集成 |
 | O14 | `/follow-up` 非 streaming 时报错；`/abort` 非 streaming 时报错 | slash 集成 |
 | O15 | 未注册 slash 仍作为 prompt 进入 agent；`/skill:x` 进入展开路径 | fake LLM 请求体 |
-| O16 | 第 6 个并发 run 被拒且未写 id-file | 上限场景 |
+| O16 | 【W12-1 已移除】~~第 6 个并发 run 被拒且未写 id-file~~；并发上限约束已删除，任意数量 live subagent 均放行 | 上限场景 |
 | O17 | 旧 ctl-only run 可被 `ls` 标 legacy、`watch --since` 读历史；`send` 明确报错 | 兼容期场景 |
 
 ---
@@ -227,7 +227,7 @@ Q2 已拍板，迁移契约如下（协议面见 `rpc-protocol.md` §7）：
 | A2 | `watch --follow` 用 ACP stream + `_turn_end` + `__seq`，不用上游文档写的 200ms 文件 poll / `__offset` / `agent_end` | 上游描述与代码冲突（analysis §B D5/D7/D9）；按代码事实写契约 |
 | A3 | `events.jsonl` 只写 `agent_end` 一种行，不写 `text_delta` / `tool_*` | 原版 mirror 代码事实（C6） |
 | A4 | `ls` 保留文件扫描（不通过 ACP 查询 agent） | 原版事实；「CLI 变 ACP client」只约束交互式控制命令 |
-| A5 | 并发 subagent ≤ 5，第 6 个拒绝 | ai6 运维约束（provider 限流），原版无代码证据；**超集，非等价** |
+| A5 | 【W12-1 已移除】~~并发 subagent ≤ 5，第 6 个拒绝~~。曾为 ai6 运维约束（provider 限流），原版无代码证据；因启动性能（全盘 `scan_raw`）按用户决定移除，回归原版行为 | 来源与证据见 `tests/ORIGIN.md` W12-1 条目 |
 | A6 | run 目录 `<base>` 为 `~/.ai`，与原版共用 | 与 `session-and-resume.md` §9 A6 一致：对外接口不变则格式差异属内部实现，共用后原版 `ai ls`/`ai watch` 可直接读到 ai6 的 run |
 | A7 | 不实现 detached `ai run` 的 tmux 自动清理 / `start_subagent` / `wait_all_sessions` | ADR003 主体无原版实现证据（DECISIONS P2） |
 | A8 | `/env` 补入但 secret 只回请求方、不入历史 | Q10；ai6 现把命令回复写进 replay，必须同时改掉 |

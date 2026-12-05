@@ -1,7 +1,7 @@
 {
   "id": "ctl/serve-unknown-pid-view",
   "module": "ctl",
-  "source": "用户机器实测：registry running 条目缺 run.json/pid 时无法确认死亡，读视图不得误判 stale；原 R7.11「不得把 running 误判为 stale 而释放并发槽」中的槽位概念撤销，只保留只读过滤语义。",
+  "source": "用户机器实测：registry running 条目缺 run.json/pid 时无法确认死亡，读视图不得误判 stale；原 R7.11「不得把 running 误判为 stale 而释放并发槽」中的槽位概念撤销，只保留只读过滤语义。；W13-R：registry.json 退役（原版无中央索引），读视图只来自 run.json 目录扫描，PID 死/复用写穿 run.json 为 failed",
   "normalize": [
     "sort:fields",
     "trim:trailing"
@@ -33,14 +33,6 @@
   },
   "expect": {
     "code": 0,
-    "registry_after": {
-      "run-u1": "failed",
-      "run-u2": "failed",
-      "run-u3": "running",
-      "run-u4": "running",
-      "run-u5": "running",
-      "run-new": "running"
-    },
     "view_after": {
       "run-u1": "failed",
       "run-u2": "failed",

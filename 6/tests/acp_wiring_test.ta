@@ -9,6 +9,8 @@ import "ai6:modules/acp/server" as acp_server
 import "ai6:modules/agent/loop" as agent_loop
 import "ai6:modules/agent/types" as agent_types
 import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/config" as config
+import "ai6:src/deps" as deps
 
 import "ai6:modules/commands" as commands
 import "ai6:modules/llm/types" as llm
@@ -1024,15 +1026,121 @@ fn run_session_load_hydrate() {
     e_bool(id, "第三次 prompt 事件收敛", ready3, true) + f13 + f14 + f15
 }
 
+// ---- W13-M：/model 切换后常驻 actor 的 deps 同步（逐请求 GetModel 语义） ----
+
+fn body_model(body) { js(jparse(body), "model", "") }
+
+// 同 sid 常驻 actor 完成第一 turn 后切模型（deps A → deps B）：
+// reuse broker 必须向常驻 actor 投递新 deps，第二轮请求体 model 必须是 B，
+// 且仍含第一轮 user+assistant（会话上下文不丢、actor 不重建）。
+fn run_model_switch_reuse() {
+  let path = "tests/vectors/acp/model-switch-reuse.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let ff = fake_agent.new(input)
+  let deps_a = fake_agent.deps(ff, input)
+  let deps_b = deps.with_model(deps_a, config.Model(
+    js(input, "model_b_id", ""), "fake", "", "openai-completions", 10000, 100, false, nil, ""))
+  let sink = fake_agent.sink(ff)
+  let broker = main.acp_reuse_broker_new(main.acp_agent_registry_new())
+  let start = fn(d, text) {
+    main.acp_real_start_turn_reuse_broker(broker, d, sid, text, sink)
+  }
+  let _ = start(deps_a, list.nth(prompts, 0))
+  let r1 = wait_events(ff, 4)
+  let _ = start(deps_b, list.nth(prompts, 1))
+  let r2 = wait_events(ff, 8)
+  let bodies = trace_bodies(ff)
+  let first = if list.length(bodies) > 0 { list.nth(bodies, 0) } else { "" }
+  let second = if list.length(bodies) > 1 { list.nth(bodies, 1) } else { "" }
+  e_bool(id, "切换前后两次 turn 事件收敛", r1 && r2, true) +
+    e_int(id, "两次真实 LLM 请求", list.length(trace_pids(ff)), vint(e, "llm_requests", 2)) +
+    e_int(id, "同 sid 单一常驻 actor（上下文保留）", list.length(uniq(trace_pids(ff))),
+      vint(e, "pid_count", 1)) +
+    e_str(id, "切换前请求 model（A）", body_model(first), js(input, "model_a_id", "fake-model")) +
+    e_str(id, "切换后请求 model（B）", body_model(second), js(input, "model_b_id", "")) +
+    e_bool(id, "第二轮请求体含第一轮 user", body_has_text(second, list.nth(prompts, 0)),
+      vbool(e, "second_body_has_first_user", true)) +
+    e_bool(id, "第二轮请求体含第一轮 assistant", body_has_text(second, "W13-FIRST-REPLY"),
+      vbool(e, "second_body_has_first_assistant", true))
+}
+
+// 假 wrapper：接 SetAgentModel 并回答 AgentDepsAsk（生产 wrapper 的活跃 deps 口径）。
+fn fake_wrapper_current(adeps) {
+  receive {
+    deps.SetAgentModel(model, _) -> fake_wrapper_current(deps.with_model(adeps, model))
+    deps.AgentDepsAsk(reply) -> {
+      let _ = send(reply, adeps)
+      fake_wrapper_current(adeps)
+    }
+  }
+}
+
+// 最小 config：默认模型 m1/p1 + 备选 m2/p2，供 acp_model_from_value 解析 "p2/m2"。
+fn cfg_with_models() {
+  config.Config(
+    config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),
+    "low", config.Compactor(0, 0, 0, 0, "", 0, false),
+    config.Concurrency(5, 60), config.ToolOutput(1000),
+    config.Log("", ""), [
+      config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),
+      config.Model("m2", "p2", "url2", "api", 200, 20, false, nil, "")
+    ], nil, config.Role("", "", "", dict.str_new(), nil, nil, ""), "", "", nil)
+}
+
+// W13-M 次生：set_config_option 切模型时 with_model 基座必须是 wrapper 活跃 deps
+// （agent_deps_current）。静态基座（装配期 agent_deps_of）使 recompute 派生字段
+// （system/tool_specs/budget）停在 build 默认模型 → 本向量红（system 停在静态值）。
+fn run_model_switch_derived() {
+  let path = "tests/vectors/acp/model-switch-derived-deps.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let input_static = json.object_get(input, "static")
+  let input_wrap = json.object_get(input, "wrapper")
+  let ff_static = fake_agent.new(input_static)
+  let ff_wrap = fake_agent.new(input_wrap)
+  let deps_static = fake_agent.deps(ff_static, input_static)
+  let deps_wrap = fake_agent.deps(ff_wrap, input_wrap)
+  let wrapper = spawn(fn { fake_wrapper_current(deps_wrap) })
+  let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", deps_static,
+    cfg_with_models(), nil, "", nil, nil)
+  let rt = main.acp_runtime(rd, self())
+  let start_turn = match rt {
+    acp_server.Runtime(_, _, _, _, _, _, st, _, _, _, _, _) -> st
+  }
+  let set_model = match rt {
+    acp_server.Runtime(_, _, _, _, _, _, _, _, _, sm, _, _) -> sm
+  }
+    let _ = set_model("", js(input, "model_value", "p2/m2"))
+  let _ = start_turn("sid-w13-derived", "hello", fake_agent.sink(ff_wrap))
+  let ready = wait_events(ff_wrap, 4)
+  let wrap_reqs = fake_agent.llm_requests(ff_wrap)
+  let static_reqs = fake_agent.llm_requests(ff_static)
+  let bodies = trace_bodies(ff_wrap)
+  let body = if null?(bodies) { "" } else { list.nth(bodies, 0) }
+  e_bool(id, "切换后 turn 收敛", ready, true) +
+    e_int(id, "活跃 deps 承载 LLM 请求", list.length(wrap_reqs), vint(e, "llm_requests", 1)) +
+    e_int(id, "静态 deps 不承载请求", list.length(static_reqs), vint(e, "static_llm_requests", 0)) +
+    e_str(id, "请求体 model", body_model(body), js(e, "request_body_model", "")) +
+    e_bool(id, "请求体 system 来自 wrapper 活跃 deps",
+      body_has_text(body, js(input_wrap, "system", "")), true)
+}
+
 fn main() {
     let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
     run_skill_prompt_expansion() + run_slash_last_line_conditions() +
     run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
     run_queued_actor_continuity() + run_cancel_same_actor() +
     run_steer_sid_isolation() + run_actor_reap() + run_probe_outcomes() +
-    run_session_load_hydrate()
+    run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived()
   if failures == 0 {
-    print("acp wiring: PASS (14 real-agent scenarios)")
+    print("acp wiring: PASS (16 real-agent scenarios)")
 
     0
   } else {

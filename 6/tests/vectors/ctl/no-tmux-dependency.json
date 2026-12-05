@@ -54,9 +54,6 @@
       "9301|5000",
       "9301|1000"
     ],
-    "registry_after": {
-      "run-legacy": "killed"
-    },
     "id_file_bytes": "run-legacy\n",
     "meta_file": "/tmp/ai6-notmux/.ai/runs/run-legacy/run.json",
     "meta_keys": [

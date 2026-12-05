@@ -56,7 +56,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 - id-file 一旦写入，在整个 run 生命周期内不变；kill 后文件保留（用于审计），registry 状态置为 `killed`（D21 四态词表）。
 - 一个 run 只接受一个 socket 连接集合；`prompt` 消息按收到的顺序入 agent 队列。
 - `watch` 从 `fromSeq` 开始回放已缓存的事件，再接收实时事件；不丢事件、不重复事件。
-- **并发 live subagent ≤ 5，第 6 个在写 id-file / 注册前拒绝**（C12/O16/A5）；这不是「所有 run 数」：只有 PID 存活且 `~/.ai/runs/<id>/subagent` 标记存在的 run 才计数。`registry.json` 是可丢弃的索引缓存，缺失/截断都从 run 目录重建，不作为准入计数来源；`registry.load()` 只读地把 PID 可确认死亡的 running 视图标为 stale，不写回缓存。PID 复用未做 start-time 校验，沿用 `ctl.CtlOps.alive`。
+- **【W12-1 已移除】~~并发 live subagent ≤ 5，第 6 个在写 id-file / 注册前拒绝~~（C12/O16/A5）**：此约束是 ai6 自加的运维超集（原版无此代码证据），因启动性能问题（~5950 历史 run 目录时全盘 `scan_raw` 使 `serve` 启动 ~3.6s vs 干净 HOME ~69ms）按用户明确决定移除：任意数量的 live subagent 都允许启动。`registry.json` 是可丢弃的索引缓存，缺失/截断都视为空缓存，不作为准入计数来源；`registry.load()` 只读地把 PID 可确认死亡的 running 视图标为 stale，不写回缓存。PID 复用未做 start-time 校验，沿用 `ctl.CtlOps.alive`。
 
 
 ## 4. 状态归属与并发
@@ -82,7 +82,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 - **R7.8** `watch --follow`：收到 `TurnEnd` 后打印剩余事件并以 0 退出；无 `--follow` 时打印当前缓存后退出。`--timeout` 是与现有 CLI 一致的 duration 字符串（如 `2m`、`1s`）到达仍未结束则以非零码退出并打印已收到事件。
 - **R7.9** `kill`：从 run.json 读 pid → 新 run 经 ACP `session/cancel`（legacy 发 `shutdown`）→ 等待收敛（5s）→ 仍存活则 SIGTERM → 有界等待（1s）→ 仍存活才 SIGKILL → release_slot → 标记 `killed`；`--force` 跳过 cancel/wait/TERM 直接 SIGKILL。SIGKILL 前仅在目标 PID 等于其 pgid 时补组杀，不调用 `pkill`。**只作用于该 id**；旧 id-file 残留的 `tmux` 字段被忽略，不调用 tmux、不产生 tmux 相关 stderr。
 - **R7.10** 进程意外死亡后 registry 残留：`registry.load()` 在只读视图里显示 `stale`，不写回缓存；`kill` 对 stale run 只做清理（release_slot + 标记 `killed`），不报错。
-- **R7.11** 并发 live subagent 上限 5（原版无此上限，ai6 运维超集非等价）：`serve` 在写 id-file / 注册前数 `status=running` + `run.json.pid` 经 `ops.alive` 存活 + `subagent` 标记存在的 run；第 6 个返回 `limit reached: max 5 concurrent runs`（exit 2）且不产生 id-file/listen/registry 写入。缓存缺失或截断时从 runs 目录重建，不阻塞启动；标记移除后计数下降，槽位可释放。
+- **R7.11** 【W12-1 已移除】~~并发 live subagent 上限 5（原版无此上限，ai6 运维超集非等价）~~：无并发 run 上限（原版行为）。`register_run` 增量写缓存——只读既有 registry.json 并 merge 本条 (id → running)，`serve` 启动路径不做 runs 目录全盘 `scan_raw`，启动耗时与历史 run 数量解耦；`scan_raw` 仍服务 `ls`/`resolve`/`--since`/`kill` 的列全与对账。
 - **R7.12** 所有 socket 路径都在 `~/.ai/runs/` 下；长度超 Unix socket 限制时用短 hash 目录名 + id-file 存真实 id。
 - **R7.13** `set_config{key,value}`：server 校验 key/value 后转发给 agent；`auto_compaction=false` 关闭 idle compaction 触发，重新设 true 后下一次 TurnEnd 才重新安排；未知 key 回 `error{code="unknown_config_key"}`，不关闭连接。
 - **R7.14** 每个 run 由 `serve` 生成一个非空 sessionId，初始 prompt 与 server 收到的所有 `prompt` 都携带它；不同 run 的 sessionId 不同（原版每 run 一个稳定 `GetSessionID`，opencode provider 靠它发 `x-opencode-session`）。
@@ -164,7 +164,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 - `pkg/app/run.go` / `serve.go`：`serve` 常驻语义、`run = serve + TUI`。
 - `pkg/app/watch.go` / `send.go` / `kill.go`：现有 CLI flag 与 `send --wait` 语义。
 - 原版现行架构（取代旧 ADR-003）：`docs/architecture.md` Decision 4 = 每 agent 独立 detached bridge process + Unix socket 控制面，**not tmux / No tmux dependency**；`CHANGELOG.md` 2026-04 bridge-per-agent 同结论；旧 `docs/adr/003-tmux-subagent.md` 已 Superseded。
-- 用户日常工作流（实测）：在自己的 tmux 中运行 `serve/watch/send/kill`（调用方 shell 工作流，不是 ai 内部行为）。subagent 技能的「≤5 并发」在当前版本是**产品规则**（R7.11）：`serve` 只放行带 `subagent` 标记的 live run，第 6 个拒绝；来源与理由见 `tests/ORIGIN.md` B1/B2 条目。
+- 用户日常工作流（实测）：在自己的 tmux 中运行 `serve/watch/send/kill`（调用方 shell 工作流，不是 ai 内部行为）。subagent 技能的「≤5 并发」**不再是产品规则**：W12-1 按用户明确决定移除了 `serve` 侧的并发闸门（R7.11 旧语义），任意数量的 live subagent 均放行；来源与理由见 `tests/ORIGIN.md` B1/B2 与 W12-1 条目。
 
 ## 9. 模块 done 判据
 

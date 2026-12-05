@@ -532,9 +532,10 @@ fn run_serve_idfile(path) {
   vector_header(v, path)
   let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
     cons(js(input, "id", ""), nil), cons(ji(input, "port", 0), nil),
-    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+        ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
   let home = js(input, "home", "")
-  let deps = new_deps(rec, home)
+  // W13-R：pid 保持存活（alive ops），让后续 ls 的 run.json 扫描能看到 running。
+  let deps = new_deps_with_ops(rec, home, str.from_int(ji(input, "pid", 0)), "alive")
   let r = serve.start(strings(json.object_get(input, "argv")), deps)
     let obj = parse_result(snap_file(snap(rec), js(expect, "meta_file", "")))
   let want = json.object_get(expect, "internal_meta")
@@ -543,8 +544,7 @@ fn run_serve_idfile(path) {
   let calls = snap_calls(snap(rec))
   let reg = js(expect, "registry_file", "")
   let idfile = js(input, "id_file", "")
-  let p_read = pos_prefix(calls, str.concat("list|", paths.runs_root(home)))
-  let p_listen = pos_prefix(calls, js(expect, "listen_call", "~"))
+    let p_listen = pos_prefix(calls, js(expect, "listen_call", "~"))
   let p_write = pos_prefix(calls, str.concat("write|", str.concat(idfile, "|")))
   vec_int(v, path, "serve exit code", serve_code(r), ji(expect, "code", 0)) +
     list.foldl(fn(n, key) {
@@ -556,7 +556,8 @@ fn run_serve_idfile(path) {
     str.index_of(str.substr(snap_file(snap(rec), idfile), 0,
       str.length(snap_file(snap(rec), idfile)) - 1), "\n") < 0,
     jb(expect, "single_line", true)) +
-    vec_bool(v, path, "run.json scan before listen", p_read >= 0 && p_read < p_listen, true) +
+    vec_bool(v, path, "no startup run scan (W12-1: serve 不做 runs 目录全盘扫描)",
+    pos_prefix(calls, str.concat("list|", paths.runs_root(home))) < 0, true) +
   vec_bool(v, path, "no tmux proc call",
     has_call(calls, js(expect, "forbidden_call", "tmux")) == false, true) +
   vec_bool(v, path, "internal meta write recorded",
@@ -564,11 +565,27 @@ fn run_serve_idfile(path) {
   vec_bool(v, path, "listen before id-file write", p_write > p_listen, true) +
   vec_int(v, path, "id-file write recorded", p_write,
     pos_prefix(calls, js(expect, "id_file_write", "~"))) +
+  vec_bool(v, path, "no registry.json access on serve start (W13-R)",
+    contains_call(calls, reg), false) +
   {
-    let _ = registry.mark_stopped(deps, serve_id(r))
-    let after = snap(rec)
-    vec_str(v, path, "id-file unchanged after registry stop",
-      snap_file(after, idfile), js(expect, "id_file_bytes", ""))
+    let sdir = paths.run_dir(js(input, "home", ""), js(input, "id", ""))
+    let st = parse_result(snap_file(snap(rec), str.concat(sdir, "/status.json")))
+    vec_str(v, path, "status.json running on serve start", js(st, "status", ""), "running") +
+      vec_str(v, path, "status.json id matches run", js(st, "id", ""), js(input, "id", "")) +
+      {
+        let _ = listctl.run(deps)
+        let lines = details_with_prefix(snap_calls(snap(rec)), "print|")
+                vec_list(v, path, "ls finds the run via run.json scan (W13-R)", lines,
+          [str.concat(js(input, "id", ""),
+            str.concat(" running session-",
+              str.concat(js(input, "id", ""), str.concat("-", js(input, "now", "")))))])
+      } +
+      {
+        let _ = registry.mark_stopped(deps, serve_id(r))
+        let after = snap(rec)
+        vec_str(v, path, "id-file unchanged after kill",
+          snap_file(after, idfile), js(expect, "id_file_bytes", ""))
+      }
   }
 }
 
@@ -647,16 +664,18 @@ fn run_no_run_limit(path) {
   let sn = snap(rec)
   let calls = snap_calls(sn)
   let reg_file = js(expect, "registry_file", "")
-  let cache = parse_result(option.unwrap_or("", dict.get(snap_files(sn), reg_file)))
   vec_list(v, path, "all serve codes", codes_of(results),
     list.map(str.from_int, ints(json.object_get(expect, "codes")))) +
   vec_int(v, path, "id-file writes", write_count(calls,
     str.concat("write|", js(input, "id_file_prefix", ""))),
     ji(expect, "id_file_writes", 0)) +
-  vec_int(v, path, "no limit rejection message",
+    vec_int(v, path, "no limit rejection message",
     count_limit_stderr(results, js(expect, "forbidden_stderr", "")), 0) +
-  vec_str(v, path, "historical cache status preserved",
-    js(cache, "hist-1", ""), js(expect, "historical_status", ""))
+  vec_str(v, path, "registry.json untouched by serve (W13-R)",
+    option.unwrap_or("", dict.get(snap_files(sn), reg_file)),
+    registry_text(json.object_get(input, "registry"))) +
+  vec_int(v, path, "no startup run scan (W12-1: 启动与历史 run 数解耦)",
+    count_prefix(calls, str.concat("list|", paths.runs_root(home))), 0)
 }
 
 // ---------- ctl/serve-stale-view：read-only stale 过滤 ----------
@@ -704,9 +723,11 @@ fn run_serve_stale(path) {
   let sn = snap(rec)
   let calls = snap_calls(sn)
   vec_int(v, path, "serve code with stale registry", code, ji(expect, "code", 0)) +
-    vec_str(v, path, "cache preserves historical running",
+    vec_str(v, path, "registry.json untouched by serve (W13-R)",
       option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
-      registry_text(json.object_get(expect, "registry_after"))) +
+      registry_text(json.object_get(input, "registry"))) +
+    vec_bool(v, path, "no registry.json access on serve start (W13-R)",
+      contains_call(calls, paths.registry_path(home)), false) +
     view_status_checks(v, path, view, json.object_get(expect, "view_after")) +
     write_through_checks(v, path, calls,
       strings(json.object_get(expect, "failed_write_paths"))) +
@@ -739,9 +760,11 @@ fn run_unknown_pid_slot(path) {
   let calls = snap_calls(sn)
   vec_int(v, path, "serve code with unknown pid registry", serve_code(result),
     ji(expect, "code", 0)) +
-    vec_str(v, path, "cache keeps unknown pid entries running",
+    vec_str(v, path, "registry.json untouched by serve (W13-R)",
       option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
-      registry_text(json.object_get(expect, "registry_after"))) +
+      registry_text(json.object_get(input, "registry"))) +
+    vec_bool(v, path, "no registry.json access on serve start (W13-R)",
+      contains_call(calls, paths.registry_path(home)), false) +
     view_status_checks(v, path, view, json.object_get(expect, "view_after")) +
     write_through_checks(v, path, calls,
       strings(json.object_get(expect, "failed_write_paths"))) +
@@ -750,118 +773,6 @@ fn run_unknown_pid_slot(path) {
       ji(expect, "new_id_file_writes", 0)) +
     vec_int(v, path, "listen calls", count_prefix(calls, "listen|"),
       ji(expect, "listen_count", 0))
-}
-
-// ---------- C12 并发闸门辅助：从调用序证明「第 6 个在写 id-file / 注册前拒绝」 ----------
-
-fn last_prefix_at(calls, prefix, i, found) {
-  match calls {
-    nil -> found
-    cons(c, rest) -> last_prefix_at(rest, prefix, i + 1,
-      if starts_with(c, prefix) { i } else { found })
-  }
-}
-
-fn last_prefix(calls, prefix) { last_prefix_at(calls, prefix, 0, -1) }
-
-fn after_prefix(calls, prefixes, since, i, acc) {
-  match calls {
-    nil -> list.reverse(acc)
-    cons(c, rest) -> {
-      let bad = i >= since && list.foldl(fn(found, p) {
-        found || starts_with(c, p)
-      }, false, prefixes)
-      after_prefix(rest, prefixes, since, i + 1, if bad { cons(c, acc) } else { acc })
-    }
-  }
-}
-
-fn no_forbidden_stderr(v, path, got, forbidden) {
-  if str.length(forbidden) == 0 { 0 } else {
-    vec_bool(v, path, "stderr has no forbidden message",
-      str.index_of(got, forbidden) < 0, true)
-  }
-}
-
-fn marker_read_checks(v, path, calls, prefixes) {
-  list.foldl(fn(n, p) {
-    n + vec_bool(v, path, str.concat("marker read ", p),
-      count_prefix(calls, str.concat("read|", p)) >= 1, true)
-  }, 0, strings(prefixes))
-}
-
-// 恢复 ctl/limit-6：5 个 stopped 的 subagent run 依次启动后变 live，第 6 个拒绝。
-fn run_limit6(path) {
-  let v = harness.load_vector(path)
-  let input = json.object_get(v, "input")
-  let expect = json.object_get(v, "expect")
-  vector_header(v, path)
-  let home = js(input, "home", "")
-  let files = dict.insert(files_from(json.object_get(input, "id_files")),
-    paths.registry_path(home), registry_text(json.object_get(input, "registry")))
-  let rec = spawn(fn { recorder(files, nil, strings(json.object_get(input, "ids")),
-    ints(json.object_get(input, "ports")), ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
-  let deps = new_deps_with_ops(rec, home,
-    str.from_int(ji(input, "alive_pid", 0)), "alive")
-  let results = run_serves(strings(json.object_get(input, "ids")), ints(json.object_get(input, "ports")),
-    js(input, "id_file_prefix", ""), js(input, "id_file_suffix", ""),
-    strings(json.object_get(input, "argv_template")), deps, nil)
-  let calls = snap_calls(snap(rec))
-  let reject_at = last_prefix(calls, str.concat("list|", paths.runs_root(home)))
-  let bad = after_prefix(calls, strings(json.object_get(expect, "forbidden_after_reject")),
-    reject_at, 0, nil)
-  let last = list.nth(results, 5)
-  vec_list(v, path, "first five serve codes", list.take(5, codes_of(results)),
-    list.map(str.from_int, ints(json.object_get(expect, "success_codes")))) +
-    vec_int(v, path, "sixth serve code", serve_code(last), ji(expect, "limit_code", 0)) +
-    vec_str(v, path, "sixth serve stderr", serve_stderr(last), js(expect, "limit_stderr", "")) +
-    vec_bool(v, path, "rejection scans run.json", reject_at >= 0, true) +
-    vec_list(v, path, "no side effect after rejection", bad, nil) +
-    vec_int(v, path, "five accepted id-file writes",
-      write_count(calls, str.concat("write|", js(input, "id_file_prefix", ""))), 5) +
-    marker_read_checks(v, path, calls, json.object_get(expect, "required_marker_reads"))
-}
-
-// C12 单步向量：live+subagent 口径、stale、缓存缺失/截断、撤掉标记后的放行。
-fn run_limit_gate(path) {
-  let v = harness.load_vector(path)
-  let input = json.object_get(v, "input")
-  let expect = json.object_get(v, "expect")
-  vector_header(v, path)
-  let home = js(input, "home", "")
-  let reg_file = paths.registry_path(home)
-  let mode = js(input, "registry_mode", "present")
-  let all_files = files_from(json.object_get(input, "id_files"))
-  let files = if mode == "absent" { all_files } else if mode == "truncated" {
-    dict.insert(all_files, reg_file, "{")
-  } else {
-    dict.insert(all_files, reg_file, registry_text(json.object_get(input, "registry")))
-  }
-  let rec = spawn(fn { recorder(files, nil,
-    cons(js(input, "new_id", ""), nil), cons(ji(input, "port", 0), nil),
-    ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
-  let deps = new_deps_with_ops(rec, home,
-    str.join(strings(json.object_get(input, "alive_pids")), ","), "alive")
-  let r = serve.start(strings(json.object_get(input, "argv")), deps)
-  let sn = snap(rec)
-  let calls = snap_calls(sn)
-  let view = registry.load(deps)
-  let reject_at = last_prefix(calls, str.concat("read|", reg_file))
-  let bad = after_prefix(calls, strings(json.object_get(expect, "forbidden_after_reject")),
-    reject_at, 0, nil)
-  vec_int(v, path, "serve code", serve_code(r), ji(expect, "code", 0)) +
-    vec_str(v, path, "serve stderr", serve_stderr(r), js(expect, "stderr", "")) +
-    no_forbidden_stderr(v, path, serve_stderr(r), js(expect, "forbidden_stderr", "")) +
-    vec_int(v, path, "id-file writes", count_prefix(calls,
-      str.concat("write|", js(input, "id_file", ""))),
-      ji(expect, "id_file_writes", 0)) +
-    vec_int(v, path, "listen calls", count_prefix(calls, "listen|"),
-      ji(expect, "listen_count", 0)) +
-    vec_int(v, path, "registry writes", count_prefix(calls, str.concat("write|", reg_file)),
-      ji(expect, "registry_writes", 0)) +
-    view_status_checks(v, path, view, json.object_get(expect, "view_after")) +
-    vec_list(v, path, "no side effect after rejection", bad, nil) +
-    marker_read_checks(v, path, calls, json.object_get(expect, "required_marker_reads"))
 }
 
 // ---------- ctl/registry-isolation ----------
@@ -888,9 +799,10 @@ fn run_registry_isolation(path) {
   let old_file = js(expect, "old_file_unchanged", "")
   vec_int(v, path, "isolated serve code", serve_code(r), ji(expect, "code", 0)) +
   vec_bool(v, path, "old registry never accessed", contains_call(calls, old) == false, true) +
-  vec_bool(v, path, "new run.json scan", contains_call(calls,
-    str.concat("list|", paths.runs_root(home))), true) +
-  vec_bool(v, path, "new registry write", contains_call(calls, str.concat("write|", reg)), true) +
+  vec_bool(v, path, "no startup run scan (W12-1: 启动与历史 run 数解耦)", contains_call(calls,
+    str.concat("list|", paths.runs_root(home))), false) +
+  vec_bool(v, path, "no registry.json access on serve start (W13-R)",
+    contains_call(calls, reg), false) +
   vec_bool(v, path, "run dir under new root",
     str.index_of(serve_run_dir(r), js(expect, "run_dir_prefix", "~")) == 0, true) +
   vec_str(v, path, "old file unchanged", snap_file(s, old_file),
@@ -1812,7 +1724,6 @@ fn run_kill_target(path) {
   let calls = snap_calls(sn)
   let shutdown_lines = details_with_prefix(calls, "send|")
   let shutdown_socket = js(expect, "shutdown_socket", "")
-  let released_detail = registry_text(json.object_get(expect, "registry_released"))
   vec_int(v, path, "kill exit code", code, ji(expect, "code", 0)) +
   vec_int(v, path, "exactly one shutdown line", list.length(shutdown_lines), 1) +
   vec_str(v, path, "shutdown request json", list.nth(shutdown_lines, 0),
@@ -1824,19 +1735,21 @@ fn run_kill_target(path) {
   vec_int(v, path, "no tmux kill call", count_prefix(calls, js(expect, "forbidden_call", "killtmux|")), 0) +
   vec_list(v, path, "wait_exit calls", details_with_prefix(calls, "wait|"),
     strings(json.object_get(expect, "wait_calls"))) +
-  vec_str(v, path, "registry after kill",
+  vec_str(v, path, "registry.json untouched by kill (W13-R)",
     option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(js(input, "home", "")))),
-    registry_text(json.object_get(expect, "registry_after"))) +
-  vec_bool(v, path, "slot released before stopped write",
-    list.member(released_detail, details_with_prefix(calls, "write|")), true) +
+    registry_text(json.object_get(input, "registry"))) +
+  vec_str(v, path, "target run.json killed",
+    js(parse_result(snap_file(sn, str.concat(paths.run_dir(js(input, "home", ""), target),
+      "/run.json"))), "status", ""),
+    js(expect, "target_status_after", "")) +
   vec_bool(v, path, "other run id-file untouched",
     sync_text(rec, "read", other_file, "") == before_other,
     jb(expect, "other_id_file_unchanged", true)) +
   vec_bool(v, path, "shutdown before wait", ordered(calls, "send|", "wait|"), true) +
   vec_bool(v, path, "wait before kill", ordered(calls, "wait|", "killpid|"), true) +
-  vec_bool(v, path, "kill before release", ordered(calls, "killpid|",
-    str.concat("write|", str.concat(js(input, "home", ""),
-      str.concat("/.ai/runs/registry.json.tmp|", released_detail)))), true)
+  vec_bool(v, path, "kill before run.json status write (W13-R)", ordered(calls, "killpid|",
+    str.concat("write|", str.concat(paths.run_dir(js(input, "home", ""), target),
+      str.concat("/run.json", "|")))), true)
 }
 
 fn run_kill_stale(path) {
@@ -1850,10 +1763,15 @@ fn run_kill_stale(path) {
     js(input, "wait_result", "dead"))
   let _ = listctl.run(deps)
   let after_ls = snap(rec)
-  let ls_reg_fail = vec_str(v, path, "registry unchanged by ls",
+  let target_run_json = str.concat(paths.run_dir(js(input, "home", ""), js(input, "target", "")),
+    "/run.json")
+  let ls_reg_fail = vec_str(v, path, "registry.json untouched by ls (W13-R)",
     option.unwrap_or("", dict.get(snap_files(after_ls),
       paths.registry_path(js(input, "home", "")))),
-    registry_text(json.object_get(expect, "registry_after_ls")))
+    registry_text(json.object_get(input, "registry"))) +
+    vec_str(v, path, "ls writes run.json failed (write-through)",
+      js(parse_result(snap_file(after_ls, target_run_json)), "status", ""),
+      js(expect, "status_after_ls", ""))
   let code = killctl.run(deps, js(input, "target", ""))
   let sn = snap(rec)
   let calls = snap_calls(sn)
@@ -1866,9 +1784,12 @@ fn run_kill_stale(path) {
     ji(expect, "wait_calls", 0)) +
   vec_int(v, path, "no kill for dead pid", count_prefix(calls, "killpid|"),
     ji(expect, "kill_calls", 0)) +
-  vec_str(v, path, "registry after stale cleanup",
+  vec_str(v, path, "registry.json untouched by stale kill (W13-R)",
     option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(js(input, "home", "")))),
-    registry_text(json.object_get(expect, "registry_after"))) +
+    registry_text(json.object_get(input, "registry"))) +
+  vec_str(v, path, "target run.json killed after stale cleanup",
+    js(parse_result(snap_file(sn, target_run_json)), "status", ""),
+    js(expect, "status_after_kill", "")) +
   vec_list(v, path, "ls stale/run lines", printed,
     strings(json.object_get(expect, "ls_lines"))) +
   vec_bool(v, path, "id-file kept",
@@ -1921,9 +1842,11 @@ fn run_no_tmux(path) {
     strings(json.object_get(expect, "killed_pids"))) +
   vec_list(v, path, "wait calls", details_with_prefix(calls, "wait|"),
     strings(json.object_get(expect, "wait_calls"))) +
-  vec_str(v, path, "registry after kill",
+  vec_str(v, path, "registry.json untouched by kill (W13-R)",
     option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
-    registry_text(json.object_get(expect, "registry_after")))
+    registry_text(json.object_get(input, "registry"))) +
+  vec_str(v, path, "run.json killed after kill",
+    js(parse_result(snap_file(sn, js(expect, "meta_file", ""))), "status", ""), "killed")
 }
 
 // ---------- ctl/set-config-auto-compaction ----------
@@ -2344,9 +2267,12 @@ fn run_registry_lost_entry(path) {
   vec_list(v, path, "ls lines", printed, strings(json.object_get(expect, "ls_lines"))) +
     vec_str(v, path, "resolve after registry loss", found, js(expect, "resolve_id", "")) +
     vec_int(v, path, "kill reachable run", code, ji(expect, "kill_code", 0)) +
-    vec_str(v, path, "registry after kill",
+    vec_str(v, path, "registry.json untouched by kill (W13-R)",
       option.unwrap_or("", dict.get(snap_files(sn), paths.registry_path(home))),
-      registry_text(json.object_get(expect, "registry_after")))
+      registry_text(json.object_get(input, "registry"))) +
+    vec_str(v, path, "target run.json killed",
+      js(parse_result(snap_file(sn, str.concat(paths.run_dir(home, target),
+        "/run.json"))), "status", ""), "killed")
 }
 
 fn deps_with_cmd_run(deps, cmd_run) {
@@ -2549,10 +2475,12 @@ fn run_kill_acp(path) {
   vec_list(v, path, "wait_exit calls", details_with_prefix(calls, "wait|"),
     strings(json.object_get(expect, "wait_calls"))) +
   vec_int(v, path, "no tmux kill call", count_prefix(calls, js(expect, "forbidden_call", "killtmux|")), 0) +
-  vec_str(v, path, "registry after acp kill",
+  vec_str(v, path, "registry.json untouched by acp kill (W13-R)",
     option.unwrap_or("", dict.get(snap_files(sn),
       paths.registry_path(js(input, "home", "")))),
-    registry_text(json.object_get(expect, "registry_after"))) +
+    registry_text(json.object_get(input, "registry"))) +
+  vec_str(v, path, "target run.json killed",
+    js(parse_result(snap_file(sn, file)), "status", ""), "killed") +
   extra + ls_after
 }
 
@@ -2637,13 +2565,6 @@ fn main() {
     run_serve_port_exhausted("tests/vectors/ctl/serve-port-exhausted.json") +
     run_no_run_limit("tests/vectors/ctl/no-run-limit.json") +
 
-    run_limit6("tests/vectors/ctl/limit-6.json") +
-    run_limit_gate("tests/vectors/ctl/limit-6-live-subagent.json") +
-    run_limit_gate("tests/vectors/ctl/limit-6-live-no-subagent.json") +
-    run_limit_gate("tests/vectors/ctl/limit-6-stale-plus-live.json") +
-    run_limit_gate("tests/vectors/ctl/limit-6-cache-rebuild-missing.json") +
-    run_limit_gate("tests/vectors/ctl/limit-6-cache-rebuild-truncated.json") +
-    run_limit_gate("tests/vectors/ctl/limit-6-after-release.json") +
     run_serve_stale("tests/vectors/ctl/serve-stale-view.json") +
 
     run_unknown_pid_slot("tests/vectors/ctl/serve-unknown-pid-view.json") +
@@ -2693,7 +2614,7 @@ fn main() {
     r5_steps("tests/vectors/ctl/r5c-shutdown-cancel.json") +
     a2_meta_cwd()
   if failures == 0 {
-        print("ctl: PASS (38 vectors)")
+                print("ctl: PASS (54 vectors)")
     0
   } else {
     print(str.concat("ctl: FAIL (", str.concat(str.from_int(failures), " assertions)")))

@@ -41,9 +41,6 @@
       "9101"
     ],
     "forbidden_call": "killtmux|",
-    "registry_after": {
-      "run-A": "killed"
-    },
     "ls_lines": [
       "run-A killed session-run-A-t0"
     ]

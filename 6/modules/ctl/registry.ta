@@ -1,9 +1,14 @@
-// modules/ctl/registry.ta — run registry 索引缓存（R7.10/R7.11/R7.12）。
-// registry.json 只是可丢失的索引缓存，不是准入计数来源：缺失或截断都从 runs/* 重建。
-// 唯一准入闸门是 live+subagent ≤5（C12/O16/A5）：PID 存活且带 subagent 标记才计数，
-// 第 6 个在写 id-file / 注册前拒绝。原版无此 run 上限，属 ai6 运维超集（非等价）。
-// D20：run.json 是唯一权威；status.json / registry.json 只是可丢失缓存。
+// modules/ctl/registry.ta — run 生命周期状态写入（D20/D21）。
+// run.json 是唯一权威；status.json 是每 run 的传输标记缓存（ls 的 acp/legacy 列）。
+// 原版无并发 run 上限；ai6 曾自加 live+subagent ≤5 闸门（C12/O16/A5），W12-1 按用户
+// 明确决定移除：实测 ~5950 个历史 run 目录时全盘 scan_raw 使 serve 启动 ~3.6s，
+// 干净 HOME 仅 ~69ms，唯一变量是 run 目录数（原版无此约束，属 ai6 运维超集）。
+// D20：run.json 是唯一权威；status.json 只是可丢失缓存。
 // load() 把 PID 已死或复用的 running 写穿为 failed（D21），再返回收敛后的视图。
+// W13-R（用户明确决定）：移除 ai6 自造的中央索引 registry.json——原版 Go 全量
+// grep registry.json 0 命中，ls/FindByPrefix/ResolveRunID 都是扫 runs/*/run.json，
+// 没有中央索引。它曾是启动 O(n) 慢的根因（读+解析+重写整个文件）。生产代码从此
+// 不读、不写 registry.json；磁盘上已存在的历史文件不动（用户数据）。
 
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
@@ -13,26 +18,17 @@ import "tinyactor:lib/str" as str
 import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/types" as ctl
 
-fn empty() { json.JObj(dict.str_new()) }
-
-const MAX_LIVE_SUBAGENTS = 5
-
 fn js(v, key, default) {
   let x = json.object_get(v, key)
   if json.is_string(x) { json.string_value(x) } else { default }
 }
 
-// tmp + rename：读 registry.json 的进程永远看不到半截 JSON。
+// tmp + rename：读者永远看不到半截 JSON（status.json 用）。
 fn atomic_write(deps, path, content) {
   let fs = ctl.deps_fs(deps)
   let tmp = str.concat(path, ".tmp")
   let _ = ctl.fs_write(fs, tmp, content)
   ctl.fs_rename(fs, tmp, path)
-}
-
-fn save_cache(deps, reg) {
-  let _ = atomic_write(deps, paths.registry_path(ctl.deps_home(deps)), json.write(reg))
-  reg
 }
 
 fn write_status(deps, id, status) {
@@ -123,7 +119,6 @@ fn reconcile_one(deps, id, status) {
       let now_sec = ctl.deps_now_sec(deps)
       let _ = write_meta_status(deps, id, "failed", now_sec)
       let _ = write_status(deps, id, "failed")
-      let _ = save_cache(deps, set_status(scan_raw(deps), id, "failed"))
       dict.Entry(id, json.JStr("failed"))
     } else {
       dict.Entry(id, json.JStr(status))
@@ -144,47 +139,10 @@ pub fn load(deps) {
   }, json.object_fields(scan_raw(deps)))))
 }
 
-// 子 agent 由调用方在 ~/.ai/runs/<id>/subagent 落标记；文件存在即计入 C12 口径。
-fn has_subagent_marker(deps, id) {
-  let path = str.concat(paths.run_dir(ctl.deps_home(deps), id), "/subagent")
-  null?(ctl.fs_read(ctl.deps_fs(deps), path)) == false
-}
-
-fn live_subagent(deps, f) {
-  let id = json.string_value(json.field_key(f))
-  let status = json.string_value(json.field_value(f))
-  let text = ctl.fs_read(ctl.deps_fs(deps),
-    str.concat(paths.run_dir(ctl.deps_home(deps), id), "/run.json"))
-  let pid = match json.try_parse(text) {
-    result.Ok(meta) -> pid_of(meta)
-    result.Err(_) -> 0
-  }
-  status == "running" && pid > 0 && pid_alive(deps, pid) && has_subagent_marker(deps, id)
-}
-
-// 只用磁盘事实 + ops.alive 计数；registry.json 缺失/截断不参与准入裁决。
-pub fn live_subagent_count(deps) {
-  list.foldl(fn(n, f) { if live_subagent(deps, f) { n + 1 } else { n } },
-    0, json.object_fields(scan_raw(deps)))
-}
-
-// 在 serve 写 id-file / listen / 登记之前调用；第 6 个返回固定文案。
-pub fn acquire_slot(deps) {
-  if live_subagent_count(deps) >= MAX_LIVE_SUBAGENTS {
-    result.Err("limit reached: max 5 concurrent runs")
-  } else {
-    result.Ok(0)
-  }
-}
-
-pub fn set_status(reg, id, status) {
-  json.JObj(dict.insert(json.object_dict(reg), id, json.JStr(status)))
-}
-
-// 新 run 登记：权威 run.json 已在 serve/acp 写好，status.json 与缓存同步 running。
+// 新 run 登记：权威 run.json 已在 serve/acp 写好，这里只写自己的 status.json。
+// W13-R：不读、不写 registry.json——启动耗时与历史 run 数量完全解耦（原版无中央索引）。
 pub fn register_run(deps, id) {
-  let _ = write_status(deps, id, "running")
-  save_cache(deps, set_status(scan_raw(deps), id, "running"))
+  write_status(deps, id, "running")
 }
 
 pub fn mark_stopped(deps, id) {
@@ -194,12 +152,11 @@ pub fn mark_stopped(deps, id) {
 pub fn mark_status(deps, id, status) {
   let finished_at = if status == "running" { 0 } else { ctl.deps_now_sec(deps) }
   let _ = write_meta_status(deps, id, status, finished_at)
-  let _ = write_status(deps, id, status)
-  save_cache(deps, set_status(scan_raw(deps), id, status))
+  write_status(deps, id, status)
 }
 
-// release_slot 只动缓存；权威状态由 mark_status 写进 run.json。
+// W13-R：并发槽位概念已随 ≤5 闸门移除；权威状态由 mark_status 写进 run.json。
+// 本函数不再有缓存可释放，保留为空操作以免 kill.ta 的调用点跨文件改动。
 pub fn release_slot(deps, id) {
-  let next = json.JObj(dict.remove(json.object_dict(scan_raw(deps)), id))
-  save_cache(deps, next)
+  0
 }

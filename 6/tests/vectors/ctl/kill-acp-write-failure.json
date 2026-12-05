@@ -36,10 +36,6 @@
       "9101|5000",
       "9101|1000"
     ],
-    "forbidden_call": "killtmux|",
-    "registry_after": {
-      "run-A": "killed",
-      "run-B": "running"
-    }
+    "forbidden_call": "killtmux|"
   }
 }

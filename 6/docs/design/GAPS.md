@@ -171,7 +171,7 @@ W9 测试门禁（覆盖率门、规则↔向量）   ← 贯穿；覆盖率门�
 | G3.4 | `watch --since` | 走 `events.jsonl` 文件旁路；`--follow` 优先 | `src/main.ta:290-291` | 断线重连不丢事件 |
 | G3.5 | `kill` 顺序 | ACP cancel → 等收敛 → SIGTERM → 补偿 | `modules/ctl/kill.ta:30-40` | 三层 fallback 向量 |
 | G3.6 | 控制面事件 | 用 ACP `session/update` 取代 ctl `TurnStart/TurnEnd/...` | `modules/ctl/protocol.ta:44-85` | 事件映射表向量 |
-| G3.7 | subagent 控制 | 并发上限 5、id-file、`~/.ai/runs/$RUN_ID/subagent` 登记 | `modules/subagent/ctl.ta` | 超限拒绝向量 |
+| G3.7 | subagent 控制 | 【W12-1 已移除并发上限】id-file、`~/.ai/runs/$RUN_ID/subagent` 登记；无并发 run 上限（原版行为），任意数量 live subagent 放行 | `modules/ctl/registry.ta` | 向量：多 live subagent 并发放行（`ctl/no-run-limit`） |
 | G3.8 | `/steer` | skill 展开 + steering-mode pending 检查 | `src/deps.ta:1361-1370` | 向量：pending 时 steer 被拒/排队 |
 | G3.9 | watch/events 的 `__seq` | 每条事件带单调 seq 供 `--since` 使用 | 未实现 | seq 单调性向量 |
 
