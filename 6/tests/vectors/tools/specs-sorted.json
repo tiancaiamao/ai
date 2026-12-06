@@ -1,7 +1,7 @@
 {
   "id": "tools/specs-sorted",
   "module": "tools",
-  "source": "原项目 pkg/tools/{registry.go,bash.go,read.go,write.go,edit.go,multiedit.go,grep.go,find_skill.go,change_workspace.go} Parameters()/Name()；docs/modules/03-tools.md §5、§6（find 的 schema 来自 §5 参数表）；docs/design.md §4.3（specs 按名字排序）",
+  "source": "原项目 pkg/tools/{registry.go,bash.go,read.go,write.go,edit.go,multiedit.go,grep.go,find_skill.go,change_workspace.go} Parameters()/Name()；docs/modules/03-tools.md §5、§6（find 的 schema 来自 §5 参数表）；docs/design.md §4.3（specs 按名字排序）；2026-12-06 删除 ai6 自有的 find 工具（原版无同名工具，bash 已可覆盖）",
   "normalize": ["sort:fields", "trim:trailing"],
   "input": {
     "register_helper": {
@@ -13,13 +13,12 @@
     "filtered_role_tools": ["bash"]
   },
   "expect": {
-    "names": ["bash", "change_workspace", "edit", "find", "find_skill", "grep", "multi_edit", "read", "write", "zeta_helper"],
+    "names": ["bash", "change_workspace", "edit", "find_skill", "grep", "multi_edit", "read", "write", "zeta_helper"],
     "filtered_names": ["bash"],
     "schemas": {
       "bash": {"type": "object", "properties": {"command": {"type": "string", "description": "Bash command to execute"}, "timeout": {"type": "integer", "description": "Timeout in SECONDS (not milliseconds; default: 120, 0 for no timeout, max 14400). On timeout, command is killed.", "minimum": 0}}, "required": ["command"]},
       "change_workspace": {"type": "object", "properties": {"path": {"type": "string", "description": "Path to the new workspace directory (relative or absolute)"}}, "required": ["path"]},
       "edit": {"type": "object", "properties": {"path": {"type": "string", "description": "Path to the file to edit (relative or absolute)"}, "oldText": {"type": "string", "description": "Text to search for and replace. Must match exactly or with normalized trailing whitespace and Unicode characters."}, "newText": {"type": "string", "description": "New text to replace the old text with."}}, "required": ["path", "oldText", "newText"]},
-      "find": {"type": "object", "properties": {"pattern": {"type": "string", "description": "Name pattern to search for"}, "path": {"type": "string", "description": "Directory to search in (default: current directory)"}, "filePattern": {"type": "string", "description": "File pattern to filter (e.g., '*.ta')"}, "limit": {"type": "integer", "description": "Maximum number of matches to return (default: 100)"}}, "required": ["pattern"]},
       "find_skill": {"type": "object", "properties": {"query": {"type": "string", "description": "Extract concise keywords from user input first, then search."}, "load": {"type": "boolean", "description": "If true, returns full skill content instead of listing. Requires name parameter."}, "name": {"type": "string", "description": "Exact skill name to load (used with load=true for direct loading)"}}, "required": []},
       "grep": {"type": "object", "properties": {"pattern": {"type": "string", "description": "Search pattern (regular expression)"}, "path": {"type": "string", "description": "Path to search in (default: current directory)"}, "filePattern": {"type": "string", "description": "File pattern to filter (e.g., '*.go')"}, "ignoreCase": {"type": "boolean", "description": "Case-insensitive search (default: false)"}, "literal": {"type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)"}, "context": {"type": "integer", "description": "Number of context lines to show before and after each match (default: 0)"}, "limit": {"type": "integer", "description": "Maximum number of matches to return (default: 100)"}}, "required": ["pattern"]},
       "multi_edit": {"type": "object", "properties": {"path": {"type": "string", "description": "Path to the file to edit"}, "edits": {"type": "array", "items": {"type": "object", "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}}, "required": ["oldText", "newText"]}, "description": "Ordered list of {oldText, newText} replacements"}}, "required": ["path", "edits"]},

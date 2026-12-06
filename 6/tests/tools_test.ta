@@ -1096,7 +1096,6 @@ fn main() {
     cons("tests/vectors/tools/edit/multiedit-atomic.json",
     cons("tests/vectors/tools/grep/literal.json",
     cons("tests/vectors/tools/path/escape.json",
-    cons("tests/vectors/tools/find/basic.json",
     cons("tests/vectors/tools/change-workspace/basic.json",
     cons("tests/vectors/tools/concurrency/peak.json",
     cons("tests/vectors/tools/concurrency/queue-timeout.json",
@@ -1104,11 +1103,11 @@ fn main() {
     cons("tests/vectors/tools/find-skill/skill-index.json",
     cons("tests/vectors/tools/find-skill/index-missing.json",
     cons("tests/vectors/tools/skill-stats-selection.json",
-            nil))))))))))))))))))))))))))))))))
+            nil)))))))))))))))))))))))))))))))
     let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths) +
     run_env_checks() + run_sudo_checks() + run_sudo_runtime_checks(0)
   if failures == 0 {
-    print("tools: PASS (30 vectors)")
+    print("tools: PASS (29 vectors)")
     0
   } else {
     print(str.concat("tools: FAIL (", str.concat(str.from_int(failures), " assertions)")))

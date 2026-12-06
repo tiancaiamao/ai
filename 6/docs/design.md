@@ -78,7 +78,7 @@
 缺口与应对：
 
 - **无 SSE 流式 HTTP**：`http.request` 收完整 body。方案：`llm` 模块用 `tcp`/`tls` + `bufio.read_until("\n\n")` 自己解 SSE（第 3 节 D3）。
-- **无 regex 库**：`grep/find` 类工具通过 `process.run` 调用系统 `rg`/`grep`/`find`，TA 侧只做参数构造、输出截断与结构化（第 3 节 D4）。
+- **无 regex 库**：`grep` 类工具通过 `process.run` 调用系统 `rg`，TA 侧只做参数构造、输出截断与结构化（第 3 节 D4）。
 - **无 TUI**：确认不做，CLI 只提供 `serve/watch/send/kill/ls` 等。
 - 依赖机制：ai6 根目录写 `tinyactor.deps`（`ai6 .` + `tinyactor ../tinyactor`），`vendor/` 为生成物；运行用 `tinyactor build` 产出 `.tabc`，`bin/ai` 包装 `tavm -q <img> "$@"`。
 
@@ -227,7 +227,7 @@ ai6/
 │   ├── tools/
 │   │   ├── registry.ta             # 注册表 + schema
 │   │   ├── exec.ta                 # 并发上限 + 输出截断 + toolout 全文落盘
-│   │   └── builtin.ta              # bash/read/write/edit/multi_edit/grep/find/change_workspace
+│   │   └── builtin.ta              # bash/read/write/edit/multi_edit/grep/change_workspace
 │   ├── trace/event.ta              # 事件构造 + trace.jsonl 写出（Perfetto 兼容）
 │   ├── agent/
 │   │   ├── events.ta               # TurnEvent ADT（text_delta/toolcall/.../turn_end）

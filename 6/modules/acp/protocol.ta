@@ -404,7 +404,7 @@ pub fn thought_chunk(text) { text_update("agent_thought_chunk", text) }
 pub fn tool_kind(name) {
   if name == "read" || name == "read_file" { "read" }
   else if name == "write" || name == "edit" || name == "apply_patch" { "edit" }
-  else if name == "grep" || name == "glob" || name == "find" { "search" }
+  else if name == "grep" || name == "glob" { "search" }
   else if name == "bash" || name == "exec" || name == "shell" || name == "terminal" { "execute" }
   else { "other" }
 }

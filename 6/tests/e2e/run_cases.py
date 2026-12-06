@@ -126,7 +126,6 @@ PARAM_MISUSE_RULES = {
     "bash": [r"^invalid command argument$"],
     "write": [r"^invalid arguments$"],
     "edit": [r"^invalid arguments$", r"^(?:oldText|newText|path) must be a string$"],
-    "find": [r"^missing string parameter(?:\s+\w+)?$"],
 }
 PARAM_MISUSE_ANY = [
     r"^invalid (?:path|pattern|command) argument$",
