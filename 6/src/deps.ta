@@ -73,6 +73,12 @@ pub fn transport_of(rd) {
   match rd { RealDeps(_, t, _, _, _, _, _, _, _, _, _, _) -> t }
 }
 
+// W15-fix4：ACP turn 事件镜像需要 ctl server pid（ServerEvent 的唯一汇入点，
+// subscribe/broadcast 的数据源；见 main.ta acp_event_mirror_loop）。
+pub fn ctl_server_pid_of(rd) {
+  match rd { RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> server }
+}
+
 // llm socket 适配器：scheme 选择 TLS/明文；读写都经 LLMDeps 注入，
 // client 模块与 agent loop 均不直接触碰 tcp/tls。
 // read 带 chunk deadline（R2.11）：ms > 0 → read_timeout，

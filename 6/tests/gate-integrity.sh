@@ -16,7 +16,14 @@ trap 'find "$WORK" -depth -delete >/dev/null 2>&1 || true' EXIT INT TERM
 
 mkdir -p "$WORK/ai6"
 cp -R "$ROOT/." "$WORK/ai6/"
-ln -s "$(CDPATH= cd -- "$ROOT/../tinyactor" && pwd)" "$WORK/tinyactor"
+# W15：tinyactor 源码树定位与 Makefile TA 解析契约同序（TINYACTOR_HOME → ../tinyactor）。
+TA_HOME="${TINYACTOR_HOME:-$ROOT/../tinyactor}"
+if [ -d "$TA_HOME" ]; then
+  ln -s "$(CDPATH= cd -- "$TA_HOME" && pwd)" "$WORK/tinyactor"
+else
+  echo "gate-integrity: tinyactor 源码树未找到；设 TINYACTOR_HOME=/path/to/tinyactor 或将 tinyactor 放在 $ROOT/../tinyactor" >&2
+  exit 1
+fi
 
 # 清理复制来的历史临时产物，避免陈旧 fake 日志影响判定。
 if [ -d "$WORK/ai6/tests/tmp" ]; then

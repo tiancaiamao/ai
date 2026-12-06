@@ -101,11 +101,16 @@ fn reserve_port(next) {
   }
 }
 
-// accept worker：只做 accept + 注册连接；listener 由 controller 持有并在 stop 时关闭。
+// accept worker：只做 accept + 注册连接；listener 所有权在 controller——
+// TStop 同步 close 后才发 TAcceptStop，worker **不得**再 close（迟到的 close
+// 会命中被下一个 listen 复用的 fd 号，误关新 listener），也不得在 Err 后
+// 继续 accept：controller 关旧 listener 后，同 fd 号可能被新 listen 复用，
+// 旧 worker 的 accept 会挂到新 listener 上变成僵尸 accepter，把新 transport
+// 的连接抢走（writer-stop/backpressure accept 超时、delivery-failure warn
+// 超时，W15-fix5）。Err 只能是 stop 关闭唤醒 → 阻塞等 TAcceptStop 再退。
 fn accept_loop(listener, conns, ctl_pid, server_pid) {
   receive {
     TAcceptStop -> {
-      let _ = tcp.close(listener)
       0
     }
     TAccept -> {
@@ -116,16 +121,9 @@ fn accept_loop(listener, conns, ctl_pid, server_pid) {
           accept_loop(listener, conns, ctl_pid, server_pid)
         }
         result.Err(_) -> {
-          // 可能是 stop 关闭 listener 唤醒；先查看待处理 stop，再决定是否继续。
-          match recv_after(0) {
+          receive {
             TAcceptStop -> {
-              let _ = tcp.close(listener)
               0
-            }
-            _ -> {
-              let _ = time.sleep(5)
-              let _ = send(self(), TAccept)
-              accept_loop(listener, conns, ctl_pid, server_pid)
             }
           }
         }

@@ -1,10 +1,31 @@
 #!/bin/sh
 # ai6 CLI wrapper：用 tinyactor 的 tavm 运行已编译的 bytecode 映像。
 # 路径基于脚本自身位置，避免调用方 CWD 影响。
-# 从 ai6 迁移到 ai/6 后，$root/../tinyactor 相对路径失效；默认改用主树绝对路径，
-# 保留 TINYACTOR_HOME 覆盖语义（见 W10-1 迁移记录）。
+#
+# 安装根解析（W15，契约来源：tinyactor #575；与 6/Makefile 的 TA 解析同序）：
+#   1. `TINYACTOR_HOME` 环境变量（安装根：含 tavm / lib 的目录）；
+#   2. PATH 上的 `tavm`（`make install PREFIX=...` 落进去的）；
+#   3. vendor 树内自举产物 `vendor/tinyactor/tavm`（`make vendor` + 树内 make）。
+# 三者皆缺 → 报错并给出 bootstrap 指引，不再硬编码任何本机绝对路径。
 set -e
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(dirname "$here")
-ta_home=${TINYACTOR_HOME:-"/Users/genius/project/tinyactor"}
+
+ta_home=${TINYACTOR_HOME:-}
+if [ -z "$ta_home" ]; then
+  tavm_on_path=$(command -v tavm 2>/dev/null || true)
+  if [ -n "$tavm_on_path" ]; then
+    ta_home=$(dirname -- "$tavm_on_path")
+  fi
+fi
+if [ -z "$ta_home" ] && [ -x "$root/vendor/tinyactor/tavm" ]; then
+  ta_home="$root/vendor/tinyactor"
+fi
+if [ -z "$ta_home" ] || [ ! -x "$ta_home/tavm" ]; then
+  echo "ai: cannot locate a tinyactor install root (need tavm)." >&2
+  echo "  bootstrap: git clone https://github.com/tiancaiamao/tinyactor && make -C tinyactor" >&2
+  echo "  then: export TINYACTOR_HOME=/path/to/tinyactor  (or \`make install PREFIX=...\` so tavm is on PATH," >&2
+  echo "        or run \`make vendor\` in $root and use the self-hosted vendor/tinyactor tree)" >&2
+  exit 1
+fi
 exec "$ta_home/tavm" -q "$root/build/ai6.tabc" "$@"

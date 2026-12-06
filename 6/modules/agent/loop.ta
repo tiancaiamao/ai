@@ -43,6 +43,10 @@ type AgentControl {
   // W13-M：装配层切模型后投递活跃 deps；对齐原版 GetModel() 逐请求回读语义
   // （pkg/agent/loop.go:32 每次请求前取模型），消除 actor spawn 时的模型快照。
   DepsSet(next : types.Deps)
+  // W15-fix4：常驻 agent 复用时投递本 turn 的事件 sink。sink 原固化在 spawn 时的
+  // OuterState；reuse 分支（try_prompt_if_idle_timed）不经过 run_turn，sink 永远停
+  // 在首轮创建者手上，后续发起方（如事件镜像 actor）收不到任何 TurnEvent。
+  SinkSet(next : Pid)
   MetaAsk(reply : Pid)
   // W6-FINAL/F1：测试观测点，只读外层持有的消息（隐藏标记保留）。
   MessagesAsk(reply : Pid)
@@ -634,6 +638,15 @@ fn os_set_fingerprint(st, fp) {
 }
 
 // W13-M：只换 deps（模型/派生字段），不动会话状态（messages/queue/cancel 语义）。
+fn os_set_sink(st, next) {
+  match st {
+    OuterState(deps, _, queue, cancelled, running, inner, streams, tools,
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp) ->
+      OuterState(deps, next, queue, cancelled, running, inner, streams, tools,
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+  }
+}
+
 fn os_set_deps(st, next) {
   match st {
     OuterState(_, sink, queue, cancelled, running, inner, streams, tools,
@@ -1662,6 +1675,7 @@ fn outer_loop(st: OuterState) {
     }
     // W13-M：切模型后装配层投递新 deps；在途 turn 不中断，下一 turn 生效。
     DepsSet(next) -> outer_loop(os_set_deps(st, next))
+    SinkSet(next) -> outer_loop(os_set_sink(st, next))
     FingerprintUpdate(fp) -> outer_loop(os_set_fingerprint(st, option.Some(fp)))
     ToolReadyPid(pid) -> {
       if os_cancelled(st) { notify_cancel(pid) } else { 0 }
@@ -1748,6 +1762,9 @@ pub fn spawn_idle(deps, sink) -> Pid {
 
 // W13-M：给常驻 actor 更新 deps（模型切换）；不中断在途 turn，排队 prompt 用新 deps。
 pub fn update_deps(agent, d) { let _ = send(agent, DepsSet(d)); 0 }
+
+// W15-fix4：常驻 agent 复用前更新事件 sink（见 AgentControl.SinkSet）。
+pub fn update_sink(agent, sink) { let _ = send(agent, SinkSet(sink)); 0 }
 
 // 机械保险：一次跑完 OuterState 全部 14 个字段的 getter 与最终值断言。
 // 该 probe 不覆盖每个 setter 路径；逐 setter 覆盖见 outer_state_setters_probe。
