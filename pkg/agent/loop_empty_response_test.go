@@ -309,3 +309,68 @@ func TestRunInnerLoopEmptyResponseRetriesThenSucceeds(t *testing.T) {
 		t.Fatalf("expected 3 LLM calls (2 empty + 1 retry with content), got %d", callCount)
 	}
 }
+
+func TestRunInnerLoopEmptyResponseRetryInjectsUserNudge(t *testing.T) {
+	orig := streamAssistantResponseFn
+	defer func() { streamAssistantResponseFn = orig }()
+
+	callCount := 0
+	streamAssistantResponseFn = func(
+		_ context.Context,
+		agentCtx *agentctx.AgentContext,
+		_ *LoopConfig,
+		_ *llm.EventStream[AgentEvent, []agentctx.AgentMessage],
+	) (*agentctx.AgentMessage, error) {
+		callCount++
+		if callCount == 1 {
+			// Record the request history seen by the first call.
+			// Empty (thinking-only) response triggers the retry path.
+			msg := agentctx.NewAssistantMessage()
+			msg.Content = []agentctx.ContentBlock{
+				agentctx.ThinkingContent{Type: "thinking", Thinking: "hmm"},
+			}
+			msg.StopReason = "stop"
+			return &msg, nil
+		}
+
+		// The retry request must not end with the empty assistant message:
+		// strict providers (llama.cpp) reject consecutive trailing assistant
+		// messages with a 400 error.
+		last := agentCtx.RecentMessages[len(agentCtx.RecentMessages)-1]
+		if last.Role != "user" {
+			t.Errorf("retry request ends with %q message, want a user nudge; history: %+v", last.Role, agentCtx.RecentMessages)
+		}
+
+		msg := agentctx.NewAssistantMessage()
+		msg.Content = []agentctx.ContentBlock{
+			agentctx.TextContent{Type: "text", Text: "Recovered answer"},
+		}
+		msg.StopReason = "stop"
+		return &msg, nil
+	}
+
+	agentCtx := agentctx.NewAgentContext("sys")
+	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("implement feature X"))
+	stream := newTestAgentEventStream()
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+
+	if callCount != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", callCount)
+	}
+
+	// History must end with: empty assistant -> nudge -> final assistant.
+	n := len(agentCtx.RecentMessages)
+	if n != 4 {
+		t.Fatalf("expected 4 messages in history (user, assistant, nudge, assistant), got %d", n)
+	}
+	nudge := agentCtx.RecentMessages[2]
+	if nudge.Role != "user" {
+		t.Errorf("nudge message role = %q, want user", nudge.Role)
+	}
+	if nudge.Metadata == nil || nudge.Metadata.Kind != "empty_response_retry" {
+		t.Errorf("nudge message kind = %v, want empty_response_retry", nudge.Metadata)
+	}
+	if nudge.IsUserVisible() {
+		t.Error("nudge message should not be user-visible")
+	}
+}
