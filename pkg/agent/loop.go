@@ -311,7 +311,7 @@ func runInnerLoop(
 				// providers reject (llama.cpp: "Cannot have 2 or more assistant
 				// messages at the end of the list"), and gives the model no
 				// signal that its previous reply was dropped.
-				nudge := buildEmptyResponseRetryMessage(state.emptyRetries)
+				nudge := buildEmptyResponseRetryMessage()
 				agentCtx.RecentMessages = append(agentCtx.RecentMessages, nudge)
 				state.newMessages = append(state.newMessages, nudge)
 				continue
@@ -367,7 +367,7 @@ func isEmptyActionableResponse(msg *agentctx.AgentMessage) bool {
 // empty-response retry. It mirrors the malformed-tool-call recovery message:
 // agent-visible only, marked with a kind so downstream consumers (persistence,
 // compaction) can recognize it.
-func buildEmptyResponseRetryMessage(attempt int) agentctx.AgentMessage {
+func buildEmptyResponseRetryMessage() agentctx.AgentMessage {
 	text := "[system] Your previous response contained no visible content (no text and no tool calls). Respond now with either a tool call or your final answer as text."
 	return agentctx.NewUserMessage(text).WithVisibility(true, false).WithKind("empty_response_retry")
 }

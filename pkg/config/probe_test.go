@@ -31,7 +31,7 @@ func TestProbeInputModalitiesLlamaCpp(t *testing.T) {
 	defer srv.Close()
 
 	// Fresh cache per test: key by the unique server URL.
-	modalities, ok, err := ProbeInputModalities(srv.URL, "ollama/qwen", "openai-completions")
+	modalities, ok, err := ProbeInputModalities(srv.URL, "ollama/qwen", "openai-completions", "")
 	if err != nil {
 		t.Fatalf("ProbeInputModalities error: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestProbeInputModalitiesIdMatch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	modalities, ok, err := ProbeInputModalities(srv.URL, "target", "openai-completions")
+	modalities, ok, err := ProbeInputModalities(srv.URL, "target", "openai-completions", "")
 	if err != nil || !ok {
 		t.Fatalf("ok=%v err=%v, want ok=true", ok, err)
 	}
@@ -82,7 +82,7 @@ func TestProbeInputModalitiesMultiEntryNoMatch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, ok, err := ProbeInputModalities(srv.URL, "unknown-model", "openai-completions")
+	_, ok, err := ProbeInputModalities(srv.URL, "unknown-model", "openai-completions", "")
 	if err != nil {
 		t.Fatalf("ProbeInputModalities error: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestProbeInputModalitiesNoMetadata(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, ok, err := ProbeInputModalities(srv.URL, "gpt-x", "openai-completions")
+	_, ok, err := ProbeInputModalities(srv.URL, "gpt-x", "openai-completions", "")
 	if err != nil {
 		t.Fatalf("ProbeInputModalities error: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestProbeInputModalitiesNoMetadata(t *testing.T) {
 }
 
 func TestProbeInputModalitiesNonOpenAIAPI(t *testing.T) {
-	_, _, err := ProbeInputModalities("http://localhost:1", "m", "codex-responses")
+	_, _, err := ProbeInputModalities("http://localhost:1", "m", "codex-responses", "")
 	if err == nil || !strings.Contains(err.Error(), "does not use the OpenAI /models route") {
 		t.Fatalf("err = %v, want non-OpenAI API rejection", err)
 	}

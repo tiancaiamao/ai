@@ -308,7 +308,7 @@ func resolveModelAndKey(cfg *config.Config) (llm.Model, string, config.ModelSpec
 	// architecture.input_modalities on GET /models; when present it outranks
 	// the config, so a stale "input" entry cannot silently enable or disable
 	// image handling. Endpoints without metadata keep the configured value.
-	if modalities, ok, probeErr := config.ProbeInputModalities(activeSpec.BaseURL, activeSpec.ID, activeSpec.API); probeErr == nil && ok {
+	if modalities, ok, probeErr := config.ProbeInputModalities(activeSpec.BaseURL, activeSpec.ID, activeSpec.API, activeSpec.Proxy); probeErr == nil && ok {
 		if vision := config.InputSupportsVision(modalities); vision != activeSpec.SupportsVision {
 			slog.Info("Model input modalities probed from endpoint; overriding models.json",
 				"model", activeSpec.ID,

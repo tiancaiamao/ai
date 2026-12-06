@@ -7,11 +7,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tiancaiamao/ai/pkg/auth"
 )
 
 // capabilityProbeTimeout bounds each modality probe. Kept short so startup
 // only delays by this amount when the endpoint is unreachable; probe results
-// are cached per base URL for the process lifetime.
+// are cached per base URL + model id for the process lifetime.
 const capabilityProbeTimeout = 2 * time.Second
 
 var (
@@ -28,9 +30,9 @@ type probeResult struct {
 // for the model's declared input modalities. Only some self-hosted servers
 // expose this metadata (llama.cpp reports architecture.input_modalities);
 // for everything else it returns ok=false and the models.json entry stays
-// authoritative. Results are cached per base URL; transport errors are
-// returned but never fatal for callers (they should fall back to config).
-func ProbeInputModalities(baseURL, modelID, api string) ([]string, bool, error) {
+// authoritative. Results are cached per base URL + model id; transport errors
+// are returned but never fatal for callers (they should fall back to config).
+func ProbeInputModalities(baseURL, modelID, api, proxyURL string) ([]string, bool, error) {
 	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
 		return nil, false, fmt.Errorf("empty base URL")
@@ -41,26 +43,31 @@ func ProbeInputModalities(baseURL, modelID, api string) ([]string, bool, error) 
 		return nil, false, fmt.Errorf("api %q does not use the OpenAI /models route", api)
 	}
 
+	cacheKey := baseURL + "\x00" + modelID
 	capabilityProbeMu.Lock()
-	cached, hit := capabilityProbeCache[baseURL]
+	cached, hit := capabilityProbeCache[cacheKey]
 	capabilityProbeMu.Unlock()
 	if hit {
 		return cached.modalities, cached.ok, nil
 	}
 
-	modalities, ok, err := fetchInputModalities(baseURL, modelID)
+	modalities, ok, err := fetchInputModalities(baseURL, modelID, proxyURL)
 	if err != nil {
 		modalities, ok = nil, false
 	}
 	capabilityProbeMu.Lock()
-	capabilityProbeCache[baseURL] = probeResult{modalities: modalities, ok: ok}
+	capabilityProbeCache[cacheKey] = probeResult{modalities: modalities, ok: ok}
 	capabilityProbeMu.Unlock()
 	return modalities, ok, nil
 }
 
-func fetchInputModalities(baseURL, modelID string) ([]string, bool, error) {
+func fetchInputModalities(baseURL, modelID, proxyURL string) ([]string, bool, error) {
 	url := strings.TrimSuffix(baseURL, "/") + "/models"
-	client := &http.Client{Timeout: capabilityProbeTimeout}
+	client, err := auth.NewHTTPClient(proxyURL)
+	if err != nil {
+		return nil, false, err
+	}
+	client.Timeout = capabilityProbeTimeout
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, false, err
