@@ -4,7 +4,7 @@
 import "ai6:modules/config" as config
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/result" as result
-import "tinyactor:lib/sse" as sse
+import "ai6:modules/llm/wire/sse" as sse
 import "tinyactor:lib/tcp" as tcp
 import "tinyactor:lib/tls" as tls
 

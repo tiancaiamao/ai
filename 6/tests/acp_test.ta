@@ -37,21 +37,27 @@ fn has(v, key) {
 }
 
 fn jstr(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn jint(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jbool(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
-fn jobj(v, key) { json.object_get(v, key) }
+fn jobj(v, key) { if json.is_object(v) { json.object_get(v, key) } else { nil } }
 fn jarr(v, key) { json.object_get(v, key) }
 
 fn msg_method(msg) { jstr(msg, "method", "") }

@@ -45,6 +45,13 @@ import "tinyactor:lib/strconv" as strconv
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 pub type CliHandlers {
   CliHandlers(serve, watch, send, kill, ls, history, help, unknown)
   CliHandlersAcp(serve, watch, send, kill, ls, acp, history, help, unknown)
@@ -464,7 +471,7 @@ fn history_text_of(msg) {
     if json.is_object(b) && history_sfield(b, "type") == "text" {
       str.concat(acc, history_sfield(b, "text"))
     } else { acc }
-  }, "", json.array_items(json.object_get(msg, "content")))
+  }, "", arr_of(msg, "content"))
 }
 
 fn history_role_of(msg) {
@@ -1310,8 +1317,10 @@ fn role_flag(args) {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn id_path(home, id, explicit) {
@@ -1332,15 +1341,17 @@ fn addr_of(text) {
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 // W2-4：按 run.json 自动选路；legacy JSONL 仍是原路径，ACP 握手失败才降级。
 const ACP_HANDSHAKE_MS = 1000
 
-fn route_of_file(cdep, file) {
-  let text = ctl.fs_read(ctl.deps_fs(cdep), file)
+fn route_of_file(cdep, fpath) {
+  let text = ctl.fs_read(ctl.deps_fs(cdep), fpath)
   let meta = match json.try_parse(text) {
     result.Err(_) -> json.JObj(dict.str_new())
     result.Ok(v) -> v
@@ -1572,7 +1583,7 @@ fn real_watch(args) {
         } else { resolve.resolve(cdep, id, explicit) }
         match target {
           resolve.Failed(code, msg) -> fail_with(code, msg)
-          resolve.Resolved(rid, file) -> if bypass {
+          resolve.Resolved(rid, fpath) -> if bypass {
             watch_since(rd, rid, since)
           } else {
             let from = subscription_from(f)
@@ -1580,7 +1591,7 @@ fn real_watch(args) {
               flags.string(f, "timeout", "")
             } else { "10m" }
             let deadline = deadline_for(timeout_text, "watch")
-            match route_of_file(cdep, file) {
+            match route_of_file(cdep, fpath) {
               acpclient.Acp(c, sid, _) -> {
                 let from_seq = servectl.read_watch_seq(cdep, rid)
                 let pid = acpclient.watch(c, sid, flags.bool(f, "follow"), timeout_text,
@@ -1589,7 +1600,7 @@ fn real_watch(args) {
               }
               acpclient.Legacy(addr) -> {
                 if str.length(addr) == 0 {
-                  fail_with(1, str.concat("bad id file: ", file))
+                  fail_with(1, str.concat("bad id file: ", fpath))
                 } else {
                   let pid = client.watch(addr, from, flags.bool(f, "follow"),
                     timeout_text, cdep)
@@ -1627,13 +1638,13 @@ fn real_send(args) {
         let cdep = deps.deps_of(rd)
         match resolve.resolve(cdep, id, explicit) {
           resolve.Failed(code, msg) -> fail_with(code, msg)
-          resolve.Resolved(rid, file) -> {
+          resolve.Resolved(rid, fpath) -> {
             let from = subscription_from(f)
             let timeout_text = if str.length(flags.string(f, "timeout", "")) > 0 {
               flags.string(f, "timeout", "")
             } else { "4m" }
             let deadline = deadline_for(timeout_text, "send")
-            match route_of_file(cdep, file) {
+            match route_of_file(cdep, fpath) {
               acpclient.Acp(c, sid, _) -> {
                 let pid = acpclient.send_start(c, sid, positional_text(args),
                   flags.bool(f, "wait"), flags.bool(f, "summary"), rid, cdep)
@@ -1641,7 +1652,7 @@ fn real_send(args) {
               }
               acpclient.Legacy(addr) -> {
                 if str.length(addr) == 0 {
-                  fail_with(1, str.concat("bad id file: ", file))
+                  fail_with(1, str.concat("bad id file: ", fpath))
                 } else {
                   let connect = ctl.deps_connect(cdep)
                   let sid = ctl.socket_id(connect(addr, "cli-send"))
@@ -1713,19 +1724,19 @@ fn real_kill(args) {
             let cdep = deps.deps_of(rd)
             match resolve.resolve(cdep, target, explicit) {
               resolve.Failed(code, msg) -> fail_with(code, msg)
-                                          resolve.Resolved(rid, file) -> {
-                let code = match route_of_file(cdep, file) {
+                                          resolve.Resolved(rid, fpath) -> {
+                let code = match route_of_file(cdep, fpath) {
                   acpclient.Acp(c, sid, _) -> {
                                                             let cancel = fn() { acpclient.cancel(c, sid, cdep) }
-                    killctl.run_file_acp(cdep, rid, file, flags.bool(f, "force"), cancel)
+                    killctl.run_file_acp(cdep, rid, fpath, flags.bool(f, "force"), cancel)
                   }
                   acpclient.Legacy(_) -> {
-                    let addr = addr_of(ctl.fs_read(ctl.deps_fs(cdep), file))
+                    let addr = addr_of(ctl.fs_read(ctl.deps_fs(cdep), fpath))
                     let _ = if str.length(addr) > 0 {
                       let _ = ctl.deps_connect(cdep)(addr, "cli-kill")
                       0
                     } else { 0 }
-                    killctl.run_file(cdep, rid, file, flags.bool(f, "force"))
+                    killctl.run_file(cdep, rid, fpath, flags.bool(f, "force"))
                   }
                   acpclient.Unusable(msg) -> fail_with(1, msg)
                 }
@@ -2072,8 +2083,10 @@ fn acp_array(v) {
 }
 
 fn acp_bool(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn acp_skip_payload(payload) {
@@ -2203,7 +2216,7 @@ fn acp_message_history(results, payload) {
 }
 
 pub fn acp_history_from_wal(s) {
-  acp_history_from_messages(json.array_items(json.object_get(s, "messages")))
+  acp_history_from_messages(arr_of(s, "messages"))
 }
 
 // D24：终态 reason 为 stop/end_turn/length；tool_calls/toolUse 仅在该 turn
@@ -2287,7 +2300,7 @@ pub fn acp_runtime(rd, owner) {
   let acp_registry = acp_agent_registry_new()
   let acp_broker = acp_reuse_broker_new(acp_registry)
   let models = acp_models(cfg)
-  let commands = acp_commands(cfg)
+  let acp_cmds = acp_commands(cfg)
   let new_session = fn() {
     let sid = deps.session_id(rd)
     let _ = send(sids, SetSid(sid))
@@ -2374,7 +2387,7 @@ pub fn acp_runtime(rd, owner) {
       }
     }
   }
-  acp_server.Runtime(new_session, fn() { models }, fn() { commands },
+  acp_server.Runtime(new_session, fn() { models }, fn() { acp_cmds },
     has_session, history, hydrate_session, start_turn, cancel, enqueue, set_model,
     run_command, shutdown, get_config)
 }

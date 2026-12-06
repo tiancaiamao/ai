@@ -40,14 +40,30 @@ import "tinyactor:lib/strconv" as strconv
 import "ai6:tests/harness" as harness
 import "tinyactor:lib/result" as result
 
-fn js(v, key, default) {
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
   let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
+fn js(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn want_strings(e, key) {
   list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
     json.array_items(json.object_get(e, key)))
+}
+
+fn jb(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn argv_of(command) {
@@ -80,7 +96,7 @@ fn run_vector(path) {
       harness.check(str.concat(harness.vector_id(v), ": elapsed >= min_elapsed_ms"),
         elapsed >= json.int_value(json.object_get(expect, "min_elapsed_ms"))) +
       harness.check(str.concat(harness.vector_id(v), ": empty stdout"),
-        if json.bool_value(json.object_get(expect, "stdout_empty")) {
+        if jb(expect, "stdout_empty", false) {
           str.length(out) == 0
         } else { true })
   }
@@ -183,7 +199,7 @@ fn run_id_unique_vector(path) {
   let now = json.int_value(json.object_get(input, "now_ms"))
   let prefix = json.string_value(json.object_get(expect, "prefix"))
     let ids = list.map(fn(x) { deps.make_run_id(now, json.int_value(x), 0) },
-    json.array_items(json.object_get(input, "pids")))
+    arr_of(input, "pids"))
   harness.check(str.concat(harness.vector_id(v), ": ids distinct"), all_distinct(ids)) +
     list.foldl(fn(n, id) {
       n + harness.check(str.concat(harness.vector_id(v), str.concat(": prefix ", id)),
@@ -253,7 +269,7 @@ fn model_keys_vector(path) {
   let v = harness.load_vector(path)
   let input = json.object_get(v, "input")
   let e = json.object_get(v, "expect")
-  let entries = json.array_items(json.object_get(input, "models"))
+  let entries = arr_of(input, "models")
   let models = list.map(model_from_json, entries)
   let has_key = fn(provider) { vector_model_has_key(entries, provider) }
   let specs = deps.command_model_specs(models, "hy4-flash-free", has_key)
@@ -272,7 +288,7 @@ fn model_keys_vector(path) {
         match m { config.Model(id, _, _, _, _, _, _, _, _) -> id; _ -> "" }, wanted)
       result.Err(msg) -> acc + harness.expect_str(str.concat("deps/model-keys: ok ", arg), msg, wanted)
     }
-  }, 0, json.array_items(json.object_get(e, "arg_ok")))
+  }, 0, arr_of(e, "arg_ok"))
   let err_fails = list.foldl(fn(acc, pair) {
     let arg = json.string_value(list.nth(json.array_items(pair), 0))
     let wanted = json.string_value(list.nth(json.array_items(pair), 1))
@@ -280,7 +296,7 @@ fn model_keys_vector(path) {
       result.Err(msg) -> acc + harness.expect_str(str.concat("deps/model-keys: err ", arg), msg, wanted)
       result.Ok(_) -> acc + harness.expect_str(str.concat("deps/model-keys: err ", arg), "ok", wanted)
     }
-  }, 0, json.array_items(json.object_get(e, "arg_err")))
+  }, 0, arr_of(e, "arg_err"))
   harness.expect_list_str("deps/model-keys: filtered list", labels,
     strings(json.object_get(e, "listed"))) + ok_fails + err_fails
 }
@@ -338,10 +354,10 @@ fn show_set_vector(path) {
   let sets = list.map(fn(pair) {
     let items = json.array_items(pair)
     dict.Entry(json.string_value(list.nth(items, 0)), json.string_value(list.nth(items, 1)))
-  }, json.array_items(json.object_get(input, "sets")))
+  }, arr_of(input, "sets"))
   let got = deps.command_settings_probe(model, js(input, "thinking", "medium"),
     compactor, sets)
-  let results = json.array_items(json.object_get(got, "sets"))
+  let results = arr_of(got, "sets")
   let invalid_fails = list.foldl(fn(acc, pair) {
     match pair {
       dict.Entry(key, want) -> acc + harness.expect_str(str.concat(id,
@@ -385,7 +401,7 @@ fn trace_events_settings_vector(path) {
   let sets = list.map(fn(pair) {
     let items = json.array_items(pair)
     dict.Entry(json.string_value(list.nth(items, 0)), json.string_value(list.nth(items, 1)))
-  }, json.array_items(json.object_get(input, "sets")))
+  }, arr_of(input, "sets"))
   let got = deps.command_settings_probe(model, js(input, "thinking", "medium"),
     compactor, sets)
   let outcomes = list.map(fn(r) {
@@ -395,7 +411,7 @@ fn trace_events_settings_vector(path) {
     } else {
       str.concat("ok:", json.string_value(json.object_get(r, "value")))
     }
-  }, json.array_items(json.object_get(got, "sets")))
+  }, arr_of(got, "sets"))
       harness.expect_str(str.concat(id, ": before"),
     json.string_value(json.object_get(got, "before")),
     json.string_value(json.object_get(expect, "before"))) +
@@ -488,7 +504,7 @@ fn switch_wal_line(id, text) {
 }
 
 fn switch_msg_text(msg) {
-  match json.array_items(json.object_get(msg, "content")) {
+  match arr_of(msg, "content") {
     nil -> ""
     cons(first, _) -> js(first, "text", "")
   }
@@ -527,7 +543,7 @@ fn switch_session_id_vector() {
   let box = deps.sid_box_new(old_sid)
   let texts = fn(s) {
     str.join(list.map(switch_msg_text,
-      json.array_items(json.object_get(session_actor.replay(s), "messages"))), "|")
+      arr_of(session_actor.replay(s), "messages")), "|")
   }
   let before = texts(store)
   let _ = deps.switch_session_id(box, store, next_sid)
@@ -608,13 +624,13 @@ fn role_restore_vector(path) {
   let input = json.object_get(v, "input")
   let home = js(input, "home", "")
   let root = js(input, "gitRoot", "")
-  let cases = json.array_items(json.object_get(input, "cases"))
+  let cases = arr_of(input, "cases")
   list.foldl(fn(failures, c) {
     let name = js(c, "name", "")
     let sid = js(c, "session", "")
     let argv = list.map(fn(x) { json.string_value(x) },
-      json.array_items(json.object_get(c, "argv")))
-    let has_meta = json.bool_value(json.object_get(c, "hasMeta"))
+      arr_of(c, "argv"))
+    let has_meta = jb(c, "hasMeta", false)
     let meta_path = session_actor.meta_path(home, root, sid)
     let meta_text = json.write(json.object_get(c, "meta"))
     let read_meta = fn(p) { if has_meta && p == meta_path { meta_text } else { nil } }
@@ -779,7 +795,7 @@ fn ss_empty_fields(label, text, want) {
         json.int_value(json.object_get(v, "decayStep")),
         json.int_value(json.object_get(want, "wantDecayStep"))) +
       harness.expect_int(str.concat(label, ": entries"),
-        list.length(json.array_items(json.object_get(v, "entries"))),
+        list.length(arr_of(v, "entries")),
         json.int_value(json.object_get(want, "wantEntries"))) +
       harness.expect_int(str.concat(label, ": load reads back empty"),
         skill_stats.decay_step(skill_stats.load("/fake/path", skill_stats.StatsIo(
@@ -793,29 +809,29 @@ fn skill_stats_setup_case(v, home, c) {
     str.concat(js(c, "name", "?"), ": ")))
   let role = js(c, "role", "")
   let p = deps.skill_stats_path(home, role)
-  let files = if json.bool_value(json.object_get(c, "exists")) {
+  let files = if jb(c, "exists", false) {
     dict.insert(dict.str_new(), p, js(c, "file", ""))
   } else { dict.str_new() }
   let pid = spawn(fn { ss_actor(ss_fake(files,
-    json.bool_value(json.object_get(c, "failCreate")))) })
+        jb(c, "failCreate", false))) })
   let warn_box = spawn(fn { w5_warn_loop(nil) })
   let warn = fn(msg) { let _ = send(warn_box, W5WarnAdd(msg)); 0 }
   let got_path = deps.ensure_skill_stats_file(p, role, ss_setup_io(pid), warn)
   let state1 = ss_state(pid)
   let _ = send(warn_box, W5WarnGet(self()))
   let warnings = match recv() { xs -> xs }
-  let _ = if json.bool_value(json.object_get(c, "failCreate")) {
+  let _ = if jb(c, "failCreate", false) {
     0
   } else {
     let _ = deps.ensure_skill_stats_file(p, role, ss_setup_io(pid), warn)
     0
   }
   let state2 = ss_state(pid)
-  let want_exist = json.bool_value(json.object_get(c, "wantExists"))
+  let want_exist = jb(c, "wantExists", false)
   let bytes_ok = match dict.get(ss_files(state2), p) {
     option.None -> if want_exist { false } else { true }
     option.Some(text) -> if want_exist {
-      if json.bool_value(json.object_get(c, "wantKeepBytes")) {
+      if jb(c, "wantKeepBytes", false) {
         text == js(c, "file", "")
       } else {
         ss_empty_fields(label, text, c) == 0
@@ -823,7 +839,7 @@ fn skill_stats_setup_case(v, home, c) {
     } else { false }
   }
       let want_second = if str.length(role) == 0 ||
-      json.bool_value(json.object_get(c, "failCreate")) {
+      jb(c, "failCreate", false) {
     ss_calls(state1)
   } else {
     list.append(ss_calls(state1), cons(str.concat("exists:", p), nil))
@@ -843,7 +859,7 @@ fn skill_stats_source_case(v, home, root, c) {
     str.concat(js(c, "name", "?"), ": ")))
   let sid = js(c, "session", "")
   let meta_path = session_actor.meta_path(home, root, sid)
-  let has_meta = json.bool_value(json.object_get(c, "hasMeta"))
+  let has_meta = jb(c, "hasMeta", false)
   let meta_text = json.write(json.object_get(c, "meta"))
   let read_meta = fn(p) { if has_meta && p == meta_path { meta_text } else { nil } }
   let warn_box = spawn(fn { w5_warn_loop(nil) })
@@ -964,13 +980,13 @@ fn skill_stats_per_role_vector(path) {
     n + harness.expect_str(str.concat(harness.vector_id(v), str.concat("#",
             str.concat(js(c, "name", "?"), ": path"))),
       deps.skill_stats_path(home, js(c, "role", "")), js(c, "want", ""))
-  }, 0, json.array_items(json.object_get(input, "pathCases")))
+  }, 0, arr_of(input, "pathCases"))
   let setup_fails = list.foldl(fn(n, c) {
     n + skill_stats_setup_case(v, home, c)
-  }, 0, json.array_items(json.object_get(input, "setupCases")))
+  }, 0, arr_of(input, "setupCases"))
   let source_fails = list.foldl(fn(n, c) {
     n + skill_stats_source_case(v, home, root, c)
-  }, 0, json.array_items(json.object_get(input, "roleSourceCases")))
+  }, 0, arr_of(input, "roleSourceCases"))
   path_fails + setup_fails + source_fails +
     skill_stats_isolation(v, home) + skill_stats_freeze(v, home)
 }
@@ -2276,7 +2292,7 @@ fn w6g_archived_kept_assistant_vector() {
     agent_types.Prompt("s-w6g-kept-assistant", "go", "user", 0, "user"))
   let ready = fake_agent.wait_events(ff, 5, 3000)
   let wal = w6g_compaction_wal(fake_agent.wal_entries(ff))
-  let archived = json.array_items(json.object_get(wal, "archived"))
+  let archived = arr_of(wal, "archived")
   let retained = w6g_retained_call_ids(fake_agent.llm_requests(ff))
   let archivedIds = w6g_archived_assistant_ids(archived)
   harness.check("W6-REVIEWFIX2 loop completed", accepted && ready) +
@@ -2520,12 +2536,13 @@ fn w82_refresh_vector(path) {
   let home = js(input, "home", "")
     let run_id = js(input, "run_id", "")
   let dir = str.concat(home, str.concat("/.ai/runs/", run_id))
-  let file = str.concat(dir, "/run.json")
+  // 局部名 file 与导入模块 file 撞名（main 线报 ambiguous），改 run_file。
+  let run_file = str.concat(dir, "/run.json")
   let _ = fs_lib.mkdir_p(dir)
-  let _ = fs_lib.write_sync(file, js(input, "run_json", ""))
+  let _ = fs_lib.write_sync(run_file, js(input, "run_json", ""))
   let _ = deps.refresh_run_session(home, run_id, js(input, "sid", ""))
 
-  let after = text_or_empty(file.read(file))
+  let after = text_or_empty(file.read(run_file))
   let parsed = json.parse(after)
   let keep = json.object_get(e, "preserve")
   let preserve_fails = list.foldl(fn(n, f) {
@@ -2535,7 +2552,7 @@ fn w82_refresh_vector(path) {
       json.string_value(json.field_value(f)))
   }, 0, json.object_fields(keep))
   let _ = deps.refresh_run_session(home, "", "session-must-not-write")
-  let after_empty_run = text_or_empty(file.read(file))
+  let after_empty_run = text_or_empty(file.read(run_file))
   harness.expect_str(str.concat(harness.vector_id(v), ": session refreshed"),
     js(parsed, "session", ""), js(e, "session", "")) +
   preserve_fails +
@@ -2821,7 +2838,7 @@ fn w81_hydrate_texts(hs) {
 
 fn w81_replay_texts(store) {
   str.join(list.map(switch_msg_text,
-    json.array_items(json.object_get(session_actor.replay(store), "messages"))), "|")
+    arr_of(session_actor.replay(store), "messages")), "|")
 }
 
 // cmd_resume 用真实 fs 列 session 目录并读 meta.json；store 走注入 fs（fake）。

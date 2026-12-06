@@ -18,14 +18,42 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 fn js(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
+}
+
+// baseline 的 json 访问器对变体不符（含裸 nil，键缺失即此）一律回 nil；现行 lib
+// 对裸 nil 响死（issue #571）。这两个 helper 按键取值并保留 baseline 语义：
+// 键缺失 / 类型不符 → nil。
+fn int_field(v, key) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { nil }
+  } else { nil }
+}
+
+fn bool_field(v, key) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { nil }
+  } else { nil }
 }
 
 fn jb(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_bool(v) { json.bool_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_bool(v) { json.bool_value(v) } else { default }
+  } else { default }
 }
 
 fn label(v, path, what) {
@@ -45,10 +73,10 @@ fn vec_int_list(v, path, what, got, want) {
 
 fn input_of(v) { json.object_get(v, "input") }
 fn expect_of(v) { json.object_get(v, "expect") }
-fn lines_of(v) { list.map(json.string_value, json.array_items(json.object_get(input_of(v), "lines"))) }
+fn lines_of(v) { list.map(json.string_value, arr_of(input_of(v), "lines")) }
 
 fn msg_text(m) {
-  match json.array_items(json.object_get(m, "content")) {
+  match arr_of(m, "content") {
     nil -> ""
     cons(first, _) -> js(first, "text", "")
   }
@@ -126,7 +154,7 @@ fn actor_deps_ex(v, ff, warn, id_pid) {
   let root = js(input, "gitRoot", home)
   let sid = js(input, "sessionId", "")
   make_deps_ctx(home, root, sid,
-    json.int_value(json.object_get(input, "snapshotInterval")),
+    int_field(input, "snapshotInterval"),
     js(input, "now", ""), ff, warn, id_pid,
     meta_context(js(input, "role", ""), js(input, "cwd", root)))
 }
@@ -139,8 +167,8 @@ fn wal_path(v) {
     js(input, "sessionId", ""))
 }
 
-fn state_seq(s) { json.int_value(json.object_get(s, "lastSeq")) }
-fn state_messages(s) { json.array_items(json.object_get(s, "messages")) }
+fn state_seq(s) { int_field(s, "lastSeq") }
+fn state_messages(s) { arr_of(s, "messages") }
 
 // 语义 payload：只带业务字段 + 显式 ts；entry 字段留给 session 侧生成。
 fn semantic_of(a, default_ts) {
@@ -204,9 +232,9 @@ fn check_error(v, path, want, res) {
 
 fn kind_fold(v, path, want, err, detail) {
   vec_str(v, path, "error kind", format.error_kind(err), js(want, "kind", "")) +
-    vec_int(v, path, "error seq", format.error_int(err, "seq"), json.int_value(json.object_get(want, "seq"))) +
-    vec_int(v, path, "error want", format.error_int(err, "want"), json.int_value(json.object_get(want, "want"))) +
-    vec_int(v, path, "error got", format.error_int(err, "got"), json.int_value(json.object_get(want, "got"))) +
+    vec_int(v, path, "error seq", format.error_int(err, "seq"), int_field(want, "seq")) +
+    vec_int(v, path, "error want", format.error_int(err, "want"), int_field(want, "want")) +
+    vec_int(v, path, "error got", format.error_int(err, "got"), int_field(want, "got")) +
     vec_bool(v, path, "detail contains marker",
       str.index_of(detail, js(want, "detail_contains", "")) >= 0, true)
 }
@@ -235,22 +263,22 @@ fn run_compact(path) {
   let v = harness.load_vector(path)
   let st = state_of(v, path)
   let e = expect_of(v)
-  let msgs = json.array_items(json.object_get(st, "messages"))
+  let msgs = arr_of(st, "messages")
   let c = json.object_get(st, "lastCompaction")
-  vec_int(v, path, "lastSeq", json.int_value(json.object_get(st, "lastSeq")),
-    json.int_value(json.object_get(e, "lastSeq"))) +
+  vec_int(v, path, "lastSeq", int_field(st, "lastSeq"),
+    int_field(e, "lastSeq")) +
     vec_str(v, path, "lastCompaction id", js(c, "entryId", ""), js(e, "lastCompaction", "")) +
     vec_str(v, path, "snapshotRef", js(c, "snapshotRef", ""), js(e, "snapshotRef", "")) +
     vec_list(v, path, "messages", msg_texts(msgs),
-      list.map(json.string_value, json.array_items(json.object_get(e, "messages")))) +
+      list.map(json.string_value, arr_of(e, "messages"))) +
     list.foldl(fn(n, t) {
       n + vec_bool(v, path, str.concat("absent: ", json.string_value(t)),
         list.member(json.string_value(t), msg_texts(msgs)), false)
-    }, 0, json.array_items(json.object_get(e, "absent_texts")))
+    }, 0, arr_of(e, "absent_texts"))
 }
 
 fn state_text(st) {
-  str.concat(str.from_int(json.int_value(json.object_get(st, "lastSeq"))),
+  str.concat(str.from_int(int_field(st, "lastSeq")),
     str.concat("|", json.write(json.object_get(st, "messages"))))
 }
 
@@ -271,17 +299,17 @@ fn run_deterministic(path) {
   let input = input_of(v)
   let e = expect_of(v)
   let lines = lines_of(v)
-  let repeats = json.int_value(json.object_get(input, "rounds"))
+  let repeats = int_field(input, "rounds")
   match format.replay(lines) {
     result.Err(err) -> vec_str(v, path, "replay error kind", format.error_kind(err), "")
     result.Ok(first) -> {
-      let texts = msg_texts(json.array_items(json.object_get(first, "messages")))
+      let texts = msg_texts(arr_of(first, "messages"))
       vec_int(v, path, "entry count", line_count(str.join(lines, "\n")) - 1,
-        json.int_value(json.object_get(input, "count"))) +
-        vec_int(v, path, "lastSeq", json.int_value(json.object_get(first, "lastSeq")),
-          json.int_value(json.object_get(e, "lastSeq"))) +
+        int_field(input, "count")) +
+        vec_int(v, path, "lastSeq", int_field(first, "lastSeq"),
+          int_field(e, "lastSeq")) +
         vec_int(v, path, "message count", list.length(texts),
-          json.int_value(json.object_get(e, "message_count"))) +
+          int_field(e, "message_count")) +
         vec_str(v, path, "first message", car(texts), js(e, "first_text", "")) +
         vec_str(v, path, "last message", car(list.reverse(texts)), js(e, "last_text", "")) +
         vec_int(v, path, "deterministic replays", repeat_replay(repeats - 1, lines, state_text(first)), 0)
@@ -292,9 +320,9 @@ fn run_deterministic(path) {
 fn run_snapshot_eq(path) {
   let v = harness.load_vector(path)
   let e = expect_of(v)
-  let interval = json.int_value(json.object_get(input_of(v), "interval"))
+  let interval = int_field(input_of(v), "interval")
   let st = state_of(v, path)
-  let msgs = json.array_items(json.object_get(st, "messages"))
+  let msgs = arr_of(st, "messages")
   match format.snapshot_text(list.take(interval, list.map(drop_entry_id, msgs))) {
     result.Err(err) -> vec_str(v, path, "snapshot error", format.error_kind(err), "")
     result.Ok(snap) -> {
@@ -310,13 +338,13 @@ fn run_snapshot_eq(path) {
       }, snap_lines)
       let prefix = list.take(interval, list.map(drop_entry_id, msgs))
       vec_int(v, path, "snapshot seq", list.length(decoded),
-        json.int_value(json.object_get(e, "snapshotSeq"))) +
-        vec_int(v, path, "lastSeq", json.int_value(json.object_get(st, "lastSeq")),
-          json.int_value(json.object_get(e, "lastSeq"))) +
+        int_field(e, "snapshotSeq")) +
+        vec_int(v, path, "lastSeq", int_field(st, "lastSeq"),
+          int_field(e, "lastSeq")) +
         vec_int(v, path, "message count", list.length(msgs),
-          json.int_value(json.object_get(e, "message_count"))) +
+          int_field(e, "message_count")) +
         vec_bool(v, path, "snapshot == full prefix", json.write(json.JArr(decoded)) == json.write(json.JArr(prefix)),
-          json.bool_value(json.object_get(e, "equal")))
+          bool_field(e, "equal"))
     }
   }
 }
@@ -353,24 +381,24 @@ fn run_append_order(path) {
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop("e", 1) })
   let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
-  let replies = append_all(store, json.array_items(json.object_get(input, "appends")), now)
+  let replies = append_all(store, arr_of(input, "appends"), now)
   let file_text = text_or_empty(fake_session.fs_content(ff, wal_path(v)))
   let entries = list.map(fn(r) {
     match r { actor.Appended(_, entry) -> entry; _ -> json.JNull }
   }, replies)
   vec_int(v, path, "file line count", line_count(file_text),
-    json.int_value(json.object_get(e, "lines"))) +
+    int_field(e, "lines")) +
     vec_str(v, path, "file bytes", file_text, js(e, "file_text", "")) +
     vec_int_list(v, path, "append seq", list.map(reply_seq, replies),
-      list.map(json.int_value, json.array_items(json.object_get(e, "seq")))) +
+      list.map(json.int_value, arr_of(e, "seq"))) +
     vec_list(v, path, "Appended order", list.map(payload_text, replies),
-      list.map(json.string_value, json.array_items(json.object_get(e, "appended_order")))) +
+      list.map(json.string_value, arr_of(e, "appended_order"))) +
     vec_list(v, path, "parent chain", list.map(fn(x) { js(x, "parentId", "") }, entries),
-      list.map(json.string_value, json.array_items(json.object_get(e, "parent_chain")))) +
+      list.map(json.string_value, arr_of(e, "parent_chain"))) +
     vec_int(v, path, "Replay lastSeq", state_seq(actor.replay(store)),
-      car(list.reverse(list.map(json.int_value, json.array_items(json.object_get(e, "seq")))))) +
+      car(list.reverse(list.map(json.int_value, arr_of(e, "seq"))))) +
     vec_int(v, path, "Replay message count", list.length(state_messages(actor.replay(store))),
-      list.length(json.array_items(json.object_get(e, "appended_order"))))
+      list.length(arr_of(e, "appended_order")))
 }
 
 fn run_isolation(path) {
@@ -380,7 +408,7 @@ fn run_isolation(path) {
   let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(old_path, js(input, "oldContent", ""))]), nil)
   let id_pid = spawn(fn { id_loop("iso-", 1) })
   let store = actor.new(actor_deps(v, ff, id_pid))
-  let replies = append_all(store, json.array_items(json.object_get(input, "appends")), js(input, "now", ""))
+  let replies = append_all(store, arr_of(input, "appends"), js(input, "now", ""))
   let calls = fake_session.fs_calls(ff)
   let e = expect_of(v)
   let forbidden = js(e, "forbidden_prefix", "")
@@ -388,22 +416,22 @@ fn run_isolation(path) {
   let writes = list.filter(fn(c) { str.index_of(c, "write:") == 0 }, calls)
   vec_int(v, path, "old directory accesses",
     list.length(list.filter(fn(c) { str.index_of(c, forbidden) >= 0 }, calls)),
-    json.int_value(json.object_get(e, "forbidden_accesses"))) +
+    int_field(e, "forbidden_accesses")) +
     vec_int(v, path, "writes outside sessions",
       list.length(list.filter(fn(c) { str.index_of(c, allowed) < 0 }, writes)),
-      json.int_value(json.object_get(e, "outside_writes"))) +
+      int_field(e, "outside_writes")) +
     vec_int(v, path, "new WAL writes", list.length(writes),
-      json.int_value(json.object_get(e, "new_writes"))) +
+      int_field(e, "new_writes")) +
     vec_bool(v, path, "old directory unchanged",
       js(input, "oldContent", "") == text_or_empty(fake_session.fs_content(ff, old_path)),
-      json.bool_value(json.object_get(e, "old_unchanged"))) +
+      bool_field(e, "old_unchanged")) +
     vec_int(v, path, "append seq", reply_seq(car(replies)),
-      json.int_value(json.object_get(e, "lastSeq")))
+      int_field(e, "lastSeq"))
 }
 
 fn run_paths(path) {
   let v = harness.load_vector(path)
-  let cases = json.array_items(json.object_get(input_of(v), "cases"))
+  let cases = arr_of(input_of(v), "cases")
   let dirs = list.map(fn(c) {
     actor.session_dir(js(c, "home", ""), js(c, "root", ""), js(c, "id", ""))
   }, cases)
@@ -413,12 +441,12 @@ fn run_paths(path) {
   let a = list.nth(dirs, 1)
   let b = list.nth(dirs, 2)
   vec_list(v, path, "case names", names, ["dot-dir", "worktree-a", "worktree-b", "windows-colon", "non-git"]) +
-    vec_int(v, path, "case count", list.length(cases), json.int_value(json.object_get(e, "case_count"))) +
+    vec_int(v, path, "case count", list.length(cases), int_field(e, "case_count")) +
     vec_list(v, path, "session dirs", dirs, wants) +
     vec_str(v, path, "worktree A dir", if null?(a) { "" } else { a }, js(e, "worktree_a_dir", "")) +
     vec_str(v, path, "worktree B dir", if null?(b) { "" } else { b }, js(e, "worktree_b_dir", "")) +
     vec_bool(v, path, "linked worktree dirs differ", if null?(a) || null?(b) { false } else { a != b },
-      json.bool_value(json.object_get(e, "distinct_worktrees")))
+      bool_field(e, "distinct_worktrees"))
 }
 
 fn run_meta_file(path) {
@@ -427,7 +455,7 @@ fn run_meta_file(path) {
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop("meta-", 1) })
   let store = actor.new(actor_deps(v, ff, id_pid))
-  let _ = append_all(store, json.array_items(json.object_get(input, "appends")), js(input, "now", ""))
+  let _ = append_all(store, arr_of(input, "appends"), js(input, "now", ""))
   let meta_path = actor.meta_path(js(input, "home", ""), js(input, "gitRoot", ""), js(input, "sessionId", ""))
   match format.decode_meta(text_or_empty(fake_session.fs_content(ff, meta_path))) {
     result.Err(err) -> vec_str(v, path, "meta decode", format.error_kind(err), "ok") +
@@ -443,7 +471,7 @@ fn run_actor_replay(path, want_messages, want_warnings, want_seq) {
   let home = js(input, "home", "")
   let root = js(input, "gitRoot", home)
   let sid = js(input, "sessionId", "")
-  let lines = json.array_items(json.object_get(input, "lines"))
+  let lines = arr_of(input, "lines")
   let snap = actor.snapshot_path_ref(home, root, sid, js(input, "snapshotRef", ""))
   let files = dict.str_from_list([
     dict.Entry(actor.messages_path(home, root, sid),
@@ -471,17 +499,17 @@ fn run_actor_replay(path, want_messages, want_warnings, want_seq) {
 fn run_legacy_load(path) {
   let v = harness.load_vector(path)
   let e = expect_of(v)
-  run_actor_replay(path, json.array_items(json.object_get(e, "messages")),
-    json.int_value(json.object_get(e, "warnings")),
-    json.int_value(json.object_get(e, "lastSeq")))
+  run_actor_replay(path, arr_of(e, "messages"),
+    int_field(e, "warnings"),
+    int_field(e, "lastSeq"))
 }
 
 fn run_snapshot_missing(path) {
   let v = harness.load_vector(path)
   let e = expect_of(v)
   let fails = run_actor_replay(path,
-    json.array_items(json.object_get(e, "messages")), 1,
-    json.int_value(json.object_get(e, "lastSeq")))
+    arr_of(e, "messages"), 1,
+    int_field(e, "lastSeq"))
   let lines = lines_of(v)
   match format.replay(lines) {
     result.Err(err) -> fails + vec_str(v, path, "fallback error kind", format.error_kind(err),
@@ -493,9 +521,9 @@ fn run_snapshot_missing(path) {
 fn run_unknown_block(path) {
   let v = harness.load_vector(path)
   let e = expect_of(v)
-  run_actor_replay(path, json.array_items(json.object_get(e, "messages")),
-    json.int_value(json.object_get(e, "warnings")),
-    json.int_value(json.object_get(e, "lastSeq")))
+  run_actor_replay(path, arr_of(e, "messages"),
+    int_field(e, "warnings"),
+    int_field(e, "lastSeq"))
 }
 
 fn run_partial(path) {
@@ -510,20 +538,20 @@ fn run_partial(path) {
   ]), nil)
   let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
   let store = actor.new(make_deps(home, root, sid, -1, js(input, "now", ""), ff, id_pid))
-  let s = actor.replay(store)
-  let next = actor.append_message(store, semantic_of(dict.str_from_list([
+    let s = actor.replay(store)
+  let next = actor.append_message(store, semantic_of(json.JObj(dict.str_from_list([
     dict.Entry("payload", msg_payload("x")), dict.Entry("ts", json.JStr(js(input, "now", "")))
-  ]), ""))
+  ])), ""))
   let text = text_or_empty(fake_session.fs_content(ff, actor.messages_path(home, root, sid)))
   let base = str.join(lines_of(v), "\n")
   let ended_with_newline = str.substr(base, str.length(base) - 1, 1) == "\n"
   // S1：O_APPEND 直接接到旧字节后；若尾部是半行，新行会与之相连而不可解析。
   let want_valid = valid_line_count(base) + if ended_with_newline { 1 } else { 0 }
   vec_str(v, path, "replay error kind", "", js(e, "error_kind", "")) +
-    vec_int(v, path, "lastSeq", state_seq(s), json.int_value(json.object_get(e, "lastSeq"))) +
+    vec_int(v, path, "lastSeq", state_seq(s), int_field(e, "lastSeq")) +
     vec_list(v, path, "visible messages", msg_texts(state_messages(s)),
-      list.map(json.string_value, json.array_items(json.object_get(e, "messages")))) +
-    vec_int(v, path, "next seq", reply_seq(next), json.int_value(json.object_get(e, "next_seq"))) +
+      list.map(json.string_value, arr_of(e, "messages"))) +
+    vec_int(v, path, "next seq", reply_seq(next), int_field(e, "next_seq")) +
     vec_int(v, path, "valid lines after append", valid_line_count(text), want_valid)
 }
 
@@ -878,7 +906,7 @@ fn f2_wal_seq(line) {
   match json.try_parse(line) {
     result.Err(_) -> -1
     result.Ok(v) -> if json.is_object(v) && json.is_int(json.object_get(v, "seq")) {
-      json.int_value(json.object_get(v, "seq"))
+      int_field(v, "seq")
     } else { -1 }
   }
 }
@@ -912,7 +940,7 @@ fn check_archive_f2_cap() {
     dict.Entry("totalEntries", json.JInt(140)),
     dict.Entry("truncated", json.JBool(true))
   ])
-  let keptEntries = json.int_value(json.object_get(shard, "keptEntries"))
+  let keptEntries = int_field(shard, "keptEntries")
   let archived = json.JArr(list.map(fn(i) {
     f2_archived("user",
       cons(f2_text_block(str.concat("cap-", str.from_int(i))), nil), "user",
@@ -1147,8 +1175,8 @@ fn check_concurrent_writers() {
     result.Ok(x) -> x
     result.Err(_) -> json.JNull
   }
-  let s2 = json.int_value(json.object_get(e2, "seq"))
-  let s3 = json.int_value(json.object_get(e3, "seq"))
+  let s2 = int_field(e2, "seq")
+  let s3 = int_field(e3, "seq")
   let mid = if s2 == 2 { e2 } else { e3 }
   let last = if s2 == 2 { e3 } else { e2 }
   let parent_id = json.object_get(last, "parentId")
@@ -1727,7 +1755,7 @@ fn run_resume_list(path) {
   }, json.object_fields(json.object_get(input, "files"))))
   let ff = fake_session.new_fs(files, nil)
   let rows = catalog.snapshot(fake_session.fs(ff), root)
-    let want = json.array_items(json.object_get(e, "rows"))
+    let want = arr_of(e, "rows")
   vec_list(v, path, "ids", list.map(catalog.row_id, rows),
 
     list.map(fn(x) { js(x, "id", "") }, want)) +
@@ -1781,11 +1809,11 @@ fn run_actor_replay_of(kind) {
     let v = harness.load_vector(path)
     let e = expect_of(v)
     let msgs = if kind == "meta-only" {
-      json.array_items(json.object_get(e, "messages"))
+      arr_of(e, "messages")
     } else { nil }
     let fails = run_actor_replay(path, msgs,
-      json.int_value(json.object_get(e, "warnings")),
-      json.int_value(json.object_get(e, "lastSeq")))
+      int_field(e, "warnings"),
+      int_field(e, "lastSeq"))
     let st = state_of(v, path)
     fails + vec_str(v, path, "meta name", js(st, "name", ""), js(json.object_get(e, "meta"), "name", "")) +
       vec_str(v, path, "meta title", js(st, "title", ""), js(json.object_get(e, "meta"), "title", ""))

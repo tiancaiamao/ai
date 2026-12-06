@@ -21,6 +21,13 @@ import "tinyactor:lib/str" as str
 import "tinyactor:lib/tcp" as tcp
 import "tinyactor:lib/time" as time
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 type FetchObserverMsg { FetchObserverMsg(reply : Pid) }
 type ObserverCount { ObserverCount(n : Int) }
 
@@ -45,18 +52,24 @@ fn observer_count(pid) {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn has(v, key) {
@@ -159,7 +172,7 @@ fn entry_type(payload) {
 }
 
 fn block_text(payload) {
-  match json.array_items(json.object_get(payload, "content")) {
+  match arr_of(payload, "content") {
     nil -> ""
     cons(b, _) -> js(b, "text", "")
   }
@@ -169,7 +182,7 @@ fn calls_text(payload) {
   str.join(list.map(fn(c) {
     str.concat(js(c, "id", ""), str.concat(":", str.concat(js(c, "name", ""),
       str.concat(":", js(c, "argumentsJson", "")))))
-  }, json.array_items(json.object_get(payload, "toolCalls"))), ",")
+  }, arr_of(payload, "toolCalls")), ",")
 }
 
 fn wal_detail(payload) {
@@ -235,12 +248,12 @@ fn tool_call_detail(tc) {
 
 fn message_detail(m) {
   str.join([js(m, "role", ""), js(m, "content", ""), js(m, "tool_call_id", ""),
-    str.join(list.map(tool_call_detail, json.array_items(json.object_get(m, "tool_calls"))), ",")], "|")
+    str.join(list.map(tool_call_detail, arr_of(m, "tool_calls")), ",")], "|")
 }
 
 fn request_messages(record) {
   match json.try_parse(js(record, "body", "")) {
-    result.Ok(v) -> list.map(message_detail, json.array_items(json.object_get(v, "messages")))
+    result.Ok(v) -> list.map(message_detail, arr_of(v, "messages"))
     result.Err(_) -> nil
   }
 }
@@ -252,7 +265,7 @@ fn request_tools(record) {
   match json.try_parse(js(record, "body", "")) {
     result.Ok(v) ->
       list.map(fn(tc) { js(json.object_get(tc, "function"), "name", "") },
-        json.array_items(json.object_get(v, "tools")))
+        arr_of(v, "tools"))
     result.Err(_) -> nil
   }
 }
@@ -500,7 +513,7 @@ fn run_scenario(path) {
         expect_if_list(vec, path, e, "trace_labels",
           list.map(trace_label, fake_agent.trace_events(ff))) +
         compare_requests(vec, path, requests,
-          list.map(strings, json.array_items(json.object_get(e, "request_messages"))), 1, 0) +
+          list.map(strings, arr_of(e, "request_messages")), 1, 0) +
         (if has(e, "request_tools") {
           compare_tools(vec, path, records,
             strings(json.object_get(e, "request_tools")), 1, 0)

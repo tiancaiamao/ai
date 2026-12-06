@@ -12,21 +12,36 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
-fn strings(v) { list.map(json.string_value, json.array_items(v)) }
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
+fn strings(v) {
+  if json.is_array(v) { list.map(json.string_value, json.array_items(v)) } else { nil }
+}
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn label(v, path, what) {
@@ -76,8 +91,8 @@ fn msg_from(v) {
 
 fn deps_from(v) {
   let input = json.object_get(v, "input")
-  let models = list.map(model_from, json.array_items(json.object_get(input, "models")))
-  let skills = list.map(skill_from, json.array_items(json.object_get(input, "skills")))
+  let models = list.map(model_from, arr_of(input, "models"))
+  let skills = list.map(skill_from, arr_of(input, "skills"))
   let sv = json.object_get(input, "session")
   let session = commands.SessionInfo(id: js(sv, "id", ""), name: js(sv, "name", ""),
     role: js(sv, "role", ""), file: js(sv, "file", ""),
@@ -91,7 +106,7 @@ fn deps_from(v) {
     auto_compaction: jb(sv, "auto-compaction", false),
     messages: ji(sv, "messages", 0), pending: ji(sv, "pending", 0),
     streaming: jb(sv, "streaming", false), compacting: jb(sv, "compacting", false))
-  let messages = list.map(msg_from, json.array_items(json.object_get(input, "messages")))
+  let messages = list.map(msg_from, arr_of(input, "messages"))
   let st = json.object_get(input, "stats")
   let stats = commands.Stats(tokensUsed: ji(st, "tokensUsed", 0),
     tokensMax: ji(st, "tokensMax", 1), systemTokens: ji(st, "systemTokens", 0),
@@ -169,13 +184,13 @@ fn run_vector(v) {
   let deps = deps_from(v)
   let names = list.map(fn(c) { match c { commands.CommandInfo(n, _, _) -> n } }, commands.catalog())
   let expect_names = strings(json.object_get(json.object_get(v, "expect"), "catalog_names"))
-        let skills = list.map(skill_from, json.array_items(json.object_get(json.object_get(v, "input"), "skills")))
+        let skills = list.map(skill_from, arr_of(json.object_get(v, "input"), "skills"))
   let available = list.map(fn(c) { match c { commands.CommandInfo(n, _, _) -> n } }, commands.available(skills))
   let failures = harness.expect_list_str(label(v, "catalog", "names"), names, expect_names)
     + harness.expect_str(label(v, "available", "last"),
       last_string(available), js(json.object_get(v, "expect"), "available_last", ""))
   list.foldl(fn(n, step) { n + run_step(v, deps, step) }, failures,
-    json.array_items(json.object_get(json.object_get(v, "input"), "steps")))
+    arr_of(json.object_get(v, "input"), "steps"))
 }
 
 // 状态变更向量：effects 表按 "<name>:<args>" 返回 ok/err 文案。
@@ -258,20 +273,20 @@ fn deps_with_effects(v) {
 
 fn run_state_vector(v) {
   list.foldl(fn(n, step) { n + run_step(v, deps_with_effects(v), step) }, 0,
-    json.array_items(json.object_get(json.object_get(v, "input"), "steps")))
+    arr_of(json.object_get(v, "input"), "steps"))
 }
 
 // W7-3 /env 向量：env 效果接真 box，启动底表来自向量 input.env_base。
 fn run_env_vector(v) {
   let input = json.object_get(v, "input")
   let base = list.map(fn(p) { commands.EnvPair(js(p, "name", ""), js(p, "value", "")) },
-    json.array_items(json.object_get(input, "env_base")))
+    arr_of(input, "env_base"))
   let box = env_lib.box_new()
   let deps = match deps_from(v) {
     commands.Deps(read, _) -> commands.Deps(read, effects_from_env(v, box, base))
   }
   list.foldl(fn(n, step) { n + run_step(v, deps, step) }, 0,
-    json.array_items(json.object_get(input, "steps")))
+    arr_of(input, "steps"))
 }
 
 // AC2：日志只记名字，值永不出现。

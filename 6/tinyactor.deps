@@ -4,4 +4,4 @@
 # 分支/主干漂移不跟随（要跟新 head 用 `tinyactor vendor --update`）。
 # vendor/ 由 `make vendor` 生成，不入库；tinyactor.lock 入库。
 ai6	.
-tinyactor	git+https://github.com/tiancaiamao/tinyactor	ai6-baseline-2026-12-01
+tinyactor	git+https://github.com/tiancaiamao/tinyactor	main

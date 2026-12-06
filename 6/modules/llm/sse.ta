@@ -1,5 +1,5 @@
 // modules/llm/sse.ta — P2-T1：SSE 增量解码 + 统一事件映射（纯函数层）。
-// 帧切分复用 tinyactor:lib/sse（含注释、多行 data、CRLF 跨分片处理）；
+// 帧切分复用 ai6:modules/llm/wire/sse（含注释、多行 data、CRLF 跨分片处理）；
 // 本层只负责 R2.3-R2.6 的增量性、终止、坏帧容错、usage 累积与事件映射。
 
 import "ai6:modules/common" as common
@@ -7,8 +7,27 @@ import "ai6:modules/llm/types" as types
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
-import "tinyactor:lib/sse" as sse
+import "ai6:modules/llm/wire/sse" as sse
 import "tinyactor:lib/str" as str
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail
+// fast on non-Json input (bare nil included), and a missing key hands back
+// bare nil. Gates on is_object first, matching the baseline accessor chain.
+fn arr_of(v, key) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_array(x) { json.array_items(x) } else { nil }
+  } else { nil }
+}
+
+// obj_get: nil-safe object_get — baseline json.object_get(v, ...) returned nil
+// for a bare-nil v (missing key upstream); the current lib dies loudly on that
+// (issue #571). Gating on is_object first reproduces the baseline accessor
+// semantics exactly: bare-nil v / non-object v / missing key / variant
+// mismatch all yield nil.
+fn obj_get(v, key) {
+  if json.is_object(v) { json.object_get(v, key) } else { nil }
+}
 
 
 // 单帧上限：超过后按坏帧处理（R2.5 / §6）。
@@ -26,9 +45,9 @@ pub fn state_new() -> types.SseState {
 fn merge_usage(u, j) {
   match u {
     types.Usage(input0, output0, cached0) -> {
-      let obj = json.object_get(j, "usage")
-      let details = json.object_get(obj, "prompt_tokens_details")
-      let detail = json.object_get(details, "cached_tokens")
+      let obj = obj_get(j, "usage")
+      let details = obj_get(obj, "prompt_tokens_details")
+      let detail = obj_get(details, "cached_tokens")
       let cached = if json.is_int(detail) { json.int_value(detail) } else { cached0 }
       types.Usage(
         common.json_int(obj, "prompt_tokens", input0),
@@ -156,14 +175,15 @@ fn tool_delta(tc) {
 }
 
 fn openai_events(j) {
-  let choice = json.array_get(json.object_get(j, "choices"), 0)
-  let delta = json.object_get(choice, "delta")
+  let choices = json.object_get(j, "choices")
+  let choice = if json.is_array(choices) { json.array_get(choices, 0) } else { nil }
+  let delta = obj_get(choice, "delta")
   let texts = delta_event(delta, "content", false)
   let thinks = list.append(list.append(
     delta_event(delta, "reasoning_content", true),
     delta_event(delta, "thinking", true)),
     delta_event(delta, "reasoning", true))
-  let tools = list.flat_map(tool_delta, json.array_items(json.object_get(delta, "tool_calls")))
+  let tools = list.flat_map(tool_delta, arr_of(delta, "tool_calls"))
   list.append(texts, list.append(thinks, tools))
 }
 

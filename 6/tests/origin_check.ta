@@ -16,7 +16,6 @@
 //
 // 用法: $(TA) run tests/origin_check.ta [repo_root]
 
-import "tinyactor:lib/bool"
 import "tinyactor:lib/cmp"
 import "tinyactor:lib/dict"
 import "tinyactor:lib/fs"
@@ -27,6 +26,13 @@ import "tinyactor:lib/os"
 import "tinyactor:lib/path"
 import "tinyactor:lib/result"
 import "tinyactor:lib/str"
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
 
 // 检查全程的可变状态：msgs 违规明细（逆序积累，输出前 reverse）、
 // declared 规则ID -> 引用它的向量 ID 列表、seen_ids 已见向量 ID 集合。
@@ -294,7 +300,7 @@ fn missing_fields(msgs, v, keys, rel) {
   } else {
     let f = json.object_get(v, car(keys))
     // python 的 `key not in vec`：缺键才算缺，显式 null 值算存在。
-    let msgs2 = if null?(f) && bool.not(json.is_null(f)) {
+    let msgs2 = if null?(f) && !(json.is_null(f)) {
       cons(str.concat(str.concat("向量缺字段 ", car(keys)),
         str.concat(": ", rel)), msgs)
     } else {
@@ -328,7 +334,7 @@ fn check_vector(state, rel, v, origin_text) {
         }
         let seen2 = dict.insert(seen, vid, true)
         // ORIGIN.md 条目必须存在。
-        let msgs2 = if bool.not(has(origin_text, vid)) {
+        let msgs2 = if !(has(origin_text, vid)) {
           cons(at_rel(str.concat("ORIGIN 缺失条目: ", vid), rel), msgs1)
         } else {
           msgs1
@@ -345,7 +351,7 @@ fn check_vector(state, rel, v, origin_text) {
           GateState(cons(at_rel(str.concat("G9.6 来源为空/占位符: ", vid), rel),
             msgs2), declared, seen2)
         } else {
-          let msgs3 = if bool.not(source_categorized(source)) {
+          let msgs3 = if !(source_categorized(source)) {
             // 与 python sorted(SOURCE_CATEGORIES) 的字面量序一致。
             cons(at_rel(str.concat(str.concat("G9.6 来源不属于约定类别 ",
               "['.pge 任务推导', '原源码/原版锚点', '实测', '用户验收场景', '规格推导/设计推导']"),
@@ -386,7 +392,7 @@ fn check_vectors(state, rels, root, origin_text) {
 
 fn manifest_rules(m) {
   list.map(fn(x) { json.string_value(x) },
-    json.array_items(json.object_get(m, "rules")))
+    arr_of(m, "rules"))
 }
 
 // C. 反向：清单里每条规则必须至少被一个现存向量引用。

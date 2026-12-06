@@ -16,13 +16,17 @@ const TERM_WAIT_MS = 1000
 const SHUTDOWN_REQUEST_ID = 9
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn id_file_of(deps, id) {

@@ -22,19 +22,32 @@ import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
 import "tinyactor:lib/timer" as timer
 
-fn js(v, key, default) {
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
   let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
+fn js(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
@@ -68,12 +81,12 @@ fn case_route(path) {
       acpclient.Unusable(msg) ->
         harness.expect_str(str.concat(name, ": unusable"), msg, js(case, "msg", ""))
     }
-  }, 0, json.array_items(json.object_get(input, "cases")))
+  }, 0, arr_of(input, "cases"))
   let mark_checks = list.foldl(fn(acc, case) {
     let meta = json.write(json.object_get(case, "meta"))
     acc + harness.expect_str("ls additive mark",
       listctl.mark_of(meta, jb(case, "has_status", false)), js(case, "want", ""))
-  }, 0, json.array_items(json.object_get(input, "ls_marks")))
+  }, 0, arr_of(input, "ls_marks"))
   route_checks + mark_checks
 }
 
@@ -104,13 +117,13 @@ fn case_compat(path) {
     let line = json.write(json.object_get(case, "update"))
     let mapped = acpclient.map_update(line, 1, jb(case, "replay", false))
     let want_lines = list.map(fn(x) { json.write(x) },
-      json.array_items(json.object_get(case, "lines")))
+      arr_of(case, "lines"))
     acc +
     harness.expect_list_str(str.concat(name, ": legacy lines"),
       mapped_lines(mapped), want_lines) +
     harness.expect_bool(str.concat(name, ": turn_end"),
       mapped_turn_end(mapped), jb(case, "turn_end", false))
-  }, 0, json.array_items(json.object_get(input, "cases")))
+  }, 0, arr_of(input, "cases"))
 }
 
 fn mapped_lines(mapped) {
@@ -562,9 +575,9 @@ fn case_send_wait_turn_end(path) {
     "<none>", nil, fn() { fetch_out(out) })
   let joined = str.join(harness.value(writes), "\n")
   let forbidden = list.map(fn(x) { json.string_value(x) },
-    json.array_items(json.object_get(expect, "forbidden_ctl_methods")))
+    arr_of(expect, "forbidden_ctl_methods"))
   let want_lines = list.map(fn(x) { json.string_value(x) },
-    json.array_items(json.object_get(expect, "turn_end_output")))
+    arr_of(expect, "turn_end_output"))
   let result = ctlsend.result(pid)
   harness.failed(writes) + harness.failed(done) + harness.failed(lines) +
   harness.failed(lines_early) +
@@ -690,7 +703,7 @@ fn case_send_write_failure(path) {
     harness.expect_bool(str.concat(name, " no success ack"),
       str.index_of(joined, js(expect, "ack", "message sent to run")) < 0, true)
     }
-  }, 0, json.array_items(json.object_get(input, "cases")))
+  }, 0, arr_of(input, "cases"))
 }
 
 fn fetch_watch_result(pid) {
@@ -730,7 +743,7 @@ fn case_watch_write_failure(path) {
         str.index_of(str.join(lines, "|"), js(expect, "ack", "message sent to run")) < 0,
         true)
     }
-  }, 0, json.array_items(json.object_get(input, "cases")))
+  }, 0, arr_of(input, "cases"))
 }
 
 fn case_cancel_write_failure(path) {
@@ -754,7 +767,7 @@ fn case_cancel_write_failure(path) {
         ji(expect, "exit_code", 1)) +
       harness.expect_list_str(str.concat(name, " warn text"), lines, [want_error])
     }
-  }, 0, json.array_items(json.object_get(input, "cases")))
+  }, 0, arr_of(input, "cases"))
 }
 
 fn vector_header(v, path) {
@@ -776,8 +789,8 @@ fn case_error_visible(path) {
     acp.turn_end_update(false, msg)))
   let got_error = acpclient.map_update(error_frame, 1, false)
   let got_end = acpclient.map_update(end_frame, 2, false)
-  let want_error = json.array_items(json.object_get(expect, "error_lines"))
-  let want_end = json.array_items(json.object_get(expect, "turn_end_lines"))
+  let want_error = arr_of(expect, "error_lines")
+  let want_end = arr_of(expect, "turn_end_lines")
   harness.expect_list_str("acp/client-error-visible: _error no stdout line",
     mapped_lines(got_error),
     list.map(fn(x) { json.write(x) }, want_error)) +

@@ -107,18 +107,24 @@ pub fn list_value(v) {
 }
 
 pub fn json_str(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
 }
 
 pub fn json_int(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_int(v) { json.int_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_int(v) { json.int_value(v) } else { default }
+  } else { default }
 }
 
 pub fn json_bool(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_bool(v) { json.bool_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_bool(v) { json.bool_value(v) } else { default }
+  } else { default }
 }
 
 pub fn json_strings(v) {

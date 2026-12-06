@@ -35,7 +35,7 @@ pub type FakeProc {
 
 // recorder: 按到达顺序缓存调用；NextIndex 让脚本按调用序号取结果。
 fn recorder(calls, index) {
-  match recv() {
+  receive {
     RecordCall(c) -> recorder(list.append(calls, cons(c, nil)), index)
     NextIndex(reply) -> {
       let _ = send(reply, IndexReply(index))
@@ -107,7 +107,7 @@ fn fs_record(calls, op, path) {
 }
 
 fn fs_recorder(files, calls) {
-  match recv() {
+  receive {
     FsReadMsg(path, reply) -> {
       let _ = send(reply, FsTextReply(option.unwrap_or(nil, dict.get(files, path))))
       fs_recorder(files, fs_record(calls, "read", path))
@@ -305,18 +305,32 @@ pub fn release_all(bp) {
   }
 }
 
+// og: baseline 语义的 object_get —— baseline 对裸 nil / 变体不符一律回 nil，
+// 现行 lib 对裸 nil 响死（issue #571），所以先判 is_object。
+fn og(v, key) {
+  if json.is_object(v) { json.object_get(v, key) } else { nil }
+}
+
+fn int_or_nil(v) { if json.is_int(v) { json.int_value(v) } else { nil } }
+fn str_or_nil(v) { if json.is_string(v) { json.string_value(v) } else { nil } }
+fn bool_or_nil(v) { if json.is_bool(v) { json.bool_value(v) } else { nil } }
+
 // outcome_from: 向量里的 stdout 可以是固定文本，也可以是 {"repeat":..,"times":..}。
 pub fn outcome_from(v) {
-  let out = json.object_get(v, "stdout")
+  let out = og(v, "stdout")
   let stdout = if json.is_string(out) {
     json.string_value(out)
   } else {
-    repeat(json.string_value(json.object_get(out, "repeat")),
-      json.int_value(json.object_get(out, "times")))
+    // baseline 里 stdout 缺失/非对象时会走到 repeat(nil, nil)：运行时 nil 参与
+    // 算术按 0 处理、nil <= 0 为 false，最终归约为 ""（已用现工具链验证，比较/
+    // 算术语义未变）。这里显式走 nil 容忍路径，避免把裸 nil 递给 json 访问器。
+        let rep = og(out, "repeat")
+    let times = og(out, "times")
+    repeat(str_or_nil(rep), int_or_nil(times))
   }
-  types.ProcOutcome(
-    code: json.int_value(json.object_get(v, "code")),
+    types.ProcOutcome(
+    code: int_or_nil(og(v, "code")),
     stdout: stdout,
-    stderr: json.string_value(json.object_get(v, "stderr")),
-    timedOut: json.bool_value(json.object_get(v, "timedOut")))
+    stderr: str_or_nil(og(v, "stderr")),
+    timedOut: bool_or_nil(og(v, "timedOut")))
 }

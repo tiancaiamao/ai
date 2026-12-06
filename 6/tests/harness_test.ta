@@ -10,6 +10,13 @@ import "tinyactor:lib/list"
 import "tinyactor:lib/os"
 import "tinyactor:lib/str"
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // drive: 按调用序号喂请求，收集 fake_llm 的返回；index 从 0 开始。
 fn drive(script, requests, path, index, acc) {
   if null?(requests) {
@@ -68,7 +75,7 @@ fn main() {
 
   let f1 = harness.check("向量加载：id", harness.vector_id(vec) == "harness/fake-llm-deterministic")
   let f2 = harness.check("向量加载：source 非空", str.length(harness.vector_source(vec)) > 0)
-  let f3 = harness.check("向量加载：normalize 非空", list.length(json.array_items(json.object_get(vec, "normalize"))) > 0)
+  let f3 = harness.check("向量加载：normalize 非空", list.length(arr_of(vec, "normalize")) > 0)
   let f4 = harness.check("断言失败检出", harness.expect_xfail_str("negative sanity (expected FAIL)", "a", "b") == 1)
   let f5 = harness.expect_str("fake_llm 脚本响应", str.join(responses, "|"), str.join(want_responses, "|"))
     let f6 = harness.expect_str("fake_llm 响应确定性", str.join(responses, "|"), str.join(responses_again, "|"))

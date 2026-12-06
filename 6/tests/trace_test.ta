@@ -18,20 +18,33 @@ import "tinyactor:lib/result" as result
 import "tinyactor:lib/sha256" as sha256
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 
 fn js(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
 }
 
 fn ji(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_int(v) { json.int_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_int(v) { json.int_value(v) } else { default }
+  } else { default }
 }
 
 fn jb(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_bool(v) { json.bool_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_bool(v) { json.bool_value(v) } else { default }
+  } else { default }
 }
 
 fn label(v, path, what) {
@@ -79,7 +92,7 @@ fn hash(text) {
 }
 
 fn events_of(v) {
-  list.map(types.from_json, json.array_items(json.object_get(input_of(v), "events")))
+  list.map(types.from_json, arr_of(input_of(v), "events"))
 }
 
 fn jsonl_of(events) {
@@ -116,7 +129,7 @@ fn want_ints(e, key) {
 }
 fn args_json(items) { list.map(json.write, list.map(item_args, items)) }
 fn want_args_json(e) {
-  list.map(json.write, json.array_items(json.object_get(e, "args")))
+  list.map(json.write, arr_of(e, "args"))
 }
 
 fn run_round_trip(v, path) {
@@ -166,7 +179,7 @@ fn run_counter(v, path) {
   let e = expect_of(v)
   let input = input_of(v)
   let events = list.map(fn(x) { delta_event(input, x) },
-    json.array_items(json.object_get(input, "deltas")))
+    arr_of(input, "deltas"))
   let out = perfetto.to_perfetto(events)
   let items = items_of(out, want_strings(e, "ts"))
   let got_chars = list.map(fn(i) { item_int(item_args(i), "chars") }, items)
@@ -235,7 +248,8 @@ fn run_deterministic(v, path) {
 // ---- T3b: actor / span / flush / WARN 向量的公共夹具 ----
 
 fn strings_of(obj, key) {
-  list.map(json.string_value, json.array_items(json.object_get(obj, key)))
+  // nil-safe：向量没有该脚本键（如 span-parent 的 failing）时给空表，不是坏 Json。
+  list.map(json.string_value, arr_of(obj, key))
 }
 
 
@@ -321,7 +335,7 @@ fn run_span_parent(v, pathname) {
   let e = expect_of(v)
   let ff = make_fake(input)
   let sink = make_actor(input, ff)
-    let begun = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+    let begun = run_ops(sink, arr_of(input, "ops"), nil)
   let _ = actor.flush(sink)
   let text = contents(ff, input, "trace.jsonl")
   let items = jsonl_items(text)
@@ -341,7 +355,7 @@ fn run_phase_x(v, pathname) {
   let e = expect_of(v)
   let ff = make_fake(input)
   let sink = make_actor(input, ff)
-  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = run_ops(sink, arr_of(input, "ops"), nil)
   let _ = actor.flush(sink)
   let text = contents(ff, input, "trace.perfetto.json")
   let items = items_of(text, want_strings(e, "ts"))
@@ -358,7 +372,7 @@ fn run_flush_order(v, pathname) {
   let e = expect_of(v)
   let ff = make_fake(input)
   let sink = make_actor(input, ff)
-  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = run_ops(sink, arr_of(input, "ops"), nil)
   let jtext = contents(ff, input, "trace.jsonl")
   let ptext = contents(ff, input, "trace.perfetto.json")
   let items = items_of(ptext, want_strings(e, "ts"))
@@ -377,7 +391,7 @@ fn run_write_fail(v, pathname) {
   let e = expect_of(v)
   let ff = make_fake(input)
   let sink = make_actor(input, ff)
-  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = run_ops(sink, arr_of(input, "ops"), nil)
   let text = contents(ff, input, "trace.jsonl")
   let ptext = contents(ff, input, "trace.perfetto.json")
   let items = items_of(ptext, want_strings(e, "ts"))
@@ -394,15 +408,15 @@ fn run_write_fail(v, pathname) {
 fn run_per_run(v, pathname) {
   let input = input_of(v)
   let e = expect_of(v)
-  let runs = json.array_items(json.object_get(input, "runs"))
+  let runs = arr_of(input, "runs")
   let a = list.nth(runs, 0)
   let b = list.nth(runs, 1)
   let fa = make_fake(a)
   let fb = make_fake(b)
   let sa = actor.start(js(a, "dir", ""), make_deps(fa))
   let sb = actor.start(js(b, "dir", ""), make_deps(fb))
-  let _ = run_ops(sa, json.array_items(json.object_get(a, "ops")), nil)
-  let _ = run_ops(sb, json.array_items(json.object_get(b, "ops")), nil)
+  let _ = run_ops(sa, arr_of(a, "ops"), nil)
+  let _ = run_ops(sb, arr_of(b, "ops"), nil)
   let adir = js(a, "dir", "")
   let bdir = js(b, "dir", "")
   let aj = fake_trace.content(fa, path.join(adir, "trace.jsonl"))
@@ -434,7 +448,7 @@ fn run_cancel_turn_pair(v, pathname) {
   let e = expect_of(v)
   let ff = make_fake(input)
   let sink = make_actor(input, ff)
-  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = run_ops(sink, arr_of(input, "ops"), nil)
   let text = contents(ff, input, "trace.jsonl")
   let items = jsonl_items(text)
   vec_list(v, pathname, "write calls", fake_trace.calls(ff),
@@ -456,7 +470,7 @@ fn run_metrics_degraded(v, pathname) {
   let e = expect_of(v)
   let ff = make_fake(input)
   let sink = make_actor(input, ff)
-  let _ = run_ops(sink, json.array_items(json.object_get(input, "ops")), nil)
+  let _ = run_ops(sink, arr_of(input, "ops"), nil)
   let _ = actor.flush(sink)
   let text = contents(ff, input, "trace.jsonl")
   let items = jsonl_items(text)
@@ -486,7 +500,7 @@ type ToggleWalk { ToggleWalk(state : dict.Dict, results : List(String)) }
 // events-toggle：按序驱动 trace_config.apply/is_enabled（生产 emit 闭包的过滤语义）。
 fn run_events_toggle(v, path) {
   let e = expect_of(v)
-  let ops = json.array_items(json.object_get(input_of(v), "ops"))
+  let ops = arr_of(input_of(v), "ops")
   let final = list.foldl(fn(acc, op) {
     match acc {
       ToggleWalk(state, results) -> {
@@ -514,7 +528,7 @@ fn run_events_toggle(v, path) {
 // log-bridge：warn sink 镜像的纯函数面（log_event → JSONL 字节）。
 fn run_log_bridge(v, path) {
   let e = expect_of(v)
-  let logs = json.array_items(json.object_get(input_of(v), "logs"))
+  let logs = arr_of(input_of(v), "logs")
   let events = list.map(fn(x) {
     trace_config.log_event(js(x, "level", ""), js(x, "source", ""),
       js(x, "message", ""), js(x, "ts", ""), js(x, "traceId", ""))

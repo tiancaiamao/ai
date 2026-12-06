@@ -58,6 +58,13 @@ import "tinyactor:lib/tls" as tls
 import "tinyactor:lib/time" as time
 import "tinyactor:lib/timer" as timer
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // 对外句柄：ctl deps + agent/server 句柄 + 停止信号 + transport（供 CLI 清理连接）。
 pub type RealDeps {
   RealDeps(ctl : ctl.CtlDeps, transport : transport.Transport, agent : Pid,
@@ -85,8 +92,10 @@ pub fn ctl_server_pid_of(rd) {
 // Err(ConnErr('timeout)) 映射为 Err("timeout")；ms == 0 → 无 deadline 读。
 // 语义 payload 的字符串字段读取（agent → session 入口用）。
 fn semantic_str(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 // W5-11b：kind-aware 历史视图，只读 session store 里持久化的 runtimeState 文本。
@@ -97,7 +106,7 @@ fn runtime_state_lookup(store) {
       list.foldl(fn(acc, block) {
         let text = semantic_str(block, "text", "")
         if str.length(text) > 0 { text } else { acc }
-      }, "", json.array_items(json.object_get(payload, "content")))
+      }, "", arr_of(payload, "content"))
     }
   }, session_actor.visible_messages(store))
 
@@ -1908,8 +1917,9 @@ fn session_meta_role(home, root, sid, read_file) {
       } else {
         match session_format.decode_meta(text) {
           result.Ok(meta) -> {
-            let found = json.string_value(json.object_get(meta, "role"))
-            if null?(found) { "" } else { found }
+            // main 线 object_get 缺 key 返回裸 nil，accessor fail-fast；缺 role 视同空串。
+            let found = json.object_get(meta, "role")
+            if json.is_string(found) { json.string_value(found) } else { "" }
           }
           result.Err(_) -> ""
         }
@@ -2227,8 +2237,10 @@ pub fn recompute_deps(d, model, spec) {
 // 所有 IO 只发生在这些闭包里；commands 模块本身只做解析/渲染/路由。
 
 fn cmd_js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn cmd_first_line(text) {
@@ -2237,7 +2249,7 @@ fn cmd_first_line(text) {
 }
 
 fn cmd_preview(payload) {
-  let blocks = json.array_items(json.object_get(payload, "content"))
+  let blocks = arr_of(payload, "content")
   let text = str.join(list.map(fn(b) { cmd_js(b, "text", "") }, blocks), " ")
   cmd_first_line(str.trim(text))
 }
@@ -2245,7 +2257,7 @@ fn cmd_preview(payload) {
 // /messages 的 index→entryId 解析与历史/统计走同一入口：显式升级为全量加载。
 fn cmd_full_messages(store) {
   let state = session_actor.ensure_fully_loaded(store)
-  json.array_items(json.object_get(state, "messages"))
+  arr_of(state, "messages")
 }
 
 // /context 的真实统计：token 估算复用 context/budget，工具调用/结果来自消息，
@@ -2258,14 +2270,14 @@ pub fn command_stats(msgs, compactions, system, tool_defs, window, auto, streami
       } else if kind == "toolCall" || kind == "tool_use" {
         ctx_types.ToolCall(cmd_js(block, "name", ""), cmd_js(block, "argumentsJson", ""))
       } else { ctx_types.Text(cmd_js(block, "text", "")) }
-    }, json.array_items(json.object_get(payload, "content")))
+    }, arr_of(payload, "content"))
     let calls = list.map(fn(call) {
       ctx_types.ToolCall(cmd_js(call, "name", ""), cmd_js(call, "argumentsJson", ""))
-    }, json.array_items(json.object_get(payload, "toolCalls")))
+    }, arr_of(payload, "toolCalls"))
     ctx_types.Message(cmd_js(payload, "role", ""), list.append(blocks, calls), true)
   }, msgs)
   let calls = list.foldl(fn(n, payload) {
-    n + list.length(json.array_items(json.object_get(payload, "toolCalls")))
+    n + list.length(arr_of(payload, "toolCalls"))
   }, 0, msgs)
   let system_tokens = str.length(system) / 4
   let tools_tokens = budget.estimate_tools_tokens(tool_defs)
@@ -2789,7 +2801,7 @@ fn cmd_model_switch(home, cfg, model_box, agent, args) {
 // W4-6 必修 3：暴露给 L1 假 FS 向量验证小消息量 /compact。
 pub fn cmd_compact(store) {
   let state = session_actor.replay(store)
-  let messages = json.array_items(json.object_get(state, "messages"))
+  let messages = arr_of(state, "messages")
   let before = list.length(messages)
   if before == 0 { result.Ok("Compacted: 0 -> 0 messages") } else {
     let keep = list.reverse(list.take(4, list.reverse(messages)))

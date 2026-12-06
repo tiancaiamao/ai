@@ -71,8 +71,8 @@ fn bind_free_port(tries) {
   }
 }
 
-fn header(dict, key) {
-  option.unwrap_or("", dict.get(dict, key))
+fn header(h, key) {
+  option.unwrap_or("", dict.get(h, key))
 }
 
 fn content_length(headers) {

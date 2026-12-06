@@ -15,20 +15,33 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 
 fn js(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
 }
 
 fn ji(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_int(v) { json.int_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_int(v) { json.int_value(v) } else { default }
+  } else { default }
 }
 
 fn jb(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_bool(v) { json.bool_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_bool(v) { json.bool_value(v) } else { default }
+  } else { default }
 }
 
 fn strings(v) {
@@ -57,14 +70,14 @@ fn vec_list(v, path, what, got, want) {
 
 fn input_of(v) { json.object_get(v, "input") }
 fn expect_of(v) { json.object_get(v, "expect") }
-fn cases_of(v) { json.array_items(json.object_get(input_of(v), "cases")) }
+fn cases_of(v) { arr_of(input_of(v), "cases") }
 
 fn messages_of(v) {
-  list.map(types.message_from_json, json.array_items(json.object_get(input_of(v), "messages")))
+  list.map(types.message_from_json, arr_of(input_of(v), "messages"))
 }
 
 fn tools_of(v) {
-  list.map(types.tool_from_json, json.array_items(json.object_get(input_of(v), "tools")))
+  list.map(types.tool_from_json, arr_of(input_of(v), "tools"))
 }
 
 fn estimate_of(v) {
@@ -247,7 +260,7 @@ fn run_flow(v, path) {
   let deps = fake.deps(fc, flow_cfg_of(v), js(input, "system", ""), tools_of(v),
     ji(input, "toolResultChars", 10000))
   let _ = fake.log_messages(fc, msgs)
-  let st = run_checks(json.array_items(json.object_get(input, "checks")), deps, msgs,
+  let st = run_checks(arr_of(input, "checks"), deps, msgs,
     FlowState(compact.new_state(), nil, nil, nil, msgs))
   match st {
     FlowState(_, st_decisions, st_counts, st_kinds, st_messages) -> {
@@ -367,7 +380,7 @@ fn run_stage(v, path, s, e, index) {
     fn() { fake.cancel(fi) }, fn(note) { fake.note(fi, note) },
     fn(text) { fake.prompt(fi, text) }, run)
   let state = idle.new_state(jb(s, "auto", true))
-  let final = run_actions(json.array_items(json.object_get(s, "actions")), v, fc, fi,
+  let final = run_actions(arr_of(s, "actions"), v, fc, fi,
     deps, ideps, IdleStage(state, msgs, delay_of(v, s), ji(s, "tokens", 0), jb(s, "busy", false)))
   let recorded = fake.result_texts(fi)
   let next_text = if null?(recorded) {
@@ -396,11 +409,11 @@ fn run_stages(v, path, stages, expects, index, failures) {
 }
 
 fn run_idle(v, path) {
-  let stages = json.array_items(json.object_get(input_of(v), "stages"))
-  let expects = json.array_items(json.object_get(expect_of(v), "stages"))
+  let stages = arr_of(input_of(v), "stages")
+  let expects = arr_of(expect_of(v), "stages")
   let got_delays = list.map(fn(s) { str.from_int(delay_of(v, s)) }, stages)
   vec_list(v, path, "delays", got_delays,
-    list.map(str.from_int, list.map(json.int_value, json.array_items(json.object_get(expect_of(v), "delays"))))) +
+    list.map(str.from_int, list.map(json.int_value, arr_of(expect_of(v), "delays")))) +
     run_stages(v, path, stages, expects, 0, 0)
 }
 

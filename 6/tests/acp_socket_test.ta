@@ -17,8 +17,10 @@ import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
 
 fn jstr(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn rand_path(tag) {

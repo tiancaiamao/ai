@@ -19,8 +19,10 @@ import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/types" as ctl
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 // tmp + rename：读者永远看不到半截 JSON（status.json 用）。

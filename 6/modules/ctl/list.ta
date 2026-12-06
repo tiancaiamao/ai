@@ -11,8 +11,10 @@ import "ai6:modules/ctl/registry" as registry
 import "ai6:modules/ctl/types" as ctl
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 // W2-4：只在真实 run（有 status.json）上追加传输标记；原有 <id> <status> 两列不动。
