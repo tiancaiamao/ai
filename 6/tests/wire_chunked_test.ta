@@ -1,0 +1,186 @@
+// tests/wire_chunked_test.ta — wire/chunked.ta（HTTP/1.1 chunked 传输编码解码层）
+// 单元测试。迁移自 tinyactor test/basic/chunked-lib.ta（来源 baseline fd49675，
+// 见 tests/ORIGIN.md W15-sse-chunked-local 节）：断言逐字未动，仅 import
+// 指向 ai6 项目内模块。
+//
+// 覆盖 size 行解析（hex、`;ext` 扩展）、半 chunk 缓冲（payload / size 行 /
+// 尾 CRLF 各自被切在 chunk 缝上）、一次喂多个 chunk、payload 内 CRLF/NUL 逐字保留、
+// 终结 0-size chunk 与 trailer、事后 done()/error() 查询、错误路径
+// （size 行裸 LF、非 hex size、data 后缺 CRLF、trailer 畸形、truncated body 的 finish()）。
+//
+// parts 以逗号连接文本比较；分片按纯拼接重组（decode_all / 切分不变性检查该性质）。
+//
+// Expected: "ok - <label>" for every check, then PASS.
+// expect: PASS
+
+import "ai6:modules/llm/wire/chunked"
+import "tinyactor:lib/str"
+
+fn check(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+    1
+  } else {
+    print(str.concat("FAIL - ", str.concat(label, str.concat(": got [", str.concat(got, str.concat("] want [", str.concat(want, "]")))))))
+    0
+  }
+}
+
+fn check_true(label, b) {
+  if b {
+    print(str.concat("ok - ", label))
+    1
+  } else {
+    print(str.concat("FAIL - ", str.concat(label, ": expected true")))
+    0
+  }
+}
+
+// comma-joined parts of a decode step, "" for none
+fn parts_str(parts) {
+  join(parts, "")
+}
+
+fn join(parts, acc) {
+  if null?(parts) {
+    acc
+  } else if acc == "" {
+    join(cdr(parts), car(parts))
+  } else {
+    join(cdr(parts), str.concat(acc, str.concat(",", car(parts))))
+  }
+}
+
+fn decode_parts(chunk, st) {
+  match chunked.decode(chunk, st) {
+    chunked.Decoded(parts, rest) -> parts
+  }
+}
+
+fn decode_rest(chunk, st) {
+  match chunked.decode(chunk, st) {
+    chunked.Decoded(_, rest) -> rest
+  }
+}
+
+// parts produced by finish(), as text
+fn finish_parts(st) {
+  match chunked.finish(st) {
+    chunked.Decoded(parts, _) -> parts_str(parts)
+  }
+}
+
+// error() text after decoding the whole feed
+fn err_of(body) {
+  chunked.error(decode_rest(body, chunked.state_new()))
+}
+
+// done? after decoding the whole feed
+fn done_of(body) {
+  chunked.done(decode_rest(body, chunked.state_new()))
+}
+
+// payload text of decode_all over one-byte chunks (decode_all returns String)
+fn spread_all(s) {
+  chunked.decode_all(spread(s, 0))
+}
+
+// one chunk per byte (final "" chunk feeds EOF-free trailing bytes, all
+// our bodies end in CRLF so the last real chunk carries the terminal 0)
+fn spread(s, i) {
+  if i >= str.length(s) {
+    nil
+  } else {
+    cons(str.substr(s, i, 1), spread(s, i + 1))
+  }
+}
+
+fn main() {
+  // ---------- happy path: one chunk + terminal 0 ----------
+  let st1 = chunked.state_new()
+  let ok1a = check("partial piece flushes early", parts_str(decode_parts("5\r\nhel", st1)), "hel")
+  let st1b = decode_rest("5\r\nhel", st1)
+  let ok1b = check("rest of chunk next feed", parts_str(decode_parts("lo\r\n0\r\n\r\n", st1b)), "lo")
+  let ok1c = check("payload reassembles", chunked.decode_all(["5\r\nhel", "lo\r\n0\r\n\r\n"]), "hello")
+  let ok1d = check_true("terminal 0 closes", chunked.done(decode_rest("lo\r\n0\r\n\r\n", st1b)))
+
+  // ---------- hex size + extensions ----------
+  let ok2 = check("hex size", parts_str(decode_parts("A\r\n0123456789\r\n0\r\n\r\n", chunked.state_new())), "0123456789")
+  let ok3 = check("extension after size", parts_str(decode_parts("3;ext=v\r\nabc\r\n0\r\n\r\n", chunked.state_new())), "abc")
+
+  // ---------- several chunks in one feed ----------
+  let ok4 = check("two chunks one feed", parts_str(decode_parts("2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n", chunked.state_new())), "ab,cde")
+
+  // ---------- payload bytes preserved verbatim ----------
+  let ok5 = check("CRLF inside payload", parts_str(decode_parts("4\r\na\r\nb\r\n0\r\n\r\n", chunked.state_new())), "a\r\nb")
+  let ok6 = check("NUL inside payload", parts_str(decode_parts("3\r\na\0b\r\n0\r\n\r\n", chunked.state_new())), "a\0b")
+
+  // ---------- half-chunk buffering: size line and data CRLF split ----------
+  let st3 = chunked.state_new()
+  let ok9 = check("size line split", parts_str(decode_parts("\r\nabc\r\n0\r\n\r\n", decode_rest("3", st3))), "abc")
+
+  let st4 = chunked.state_new()
+  let ok10 = check("payload complete, CRLF pending", parts_str(decode_parts("3\r\nabc", st4)), "abc")
+  let ok10b = check("trailing CRLF split", parts_str(decode_parts("\r\n0\r\n\r\n", decode_rest("3\r\nabc", st4))), "")
+
+  // split invariance: byte-per-chunk == whole stream
+  let body = "3\r\nabc\r\n2\r\nde\r\n0\r\nT: v\r\n\r\n"
+  let ok11 = check("split invariance: byte-per-chunk", spread_all(body), "abcde")
+
+  // ---------- trailers + done ----------
+  let d2 = chunked.decode("2\r\nhi\r\n0\r\nX-Tr: 1\r\n\r\n", chunked.state_new())
+  let ok12 = match d2 {
+    chunked.Decoded(parts, _) -> check("trailer stream", parts_str(parts), "hi")
+  }
+  let ok13 = match d2 {
+    chunked.Decoded(_, rest) -> check_true("done after trailers", chunked.done(rest))
+  }
+
+    // after done, further decode emits nothing and the state stays done
+  let ok14 = match d2 {
+    chunked.Decoded(_, rest) -> check("decode after done emits nothing",
+      parts_str(decode_parts("2\r\nzz\r\n", rest)), "")
+  }
+  let ok15 = match d2 {
+    chunked.Decoded(_, rest) -> check_true("state stays done", chunked.done(decode_rest("2\r\nzz\r\n", rest)))
+  }
+
+  // ---------- error paths ----------
+  let ok16 = check("bare LF in size line", err_of("3\nabc\r\n0\r\n\r\n"), "malformed chunk size line")
+  let ok17 = check("non-hex size", err_of("zz\r\nabc\r\n0\r\n\r\n"), "bad chunk size")
+  let ok18 = check("missing CRLF after data", err_of("2\r\nabX\r\n0\r\n\r\n"), "missing CRLF after chunk data")
+  let ok19 = check("malformed trailer", err_of("0\r\njunk\n\r\n"), "malformed trailer line")
+  let ok20 = check_true("error marks done", done_of("zz\r\nx"))
+
+  // ---------- finish(): truncated body ----------
+  // decode() always drains its buffer, so a truncated data chunk holds no
+  // bytes: finish() reports the error with no extra parts.
+  let st5 = chunked.state_new()
+  let ok21 = check("finish on truncated data chunk", finish_parts(decode_rest("3\r\nab", st5)), "")
+  let ok22 = check("finish marks error",
+    match chunked.finish(decode_rest("3\r\nab", st5)) {
+      chunked.Decoded(_, rest) -> chunked.error(rest)
+    }, "incomplete chunked body")
+  let ok23 = check_true("error marks done after finish",
+    match chunked.finish(decode_rest("3\r\nab", st5)) {
+      chunked.Decoded(_, rest) -> chunked.done(rest)
+    })
+  let ok24 = check("finish after clean close is silent",
+    match chunked.finish(decode_rest("1\r\nx\r\n0\r\n\r\n", chunked.state_new())) {
+      chunked.Decoded(parts, _) -> parts_str(parts)
+    }, "")
+  let ok25 = check("finish on fresh state errors",
+    match chunked.finish(chunked.state_new()) {
+      chunked.Decoded(_, rest) -> chunked.error(rest)
+    }, "incomplete chunked body")
+
+  let total = ok1a + ok1b + ok1c + ok1d + ok2 + ok3 + ok4 + ok5 + ok6 + ok9 +
+              ok10 + ok10b + ok11 + ok12 + ok13 + ok14 + ok15 + ok16 + ok17 +
+              ok18 + ok19 + ok20 + ok21 + ok22 + ok23 + ok24 + ok25
+  if total == 27 {
+    print("PASS")
+  } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(27 - total), " of 27 checks failed")))
+    1 / 0
+  }
+}

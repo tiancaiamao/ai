@@ -2318,3 +2318,28 @@ unix control.sock → accept_loop → hub → ACP server 链死透；进程 stde
 - **pin 说明**：tinyactor 改动在工作区（head=fd49675 之上，未 push）；
   `vendor/` 已用本地补丁文件同步构建。push 后按 `6/tinyactor.deps` /
   `tinyactor.lock` 机制更新 pin ref。
+
+## W15-sse-chunked-local — sse/chunked 流式解码模块回移 ai6 项目内
+
+来源类型：原源码（baseline 线 `fd49675` 的 `lib/sse.ta` / `lib/chunked.ta`，经
+tinyactor PR #596 / `884e322a18c6` 合入其 stdlib 后按用户决策 revert——tinyactor
+主树 `ba19af3`）。测试迁移自同一提交的 `test/basic/sse-lib.ta` / `chunked-lib.ta`，
+断言逐字未动（`cmp` 校验），仅 import 改指 ai6 项目内模块。
+
+- **落点**：`modules/llm/wire/sse.ta`、`modules/llm/wire/chunked.ta`（源码一字不改，
+  API 形状不变：`SseState/SseFrame/Decoded`、`ChunkState/Decoded` 与
+  `state_new/decode/finish/done/error`）。这是 ai6 对 LLM wire 协议的解码层，
+  归属 `modules/llm/wire/` 子层；`modules/llm/sse.ta`（事件映射层）与
+  `modules/llm/client.ta`（stream actor）经它取帧切分与 chunked 剥离。
+- **用户决策（偏离记录）**：标准库只收最通用内容；单项目使用的模块放项目内，
+  不进 tinyactor stdlib。此决策取代 ai6 `AGENTS.md` 架构纪律中「SSE 等基础能力
+  放在 TinyActor 仓库」的旧口径（该行待主控统一修订）。
+- **变异验证过判别力**（tinyactor #596 提交记录）：改坏 `pc && c != '\n'` 分支 /
+  丢 `pendingCr` / 把 `run` 的 done 分支改走 size 解析（并撤 decode 入口 guard）
+  → 各有新断言变红；还原全绿。跨 chunk（`pendingCr` 跨分片、chunked 半 chunk
+  缓冲）与 done 后 decode 两条真覆盖在 ai6 侧测试中原样保留。
+- **测试**：`tests/wire_sse_test.ta`（25 checks）、`tests/wire_chunked_test.ta`
+  （27 checks），随 `make test` 的 `tests/*_test.ta` glob 自动进门。
+- **vendor 说明**：vendor pin 暂停在 `e065920`（无 sse/chunked）；本回移后 ai6
+  对这两个模块零 stdlib 依赖，`make build` / `make test` 直接验证。
+  `6/tinyactor.deps` / `6/tinyactor.lock` 等 tinyactor 侧 revert 合并后由主控统一刷新。

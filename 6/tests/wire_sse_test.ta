@@ -1,0 +1,175 @@
+// tests/wire_sse_test.ta — wire/sse.ta（LLM wire 协议 SSE 帧切分层）单元测试。
+// 迁移自 tinyactor test/basic/sse-lib.ta（来源 baseline fd49675，见 tests/ORIGIN.md
+// W15-sse-chunked-local 节）：断言逐字未动，仅 import 指向 ai6 项目内模块。
+//
+// 覆盖 chunk 边界行缓冲（含 CR 被切在 chunk 缝上的 pendingCr 标志）、空行切帧、
+// 多行 data 以 \n 拼接、data: 恰剥一个前导空格、注释与无 data 帧忽略、
+// id/retry 持久化与非法 retry / 含 NUL id 拒绝、finish() 冲刷 EOF 残留行、
+// 以及切分不变性：同一字节流任意 chunk 切分产生相同帧序列。
+//
+// 帧经 frames_str() 比较 — 每帧 "data|event|id|retry"，逗号连接 —
+// 坏解码器不可能靠巧合蒙混过关。
+//
+// Expected: "ok - <label>" for every check, then PASS.
+// expect: PASS
+
+import "ai6:modules/llm/wire/sse"
+import "tinyactor:lib/str"
+
+fn check(label, got, want) {
+  if got == want {
+    print(str.concat("ok - ", label))
+    1
+  } else {
+    print(str.concat("FAIL - ", str.concat(label, str.concat(": got [", str.concat(got, str.concat("] want [", str.concat(want, "]")))))))
+    0
+  }
+}
+
+fn frame_str(f) {
+  match f {
+    sse.SseFrame(data, event, id, retry) ->
+        str.concat(data, str.concat("|", str.concat(event, str.concat("|", str.concat(id, str.concat("|", str.from_int(retry)))))))
+  }
+}
+
+// comma-joined frame_str of a list, "" for nil
+fn frames_str(frames) {
+  loop(frames, "")
+}
+
+fn loop(frames, acc) {
+  if null?(frames) {
+    acc
+  } else if acc == "" {
+    loop(cdr(frames), frame_str(car(frames)))
+  } else {
+    loop(cdr(frames), str.concat(acc, str.concat(",", frame_str(car(frames)))))
+  }
+}
+
+// frames produced by one decode step, as text
+fn decode_text(chunk, st) {
+  match sse.decode(chunk, st) {
+    sse.Decoded(frames, _) -> frames_str(frames)
+  }
+}
+
+// rest state after one decode step
+fn decode_rest(chunk, st) {
+  match sse.decode(chunk, st) {
+    sse.Decoded(_, rest) -> rest
+  }
+}
+
+// frames produced by finish(), as text
+fn finish_text(st) {
+  match sse.finish(st) {
+    sse.Decoded(frames, _) -> frames_str(frames)
+  }
+}
+
+// frames of decode_all, as text
+fn all_str(chunks) {
+  frames_str(sse.decode_all(chunks))
+}
+
+// one chunk per byte: line ends / CR+LF pairs always split at the seam
+fn chars(s, i) {
+  if i >= str.length(s) {
+    nil
+  } else {
+    cons(str.substr(s, i, 1), chars(s, i + 1))
+  }
+}
+
+fn main() {
+  // ---------- single frame: data + blank line dispatches ----------
+  let ok1 = check("single data frame", decode_text("data: hi\n\n", sse.state_new()), "hi|||0")
+
+  // ---------- data: strips exactly one leading space ----------
+  let ok2 = check("one space stripped", decode_text("data:  two\n\n", sse.state_new()), " two|||0")
+
+  // ---------- multi-line data joined with \n ----------
+  let ok3 = check("multi-line data", decode_text("data: a\ndata: b\n\n", sse.state_new()), "a\nb|||0")
+
+  // ---------- comments and no-data events are ignored ----------
+  let ok4 = check("comment ignored", decode_text(": ping\ndata: x\n\n", sse.state_new()), "x|||0")
+  let ok5 = check("event-only frame ignored", decode_text("event: tick\n\n", sse.state_new()), "")
+  let ok6 = check("event field kept",
+    decode_text("event: msg\ndata: x\n\n", sse.state_new()), "x|msg||0")
+
+  // ---------- id / retry persist; invalid values ignored ----------
+  let ok7 = check("id+retry persist, data resets",
+    all_str(["id: 7\nretry: 500\ndata: a\n\n", "data: b\n\n"]),
+    "a||7|500,b||7|500")
+  let ok8 = check("bad retry ignored", decode_text("retry: abc\ndata: x\n\n", sse.state_new()), "x|||0")
+  let ok9 = check("id with NUL ignored",
+    decode_text("id: a\0b\ndata: x\n\n", sse.state_new()), "x|||0")
+  let ok10 = check("unknown field ignored", decode_text("keep: 1\ndata: x\n\n", sse.state_new()), "x|||0")
+
+  // ---------- CRLF line ends ----------
+  let ok11 = check("CRLF frame", decode_text("data: a\r\n\r\n", sse.state_new()), "a|||0")
+
+  // ---------- chunk boundaries: line buffering ----------
+  let st1 = sse.state_new()
+  let ok12 = check("no frame until line ends", decode_text("data: h", st1), "")
+  let ok13 = check("line completes across chunk",
+    decode_text("i\n\n", decode_rest("data: h", st1)), "hi|||0")
+
+  // CR held as pendingCr, resolved by the next chunk. The split point sits
+  // exactly between \r and \n: chunk 2's leading LF resolves the held CR as
+  // a CRLF (no early dispatch at chunk 1's end, no lost line).
+  let st2 = sse.state_new()
+  let ok14 = check("trailing CR held", decode_text("data: a\r", st2), "")
+  let ok15 = check("CR+LF across chunks dispatches",
+        decode_text("\ndata: b\n\n", decode_rest("data: a\r", st2)), "a\nb|||0")
+  // id field carried over the \r|\n split: a decoder that drops or
+  // early-dispatches the held CR loses the id line (or splits the frame)
+  // and turns red here.
+  let ok16 = check("field line survives the \\r|\\n split",
+    all_str(["id: 1\r", "\ndata: hi\r\n\r\n"]), "hi||1|0")
+
+  // a lone CR held as pendingCr whose next chunk does NOT start with LF:
+  // resolved as a lone-CR terminator at the next chunk's first char
+  let ok17 = check("lone CR across chunks ends the line",
+    decode_text("data: b\n\n", decode_rest("data: a\r", sse.state_new())), "a\nb|||0")
+
+  // a lone CR (no following LF) is still a line terminator
+  let ok18 = check("lone CR ends the line",
+    decode_text("data: a\rdata: b\n\n", sse.state_new()), "a\nb|||0")
+
+  // CRLF split mid-pair: the CR alone must not dispatch the line early
+  let st3 = sse.state_new()
+  let ok19 = check("CRLF across chunks: CR held, LF dispatches",
+    decode_text("\n\n", decode_rest("data: a\r", st3)), "a|||0")
+
+  // ---------- finish(): flush trailing line and buffered data ----------
+  let st4 = sse.state_new()
+  let ok20 = check("finish flushes trailing line",
+    finish_text(decode_rest("data: tail", st4)), "tail|||0")
+  let st5 = sse.state_new()
+  let ok21 = check("finish flushes buffered data",
+    finish_text(decode_rest("data: x\ndata: y", st5)), "x\ny|||0")
+  let ok22 = check("finish on clean state emits nothing", finish_text(sse.state_new()), "")
+
+  // ---------- split invariance: same bytes, any chunking ----------
+  let stream = "id: 1\ndata: hello\n\n: c\ndata: world\n\ndata: tail"
+  let ok23 = check("split invariance: whole stream", all_str([stream]),
+    "hello||1|0,world||1|0,tail||1|0")
+  let ok24 = check("split invariance: one byte per chunk == whole",
+    frames_str(sse.decode_all(chars(stream, 0))), all_str([stream]))
+  let ok25 = check("split invariance: split inside CR/LF pairs",
+    all_str(["data: a\r\n", "\r\ndata: b\r\n", "\r\n"]),
+    all_str(["data: a\r\n\r\ndata: b\r\n\r\n"]))
+
+  let total = ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8 + ok9 + ok10 +
+              ok11 + ok12 + ok13 + ok14 + ok15 + ok16 + ok17 + ok18 + ok19 +
+              ok20 + ok21 + ok22 + ok23 + ok24 + ok25
+  if total == 25 {
+    print("PASS")
+  } else {
+    print(str.concat("FAIL - ", str.concat(str.from_int(25 - total), " of 25 checks failed")))
+    1 / 0
+  }
+}
