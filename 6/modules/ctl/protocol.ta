@@ -57,10 +57,11 @@ pub fn event_to_json(event) {
       dict.Entry("type", json.JStr("ThinkingDelta")),
       dict.Entry("text", json.JStr(s))
     ])
-    types.ToolStart(id, name) -> obj([
+    types.ToolStart(id, name, args) -> obj([
       dict.Entry("type", json.JStr("ToolStart")),
       dict.Entry("id", json.JStr(id)),
-      dict.Entry("name", json.JStr(name))
+      dict.Entry("name", json.JStr(name)),
+      dict.Entry("args", json.JStr(args))
     ])
     types.ToolEnd(id, ok, output) -> obj([
       dict.Entry("type", json.JStr("ToolEnd")),
@@ -103,7 +104,7 @@ pub fn event_from_json(v) {
   } else if t == "ThinkingDelta" {
     result.Ok(types.ThinkingDelta(js(v, "text", "")))
   } else if t == "ToolStart" {
-    result.Ok(types.ToolStart(js(v, "id", ""), js(v, "name", "")))
+    result.Ok(types.ToolStart(js(v, "id", ""), js(v, "name", ""), js(v, "args", "")))
   } else if t == "ToolEnd" {
     result.Ok(types.ToolEnd(js(v, "id", ""), jb(v, "ok", false), js(v, "output", "")))
   } else if t == "TokenUsage" {

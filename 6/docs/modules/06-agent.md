@@ -31,7 +31,7 @@ type Prompt = {
 }
 type TurnEvent {
   TurnStart; TextDelta(s: String); ThinkingDelta(s: String);
-  ToolStart(id: String, name: String); ToolEnd(result: ToolResult);
+  ToolStart(id: String, name: String, args: String); ToolEnd(result: ToolResult);
   CompactionAsk; CompactionStart; CompactionEnd(summary: String);
   TokenUsage(in: Int, out: Int);
   Error(msg: String, stack: String);

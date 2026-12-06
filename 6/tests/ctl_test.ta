@@ -985,7 +985,7 @@ fn event_name(e) {
     types.TurnEnd(_) -> "TurnEnd"
     types.TextDelta(_) -> "TextDelta"
     types.ThinkingDelta(_) -> "ThinkingDelta"
-    types.ToolStart(_, _) -> "ToolStart"
+    types.ToolStart(_, _, _) -> "ToolStart"
     types.ToolEnd(_, _, _) -> "ToolEnd"
         types.TokenUsage(_, _) -> "TokenUsage"
     types.ContextUsage(_, _) -> "ContextUsage"
@@ -1009,7 +1009,7 @@ fn tool_start_names(entries) {
     nil -> nil
     cons(e, rest) -> {
       match protocol.entry_event(e) {
-        types.ToolStart(_, name) -> cons(name, tool_start_names(rest))
+        types.ToolStart(_, name, _) -> cons(name, tool_start_names(rest))
         _ -> tool_start_names(rest)
       }
     }

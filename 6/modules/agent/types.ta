@@ -22,7 +22,8 @@ pub type TurnEvent {
   TurnEnd(reason : String)
   TextDelta(s : String)
   ThinkingDelta(s : String)
-  ToolStart(id : String, name : String)
+    // W-toolstart-args：携带原始 argsJson，ACP rawInput 才能带上 bash 命令等细节。
+  ToolStart(id : String, name : String, args : String)
   ToolEnd(id : String, ok : Bool, output : String)
   TokenUsage(input : Int, output : Int)
   ContextUsage(used : Int, size : Int)

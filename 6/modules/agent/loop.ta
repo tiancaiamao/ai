@@ -115,7 +115,7 @@ fn emit_event_mirror(st, event) {
   match event {
     types.TurnStart ->
       mirror("turn_start", st_turn_span(st), "", dict.str_new())
-    types.ToolStart(id, name) ->
+        types.ToolStart(id, name, _) ->
       mirror("tool_execution_start", id, st_turn_span(st), dict.str_from_list([
         dict.Entry("tool_call_id", json.JStr(id)),
         dict.Entry("tool_name", json.JStr(name))]))
@@ -999,7 +999,7 @@ fn run_tools(st, calls, usage, owner, synthetic) {
   let tool_started_at = deps_now(st_deps(st))()
   list.each(fn(i) {
     let call = call_at(calls, i)
-    emit(st, types.ToolStart(call_id(call), call_name(call)))
+    emit(st, types.ToolStart(call_id(call), call_name(call), call_args(call)))
     dispatch_tool(st, i, call, owner)
   }, idxs)
   match collect(nil, idxs, owner, synthetic) {

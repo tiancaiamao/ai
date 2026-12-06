@@ -48,6 +48,12 @@ fn jint(v, key, default) {
   if json.is_int(x) { json.int_value(x) } else { default }
 }
 
+// raw_input_text：入站 tool_call 的 rawInput 序列化回 argsJson，供 ToolStart 携带。
+fn raw_input_text(v) {
+  let x = json.object_get(v, "rawInput")
+  if present(x) { json.write(x) } else { "" }
+}
+
 fn present(v) { null?(v) == false && json.is_null(v) == false }
 
 // ---- 纯路由判定：真值表见 .pge/w2-4-investigation.md §4 ----
@@ -242,7 +248,7 @@ fn map_update_value(update, seq, replay) {
     Mapped([event_line(seq, types.ThinkingDelta(content_text(update)))], false)
   } else if kind == "tool_call" {
     Mapped([event_line(seq, types.ToolStart(js(update, "toolCallId", ""),
-      js(update, "title", "")))], false)
+      js(update, "title", ""), raw_input_text(update)))], false)
   } else if kind == "tool_call_update" {
     let status = js(update, "status", "")
     let ok = status != "failed" && status != "error" && status != "cancelled"

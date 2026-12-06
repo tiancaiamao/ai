@@ -349,7 +349,7 @@ fn events_of(ff) {
       agent_types.TurnStart -> "TurnStart"
       agent_types.TurnEnd(reason) -> str.concat("TurnEnd(", str.concat(reason, ")"))
       agent_types.TextDelta(s) -> str.concat("TextDelta:", s)
-      agent_types.ToolStart(id, name) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
+      agent_types.ToolStart(id, name, _) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
       agent_types.ToolEnd(_, _, out) -> str.concat("ToolEnd:", out)
       agent_types.TokenUsage(_, _) -> "TokenUsage"
       agent_types.Error(msg, _) -> str.concat("Error:", msg)

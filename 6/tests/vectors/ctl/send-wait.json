@@ -21,7 +21,8 @@
       {
         "type": "ToolStart",
         "id": "t1",
-        "name": "read"
+        "name": "read",
+            "args": ""
       },
       {
         "type": "TurnEnd",
