@@ -224,8 +224,9 @@ case 前复制 `trace.before.jsonl`、结束后复制 `trace.after.jsonl`，再�
 `tests/gate-integrity.sh` 的 tinyactor 源码树定位同契约：`TINYACTOR_HOME` →
 `../tinyactor`，皆缺报错退出。
 
-依赖 pin：`tinyactor.deps` 以 `git+https://` + ref `ai6-baseline-2026-12-01` 表达意图，
-`tinyactor.lock` 钉死 commit sha 保证两机一致；`vendor/` 不入 git，lock 入 git。
+依赖 pin：`tinyactor.deps` 以 `git+https://` + ref `main` 表达来源，
+`tinyactor.lock` 钉死 commit sha 保证两机与 CI 一致（CI checkout `main` 后按
+lock sha `git checkout --detach` 精确落位）；`vendor/` 不入 git，lock 入 git。
 
 ### 12.2 门禁脚本的 python3 迁移
 
