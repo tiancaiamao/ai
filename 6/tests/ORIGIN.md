@@ -2278,3 +2278,43 @@ unix control.sock → accept_loop → hub → ACP server 链死透；进程 stde
 
 新向量：`transport/hub-write-stall-bounded`、`ctl/watchdog-crash-log`（来源均为
 事故推导，非原版行为）。测试阈值用 `hub.new_with_timeouts` 注入，生产默认值不变。
+
+## W15-fix5 — transport accept_loop 生命周期 + tinyactor fd 关闭唤醒（CI run 47565419853 驱动）
+
+来源：实测（CI run 47565419853 L1 `make test` cli 模块红点 + ubuntu:24.04/arm64
+容器复现与 DBG 时间线取证）。属 ai6 transport 生命周期语义与 tinyactor fd 所有权
+语义修复，断言零改动（`cli/writer-stop`、`cli/backpressure`、`cli/delivery-failure`
+断言逐字未动）。
+
+- **现象**：CI（x86_64 慢 runner）`cli/writer-stop accept: wait timeout` +
+  `listen/accept: got false, want true`，`waited_ms=0`（accept 立即失败）；
+  容器复现（快机器多轮）另见 `waited_ms≈3000` 形态（backpressure accept fast、
+  delivery-failure warn 超时），失败率 ~17%（批量 12 轮 2 败、40 轮 7+ 败）。
+- **根因 1（ai6 侧，waited_ms=0 形态）**：`src/transport.ta` `accept_loop` worker
+  在 Err 分支「recv_after(0) 无 stop → sleep(5) → send(self TAccept) → 重试
+  accept」。controller 的 TStop 已同步 close listener，迟到的 close/重试路径在
+  fd 号被下一个 `tcp.listen` 复用后命中**新 listener**：旧 worker 的挂起 accept
+  变成僵尸 accepter，把新 transport 的连接抢走（accept_after 侧 backlog 永空，
+  waited_ms≈3000）；或旧 fd 上的迟到 close 误关新 listener（accept EBADF →
+  `'eof` → Ok(None)，waited_ms=0）。
+  **修复**：accept_loop Err 分支删除「sleep(5)+重试」自旋，改为阻塞
+  `receive { TAcceptStop -> 0 }` 后退出（stop 语义保证 TAcceptStop 必达；
+  worker 不再 close listener——所有权在 controller，双重 close 也是根因 1 的
+  一部分，先已删）。
+- **根因 2（tinyactor 侧，僵尸 accepter 的机制载体）**：`lib/net.c` `net_close`
+  裸 `close(fd)` **不唤醒挂在该 fd 上的 watcher**。挂起中的 accept/read/write
+  持有裸 fd 号，close 后 poller 下一轮快照把同一 fd 号重新上 poll 表；fd 号被
+  新 open 复用后，旧 sleeper 被**新 socket** 的事件唤醒并在陌生 fd 上成功
+  accept（DBG 时间线铁证：`CLOSE pid=65 fd=5` → `LISTEN pid=0 fd=5` →
+  `ACCEPT-OK pid=42 lfd=5`，受害者 accept_after rev=0 挂满 3s）。
+  **修复**（tinyactor 主树，`src/scheduler.c` + `ta.h` + `lib/net.c`）：
+  新增 `vm_close_fd(vm, fd)`——close 前按 poller 同款纪律（wait_lock 下
+  state→RUNNING + unregister + wake）唤醒所有 `wait_fd==fd` 的挂起 proc，
+  `net_close` 改用之。被唤醒的 syscall 重入即 EBADF → `'eof`/Err，ta 层所有权
+  协议（controller close → send TAcceptStop → worker 退出）自然走完。
+  read/write 挂起路径同享此保护。
+- **验证**：修复后容器 `make test-module M=cli` 连续 **40/40 全 PASS**
+  （修复前同环境 ~17% 失败率）；macOS `make test` rc=0（4613 ok）。
+- **pin 说明**：tinyactor 改动在工作区（head=fd49675 之上，未 push）；
+  `vendor/` 已用本地补丁文件同步构建。push 后按 `6/tinyactor.deps` /
+  `tinyactor.lock` 机制更新 pin ref。
