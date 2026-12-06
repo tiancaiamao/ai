@@ -303,6 +303,24 @@ func resolveModelAndKey(cfg *config.Config) (llm.Model, string, config.ModelSpec
 		slog.Info("Model spec fallback", "error", err)
 	}
 
+	// Prefer server-declared input modalities over the static models.json
+	// entry. Some self-hosted servers (llama.cpp) advertise
+	// architecture.input_modalities on GET /models; when present it outranks
+	// the config, so a stale "input" entry cannot silently enable or disable
+	// image handling. Endpoints without metadata keep the configured value.
+	if modalities, ok, probeErr := config.ProbeInputModalities(activeSpec.BaseURL, activeSpec.ID, activeSpec.API); probeErr == nil && ok {
+		if vision := config.InputSupportsVision(modalities); vision != activeSpec.SupportsVision {
+			slog.Info("Model input modalities probed from endpoint; overriding models.json",
+				"model", activeSpec.ID,
+				"endpoint", activeSpec.BaseURL,
+				"server", modalities,
+				"configSupportsVision", activeSpec.SupportsVision)
+			activeSpec.SupportsVision = vision
+			model.SupportsVision = vision
+		}
+		activeSpec.Input = modalities
+	}
+
 	slog.Info("Model", "id", model.ID, "provider", model.Provider, "baseURL", model.BaseURL)
 	if cfg.Compactor != nil {
 		slog.Info("Compactor", "maxTokens", cfg.Compactor.MaxTokens,
