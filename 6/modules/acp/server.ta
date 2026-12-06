@@ -112,6 +112,13 @@ fn has_id(id) { null?(id) == false && json.is_null(id) == false }
 
 fn empty_obj() { json.JObj(dict.str_new()) }
 
+// raw_input_of：把 agent ToolStart 携带的 argsJson 解析成 rawInput 对象；
+// 空/非法 JSON 一律回落 empty_obj（对齐原版 event.Args 的直传语义）。
+fn raw_input_of(args) {
+  let v = json.parse(args)
+  if null?(v) { empty_obj() } else { v }
+}
+
 fn write_messages(conn, messages) {
   let write = conn_write(conn)
   list.each(fn(msg) { let _ = write(protocol.frame(msg)); 0 }, messages)
@@ -377,8 +384,8 @@ fn adapt_event(event, tools) {
     types.TurnStart -> Adapted(protocol.Internal, tools)
     types.TextDelta(s) -> Adapted(protocol.TextDelta(s), tools)
     types.ThinkingDelta(s) -> Adapted(protocol.ThinkingDelta(s), tools)
-    types.ToolStart(id, name) ->
-      Adapted(protocol.ToolStart(id, name, empty_obj()), cons(ToolName(id, name), tools))
+    types.ToolStart(id, name, args) ->
+      Adapted(protocol.ToolStart(id, name, raw_input_of(args)), cons(ToolName(id, name), tools))
     types.ToolEnd(id, ok, text) ->
       Adapted(protocol.ToolEnd(id, tool_name(tools, id), ok, text), tools)
     types.TokenUsage(input, output) ->

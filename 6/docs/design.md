@@ -303,7 +303,7 @@ fn execute(name: String, args_json: String, ctx: ExecCtx) -> ToolResult
 // agent/events.ta
 type TurnEvent {
   TurnStart; TextDelta(s); ThinkingDelta(s);
-  ToolStart(id, name); ToolEnd(result); 
+  ToolStart(id, name, args); ToolEnd(result); 
   CompactionStart; CompactionEnd(summary);
   TokenUsage(in, out); Error(msg, stack); TurnEnd
 }

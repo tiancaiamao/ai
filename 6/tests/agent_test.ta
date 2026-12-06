@@ -91,7 +91,7 @@ fn event_label(event) {
     types.TurnEnd(reason) -> str.concat("TurnEnd(", str.concat(reason, ")"))
     types.TextDelta(_) -> "TextDelta"
     types.ThinkingDelta(_) -> "ThinkingDelta"
-    types.ToolStart(_, _) -> "ToolStart"
+    types.ToolStart(_, _, _) -> "ToolStart"
     types.ToolEnd(_, _, _) -> "ToolEnd"
         types.TokenUsage(_, _) -> "TokenUsage"
     types.ContextUsage(_, _) -> "ContextUsage"
@@ -108,7 +108,7 @@ fn event_detail(event) {
     types.TurnEnd(reason) -> str.concat("TurnEnd:", reason)
     types.TextDelta(s) -> str.concat("TextDelta:", s)
     types.ThinkingDelta(s) -> str.concat("ThinkingDelta:", s)
-    types.ToolStart(id, name) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
+    types.ToolStart(id, name, _) -> str.concat("ToolStart:", str.concat(id, str.concat("|", name)))
     types.ToolEnd(id, ok, output) ->
       str.concat("ToolEnd:", str.concat(id, str.concat("|", str.concat(bool_text(ok), str.concat("|", output)))))
         types.TokenUsage(i, o) ->

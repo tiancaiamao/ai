@@ -27,7 +27,8 @@
         "event": {
           "type": "ToolStart",
           "id": "c1",
-          "name": "read"
+          "name": "read",
+            "args": ""
         }
       },
       {
@@ -44,7 +45,8 @@
         "event": {
           "type": "ToolStart",
           "id": "c2",
-          "name": "edit"
+          "name": "edit",
+            "args": ""
         }
       },
       {

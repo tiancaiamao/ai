@@ -13,7 +13,7 @@
 | 输入 | `name + args_json + ExecCtx` | `bash`, `{"command":"printf hi"}` |
 | 返回值 | `ToolResult{id, ok, output}` | `ok:true, output:"hi"` |
 | 外部副作用 | 子进程调用（由注入的 `proc` 记录）+ 临时目录文件变化 | `["/bin/sh","-c","printf hi"]` |
-| 事件 | 开始/结束事件发回 caller | `ToolStart(id,name)`, `ToolEnd(result)` |
+| 事件 | 开始/结束事件发回 caller | `ToolStart(id,name,args)`, `ToolEnd(result)` |
 | 错误输出 | `ok:false` + 人类可读原因（不抛异常） | `unknown tool: nope` |
 | 不依赖 | llm / agent / context / session / ctl | — |
 

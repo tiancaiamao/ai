@@ -432,7 +432,8 @@ fn run_deferred() {
   let agent = option.unwrap(agent_now(fx))
   let _ = send(agent, Emit([
     types.TextDelta("hello "),
-    types.ToolStart("c1", "bash"),
+    // W-toolstart-args：rawInput 必须携带解析后的 args，客户端才能显示 bash 命令细节。
+    types.ToolStart("c1", "bash", "{\"command\":\"ls -la\"}"),
     types.ToolEnd("c1", true, "file1.txt"),
     types.TokenUsage(12, 100)
   ]))
@@ -440,6 +441,10 @@ fn run_deferred() {
   let f2 = harness.expect_list_str(lab(id, "event order"),
     variants(drop_n(3, chunk)),
     ["agent_message_chunk", "tool_call", "tool_call_update", "usage_update"])
+      let raw_call = list.nth(list.filter(fn(m) { method(m) == "session/update" },
+    drop_n(3, chunk)), 1)
+  let f2b = harness.expect_bool(lab(id, "rawInput carries bash command"),
+        str.index_of(json.write(raw_call), "ls -la") >= 0, true)
   let f3 = assert_count(id, "no deferred result before TurnEnd",
     list.filter(fn(m) { is_response(m) }, drop_n(2, chunk)), 0)
   let _ = send(agent, Emit([types.TurnEnd("done")]))
@@ -449,7 +454,7 @@ fn run_deferred() {
   let f5 = harness.expect_bool(lab(id, "deferred result stopReason"),
     is_response(list.nth(done, 8)) &&
     js(result(list.nth(done, 8)), "stopReason", "") == acp.STOP_END_TURN, true)
-  f1 + f2 + f3 + f4 + f5
+    f1 + f2 + f2b + f3 + f4 + f5
 }
 
 fn run_cancel() {

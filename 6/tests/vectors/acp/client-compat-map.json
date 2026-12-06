@@ -30,7 +30,7 @@
         "name": "tool call maps to ToolStart",
         "replay": false,
         "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read", "kind": "read", "status": "pending", "rawInput": {}}}},
-        "lines": [{"method": "update", "params": {"event": {"type": "ToolStart", "id": "c1", "name": "read"}, "seq": 1}}],
+                "lines": [{"method": "update", "params": {"event": {"type": "ToolStart", "id": "c1", "name": "read", "args": "{}"}, "seq": 1}}],
         "turn_end": false
       },
       {
