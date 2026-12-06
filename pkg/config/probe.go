@@ -83,7 +83,7 @@ func fetchInputModalities(baseURL, modelID string) ([]string, bool, error) {
 		return nil, false, err
 	}
 
-			// Prefer the entry matching the configured model id; fall back to the
+	// Prefer the entry matching the configured model id; fall back to the
 	// single entry carrying metadata (single-model servers like llama.cpp
 	// often report a different id than models.json). Multi-entry payloads
 	// without an id match carry no reliable signal.

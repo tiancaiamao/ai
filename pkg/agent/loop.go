@@ -368,6 +368,6 @@ func isEmptyActionableResponse(msg *agentctx.AgentMessage) bool {
 // agent-visible only, marked with a kind so downstream consumers (persistence,
 // compaction) can recognize it.
 func buildEmptyResponseRetryMessage(attempt int) agentctx.AgentMessage {
-		text := "[system] Your previous response contained no visible content (no text and no tool calls). Respond now with either a tool call or your final answer as text."
+	text := "[system] Your previous response contained no visible content (no text and no tool calls). Respond now with either a tool call or your final answer as text."
 	return agentctx.NewUserMessage(text).WithVisibility(true, false).WithKind("empty_response_retry")
 }
