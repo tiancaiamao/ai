@@ -1,4 +1,4 @@
-// modules/tools/fs.ta — read/write/edit/multi_edit/grep/find/change_workspace。
+// modules/tools/fs.ta — read/write/edit/multi_edit/grep/change_workspace。
 // 约束：文件副作用只经注入的 ExecCtx.fs；子进程只经注入的 Proc；本模块不 import 上层，
 // 也不调用真实的文件或进程副作用原语。
 
@@ -270,7 +270,7 @@ pub fn multi_edit(args, ctx) {
 
 fn proc_call(ctx, argv) {
   match ctx {
-    // find/grep 子进程不注入 env：I6 作用域是 bash 工具的 child env，
+    // grep 子进程不注入 env：I6 作用域是 bash 工具的 child env，
     // W7-2 只覆盖 bash 路径（空表 = 无前缀）。
     types.ExecCtx(cwd, timeout_sec, _, _, _, _, _, _, _, _) ->
       types.ProcCall(argv: argv, stdin: "", cwd: cwd, timeoutSec: timeout_sec,
@@ -337,31 +337,6 @@ pub fn grep(args, ctx, proc) {
         // 恢复原版 Go exec.Command("rg") 的 PATH 语义（grep.go:105-126）。
         let argv = list.append(cons("/usr/bin/env", cons("rg", flags5)), tail)
         command_result(invoke_proc(proc, proc_call(ctx, argv)), limit, "grep")
-      }
-    }
-  }
-}
-
-pub fn find(args, ctx, proc) {
-  let pattern = json.object_get(args, "pattern")
-  if json.is_string(pattern) == false {
-    fail("find: missing string parameter 'pattern'")
-  } else {
-    let default_path = str_arg(args, "path", ".")
-    match resolve(default_path, ctx) {
-      nil -> fail(str.concat("path outside allowed root: ", default_path))
-      search_path -> {
-        let limit0 = int_arg(args, "limit", DEFAULT_MATCH_LIMIT)
-        let limit = if limit0 <= 0 { DEFAULT_MATCH_LIMIT } else { limit0 }
-                // TA process.run 无 PATH 解析（ORIGIN P5-T2a 先例）；/usr/bin/env 前缀
-        // 恢复原版 exec 的 PATH 语义（真实会话中裸名 spawn failed 的修复）。
-        let base = cons("/usr/bin/env", cons("find", cons(search_path,
-          cons("-type", cons("f", cons("-name", cons(json.string_value(pattern), nil)))))))
-        let glob = str_arg(args, "filePattern", "")
-        let argv = if str.length(glob) > 0 {
-          list.append(base, cons("-path", cons(glob, nil)))
-        } else { base }
-        command_result(invoke_proc(proc, proc_call(ctx, argv)), limit, "find")
       }
     }
   }

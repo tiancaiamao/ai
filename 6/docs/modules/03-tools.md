@@ -56,7 +56,6 @@ fn truncate(s: String, maxChars: Int) -> String
 | `edit` | `path`, `oldText`, `newText` | — | 精确匹配，多处匹配时拒绝并列出位置 |
 | `multi_edit` | `path`, `edits[{oldText,newText}]` | — | 顺序执行，前一步失败即整体失败 |
 | `grep` | `pattern` | `path`, `filePattern`, `ignoreCase`, `literal`, `context`, `limit` | `rg` 调用 + 输出归一 |
-| `find` | `pattern` | `path`, `filePattern`, `limit` | `find` 调用 |
 | `find_skill` | — | `query`, `load`, `name` | 读 config 的 skill 索引（只读） |
 | `change_workspace` | `path` | — | 只返回新 cwd，由 ctl 层持有 |
 
@@ -115,7 +114,7 @@ fn truncate(s: String, maxChars: Int) -> String
 | R3.11 | `tools/unknown`, `tools/specs-sorted` |
 
 - **R3.12** `find_skill` 搜索模式输出与原版对齐：每条 `- <name>: <desc>`，有 path 追加 `  Path: <path>` 行，无 path 打 `  (from index — skill may not be currently loaded)`；排序与原版同为双层 relevance rank（旧的「名字字典序」偏离已撤销）：Phase1 对已加载 skill 做 exact=0 / desc 全 token=5 / name 全 token=6 直配，命中者登记 direct 名单、Phase2 不再重排名；Phase2 对未直配条目按 `$HOME/.ai/skill-index.json` 的 aliases=1 / keywords=2 / categories=3 / use_when=4 做 OR 单 token 匹配，index 独有条目以无 path 形式返回且不记 usage；index 在 search 分支经注入 Fs 惰性读一次，读失败 / 坏 JSON 静默降级为无 index（原版在构造时读一次，机制偏离登记于 ORIGIN）；排序后限 5 条，末尾附提示行 `Use find_skill with name=<skill_name> and load=true to read the full skill.`（缺此提示会让模型拿不到加载入口，转向翻文件系统，真实验证见 AionUi 接入 session）。锚点：原版 `pkg/tools/find_skill.go:44-49,175-287,384-402`。
-- **R3.13** 参数校验错误文案与原版逐字对齐（2026-11-26 E2E 实跑发现：ai6 自拟 `read: missing string parameter 'path'` 类文案，模型误用参数时收到与原版不同的报错）：read/change_workspace `invalid path argument`（read.go:104 / change_workspace.go:50）、grep `invalid pattern argument`（grep.go:76）、bash `invalid command argument`（bash.go:117-119）、write `invalid arguments`（write.go:55）、edit `path/oldText/newText must be a string`（edit.go:61/66/74）；find_skill `query parameter is required` 已对齐；find（ai6 自有）保留 `find: missing string parameter 'pattern'`。
+- **R3.13** 参数校验错误文案与原版逐字对齐（2026-11-26 E2E 实跑发现：ai6 自拟 `read: missing string parameter 'path'` 类文案，模型误用参数时收到与原版不同的报错）：read/change_workspace `invalid path argument`（read.go:104 / change_workspace.go:50）、grep `invalid pattern argument`（grep.go:76）、bash `invalid command argument`（bash.go:117-119）、write `invalid arguments`（write.go:55）、edit `path/oldText/newText must be a string`（edit.go:61/66/74）；find_skill `query parameter is required` 已对齐。（ai6 曾有自有 `find` 工具，2026-12-06 移除：原版无同名工具，文件名查找用 bash 即可。）
 
 ## 8. 与原版的锚点
 
