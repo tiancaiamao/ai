@@ -2363,20 +2363,37 @@ fn real_acp(args) {
         acp_io.log(str.concat("acp: config: ", msg))
         2
       }
-      result.Ok(rd) -> {
+            result.Ok(rd) -> {
         let socket_server = acp_register_and_listen(rd)
         let rt = acp_runtime(rd, self())
         let _ = acp_server.start(rt, acp_io.start_conn())
-        receive { _ -> 0 }
-        match socket_server {
-          option.Some(s) -> {
-            let _ = unix.close(s)
-            0
-          }
-          option.None -> 0
+        // 只等 owner 面的收口信号（stdio EOF → rt_shutdown → Closed；ctl stop → 'stopped）。
+        // 通配 receive 会让任何误达消息（如 ctl 回执）提前触发进程退出。
+        receive {
+          Closed -> acp_finish(socket_server)
+          'stopped -> acp_finish(socket_server)
+          _ -> real_acp_wait(socket_server)
         }
       }
     }
+  }
+}
+
+fn real_acp_wait(socket_server) {
+  receive {
+    Closed -> acp_finish(socket_server)
+    'stopped -> acp_finish(socket_server)
+    _ -> real_acp_wait(socket_server)
+  }
+}
+
+fn acp_finish(socket_server) {
+  match socket_server {
+    option.Some(s) -> {
+      let _ = unix.close(s)
+      0
+    }
+    option.None -> 0
   }
 }
 
