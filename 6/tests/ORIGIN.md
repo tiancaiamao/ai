@@ -2340,6 +2340,39 @@ tinyactor PR #596 / `884e322a18c6` 合入其 stdlib 后按用户决策 revert—
   缓冲）与 done 后 decode 两条真覆盖在 ai6 侧测试中原样保留。
 - **测试**：`tests/wire_sse_test.ta`（25 checks）、`tests/wire_chunked_test.ta`
   （27 checks），随 `make test` 的 `tests/*_test.ta` glob 自动进门。
-- **vendor 说明**：vendor pin 暂停在 `e065920`（无 sse/chunked）；本回移后 ai6
-  对这两个模块零 stdlib 依赖，`make build` / `make test` 直接验证。
-  `6/tinyactor.deps` / `6/tinyactor.lock` 等 tinyactor 侧 revert 合并后由主控统一刷新。
+- **vendor 说明**：vendor pin 已刷新（`6/tinyactor.lock` sha `c83b30c42e28`，
+  deps ref `main`）；该 pin 的 tinyactor `lib/` 已无 sse/chunked（上游 revert
+  生效），本回移后 ai6 对这两个模块零 stdlib 依赖，`make build` / `make test`
+  直接验证。CI（PR #464 ta-tests job）checkout `main` 后按 lock sha 精确落位。
+
+## 已知开放项（PR #464 review 登记，2026-12-07）
+
+review verdict = patch is correct（3 findings：#3 文档、#2 登记、#1 缓解+登记）。
+以下两条为**登记不修复**的已知开放项，后续另立任务处理。
+
+### accept_loop 瞬态 Err 静默（finding #1，medium）
+
+`src/transport.ta` `accept_loop` 的 `tcp.accept` Err 分支：`lib/net.ta` 的
+`net_accept` 把非 EAGAIN 的 errno 全归 `Err(IoErr(errno))`，与 stop 关闭唤醒的
+EBADF **不可区分**。fd 耗尽（EMFILE）/ECONNABORTED 等瞬态错误发生时，worker
+会误判为 stop 唤醒静默退出（阻塞等 TAcceptStop，stop 不来则 worker 永久失聪），
+且此前无任何日志可取证。
+
+- **已做（最小缓解，控制流不变）**：Err 分支补一行 stderr 可观测
+  （`ai: transport accept error (errno N)`，格式对齐 `src/main.ta` 的
+  `ai: ` 前缀与 `src/deps.ta` 的 `errno N` 风格；Err 变体解构
+  `tcp.IoErr(n)` 取 errno 线索）。行为上仍只对 TAcceptStop 唤醒退出。
+- **完整修复（另立任务）**：需 tinyactor 侧 errno 语义透传（如
+  accept-after-stop 的 EBADF 显式通道或 errno 白名单），ai6 侧才能安全区分
+  「stop 唤醒」与「瞬态错误 + 可选重试」。
+
+### MirrorSink 结构性竞态（finding #2，low）
+
+`src/main.ta` `acp_event_mirror_loop`：`cur`（当前 acp_server sink pid）跨
+turn 共享、可被 `MirrorSink(sink)` 随时重定。若在旧 turn 事件仍在途时重定
+sink，在途事件会按重定后的 `cur` 转发，可能落错连接。当前每 serve 只有单个
+sink、重定仅发生在连接重建时序下，**巧合不可触发**；后续若引入每连接独立
+sink / 并发多连接，该结构性竞态会被踩。
+
+- **登记不修复**：现有装配下无触发路径；改动方向（per-connection sink +
+  事件代际标记）与 transport/acp 连接生命周期重构耦合，另立任务。

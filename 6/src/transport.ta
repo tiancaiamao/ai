@@ -18,6 +18,7 @@ import "tinyactor:lib/tcp"
 import "tinyactor:lib/timer"
 import "tinyactor:lib/time"
 import "tinyactor:lib/down" as down
+import "tinyactor:lib/file"
 
 // 有界同步收口（健壮性补强）：对外同步 API 都带唯一 tag + timer 兜底超时，
 // conns/ctl actor 死亡或无响应时调用方得到 -1，不永久阻塞。tag = time.now_ms()：
@@ -120,7 +121,19 @@ fn accept_loop(listener, conns, ctl_pid, server_pid) {
           let _ = send(self(), TAccept)
           accept_loop(listener, conns, ctl_pid, server_pid)
         }
-        result.Err(_) -> {
+                result.Err(e) -> {
+          // finding #1 最小缓解（tests/ORIGIN.md「已知开放项 accept_loop 瞬态
+          // Err 静默」）：非 EAGAIN errno 全归 Err(IoErr)，与 stop 的 EBADF
+          // 唤醒不可区分，fd 耗尽/ECONNABORTED 等瞬态此前无任何日志。这里只补
+          // 一行 stderr 可观测（格式对齐 main.ta 的 "ai: " 前缀 + deps.ta 的
+          // "errno N" 风格），控制流不变——仍只对 TAcceptStop 唤醒退出。
+          let clue = match e {
+            tcp.IoErr(n) -> str.concat("errno ", str.from_int(n))
+            _ -> "non-io err"
+          }
+          let _ = file.write("/dev/stderr",
+            str.concat("ai: transport accept error (",
+              str.concat(clue, ")\n")))
           receive {
             TAcceptStop -> {
               0

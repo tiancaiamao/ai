@@ -43,7 +43,7 @@ context compaction、session WAL 与 trace。目录：`/Users/genius/project/ai6
   - `maxTurns`（默认 0 = 不限）计的是内层工具回合数，不是外层 turn 数。
 - 模块依赖单向：`common ← llm / tools / trace ← agent ← ctl ← CLI`，无环。
   所有副作用通过 `Deps` 注入，测试里可替换为 fake。
-- 通用基础能力（数据结构、json、sse/chunked 帧解析等跨项目复用的）放 TinyActor 仓库标准库，不在 ai6 里手写第二份；仅单个项目使用的模块放项目内（如 `modules/llm/wire/{sse,chunked}.ta`，它们依赖 ai6 的 `types`/`common`，不该上移）。
+- 通用基础能力（数据结构、json 等跨项目复用的）放 TinyActor 仓库标准库，不在 ai6 里手写第二份；单项目使用的模块不进标准库，放项目内（用户决策：标准库只收最通用内容；如 `modules/llm/wire/{sse,chunked}.ta` 只服务 ai6 的流式解码，不申请上移）。
 
 ## 验证纪律
 
