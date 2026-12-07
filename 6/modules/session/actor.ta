@@ -5,7 +5,6 @@
 
 import "ai6:modules/session/format" as format
 import "ai6:modules/common" as common
-import "tinyactor:lib/bool" as bool
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -13,6 +12,13 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/path" as path
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
 
 const DEFAULT_SNAPSHOT_INTERVAL = 100
 const MAX_ENTRY_BYTES = 4194304
@@ -133,18 +139,24 @@ fn pad5(n) {
 
 
 fn js(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
 }
 
 fn ji(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_int(v) { json.int_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_int(v) { json.int_value(v) } else { default }
+  } else { default }
 }
 
 fn jb(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_bool(v) { json.bool_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_bool(v) { json.bool_value(v) } else { default }
+  } else { default }
 }
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
@@ -230,7 +242,7 @@ fn deps_fs(deps) {
 }
 
 fn state_seq(s) { ji(s, "lastSeq", 0) }
-fn state_messages(s) { json.array_items(json.object_get(s, "messages")) }
+fn state_messages(s) { arr_of(s, "messages") }
 
 fn state_last_id(s) {
   let v = json.object_get(s, "lastEntryId")
@@ -490,7 +502,7 @@ fn bad_timestamp_count(lines) {
       result.Err(_) -> n
       result.Ok(v) -> {
         let ts = js(v, "timestamp", "")
-        if ts != "" && bool.not(format.timestamp_is_rfc3339(ts)) { n + 1 } else { n }
+        if ts != "" && !(format.timestamp_is_rfc3339(ts)) { n + 1 } else { n }
       }
     }
   }, 0, lines)
@@ -695,7 +707,7 @@ fn recent_join(lines, seq, first, compact_id, loaded, acc) {
       result.Err(_) -> recent_join(rest, seq, first, compact_id, loaded, acc)
       result.Ok(e) -> {
         let parent = js(e, "parentId", "")
-        let fixed = if first && parent != "" && bool.not(list.member(parent, loaded)) {
+        let fixed = if first && parent != "" && !(list.member(parent, loaded)) {
           compact_id
         } else { parent }
         let e2 = json.JObj(dict.insert(json.object_dict(e), "parentId",
@@ -900,8 +912,8 @@ fn tool_call_block(call) {
 }
 
 fn message_object(payload, ts) {
-  let blocks = json.array_items(json.object_get(payload, "content"))
-  let calls = list.map(tool_call_block, json.array_items(json.object_get(payload, "toolCalls")))
+  let blocks = arr_of(payload, "content")
+  let calls = list.map(tool_call_block, arr_of(payload, "toolCalls"))
   let fields = [
     dict.Entry("content", json.JArr(list.append(blocks, calls))),
     dict.Entry("role", json.JStr(js(payload, "role", "user"))),

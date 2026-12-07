@@ -1,5 +1,7 @@
-# ai6 的 TinyActor 依赖：一行一棵树，<树名> <本地目录>。
-# ai6 = 本仓库自身（测试用 "ai6:tests/..." 导入）；tinyactor = TA 工具链与标准库。
-# vendor/ 由 `make vendor` 生成，不入库。
+# ai6 的 TinyActor 依赖：一行一棵树，<树名> <来源> [<ref>]（tinyactor #575 契约）。
+# ai6 = 本仓库自身（测试用 "ai6:tests/..." 导入）；
+# tinyactor = TA 工具链与标准库，远端 pin：ref 由 tinyactor.lock 钉死成 sha，
+# 分支/主干漂移不跟随（要跟新 head 用 `tinyactor vendor --update`）。
+# vendor/ 由 `make vendor` 生成，不入库；tinyactor.lock 入库。
 ai6	.
-tinyactor	/Users/genius/project/tinyactor-ai6-baseline
+tinyactor	git+https://github.com/tiancaiamao/tinyactor	main

@@ -26,7 +26,7 @@ type LogGet { LogGet(reply : Pid) }
 type LogState { LogState(lines : List(String)) }
 
 fn log_collector(xs) {
-  match recv() {
+  receive {
     LogMsg(line) -> log_collector(cons(line, xs))
     LogGet(reply) -> {
       let _ = send(reply, LogState(list.reverse(xs)))

@@ -1,0 +1,577 @@
+// tests/origin_check.ta — W9-1（G9.1 + G9.6）：规则↔向量双向门 + 来源纪律（ta 版）。
+//
+// W15：由 tests/rule_vector_check.py 移植，消除 ai6 门禁对 python3 的依赖。
+// 语义与 python 版逐条等价（差异验证记录见 tests/ORIGIN.md W15 节）：
+//   - 退出码：0 = 通过；1 = 违规（任何一项检查失败）。
+//   - 违规文案逐条同形（能定位到文件 / 规则 ID）。
+//   - 遍历顺序：向量按路径排序；C/D 检查按清单顺序；幽灵引用按规则 ID 排序。
+//   - R 家族→文档映射、G9.6 来源类别关键词、规则编号扫描语义
+//     （`R<m>.<n>` 且前面不是字母/数字，文档侧编号后不是数字）。
+//   - repo_root 参数：缺省 = 本脚本所在目录的上一级；变异演练传 /tmp 副本根。
+//   - ORIGIN_MD 环境变量覆盖 ORIGIN.md 路径（空串视同未设，与 python 一致）。
+// python 版（tests/rule_vector_check.py）保留为差异验证对照，不进任何门禁。
+//
+// 与 python 版的一处有意差异：违规明细走 stdout（ta 无 stderr 原语），
+// 已登记 tinyactor docs/ux-log.md；门禁判据只看退出码，不受影响。
+//
+// 用法: $(TA) run tests/origin_check.ta [repo_root]
+
+import "tinyactor:lib/cmp"
+import "tinyactor:lib/dict"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/option"
+import "tinyactor:lib/os"
+import "tinyactor:lib/path"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
+// 检查全程的可变状态：msgs 违规明细（逆序积累，输出前 reverse）、
+// declared 规则ID -> 引用它的向量 ID 列表、seen_ids 已见向量 ID 集合。
+pub type GateState {
+  GateState(msgs, declared, seen_ids)
+}
+
+// 中间结果构造器（ta 列表同构， heterogeneous 组用 ADT 承载）。
+pub type Digits {
+  Digits(text, next)
+}
+
+pub type RuleMatch {
+  RuleMatch(fam, num, next)
+}
+
+pub type RuleRef {
+  RuleRef(fam, num)
+}
+
+// 文档侧扫描的线程状态（msgs + 已打开文档的编号集合 + 打开失败标记）。
+pub type DocsState {
+  DocsState(msgs, docs, broke)
+}
+
+// ---------- 字符原语（规则编号扫描语义，对齐 RULE_RE） ----------
+
+fn is_digit(c) { c >= 48 && c <= 57 }
+
+fn is_alnum(c) {
+  is_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// substring 存在性（G9.6 类别关键词 / ORIGIN 条目命中）。
+fn has(s, sub) { str.index_of(s, sub) != -1 }
+
+// AC\d：任意位置 "AC" 后紧跟 ASCII 数字。
+fn has_ac_digit(s, i) {
+  if i + 2 >= str.length(s) {
+    false
+  } else if str.char_at(s, i) == 65 && str.char_at(s, i + 1) == 67 &&
+      is_digit(str.char_at(s, i + 2)) {
+    true
+  } else {
+    has_ac_digit(s, i + 1)
+  }
+}
+
+// G9.6 来源类别关键词（与 python SOURCE_CATEGORIES 的 alternation 逐条对应）。
+fn cat_origin_anchor(source) {
+  has(source, "原源码") || has(source, "原版") || has(source, "原项目") ||
+  has(source, "逐字锚点") || has(source, "/Users/genius/project/ai/")
+}
+
+fn cat_measured(source) { has(source, "实测") || has(source, "实跑") }
+
+fn cat_spec_derived(source) {
+  has(source, "规格推导") || has(source, "设计推导") || has(source, "设计契约") ||
+  has(source, "设计:") || has(source, "设计：") || has(source, "契约") ||
+  has(source, "裁定") || has(source, "审计") || has(source, "评测反馈") ||
+  has(source, "回归") || has(source, "GAPS") || has_ac_digit(source, 0) ||
+  has(source, "T-U")
+}
+
+fn cat_user_accept(source) { has(source, "用户") }
+
+fn cat_pge_task(source) {
+  has(source, ".pge") || has(source, "task-") || has(source, "任务书")
+}
+
+fn source_categorized(source) {
+  cat_origin_anchor(source) || cat_measured(source) || cat_spec_derived(source) ||
+  cat_user_accept(source) || cat_pge_task(source)
+}
+
+// 占位符集合（与 python PLACEHOLDER_SOURCES 一致，lower 后比对）+ 长度下限。
+fn placeholder_source(stripped) {
+  let low = str.lower(stripped)
+  low == "" || low == "todo" || low == "tbd" || low == "待定" ||
+  low == "placeholder" || low == "n/a" || low == "na" || low == "none" ||
+  str.length(stripped) < 8
+}
+
+// 违规明细定位后缀 " (<rel>)"。
+fn at_rel(msg, rel) {
+  str.concat(msg, str.concat(" (", str.concat(rel, ")")))
+}
+
+// ---------- R 家族 → 文档映射（含 R 家族唯一归属） ----------
+
+fn family_doc(fam) {
+  if fam == "1" { "01-config" }
+  else if fam == "2" { "02-llm" }
+  else if fam == "3" { "03-tools" }
+  else if fam == "4" { "04-session" }
+  else if fam == "5" { "05-context" }
+  else if fam == "6" { "06-agent" }
+  else if fam == "7" { "07-ctl-subagent" }
+  else if fam == "8" { "08-trace" }
+  else if fam == "10" { "10-acp" }
+  else { nil }
+}
+
+// ---------- 规则编号扫描（等价 (?<![A-Za-z0-9])R(\d+)\.(\d+)） ----------
+
+// 从 i 起取最长 ASCII 数字串。
+fn take_digits(s, i, acc) {
+  if i < str.length(s) && is_digit(str.char_at(s, i)) {
+    take_digits(s, i + 1, str.concat(acc, str.from_int(str.char_at(s, i) - 48)))
+  } else {
+    Digits(acc, i)
+  }
+}
+
+// s[i] == 'R' 时尝试一个完整匹配。
+fn rule_at(s, i) {
+  if i > 0 && is_alnum(str.char_at(s, i - 1)) {
+    nil
+  } else {
+            let a = take_digits(s, i + 1, "")
+    let fam = match a { Digits(t, _) -> t }
+    let j = match a { Digits(_, n) -> n }
+    if fam == "" {
+      nil
+    } else if j < str.length(s) && str.char_at(s, j) == 46 {
+      let b = take_digits(s, j + 1, "")
+      let num = match b { Digits(t, _) -> t }
+      let k = match b { Digits(_, n) -> n }
+      if num == "" { nil } else { RuleMatch(fam, num, k) }
+    } else {
+      nil
+    }
+  }
+}
+
+// source 里全部规则编号（按出现顺序）。
+fn rule_matches(s, i, acc) {
+  if i >= str.length(s) {
+    list.reverse(acc)
+  } else if str.char_at(s, i) == 82 {
+    match rule_at(s, i) {
+      nil -> rule_matches(s, i + 1, acc)
+      RuleMatch(f, n, k) -> rule_matches(s, k, cons(RuleRef(f, n), acc))
+    }
+  } else {
+    rule_matches(s, i + 1, acc)
+  }
+}
+
+// 规则全名 "<doc>:R<fam>.<num>"。
+fn rule_name(doc, fam, num) {
+  str.concat(doc, str.concat(":R", str.concat(fam, str.concat(".", num))))
+}
+
+// 规则编号 "R<fam>.<num>"（文档存在性集合的键）。
+fn rule_id(fam, num) {
+  str.concat("R", str.concat(fam, str.concat(".", num)))
+}
+
+// 向 source 提取规则并并入 declared；未映射家族 → 违规（出现顺序）。
+fn check_rules(state, vid, rel, matches) {
+  if null?(matches) {
+    state
+  } else {
+    let m = car(matches)
+    let s1 = match m {
+      RuleRef(fam, num) -> {
+        let doc = family_doc(fam)
+        if null?(doc) {
+          // python 文案："规则家族 R%s 无归属文档（清单映射缺失）: %s (%s)"
+          //             % (fam, m.group(0), vid) —— 无 rel 后缀。
+          let msg = str.concat(
+            str.concat("规则家族 R", str.concat(fam,
+              str.concat(" 无归属文档（清单映射缺失）: ", rule_id(fam, num)))),
+            str.concat(" (", str.concat(vid, ")")))
+          match state {
+            GateState(msgs, d, s) -> GateState(cons(msg, msgs), d, s)
+          }
+        } else {
+          let rule = rule_name(doc, fam, num)
+          match state {
+            GateState(msgs, d, s) -> {
+              let prior = match dict.get(d, rule) {
+                option.Some(lst) -> lst
+                option.None -> nil
+              }
+              GateState(msgs, dict.insert(d, rule, cons(vid, prior)), s)
+            }
+          }
+        }
+      }
+    }
+    check_rules(s1, vid, rel, cdr(matches))
+  }
+}
+
+// ---------- 文档侧规则存在性 ----------
+// python 是逐规则 re.search（左右界都查全文）；这里每个文档只扫描一次，
+// 收集全部满足左右界的编号成集合再查。判定逐条一致：编号取最长数字段，
+// "R1.10" 不会命中 "R1.101"（右界），"xR1.10" 不命中（左界）。
+
+fn doc_rule_ids_scan(text, i, acc) {
+  if i >= str.length(text) {
+    acc
+  } else if str.char_at(text, i) == 82 {
+    match rule_at(text, i) {
+      nil -> doc_rule_ids_scan(text, i + 1, acc)
+      RuleMatch(f, n, k) -> {
+        let rest = take_digits(text, k, "")
+        let no_more = match rest { Digits(t, _) -> t == "" }
+        if no_more {
+          // 右界满足：编号后的字符不是数字，登记并跳过整个编号。
+          doc_rule_ids_scan(text, k, dict.insert(acc,
+            rule_id(f, n), true))
+        } else {
+          // 右界不满足：这个 'R' 起点不构成合法编号（与 re.search 同判定）。
+          doc_rule_ids_scan(text, i + 1, acc)
+        }
+      }
+    }
+  } else {
+    doc_rule_ids_scan(text, i + 1, acc)
+  }
+}
+
+// ---------- 向量发现（tests/vectors/**/*.json，按路径排序） ----------
+
+fn endswith_json(name) {
+  let n = str.length(name)
+  n > 5 && str.substr(name, n - 5, 5) == ".json"
+}
+
+fn walk_json(dir, rel_prefix, acc) {
+  match fs.list_dir(dir) {
+    result.Err(_) -> acc
+    result.Ok(entries) -> walk_entries(list.sort(cmp.str_cmp, entries),
+      dir, rel_prefix, acc)
+  }
+}
+
+fn walk_entries(entries, dir, rel_prefix, acc) {
+  if null?(entries) {
+    acc
+  } else {
+    let name = car(entries)
+    let rel = str.concat(str.concat(rel_prefix, "/"), name)
+    let abs = str.concat(str.concat(dir, "/"), name)
+    // 目录判据：list_dir 成功即目录（文件返回 Err）。
+    match fs.list_dir(abs) {
+      result.Ok(_) -> walk_entries(cdr(entries), dir, rel_prefix,
+        walk_json(abs, rel, acc))
+      result.Err(_) -> {
+        let acc2 = if endswith_json(name) { cons(rel, acc) } else { acc }
+        walk_entries(cdr(entries), dir, rel_prefix, acc2)
+      }
+    }
+  }
+}
+
+// ---------- 逐向量检查（A 正向 + B G9.6） ----------
+
+fn missing_fields(msgs, v, keys, rel) {
+  if null?(keys) {
+    msgs
+  } else {
+    let f = json.object_get(v, car(keys))
+    // python 的 `key not in vec`：缺键才算缺，显式 null 值算存在。
+    let msgs2 = if null?(f) && !(json.is_null(f)) {
+      cons(str.concat(str.concat("向量缺字段 ", car(keys)),
+        str.concat(": ", rel)), msgs)
+    } else {
+      msgs
+    }
+    missing_fields(msgs2, v, cdr(keys), rel)
+  }
+}
+
+fn check_vector(state, rel, v, origin_text) {
+  // A. 必填字段（顺序 id/module/source/normalize）。
+  let s0 = match state {
+    GateState(msgs, d, s) -> GateState(
+      missing_fields(msgs, v, ["id", "module", "source", "normalize"], rel),
+      d, s)
+  }
+  let vid_json = json.object_get(v, "id")
+  let vid = if json.is_string(vid_json) { json.string_value(vid_json) }
+            else if json.is_int(vid_json) { str.from_int(json.int_value(vid_json)) }
+            else { nil }
+  if null?(vid) {
+    s0
+  } else {
+    match s0 {
+      GateState(msgs0, declared, seen) -> {
+        // 重复 ID 检查（先查后记，与 python 同）。
+        let msgs1 = if dict.has_key(seen, vid) {
+          cons(at_rel(str.concat("向量 ID 重复: ", vid), rel), msgs0)
+        } else {
+          msgs0
+        }
+        let seen2 = dict.insert(seen, vid, true)
+        // ORIGIN.md 条目必须存在。
+        let msgs2 = if !(has(origin_text, vid)) {
+          cons(at_rel(str.concat("ORIGIN 缺失条目: ", vid), rel), msgs1)
+        } else {
+          msgs1
+        }
+        let source_json = json.object_get(v, "source")
+        let source = if json.is_string(source_json) {
+          json.string_value(source_json)
+        } else {
+          ""
+        }
+        let stripped = str.trim(source)
+        if placeholder_source(stripped) {
+          // 占位符：报违规且不再做类别/规则提取（python continue 语义）。
+          GateState(cons(at_rel(str.concat("G9.6 来源为空/占位符: ", vid), rel),
+            msgs2), declared, seen2)
+        } else {
+          let msgs3 = if !(source_categorized(source)) {
+            // 与 python sorted(SOURCE_CATEGORIES) 的字面量序一致。
+            cons(at_rel(str.concat(str.concat("G9.6 来源不属于约定类别 ",
+              "['.pge 任务推导', '原源码/原版锚点', '实测', '用户验收场景', '规格推导/设计推导']"),
+              str.concat(": ", vid)), rel), msgs2)
+          } else {
+            msgs2
+          }
+          check_rules(GateState(msgs3, declared, seen2), vid, rel,
+            rule_matches(source, 0, nil))
+        }
+      }
+    }
+  }
+}
+
+fn check_vectors(state, rels, root, origin_text) {
+  if null?(rels) {
+    state
+  } else {
+    let rel = car(rels)
+    let abs = str.concat(str.concat(root, "/"), rel)
+    match json.try_load(abs) {
+      result.Err(msg) -> {
+        let s = match state {
+          GateState(msgs, d, s2) -> GateState(
+            cons(str.concat(str.concat("向量 JSON 解析失败: ", rel),
+              str.concat(" (", str.concat(msg, ")"))), msgs), d, s2)
+        }
+        check_vectors(s, cdr(rels), root, origin_text)
+      }
+      result.Ok(v) -> check_vectors(check_vector(state, rel, v, origin_text),
+        cdr(rels), root, origin_text)
+    }
+  }
+}
+
+// ---------- 清单与文档（C 反向覆盖 + D 幽灵引用/文档存在性） ----------
+
+fn manifest_rules(m) {
+  list.map(fn(x) { json.string_value(x) },
+    arr_of(m, "rules"))
+}
+
+// C. 反向：清单里每条规则必须至少被一个现存向量引用。
+fn check_coverage(state, rules, declared) {
+  if null?(rules) {
+    state
+  } else {
+    let rule = car(rules)
+    let covered = match dict.get(declared, rule) {
+      option.Some(_) -> true
+      option.None -> false
+    }
+    let s = if covered {
+      state
+    } else {
+      match state {
+        GateState(msgs, d, s2) -> GateState(
+          cons(str.concat("清单规则无向量覆盖（被删向量/删引用？）: ", rule),
+            msgs), d, s2)
+      }
+    }
+    check_coverage(s, cdr(rules), declared)
+  }
+}
+
+// D. 幽灵引用：向量声明的规则必须都在清单里（规则 ID 升序）。
+fn check_ghosts(state, rules, manifest, declared) {
+  if null?(rules) {
+    state
+  } else {
+    let rule = car(rules)
+    let s = if list.member(rule, manifest) {
+      state
+    } else {
+      let vids = match dict.get(declared, rule) {
+        option.Some(lst) -> list.take(3, list.sort(cmp.str_cmp, lst))
+        option.None -> nil
+      }
+      match state {
+        GateState(msgs, d, s2) -> GateState(
+          cons(str.concat(str.concat("幽灵规则引用（不在清单）: ", rule),
+            str.concat(" <- ", str.join(vids, ", "))), msgs), d, s2)
+      }
+    }
+    check_ghosts(s, cdr(rules), manifest, declared)
+  }
+}
+
+// D. 清单规则必须真实存在于对应 docs/modules 文档（文档按需打开并缓存）。
+// 与 python 一致：打不开的文档只在首个命中规则处报一次，其后跳过。
+fn check_docs(ds, rules, root) {
+  if null?(rules) {
+    ds
+  } else {
+    let rule = car(rules)
+    let colon = str.index_of(rule, ":")
+    let doc = str.substr(rule, 0, colon)
+    let rid = str.substr(rule, colon + 1, str.length(rule) - colon - 1)
+    let doc_path = str.concat(str.concat(root, "/docs/modules/"),
+      str.concat(doc, ".md"))
+    let next = match ds {
+      DocsState(msgs, docs, broke) -> {
+        if dict.has_key(broke, doc_path) {
+          DocsState(msgs, docs, broke)
+        } else if dict.has_key(docs, doc_path) {
+          let ids = match dict.get(docs, doc_path) {
+            option.Some(set) -> set
+            option.None -> dict.str_new()
+          }
+          if dict.has_key(ids, rid) {
+            DocsState(msgs, docs, broke)
+          } else {
+            DocsState(cons(at_rel(str.concat("清单规则不存在于文档: ", rule),
+              doc_path), msgs), docs, broke)
+          }
+        } else {
+          match fs.read_range(doc_path, 0, 16 * 1024 * 1024) {
+            result.Err(_) -> {
+              DocsState(cons(at_rel(str.concat("清单规则文档打不开: ", rule),
+                doc_path), msgs), docs, dict.insert(broke, doc_path, true))
+            }
+            result.Ok(text) -> {
+              let ids = doc_rule_ids_scan(text, 0, dict.str_new())
+              if dict.has_key(ids, rid) {
+                DocsState(msgs, dict.insert(docs, doc_path, ids), broke)
+              } else {
+                DocsState(cons(at_rel(str.concat("清单规则不存在于文档: ",
+                  rule), doc_path), msgs),
+                  dict.insert(docs, doc_path, ids), broke)
+              }
+            }
+          }
+        }
+      }
+    }
+    check_docs(next, cdr(rules), root)
+  }
+}
+
+// ---------- 入口 ----------
+
+fn report(msgs, n_vectors, n_rules, n_declared) {
+  if null?(msgs) {
+    let head = str.concat("rule-vector-check: PASS (",
+      str.concat(str.from_int(n_vectors), " vectors"))
+    let mid = str.concat(head, str.concat(", ",
+      str.concat(str.from_int(n_rules), " manifest rules"))
+    )
+    print(str.concat(mid, str.concat(", ",
+      str.concat(str.from_int(n_declared), " covered)"))))
+    0
+  } else {
+    let ordered = list.reverse(msgs)
+    list.each(fn(m) { print(str.concat("rule-vector-check FAIL: ", m)) },
+      ordered)
+    print(str.concat("rule-vector-check: FAIL (",
+      str.concat(str.from_int(list.length(ordered)), " 条违规)")))
+    1
+  }
+}
+
+fn main() {
+  let argv = os.args()
+  let root = if list.length(argv) > 1 {
+    list.nth(argv, 1)
+  } else {
+    // 缺省 = 本脚本所在目录的上一级（python 的 dirname(SCRIPT_DIR)）。
+    let cwd = match fs.cwd() {
+      result.Ok(p) -> p
+      result.Err(_) -> "."
+    }
+    path.dirname(path.dirname(path.join(cwd, list.nth(argv, 0))))
+  }
+  let origin_md = match os.getenv("ORIGIN_MD") {
+    option.Some(p) -> if p == "" { default_origin_md(root) } else { p }
+    option.None -> default_origin_md(root)
+  }
+
+  // 清单（解析失败 = 门禁失败，与 python 的未捕获异常同为非零退出）。
+  let manifest = match json.try_load(str.concat(str.concat(root,
+    "/tests"), "/rule-manifest.json")) {
+    result.Err(msg) -> {
+      print(str.concat("rule-vector-check: manifest 加载失败: ", msg))
+      os.exit(1)
+    }
+    result.Ok(m) -> m
+  }
+  let rules = manifest_rules(manifest)
+
+  let origin_text = match fs.read_range(origin_md, 0, 64 * 1024 * 1024) {
+    result.Err(_) -> ""
+    result.Ok(text) -> text
+  }
+
+  let vdir = str.concat(str.concat(root, "/tests"), "/vectors")
+  let rels = list.sort(cmp.str_cmp, walk_json(vdir, "tests/vectors", nil))
+
+  let s0 = GateState(nil, dict.str_new(), dict.str_new())
+  let s1 = if null?(rels) {
+    GateState(cons(str.concat("未找到任何向量文件: ", vdir), nil),
+      dict.str_new(), dict.str_new())
+  } else {
+    check_vectors(s0, rels, root, origin_text)
+  }
+
+  let declared = match s1 { GateState(_, d, _) -> d }
+  let s2 = check_coverage(s1, rules, declared)
+  let s3 = check_ghosts(s2, list.sort(cmp.str_cmp, dict.keys(declared)),
+    rules, declared)
+  let ds = match s3 { GateState(msgs, _, _) -> DocsState(msgs,
+    dict.str_new(), dict.str_new()) }
+  let ds2 = check_docs(ds, rules, root)
+  let msgs = match ds2 { DocsState(m, _, _) -> m }
+
+  let rc = report(msgs, list.length(rels), list.length(rules),
+    dict.size(declared))
+  if rc == 1 { os.exit(1) }
+}
+
+fn default_origin_md(root) {
+  str.concat(str.concat(root, "/tests"), "/ORIGIN.md")
+}

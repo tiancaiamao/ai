@@ -7,7 +7,7 @@ import "ai6:modules/config" as config
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/llm/sse" as sse
 import "ai6:modules/llm/types" as types
-import "tinyactor:lib/chunked" as chunked
+import "ai6:modules/llm/wire/chunked" as chunked
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/option" as option
 import "tinyactor:lib/result" as result

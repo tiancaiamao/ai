@@ -45,3 +45,60 @@ jobs:
           name: coverage
           path: coverage.out
           retention-days: 7
+
+  # 6/ tinyactor 侧门禁（W15）：checkout pinned ref 的 tinyactor 并构建工具链，
+  # 再跑 6/ 的 vendor + 单测 + 场景门 + 离线 smoke。
+  # check-real / test-e2e / test-corpus 不进 CI（真实模型 / 真实 HOME 语料）。
+  ta-tests:
+    name: Tinyactor (6/) Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ai
+        uses: actions/checkout@v4
+
+      - name: Checkout tinyactor (main, then pin to 6/tinyactor.lock sha)
+        uses: actions/checkout@v4
+        with:
+          repository: tiancaiamao/tinyactor
+          ref: main
+          # lock sha 是 main 历史上的祖先，浅克隆（depth=1）取不到，需要全历史。
+          fetch-depth: 0
+          path: tinyactor
+
+      - name: Pin tinyactor to 6/tinyactor.lock sha
+        run: |
+          sha=$(awk '$1 == "tinyactor" { print $4 }' 6/tinyactor.lock)
+          test -n "$sha" || { echo "6/tinyactor.lock: no tinyactor sha" >&2; exit 1; }
+          echo "pinning tinyactor to $sha"
+          git -C tinyactor checkout --detach "$sha"
+
+      - name: Build tinyactor toolchain
+        run: make -C tinyactor
+
+      # 安装根契约（tinyactor #573 / PR #575）：分发单位是安装根——tavm /
+      # tinyactor / lib/*.so / lib/*.ta / lib/bootstrap.tabc 必须同树配套，
+      # 且 bootstrap.tabc 最后拷（种子必须比 lib/bootstrap/*.ta 新），否则
+      # checkout 的 mtime 偏斜会让 ensure_tavm_driver 在运行期触发 driver
+      # seed 自重建，而裸 clone 里重建解析模块需要 vendor/ → 直接失败。
+      # 注：pin（6/tinyactor.lock，现 c83b30c…）已越过 #573 / PR #575，
+      # 直接用 `make install PREFIX` 装出同构安装根（tavm/tinyactor 在根、
+      # lib/bootstrap.tabc 最后拷，与手工拼装布局逐项一致）。
+      # 裸 clone 只用于构建，不作为 TINYACTOR_HOME。
+      - name: Install toolchain into install root (ta-home)
+        run: make -C tinyactor install PREFIX=$GITHUB_WORKSPACE/ta-home
+
+      - name: Vendor pinned deps
+        run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
+
+      - name: Run ta tests
+        run: make -C 6 test TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
+
+      - name: Run scenario tests
+        run: make -C 6 test-scenarios TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
+
+      - name: Run offline smoke
+        # W15-fix3: slow-runner scaling knob for turn-completion timeouts (default 1 locally).
+        env:
+          AI6_SMOKE_SLOW: '8'
+        run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home

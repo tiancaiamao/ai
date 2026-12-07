@@ -40,13 +40,24 @@ type CommandEvents {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
+}
+
+fn jb(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
@@ -255,7 +266,7 @@ fn handle_line(agent, deps, entries, subscribers, busy, pending, pendingSteer,
         reply_line(deps, socket, protocol.result_json(id, value))
         ServerState(entries, subscribers, busy, pending, pendingSteer, session_id, write_failures)
       } else if method == "subscribe" {
-        let live = json.bool_value(json.object_get(params, "liveOnly"))
+        let live = jb(params, "liveOnly", false)
         if live {
           // send --wait 专用：只登记订阅者，不回放历史。历史事件属于上个 turn，
           // 原版 PromptAsync 之后的 update 流里不会出现（subcommand/send/send.go:115-146）。

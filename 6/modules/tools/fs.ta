@@ -72,13 +72,17 @@ fn resolve(requested, ctx) {
 }
 
 fn int_arg(args, key, default) {
-  let v = json.object_get(args, key)
-  if json.is_int(v) { json.int_value(v) } else { default }
+  if json.is_object(args) {
+    let v = json.object_get(args, key)
+    if json.is_int(v) { json.int_value(v) } else { default }
+  } else { default }
 }
 
 fn str_arg(args, key, default) {
-  let v = json.object_get(args, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(args) {
+    let v = json.object_get(args, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
 }
 
 fn bool_arg(args, key) {

@@ -58,6 +58,13 @@ import "tinyactor:lib/tls" as tls
 import "tinyactor:lib/time" as time
 import "tinyactor:lib/timer" as timer
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // 对外句柄：ctl deps + agent/server 句柄 + 停止信号 + transport（供 CLI 清理连接）。
 pub type RealDeps {
   RealDeps(ctl : ctl.CtlDeps, transport : transport.Transport, agent : Pid,
@@ -73,14 +80,22 @@ pub fn transport_of(rd) {
   match rd { RealDeps(_, t, _, _, _, _, _, _, _, _, _, _) -> t }
 }
 
+// W15-fix4：ACP turn 事件镜像需要 ctl server pid（ServerEvent 的唯一汇入点，
+// subscribe/broadcast 的数据源；见 main.ta acp_event_mirror_loop）。
+pub fn ctl_server_pid_of(rd) {
+  match rd { RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> server }
+}
+
 // llm socket 适配器：scheme 选择 TLS/明文；读写都经 LLMDeps 注入，
 // client 模块与 agent loop 均不直接触碰 tcp/tls。
 // read 带 chunk deadline（R2.11）：ms > 0 → read_timeout，
 // Err(ConnErr('timeout)) 映射为 Err("timeout")；ms == 0 → 无 deadline 读。
 // 语义 payload 的字符串字段读取（agent → session 入口用）。
 fn semantic_str(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 // W5-11b：kind-aware 历史视图，只读 session store 里持久化的 runtimeState 文本。
@@ -91,7 +106,7 @@ fn runtime_state_lookup(store) {
       list.foldl(fn(acc, block) {
         let text = semantic_str(block, "text", "")
         if str.length(text) > 0 { text } else { acc }
-      }, "", json.array_items(json.object_get(payload, "content")))
+      }, "", arr_of(payload, "content"))
     }
   }, session_actor.visible_messages(store))
 
@@ -988,16 +1003,11 @@ fn new_id(actor) {
   }
 }
 
-type GetOnce { GetOnce(reply : Pid) }
 type GetOnceTagged { GetOnceTagged(reply : Pid) }
 type OnceValue { OnceValue(value : String) }
 
 fn once_loop(v) {
   receive {
-    GetOnce(reply) -> {
-      let _ = send(reply, v)
-      once_loop(v)
-    }
     GetOnceTagged(reply) -> {
       let _ = send(reply, OnceValue(v))
       once_loop(v)
@@ -1008,8 +1018,11 @@ fn once_loop(v) {
 
 
 fn once_get(actor) {
-  let _ = send(actor, GetOnce(self()))
-  match recv() { v -> v }
+  // W16：带标签回应 + 选择性 receive。裸 recv() 会把调用方邮箱里已排队的
+  // AgentDepsAsk / SetAgentModel 等消息当头弹掉（W15 probe5 挂死根因），
+  // wrapper 的 recompute / ctx_build 路径都会走到这里。
+  let _ = send(actor, GetOnceTagged(self()))
+  receive { OnceValue(v) -> v }
 }
 
 // W4-6：统一 session id 切换入口。测试可构造同款 box，断言 box + store 一起切。
@@ -1037,13 +1050,14 @@ pub fn sid_box_set(sid_box, sid) {
 
 // A2：meta.json 的 currentWorkdir 由独立 cell 持有；工具 change_workspace
 // 成功后由注入层更新，session actor 只经 metaCtx 读取。
-type MetaCwdGet { MetaCwdGet(reply : Pid) }
+type MetaCwdGetTagged { MetaCwdGetTagged(reply : Pid) }
+type MetaCwdValue { MetaCwdValue(path : String) }
 type MetaCwdSet { MetaCwdSet(path : String) }
 
 fn meta_cwd_loop(path) {
   receive {
-    MetaCwdGet(reply) -> {
-      let _ = send(reply, path)
+    MetaCwdGetTagged(reply) -> {
+      let _ = send(reply, MetaCwdValue(path))
       meta_cwd_loop(path)
     }
     MetaCwdSet(next) -> meta_cwd_loop(next)
@@ -1051,14 +1065,20 @@ fn meta_cwd_loop(path) {
 }
 
 fn meta_cwd_get(actor) {
-  let _ = send(actor, MetaCwdGet(self()))
-  match recv() { path -> path }
+  // W16：同 once_get —— 裸 recv() 会吞掉邮箱里排队的外来消息，必须 tag 化。
+  let _ = send(actor, MetaCwdGetTagged(self()))
+  receive { MetaCwdValue(path) -> path }
 }
 
 fn meta_cwd_set(actor, path) {
   let _ = send(actor, MetaCwdSet(path))
   0
 }
+
+// W16：测试入口（同 sid_box_new/sid_box_get 先例）—— deps_test 回归向量
+// 需要构造同款 cell 并在调用方邮箱预塞外来消息验证选择性 receive。
+pub fn meta_cwd_cell_new(path) { spawn(fn { meta_cwd_loop(path) }) }
+pub fn meta_cwd_cell_get(cell) { meta_cwd_get(cell) }
 
 // tools/fs.ta 的 change_workspace 成功输出形如
 // "Workspace changed to: <path>\nAll subsequent file operations..."。
@@ -1902,8 +1922,9 @@ fn session_meta_role(home, root, sid, read_file) {
       } else {
         match session_format.decode_meta(text) {
           result.Ok(meta) -> {
-            let found = json.string_value(json.object_get(meta, "role"))
-            if null?(found) { "" } else { found }
+            // main 线 object_get 缺 key 返回裸 nil，accessor fail-fast；缺 role 视同空串。
+            let found = json.object_get(meta, "role")
+            if json.is_string(found) { json.string_value(found) } else { "" }
           }
           result.Err(_) -> ""
         }
@@ -2221,8 +2242,10 @@ pub fn recompute_deps(d, model, spec) {
 // 所有 IO 只发生在这些闭包里；commands 模块本身只做解析/渲染/路由。
 
 fn cmd_js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn cmd_first_line(text) {
@@ -2231,7 +2254,7 @@ fn cmd_first_line(text) {
 }
 
 fn cmd_preview(payload) {
-  let blocks = json.array_items(json.object_get(payload, "content"))
+  let blocks = arr_of(payload, "content")
   let text = str.join(list.map(fn(b) { cmd_js(b, "text", "") }, blocks), " ")
   cmd_first_line(str.trim(text))
 }
@@ -2239,7 +2262,7 @@ fn cmd_preview(payload) {
 // /messages 的 index→entryId 解析与历史/统计走同一入口：显式升级为全量加载。
 fn cmd_full_messages(store) {
   let state = session_actor.ensure_fully_loaded(store)
-  json.array_items(json.object_get(state, "messages"))
+  arr_of(state, "messages")
 }
 
 // /context 的真实统计：token 估算复用 context/budget，工具调用/结果来自消息，
@@ -2252,14 +2275,14 @@ pub fn command_stats(msgs, compactions, system, tool_defs, window, auto, streami
       } else if kind == "toolCall" || kind == "tool_use" {
         ctx_types.ToolCall(cmd_js(block, "name", ""), cmd_js(block, "argumentsJson", ""))
       } else { ctx_types.Text(cmd_js(block, "text", "")) }
-    }, json.array_items(json.object_get(payload, "content")))
+    }, arr_of(payload, "content"))
     let calls = list.map(fn(call) {
       ctx_types.ToolCall(cmd_js(call, "name", ""), cmd_js(call, "argumentsJson", ""))
-    }, json.array_items(json.object_get(payload, "toolCalls")))
+    }, arr_of(payload, "toolCalls"))
     ctx_types.Message(cmd_js(payload, "role", ""), list.append(blocks, calls), true)
   }, msgs)
   let calls = list.foldl(fn(n, payload) {
-    n + list.length(json.array_items(json.object_get(payload, "toolCalls")))
+    n + list.length(arr_of(payload, "toolCalls"))
   }, 0, msgs)
   let system_tokens = str.length(system) / 4
   let tools_tokens = budget.estimate_tools_tokens(tool_defs)
@@ -2783,7 +2806,7 @@ fn cmd_model_switch(home, cfg, model_box, agent, args) {
 // W4-6 必修 3：暴露给 L1 假 FS 向量验证小消息量 /compact。
 pub fn cmd_compact(store) {
   let state = session_actor.replay(store)
-  let messages = json.array_items(json.object_get(state, "messages"))
+  let messages = arr_of(state, "messages")
   let before = list.length(messages)
   if before == 0 { result.Ok("Compacted: 0 -> 0 messages") } else {
     let keep = list.reverse(list.take(4, list.reverse(messages)))

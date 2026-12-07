@@ -107,7 +107,7 @@ tests/
 | 聚合真门 | `make check-real` | `smoke-real` + `test-e2e` + `test-corpus` | 三者全绿；需要网络与 `~/.ai/auth.json`，缺凭据明确报错而非跳过；`test-corpus` 用 `AI6_CORPUS_HOME`（默认 `HOME`）读真实语料 |
 | 可选慢门 | `make test-sendwait-stress`（或 `AI6_SENDWAIT_STRESS=1 make check-real`） | `tests/sendwait_stress.sh`：N=10 连续 `send --wait` | 每次都必须 TurnEnd + exit 0；默认不进四门/真门，避免拖慢常规回归 |
 | 可选诊断门 | `python3 tests/port_occupation_probe.py` | 临时占满 36000..45999 端口后启动 `ai serve` | exit=2、stdout 空、stderr 含 `listen failed:`、未写 id-file；占不满报 `PORT-PROBE-INCONCLUSIVE` 而不是 PASS；不并入 `smoke-real` |
-| 门禁诚信 | `make test-gate-integrity`（`bash tests/gate-integrity.sh`；单跑自测 `bash tests/gate-integrity.sh --self-test`） | 先静态检查每个 `tests/*_test.ta` 的 `main` 有 `harness.finish(name, failures)`；再在 `/tmp` 副本把最后那次 `finish` 的失败表达式改成 `(expr) + 1` | 收尾缺失/形态不匹配 → 该模块 FAIL / `UNSUPPORTED`，整门非零；RED 必须输出模块自己的 `FAIL - <name>:` 摘要且非零退出；GREEN 必须 exit 0 **且零 `FAIL -`**；默认路径先跑一次自测：deps 改回 `print FAIL + return 1` 必须被判 FAIL |
+| 门禁诚信 | `make test-gate-integrity`（`bash tests/gate-integrity.sh`；单跑自测 `bash tests/gate-integrity.sh --self-test`） | 先静态检查每个 `tests/*_test.ta` 的 `main` 有 `harness.finish(name, failures)`；再在 `/tmp` 副本把最后那次 `finish` 的失败表达式改成 `(expr) + 1` | 收尾缺失/形态不匹配 → 该模块 FAIL / `UNSUPPORTED`，整门非零；RED 必须输出模块自己的 `FAIL - <name>:` 摘要且非零退出；GREEN 必须 exit 0 **且零 `FAIL -`**；默认路径先跑一次自测：deps 改回 `print FAIL + return 1` 必须被判 FAIL。macOS bash 3.2（`/bin/sh`）下需 `LC_ALL=C` 规避多字节解析缺陷（Linux/CI 无影响，登记 `tests/ORIGIN.md` W15 节） |
 
 **有界等待契约（B3.2）**：测试侧任何「发请求后等回执 / 读 socket / 等 actor 消息」都必须有明确上限，禁止裸 `recv()` / `receive` 直接卡住测试进程。统一用 `tests/harness.ta` 的两个 helper：
 
@@ -205,3 +205,47 @@ case 前复制 `trace.before.jsonl`、结束后复制 `trace.after.jsonl`，再�
 也不把 sid 数字后缀当作 traceId 依据。ACP 驱动用无缓冲二进制管道读取 stdout：
 `select(fd)` 与 `readline()` 不能跨用户态缓冲使用，否则最后一对帧可能被漏读
 （W4-6 G4.5 实测：`_turn_end` 到了、`response` 丢失；改成 `bufsize=0` 后连续多跑稳定）。
+
+## 12. W15：门禁去 python3 化与工具链解析契约
+
+### 12.1 TA 安装根解析（Makefile 与 bin/ai 同序）
+
+`6/Makefile` 的 `TA` 与 `6/bin/ai` 的安装根解析契约一致（tinyactor #575 布局）：
+
+1. 显式指定：Makefile `make TA=/path/to/tinyactor`；两者都认 `TINYACTOR_HOME`
+   环境变量（Makefile `export TINYACTOR_HOME`，保证 recipe 子进程——bin/ai、
+   `daily_smoke.sh`——拿到同一解析结果）；
+2. PATH 上的 `tinyactor`（Makefile）/ `tavm`（bin/ai），即 `make install PREFIX=...` 落点；
+3. vendor 树内自举产物 `vendor/tinyactor/tinyactor` / `vendor/tinyactor/tavm`
+   （`toolchain` order-only 目标按需在 vendor 树内 `make`；TA 来自安装根/PATH 时 no-op）。
+
+全缺 → make 解析期 `$(error)` / bin/ai 报错，均附 bootstrap 指引
+（clone tinyactor → make → install 或 export TINYACTOR_HOME 或 vendor 自举）。
+`tests/gate-integrity.sh` 的 tinyactor 源码树定位同契约：`TINYACTOR_HOME` →
+`../tinyactor`，皆缺报错退出。
+
+依赖 pin：`tinyactor.deps` 以 `git+https://` + ref `main` 表达来源，
+`tinyactor.lock` 钉死 commit sha 保证两机与 CI 一致（CI checkout `main` 后按
+lock sha `git checkout --detach` 精确落位）；`vendor/` 不入 git，lock 入 git。
+
+### 12.2 门禁脚本的 python3 迁移
+
+- `make origin-check` / `make rule-vector-check`：`tests/origin_check.ta` 取代
+  内联 python3 与 `tests/rule_vector_check.py`；W9-1 门语义逐条等价
+  （字段齐全、ORIGIN 条目、反向覆盖、幽灵引用、G9.6 来源纪律），违规文案与
+  FAIL 退出码契约不变。`rule_vector_check.py` 降级为差异验证 oracle，
+  不再是门禁路径。`ORIGIN_MD=` 可覆盖 ORIGIN 文件做负例演练。
+- `make test-corpus` 清单构建：`tests/corpus_list.ta` 取代内联 python3
+  （一/两层 glob + `compactions/` 存在性 + <2MiB + 排序 + `[::20][:24]`）；
+  `AI6_CORPUS_LIST` 显式指定时跳过生成。
+- 遗留 python3（范围裁定保留，非门禁路径）：`tests/e2e/run_cases.py`（L3
+  真模型 runner）、`daily_smoke.sh` / `real_smoke.sh` 内嵌 python（L3 harness）、
+  `gate-integrity.sh` 的 `inject()` 静态解析。
+
+### 12.3 fresh 环境两处修复
+
+- `make test` / `test-scenarios` 前置 `mkdir -p tests/tmp`：目录被 gitignore，
+  测试 socket 路径依赖它存在（fresh clone 首跑 `acp_client` 暴露）。
+- CI `ta-tests` job（`.github/workflows/ci.yml`）：checkout tinyactor pinned ref
+  → `make -C tinyactor` 构建工具链 → `make -C 6 vendor test test-scenarios
+  smoke TINYACTOR_HOME=...`。check-real / test-e2e / test-corpus 不进 CI。

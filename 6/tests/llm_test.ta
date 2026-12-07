@@ -21,6 +21,15 @@ import "tinyactor:lib/str" as str
 import "tinyactor:lib/tcp" as tcp
 import "tinyactor:lib/time" as time
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_array(x) { json.array_items(x) } else { nil }
+  } else { nil }
+}
+
 
 
 fn strings(v) {
@@ -193,7 +202,7 @@ fn run_vector(path) {
   let frames = frames_for(text, str.length(text))
   let events = events_for(frames)
   let a = harness.expect_list_str(str.concat(label, " events"), list.map(event_text, events), want)
-  let sizes = json.array_items(json.object_get(input, "chunk_sizes"))
+  let sizes = arr_of(input, "chunk_sizes")
   let b = if null?(sizes) { 0 } else { check_sizes(label, input, expect, text, want, sizes) }
   let c = if null?(json.object_get(expect, "args_json")) {
     0
@@ -217,11 +226,13 @@ fn jint(obj, key) {
 }
 
 fn string_dict(v) {
-  dict.str_from_list(list.map(fn(f) {
-    let value = json.field_value(f)
-    dict.Entry(json.string_value(json.field_key(f)),
-      if json.is_string(value) { json.string_value(value) } else { "" })
-  }, json.object_fields(v)))
+  if json.is_object(v) {
+    dict.str_from_list(list.map(fn(f) {
+      let value = json.field_value(f)
+      dict.Entry(json.string_value(json.field_key(f)),
+        if json.is_string(value) { json.string_value(value) } else { "" })
+    }, json.object_fields(v)))
+  } else { dict.str_new() }
 }
 
 // P5/W5-9：system 文本分支由 deps 装配期算定；这里用向量驱动同一个纯函数，
@@ -237,7 +248,7 @@ fn default_role_prompt(input) {
 fn wire_system(body) {
   match json.try_parse(body) {
     result.Err(_) -> "<invalid body>"
-    result.Ok(v) -> match json.array_items(json.object_get(v, "messages")) {
+    result.Ok(v) -> match arr_of(v, "messages") {
       nil -> "<no messages>"
       cons(m, _) -> jstr(m, "content")
     }
@@ -257,7 +268,7 @@ fn run_thinking_system_case(vec, input, default_prompt, c) {
   let got = deps.system_with_thinking(model, base, thinking)
   let want = jstr(c, "expect_system")
   let req = types.LLMRequest(model: model, system: got,
-    messages: list.map(message_from, json.array_items(json.object_get(c, "messages"))),
+    messages: list.map(message_from, arr_of(c, "messages")),
     tools: nil, thinking: thinking, sessionId: "s-thinking")
   let body = providers.encode_request(jstr(input, "api"), req)
   let a = harness.expect_str(str.concat(label, "system text"), got, want)
@@ -285,7 +296,7 @@ fn run_thinking_system_vector(path) {
   let b = harness.expect_bool(str.concat(label, "default role prompt has no Skills:"),
     str.index_of(default_prompt, "Skills:") < 0, true)
   list.foldl(fn(n, c) { n + run_thinking_system_case(vec, input, default_prompt, c) },
-    a + a2 + b, json.array_items(json.object_get(input, "cases")))
+    a + a2 + b, arr_of(input, "cases"))
 }
 
 // W11-2：role memory 追加与内嵌默认回退的 wire 级回归。
@@ -309,8 +320,7 @@ fn run_role_memory_case(vec, input, c) {
         let system = deps.system_with_thinking(model, config.role_prompt(cfg),
           jstr(input, "thinking"))
         let req = types.LLMRequest(model: model, system: system,
-          messages: list.map(message_from, json.array_items(
-            json.object_get(c, "messages"))),
+          messages: list.map(message_from, arr_of(c, "messages")),
           tools: nil, thinking: jstr(input, "thinking"), sessionId: "s-role-memory")
         let body = providers.encode_request(jstr(input, "api"), req)
         let want = jstr(c, "expect_system")
@@ -341,7 +351,7 @@ fn run_role_memory_system_vector(path) {
   let vec = harness.load_vector(path)
   let input = json.object_get(vec, "input")
   list.foldl(fn(n, c) { n + run_role_memory_case(vec, input, c) }, 0,
-    json.array_items(json.object_get(input, "cases")))
+    arr_of(input, "cases"))
 }
 
 fn int_strs(v) {
@@ -367,7 +377,7 @@ fn toolcall_from(v) {
 fn message_from(v) {
   types.Message(role: jstr(v, "role"), content: jstr(v, "content"),
     toolCallId: jstr(v, "tool_call_id"),
-    toolCalls: list.map(toolcall_from, json.array_items(json.object_get(v, "tool_calls"))),
+    toolCalls: list.map(toolcall_from, arr_of(v, "tool_calls")),
     reasoningContent: jstr(v, "reasoning_content"))
 }
 
@@ -379,8 +389,8 @@ fn tool_from(v) {
 fn request_from(input) {
   types.LLMRequest(model: model_from(json.object_get(input, "model")),
     system: jstr(input, "system"),
-    messages: list.map(message_from, json.array_items(json.object_get(input, "messages"))),
-    tools: list.map(tool_from, json.array_items(json.object_get(input, "tools"))),
+    messages: list.map(message_from, arr_of(input, "messages")),
+    tools: list.map(tool_from, arr_of(input, "tools")),
     thinking: jstr(input, "thinking"), sessionId: jstr(input, "sessionId"))
 }
 
@@ -442,7 +452,7 @@ fn simulate(attempts, base, idx, retries, events, delays) {
 }
 
 fn check_extra(label, input, expect) {
-  let cases = json.array_items(json.object_get(input, "classify_cases"))
+  let cases = arr_of(input, "classify_cases")
   let a = if null?(cases) {
     0
   } else {
@@ -450,7 +460,7 @@ fn check_extra(label, input, expect) {
       list.map(fn(x) { providers.classify_error(attempt_status(x), attempt_body(x)) }, cases),
       strings(json.object_get(expect, "classify_kinds")))
   }
-  let server = json.array_items(json.object_get(input, "retryable_statuses"))
+  let server = arr_of(input, "retryable_statuses")
   let b = if null?(server) {
     0
   } else {
@@ -460,7 +470,7 @@ fn check_extra(label, input, expect) {
     }, true, server)
     harness.expect_bool(str.concat(label, " 5xx retryable"), all, true)
   }
-  let auth = json.array_items(json.object_get(input, "not_retryable_statuses"))
+  let auth = arr_of(input, "not_retryable_statuses")
   let c = if null?(auth) {
     0
   } else {
@@ -480,7 +490,7 @@ fn run_error(path) {
   let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
   let input = json.object_get(vec, "input")
   let expect = json.object_get(vec, "expect")
-  let attempts = json.array_items(json.object_get(input, "attempts"))
+  let attempts = arr_of(input, "attempts")
   let first = car(attempts)
   let kind = providers.classify_error(attempt_status(first), attempt_body(first))
   let run = simulate(attempts, jint(input, "base_delay_ms"), 0, 0, nil, nil)
@@ -693,7 +703,7 @@ fn sse_text_delta(line) {
     if data == "[DONE]" {
       nil
     } else {
-      let choices = json.array_items(json.object_get(json.parse(data), "choices"))
+      let choices = arr_of(json.parse(data), "choices")
       if null?(choices) {
         nil
       } else {
@@ -731,7 +741,7 @@ fn run_error_integration(path) {
   let expect = json.object_get(vec, "expect")
   let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
   let success_sse = file.read("tests/vectors/llm/responses/success.sse")
-  let script = attempts_to_script(json.array_items(json.object_get(input, "attempts")), success_sse, nil)
+  let script = attempts_to_script(arr_of(input, "attempts"), success_sse, nil)
   // P2-T2 重试向量没有 apiKey 字段；HTTP 凭据由测试注入，不修改旧向量。
   let key = "sk-integration-secret"
   fake.clear_log(log)

@@ -3,7 +3,6 @@
 // FNV-1a 64 用 (hi32, lo32) 表示：TA Int 只有 48 位，不能直接承载 64 位乘法。
 
 import "ai6:modules/llm/types" as llm
-import "tinyactor:lib/bool" as bool
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -176,8 +175,8 @@ pub fn compare(prev : option.Option(Fingerprint), curr : Fingerprint,
         verdict("cold_start", -1, false, 0, currCount, false, false, false, curr_model(curr))
       }
       option.Some(p) -> {
-        let systemChanged = bool.not(hash_eq(system_hash(p), system_hash(curr)))
-        let toolsChanged = bool.not(hash_eq(tools_hash(p), tools_hash(curr)))
+        let systemChanged = !(hash_eq(system_hash(p), system_hash(curr)))
+        let toolsChanged = !(hash_eq(tools_hash(p), tools_hash(curr)))
         let modelChanged = model_of(p) != curr_model(curr)
         let prevCount = list.length(message_hashes(p))
         let currCount = list.length(message_hashes(curr))

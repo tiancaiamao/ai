@@ -10,6 +10,13 @@ import "tinyactor:lib/list" as list
 import "tinyactor:lib/option" as option
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 type ReadCall { ReadCall(path : String) }
 type ReadAsk { ReadAsk(reply : Pid) }
 
@@ -32,13 +39,17 @@ fn recorder(calls) {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn strings(v) {
@@ -176,7 +187,7 @@ fn run_prefix_vector(path) {
   let v = harness.load_vector(path)
   let input = json.object_get(v, "input")
   list.foldl(fn(n, c) { n + run_prefix_case(v, js(input, "first_user", ""), c) }, 0,
-    json.array_items(json.object_get(input, "cases")))
+    arr_of(input, "cases"))
 }
 
 fn freeze_recorder(calls) {
@@ -280,12 +291,12 @@ fn run_freeze_case(v, input, c) {
     let forbid_checks = list.foldl(fn(n, f) {
       n + harness.check(str.concat(step_label, "old skills block absent"),
         str.index_of(text, json.string_value(f)) < 0)
-    }, 0, json.array_items(json.object_get(step, "forbid")))
+    }, 0, arr_of(step, "forbid"))
     FreezeState(list.append(prefixes, cons(text, nil)),
       state_checks(st) + checks + reuse_checks + forbid_checks)
   }
   let final = list.foldl(check_step, FreezeState(nil, 0),
-    json.array_items(json.object_get(c, "steps")))
+    arr_of(c, "steps"))
   state_checks(final)
 }
 
@@ -293,7 +304,7 @@ fn run_freeze_vector(path) {
   let v = harness.load_vector(path)
   let input = json.object_get(v, "input")
   list.foldl(fn(n, c) { n + run_freeze_case(v, input, c) }, 0,
-    json.array_items(json.object_get(input, "cases")))
+    arr_of(input, "cases"))
 }
 
 
@@ -335,7 +346,7 @@ pub fn main() {
   let cwd = js(input, "cwd", "")
   let long_count = ji(input, "long_count", 0)
   let failures = list.foldl(fn(n, c) { n + run_case(v, input, cwd, long_count, c) }, 0,
-    json.array_items(json.object_get(input, "cases"))) +
+    arr_of(input, "cases")) +
     run_prefix_vector("tests/vectors/prompt/prefix-blocks.json") +
     run_real_ctx_probe() +
     freeze_key_check() +

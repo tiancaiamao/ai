@@ -17,6 +17,13 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // ---- fake Conn：read_line(target) 异步投递一行或 'eof；write_line 记录帧 ----
 
 type Feed { Feed(line : String) }
@@ -120,21 +127,27 @@ fn fake_agent(sink, rec) {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn jint(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jbool(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
-fn jobj(v, key) { json.object_get(v, key) }
+fn jobj(v, key) { if json.is_object(v) { json.object_get(v, key) } else { nil } }
 
 fn jparse(text) {
   match json.try_parse(str.trim(text)) {
@@ -630,7 +643,7 @@ fn run_error_visible() {
   let f1 = harness.expect_list_str(lab(id, "failure updates"),
     variants(updates),
         list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
-      json.array_items(json.object_get(expect, "variants"))))
+      arr_of(expect, "variants")))
   let meta = jobj(update(list.nth(updates, 1)), "_meta")
   let f2 = harness.expect_bool(lab(id, "success flag"),
         jbool(meta, "success", true), jbool(expect, "success", true))

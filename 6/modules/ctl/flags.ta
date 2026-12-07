@@ -123,8 +123,10 @@ pub fn usage(cmd) {
 }
 
 pub fn string(f, key, default) {
-  let v = json.object_get(f, key)
-  if json.is_string(v) { json.string_value(v) } else { default }
+  if json.is_object(f) {
+    let v = json.object_get(f, key)
+    if json.is_string(v) { json.string_value(v) } else { default }
+  } else { default }
 }
 
 pub fn bool(f, key) {

@@ -6,6 +6,13 @@ import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // W3-2：events.jsonl 字节旁路（machine_read）、agent_end 镜像行、TurnEnd→镜像映射。
 // 语义锚点见 tests/vectors/ctl/events-since-seq.json 的 source 字段。
 
@@ -52,7 +59,7 @@ fn run_case(e) {
   harness.expect_str(str.concat(label, " stdout"), joined(fetch_lines(out)),
     json.string_value(json.object_get(e, "stdout"))) +
   harness.expect_list_str(str.concat(label, " warns"), fetch_lines(warn),
-    list.map(fn(x) { json.string_value(x) }, json.array_items(json.object_get(e, "warns"))))
+    list.map(fn(x) { json.string_value(x) }, arr_of(e, "warns")))
 }
 
 fn mirror_line_case(e) {
@@ -82,9 +89,9 @@ pub fn main() {
   let v = harness.load_vector("tests/vectors/ctl/events-since-seq.json")
   let input = json.object_get(v, "input")
   let n = harness.expect_str("vector id", harness.vector_id(v), "ctl/events-since-seq") +
-    each_case(json.array_items(json.object_get(input, "cases")), run_case, 0) +
-    each_case(json.array_items(json.object_get(input, "mirror_line_cases")), mirror_line_case, 0) +
-    each_case(json.array_items(json.object_get(input, "mirror_reason_cases")), mirror_reason_case, 0)
+    each_case(arr_of(input, "cases"), run_case, 0) +
+    each_case(arr_of(input, "mirror_line_cases"), mirror_line_case, 0) +
+    each_case(arr_of(input, "mirror_reason_cases"), mirror_reason_case, 0)
   if n == 0 {
     print("events: ok")
     harness.finish("events", 0)
