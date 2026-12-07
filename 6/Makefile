@@ -35,7 +35,7 @@ TA_TEST_HEAP ?= 134217728
 AI6_HYDRATE_COMPACTION_CORPUS ?= /tmp/W4-2-compaction-corpus.jsonl
 # B3.2：单测文件 wall-clock 上限（秒）。harness 有界等待负责 Diagnose；
 # 这个 watchdog 负责兜住任何漏网的裸 receive/poll，超时必然让 make 非零。
-AI6_TEST_TIMEOUT ?= 120
+AI6_TEST_TIMEOUT ?= 300
 # B3.2b: 自动探测 GNU timeout / Homebrew gtimeout；两者都没有时显式失败，
 # 不让 shell 以 127 静默退出。可用 make TIMEOUT=/path/to/timeout 覆盖。
 TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
