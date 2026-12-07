@@ -24,6 +24,28 @@ ifeq ($(strip $(TA)),)
 $(error tinyactor toolchain not found. Bootstrap: git clone https://github.com/tiancaiamao/tinyactor && make -C tinyactor; then either `make install PREFIX=...` so tinyactor is on PATH, or export TINYACTOR_HOME=/path/to/tinyactor, or run `make vendor TA=/path/to/tinyactor` once to self-host from the vendor tree.)
 endif
 
+# 工具链门禁（与 adme 仓 ta-gate 同源）：lock 第 4 列是 CI/本地共同钉住的
+# tinyactor sha；运行期只信 `tinyactor --version`（不信目录名/stamp）。挂成
+# order-only prerequisite：漂移时在真正编译/测试前 fail-closed，又不让 phony
+# 依赖把产物判成永远过期。临时对照别的工具链：TA_LOOSE=1 显式降级。
+TA_LOCK_SHA := $(shell awk '$$1 == "tinyactor" {print $$4; exit}' $(ROOT)tinyactor.lock 2>/dev/null)
+TA_SHA7 := $(word 1,$(shell echo $(TA_LOCK_SHA) | cut -c1-7))
+TA_ROOT := $(if $(wildcard $(TA)/tavm),$(TA),$(patsubst %/,%,$(dir $(TA))))
+.PHONY: ta-gate
+ta-gate: | toolchain
+	@if [ -z '$(TA_SHA7)' ]; then echo "make: ERROR 6/tinyactor.lock 无 tinyactor sha" >&2; exit 1; fi; \
+	got=$$($(TA_ROOT)/tinyactor --version 2>/dev/null | head -1); \
+	if printf '%s\n' "$$got" | grep -q '$(TA_SHA7)'; then \
+	  echo "ta-gate: @ $(TA) [PASS] $$got"; exit 0; \
+	fi; \
+	if [ -n '$(TA_LOOSE)' ]; then \
+	  echo "make: WARNING TA_LOOSE=1 —— 工具链 [DRIFT] @ $(TA)（lock 要求 $(TA_SHA7)），这次的绿不构成可复现性证据" >&2; \
+	  exit 0; \
+	fi; \
+	echo "make: ERROR 工具链版本漂移 @ $(TA)（lock 要求 $(TA_SHA7)，实际: $${got:-MISSING}）" >&2; \
+	echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链；临时对照别的版本: TA_LOOSE=1 make ..." >&2; \
+	exit 1
+
 BUILD := build/ai6.tabc
 TESTS := $(wildcard tests/*_test.ta)
 # 负例演练可覆盖：make origin-check ORIGIN_MD=/tmp/ai6-origin-neg.md
@@ -54,10 +76,10 @@ toolchain:
 	  $(MAKE) --no-print-directory -C vendor/tinyactor || { echo "FAIL - toolchain: vendor 树内构建失败" >&2; exit 1; }; \
 	fi
 
-vendor: | toolchain
+vendor: | toolchain ta-gate
 	@$(TA) vendor
 
-build: vendor | toolchain
+build: vendor | toolchain ta-gate
 	@mkdir -p build
 	@$(TA) build src/main.ta $(BUILD)
 	@chmod +x bin/ai
@@ -66,19 +88,19 @@ build: vendor | toolchain
 # 每个向量必须有必填字段，并在 ORIGIN.md 中有同 ID 条目；
 # 另跑 W9-1 双向门（tests/origin_check.ta，W15 起为 ta 实现）：
 # 反向规则覆盖 + G9.6 来源纪律 + 幽灵引用。ORIGIN_MD 可覆盖（负例演练传 /tmp 文件）。
-origin-check:
+origin-check: | toolchain ta-gate
 	@set -e; \
 	ORIGIN_MD="$(ORIGIN_MD)" $(TA) run tests/origin_check.ta .; \
 	echo "origin-check: PASS ($(ORIGIN_MD))"
 
 # W9-1 G9.1+G9.6：规则↔向量双向门独立入口（origin-check 已内含同一脚本）。
-rule-vector-check:
+rule-vector-check: | toolchain ta-gate
 	@ORIGIN_MD="$(ORIGIN_MD)" $(TA) run tests/origin_check.ta .
 
 # 发现并运行所有已存在的 tests/*_test.ta；没有测试文件时空 glob 不算失败。
 # W9-6-fix：把 W9-2 的 skip 契约门并入常规 L1 聚合门（离线可跑），
 # 防止 run_cases.py 的 opt-in SKIP 语义回归时常规门仍全绿。
-test: vendor origin-check test-e2e-skip-gate | toolchain
+test: vendor origin-check test-e2e-skip-gate | toolchain ta-gate
 	@set -e; \
 	if [ -z "$(TIMEOUT)" ]; then \
 	  echo "FAIL - test watchdog: neither timeout nor gtimeout found" >&2; \
@@ -100,7 +122,7 @@ test: vendor origin-check test-e2e-skip-gate | toolchain
 	done; \
 	echo "test: PASS"
 
-test-module: vendor origin-check | toolchain
+test-module: vendor origin-check | toolchain ta-gate
 	@set -e; \
 	if [ -z "$(M)" ]; then echo "用法: make test-module M=<name>" >&2; exit 2; fi; \
 	f="tests/$(M)_test.ta"; \
@@ -125,7 +147,7 @@ test-gate-integrity:
 	@./tests/gate-integrity.sh
 
 # L2：真实 agent loop + loopback fake LLM/工具/WAL/trace 的组合场景。
-test-scenarios: vendor origin-check | toolchain
+test-scenarios: vendor origin-check | toolchain ta-gate
 	@set -e; \
 	if [ -z "$(TIMEOUT)" ]; then \
 	  echo "FAIL - test watchdog: neither timeout nor gtimeout found" >&2; \
@@ -182,7 +204,7 @@ test-e2e-skip-gate:
 
 # L1：真实语料回归（只读 ~/.ai/sessions；默认采样清单写 /tmp）。
 # 用法：make test-corpus [AI6_CORPUS_LIST=/tmp/已有清单] [CORPUS_LIST=/tmp/新清单]
-test-corpus: vendor origin-check | toolchain
+test-corpus: vendor origin-check | toolchain ta-gate
 	@set -e; \
 	if [ -z "$(TIMEOUT)" ]; then \
 	  echo "FAIL - test watchdog: neither timeout nor gtimeout found" >&2; \
