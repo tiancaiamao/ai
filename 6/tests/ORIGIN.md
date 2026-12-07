@@ -56,6 +56,75 @@
   端点不可达的可观察行为；无 key 判定需要 provider→key 来源映射（auth.json/env），
   留待另案，不在本任务冒充已覆盖。
 
+## W15：门禁去 python3 化 + 工具链解析契约（origin_check.ta / corpus_list.ta）
+
+来源：`.pge/tasks/task-W15.md`（T2/T3）+ `.pge/w15-decisions.md` 范围裁定
+「Makefile 门禁 origin-check / rule-vector-check 及 L1 路径必须去 python3」。
+本节属 ai6 自身测试门禁约定，不涉及与原版 ai 的行为等价性。
+
+### 机器门实现迁移（T3）
+
+- `make origin-check` / `make rule-vector-check` 由内联 python3 +
+  `tests/rule_vector_check.py` 改为运行 `tests/origin_check.ta`（入口
+  `$(TA) run tests/origin_check.ta .`，`ORIGIN_MD` 可覆盖负例演练文件）。
+  W9-1 语义逐条等价迁移：向量必填字段、ORIGIN 同 ID 条目、重复 ID、反向清单覆盖、
+  幽灵引用（含清单规则在归属文档的存在性）、G9.6 来源纪律（占位符判定、
+  来源类别关键词）。违规文案与退出码契约与 python 版一致（FAIL 时违规明细走
+  stdout——ta 无 stderr 原语，见 tinyactor `docs/ux-log.md` 登记；门禁只看退出码）。
+- `tests/rule_vector_check.py` 保留为**差异验证 oracle**（仅供
+  「ta 版 vs python 版」变异演练对照，不再是门禁路径；后续清理任务可删）。
+- 等价性验证（2026-12-05，基线 `fd49675`）：双实现 PASS 输出一致
+  （360 vectors / 104 manifest rules / 104 covered）；5 组变异演练
+  （删向量必填字段 / 删 ORIGIN 条目 / 幽灵引用 R6.999 / 占位符 source /
+  删唯一覆盖向量）两版违规列表逐字一致，FAIL 退出码均为 1。
+- `make test-corpus` 的采样清单构建由 Makefile 内联 python3 迁移为
+  `tests/corpus_list.ta`（`$HOME/.ai/sessions` 一/两层 glob、`compactions/`
+  存在性、<2MiB 过滤、路径排序、`[::20][:24]` 采样）；`AI6_CORPUS_LIST`
+  显式指定清单时跳过生成。同日验证：两实现 count=24 / candidates=617，
+  清单文件逐字节一致。
+
+### 工具链解析契约（T2）
+
+- `6/Makefile` 的 `TA` 与 `6/bin/ai` 的安装根解析同序（契约来源：tinyactor #575；
+  `#575` 指该 PR 引入的 tavm 安装根布局）：
+  1. 显式 `TA=`（Makefile）/ `TINYACTOR_HOME`（两者）；
+  2. PATH 上的 `tinyactor` / `tavm`；
+  3. vendor 树内自举产物 `vendor/tinyactor/tinyactor` / `vendor/tinyactor/tavm`
+     （`toolchain` order-only 目标按需在 vendor 树内 `make` 自举，TA 来自
+     安装根/PATH 时为 no-op）。
+  全缺 → make 解析期 `$(error)` 带 bootstrap 指引；bin/ai 报错同样给指引。
+- Makefile `export TINYACTOR_HOME`：命令行传入的安装根必须传达到 recipe 子进程
+  （bin/ai、daily_smoke.sh 同序解析），否则 fresh 环境 `make smoke` 找不到 tavm。
+- `tests/gate-integrity.sh` 的 tinyactor 源码树定位同契约：`TINYACTOR_HOME`
+  优先，回退 `../tinyactor`，皆缺时报错退出。
+- `make test` / `test-scenarios` 前置 `mkdir -p tests/tmp`：该目录被 gitignore，
+  acp_client 等测试的 socket 路径依赖它存在（fresh clone 首跑暴露）。
+
+### CI（T4）
+
+- `.github/workflows/ci.yml` 新增 `ta-tests` job：checkout ai + checkout
+  tinyactor（pinned ref）→ `make -C tinyactor` 构建工具链 →
+  `make -C 6 vendor test test-scenarios smoke TINYACTOR_HOME=...`。
+  check-real / test-e2e / test-corpus 不进 CI（真实模型 / 真实 HOME 语料）。
+
+### 遗留 python3（范围裁定保留）
+
+`tests/e2e/run_cases.py`（L3 真模型 runner）、`tests/daily_smoke.sh` /
+`tests/real_smoke.sh` 等 L3 shell harness 内嵌 python、
+`tests/gate-integrity.sh` 的 `inject()` 静态解析，本任务不迁移。
+CI ta-tests job 中 `test`（经 `test-e2e-skip-gate` → `run_cases.py` SKIP 契约模式）
+与 `smoke`（`daily_smoke.sh` 内嵌 `smoke_helper.py`：fake LLM 服务器、端口/进程
+管理、WAL/trace/usage 断言）仍执行 python3；ubuntu runner 预装满足，非故障，
+彻底消除待后续专项任务。
+
+### gate-integrity 的 macOS bash 3.2 规避（LC_ALL=C）
+
+`tests/gate-integrity.sh` 含多字节（中文）文案，macOS `/bin/sh`（bash 3.2.57，
+EOL）的 UTF-8 解析缺陷下会出现中段伪 syntax error / 无输出停滞（`sh -n` 全文
+静态解析反而通过；Linux bash 5 无此问题，CI 不受影响）。本机规避：
+`LC_ALL=C bash tests/gate-integrity.sh`（实测 32/32 PASS rc=0）。
+来源：实测（W15 两次独立观察，Generator/Evaluator 各一）。
+
 ## W9-3：L2 场景补全——steer / follow-up / 前缀冻结组合（G9.5）
 
 来源：`.pge/tasks/task-W9-3.md`（基线 `fca884f`，实施于 `acd0543` 工作树）+
@@ -2086,6 +2155,43 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
     `docs/modules/01-config.md` 新增 R1.16（skill_index_path / parse_skill_index 静默
   降级）与规则→向量覆盖表行。
 
+## W15-fix4：ACP watch live 事件推送缺口（smoke 侧规避登记）
+
+- **现象**（CI run 47527215229 + 本地 `TMPDIR=/tmp/s6` 短路径复现）：ACP 路由下
+  `ai watch --follow` 对**非本连接发起**的 turn 收不到任何 live `session/update`：
+  `session/load` 的 replay 是连接时刻已落盘消息的快照（无 TurnEnd），此后 turn 的
+  tool_call / agent_message / turn_end 事件只回给发起该 prompt 的连接
+  （`acp_server.start_prompt` 的 sink 是 server actor 自身，`emit_events` 只写回
+  发起连接），serve 进程内由 legacy ctl 侧发起的 turn（`--input-file` 首轮、
+  legacy `send`）完全不进任何 ACP 连接。watch follow 因此只能干等到 `--timeout`。
+- **影响面**：外部 ACP 客户端 attach 到运行中 session 时同理收不到 live 事件。
+  legacy ctl 路由不受影响（ctl broker 广播）。
+- **本轮已修**（实现侧，W15-fix4）：
+  1. **事件镜像**（`src/main.ta` `acp_event_mirror_loop` + `deps.ctl_server_pid_of`）：
+     ACP 发起 turn 的事件经常驻镜像 actor 双写——转发 acp_server（原语义不变）+
+     以 `ServerEvent` 汇入 ctl server（与 legacy turn 同一汇入点
+     `holder_loop.deliver_event`），ctl 总线（subscribe/broadcast、cache-second
+     探针、legacy watch）恢复可见。`agent/loop.ta` 增 `SinkSet`/`update_sink`：
+     常驻 agent 复用（`acp_reuse_start_one` found 分支）不再沿用首轮固化 sink。
+     ctl_srv 为 nil（L1 测试装配）时跳过投递，与 `holder_loop` 同纪律。
+  2. **空会话可 load**（`src/main.ta` `has_session`）：idle serve 的
+     messages.jsonl 惰性落盘前不存在，本 serve 自建 session（deps.session_id）
+     直接放行，ACP cold attach 不再立即 load error。
+  3. **收尾竞态**（`modules/acp/client.ta`）：finish_watch 的 `conn.close` 后 pump
+     投 `'eof`，watch_loop/send_loop 的 receive 无 catch-all，`'eof` 卡队首令主进程
+     `client_fetch` 永远收不到 probe 应答（CLI 悬挂被外层强杀，exit=1 假象）——
+     两 loop 显式吞 `'eof`。`open()` 握手成功即 `timer.cancel` 撤
+     `'acp_handshake_timeout`（裸 recv() 的 client_fetch 对队首残留消息 match
+     失败即崩溃，同根因），`client_fetch(_count)` 改扫描式 receive 兜底。
+- **smoke 侧对齐**（tests/daily_smoke.sh）：STEP 3 watch 前轮询等待首轮 turn 的
+  `agent_end` 落 WAL 再连接，被测语义与 legacy 路由一致（断言的帧来自 replay）。
+  断言零改动。tests/sudo_env_smoke.sh 的 watch-nopw 与 send 对调（原顺序依赖
+  legacy fromSeq 过滤，ACP 全量回放会把 pw turn 的 TurnEnd 误当完成信号），
+  事件流断言逐字不变。
+- **仍开放**（后续任务）：第三方 ACP 连接 attach 到**进行中** session 的 live
+  fanout——事件已在 ctl 总线（本轮镜像），ACP server 侧订阅 + fanout 未做；
+  现由 smoke 侧「等收口再 watch」规避。
+
 ## FIX-OBSERVED — connect 重试与 trace 落盘时机（运行事故 run a1796471943638 驱动）
 
 事故证据：session `session-a1796458346137…`（run `a1796471943638-73652-1`，trace.jsonl +
@@ -2171,3 +2277,101 @@ unix control.sock → accept_loop → hub → ACP server 链死透；进程 stde
 
 新向量：`transport/hub-write-stall-bounded`、`ctl/watchdog-crash-log`（来源均为
 事故推导，非原版行为）。测试阈值用 `hub.new_with_timeouts` 注入，生产默认值不变。
+
+## W15-fix5 — transport accept_loop 生命周期 + tinyactor fd 关闭唤醒（CI run 47565419853 驱动）
+
+来源：实测（CI run 47565419853 L1 `make test` cli 模块红点 + ubuntu:24.04/arm64
+容器复现与 DBG 时间线取证）。属 ai6 transport 生命周期语义与 tinyactor fd 所有权
+语义修复，断言零改动（`cli/writer-stop`、`cli/backpressure`、`cli/delivery-failure`
+断言逐字未动）。
+
+- **现象**：CI（x86_64 慢 runner）`cli/writer-stop accept: wait timeout` +
+  `listen/accept: got false, want true`，`waited_ms=0`（accept 立即失败）；
+  容器复现（快机器多轮）另见 `waited_ms≈3000` 形态（backpressure accept fast、
+  delivery-failure warn 超时），失败率 ~17%（批量 12 轮 2 败、40 轮 7+ 败）。
+- **根因 1（ai6 侧，waited_ms=0 形态）**：`src/transport.ta` `accept_loop` worker
+  在 Err 分支「recv_after(0) 无 stop → sleep(5) → send(self TAccept) → 重试
+  accept」。controller 的 TStop 已同步 close listener，迟到的 close/重试路径在
+  fd 号被下一个 `tcp.listen` 复用后命中**新 listener**：旧 worker 的挂起 accept
+  变成僵尸 accepter，把新 transport 的连接抢走（accept_after 侧 backlog 永空，
+  waited_ms≈3000）；或旧 fd 上的迟到 close 误关新 listener（accept EBADF →
+  `'eof` → Ok(None)，waited_ms=0）。
+  **修复**：accept_loop Err 分支删除「sleep(5)+重试」自旋，改为阻塞
+  `receive { TAcceptStop -> 0 }` 后退出（stop 语义保证 TAcceptStop 必达；
+  worker 不再 close listener——所有权在 controller，双重 close 也是根因 1 的
+  一部分，先已删）。
+- **根因 2（tinyactor 侧，僵尸 accepter 的机制载体）**：`lib/net.c` `net_close`
+  裸 `close(fd)` **不唤醒挂在该 fd 上的 watcher**。挂起中的 accept/read/write
+  持有裸 fd 号，close 后 poller 下一轮快照把同一 fd 号重新上 poll 表；fd 号被
+  新 open 复用后，旧 sleeper 被**新 socket** 的事件唤醒并在陌生 fd 上成功
+  accept（DBG 时间线铁证：`CLOSE pid=65 fd=5` → `LISTEN pid=0 fd=5` →
+  `ACCEPT-OK pid=42 lfd=5`，受害者 accept_after rev=0 挂满 3s）。
+  **修复**（tinyactor 主树，`src/scheduler.c` + `ta.h` + `lib/net.c`）：
+  新增 `vm_close_fd(vm, fd)`——close 前按 poller 同款纪律（wait_lock 下
+  state→RUNNING + unregister + wake）唤醒所有 `wait_fd==fd` 的挂起 proc，
+  `net_close` 改用之。被唤醒的 syscall 重入即 EBADF → `'eof`/Err，ta 层所有权
+  协议（controller close → send TAcceptStop → worker 退出）自然走完。
+  read/write 挂起路径同享此保护。
+- **验证**：修复后容器 `make test-module M=cli` 连续 **40/40 全 PASS**
+  （修复前同环境 ~17% 失败率）；macOS `make test` rc=0（4613 ok）。
+- **pin 说明**：tinyactor 改动在工作区（head=fd49675 之上，未 push）；
+  `vendor/` 已用本地补丁文件同步构建。push 后按 `6/tinyactor.deps` /
+  `tinyactor.lock` 机制更新 pin ref。
+
+## W15-sse-chunked-local — sse/chunked 流式解码模块回移 ai6 项目内
+
+来源类型：原源码（baseline 线 `fd49675` 的 `lib/sse.ta` / `lib/chunked.ta`，经
+tinyactor PR #596 / `884e322a18c6` 合入其 stdlib 后按用户决策 revert——tinyactor
+主树 `ba19af3`）。测试迁移自同一提交的 `test/basic/sse-lib.ta` / `chunked-lib.ta`，
+断言逐字未动（`cmp` 校验），仅 import 改指 ai6 项目内模块。
+
+- **落点**：`modules/llm/wire/sse.ta`、`modules/llm/wire/chunked.ta`（源码一字不改，
+  API 形状不变：`SseState/SseFrame/Decoded`、`ChunkState/Decoded` 与
+  `state_new/decode/finish/done/error`）。这是 ai6 对 LLM wire 协议的解码层，
+  归属 `modules/llm/wire/` 子层；`modules/llm/sse.ta`（事件映射层）与
+  `modules/llm/client.ta`（stream actor）经它取帧切分与 chunked 剥离。
+- **用户决策（偏离记录）**：标准库只收最通用内容；单项目使用的模块放项目内，
+  不进 tinyactor stdlib。此决策取代 ai6 `AGENTS.md` 架构纪律中「SSE 等基础能力
+  放在 TinyActor 仓库」的旧口径（该行待主控统一修订）。
+- **变异验证过判别力**（tinyactor #596 提交记录）：改坏 `pc && c != '\n'` 分支 /
+  丢 `pendingCr` / 把 `run` 的 done 分支改走 size 解析（并撤 decode 入口 guard）
+  → 各有新断言变红；还原全绿。跨 chunk（`pendingCr` 跨分片、chunked 半 chunk
+  缓冲）与 done 后 decode 两条真覆盖在 ai6 侧测试中原样保留。
+- **测试**：`tests/wire_sse_test.ta`（25 checks）、`tests/wire_chunked_test.ta`
+  （27 checks），随 `make test` 的 `tests/*_test.ta` glob 自动进门。
+- **vendor 说明**：vendor pin 已刷新（`6/tinyactor.lock` sha `c83b30c42e28`，
+  deps ref `main`）；该 pin 的 tinyactor `lib/` 已无 sse/chunked（上游 revert
+  生效），本回移后 ai6 对这两个模块零 stdlib 依赖，`make build` / `make test`
+  直接验证。CI（PR #464 ta-tests job）checkout `main` 后按 lock sha 精确落位。
+
+## 已知开放项（PR #464 review 登记，2026-12-07）
+
+review verdict = patch is correct（3 findings：#3 文档、#2 登记、#1 缓解+登记）。
+以下两条为**登记不修复**的已知开放项，后续另立任务处理。
+
+### accept_loop 瞬态 Err 静默（finding #1，medium）
+
+`src/transport.ta` `accept_loop` 的 `tcp.accept` Err 分支：`lib/net.ta` 的
+`net_accept` 把非 EAGAIN 的 errno 全归 `Err(IoErr(errno))`，与 stop 关闭唤醒的
+EBADF **不可区分**。fd 耗尽（EMFILE）/ECONNABORTED 等瞬态错误发生时，worker
+会误判为 stop 唤醒静默退出（阻塞等 TAcceptStop，stop 不来则 worker 永久失聪），
+且此前无任何日志可取证。
+
+- **已做（最小缓解，控制流不变）**：Err 分支补一行 stderr 可观测
+  （`ai: transport accept error (errno N)`，格式对齐 `src/main.ta` 的
+  `ai: ` 前缀与 `src/deps.ta` 的 `errno N` 风格；Err 变体解构
+  `tcp.IoErr(n)` 取 errno 线索）。行为上仍只对 TAcceptStop 唤醒退出。
+- **完整修复（另立任务）**：需 tinyactor 侧 errno 语义透传（如
+  accept-after-stop 的 EBADF 显式通道或 errno 白名单），ai6 侧才能安全区分
+  「stop 唤醒」与「瞬态错误 + 可选重试」。
+
+### MirrorSink 结构性竞态（finding #2，low）
+
+`src/main.ta` `acp_event_mirror_loop`：`cur`（当前 acp_server sink pid）跨
+turn 共享、可被 `MirrorSink(sink)` 随时重定。若在旧 turn 事件仍在途时重定
+sink，在途事件会按重定后的 `cur` 转发，可能落错连接。当前每 serve 只有单个
+sink、重定仅发生在连接重建时序下，**巧合不可触发**；后续若引入每连接独立
+sink / 并发多连接，该结构性竞态会被踩。
+
+- **登记不修复**：现有装配下无触发路径；改动方向（per-connection sink +
+  事件代际标记）与 transport/acp 连接生命周期重构耦合，另立任务。

@@ -17,8 +17,10 @@ import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
 
 fn jstr(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn rand_path(tag) {
@@ -26,9 +28,15 @@ fn rand_path(tag) {
 }
 
 // file.stat 不带 mode 位；沿用 T-UDS 的 stat(1) 探测，macOS/Linux 都覆盖。
+// W15-fix2：GNU 形式必须优先——BSD 优先在 Linux 上会翻车：GNU stat 的 `-f`
+// 是「文件系统状态」语义、不认 `%Lp`，会向 stdout 打印以 `  File: "…"` 开头
+// 的垃圾后退出 1，`||` 兜底再把 GNU 输出追加在垃圾后面，mode 串永远对不上
+// （CI run 47523992355 的 `got File: "/tmp/ai6-w23-mode-…"`）。反序后 GNU 上
+// `stat -c %a` 直接命中；BSD/macOS 的 stat 不认 `-c`（illegal option，输出走
+// stderr 且退出非 0），落到 `-f %Lp`——两边各命中一个、互不污染输出。
 fn stat_mode(path) {
   match process.run("/bin/sh", ["-c",
-    "stat -f %Lp \"$1\" 2>/dev/null || stat -c %a \"$1\"", "sh", path]) {
+    "stat -c %a \"$1\" 2>/dev/null || stat -f %Lp \"$1\"", "sh", path]) {
     result.Err(_) -> ""
     result.Ok(p) -> {
       process.close_stdin(p)

@@ -44,7 +44,7 @@ fn record(calls, op, path) {
 
 fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
   fsyncs, locked_path) {
-  match recv() {
+  receive {  // main 线 match 要求单一 scrutinee 类型；跨类型收信用选择性 receive
     FsReadMsg(path, reply) -> {
       let text = option.unwrap_or(nil, dict.get(files, path))
       let _ = send(reply, FsTextReply(text))

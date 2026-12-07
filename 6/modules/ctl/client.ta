@@ -32,8 +32,10 @@ pub type ClientDoneProbe { ClientDoneProbe(reply : Pid) }
 pub type ClientDoneReply { ClientDoneReply(done : Bool) }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }

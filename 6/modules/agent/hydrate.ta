@@ -13,12 +13,18 @@
 
 import "ai6:modules/llm/types" as llm
 import "ai6:modules/session/format" as format
-import "tinyactor:lib/bool" as bool
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
 
 const COMPACT_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
 const COMPACT_SUFFIX = "\n</summary>"
@@ -36,8 +42,10 @@ pub type Hydrated {
 fn jstr(s) { json.JStr(s) }
 
 fn field(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn bad(detail) {
@@ -150,7 +158,7 @@ fn has_block_id(blocks, id) {
 // 避免二次写回时丢掉调用；已存在于 content 块的 id 不重复合成。
 fn top_level_calls(source, decoded_blocks) {
   let calls = json.object_get(source, "toolCalls")
-  if bool.not(json.is_array(calls)) { result.Ok(nil) } else {
+  if !(json.is_array(calls)) { result.Ok(nil) } else {
     top_level_calls_go(json.array_items(calls), decoded_blocks, nil)
   }
 }
@@ -168,7 +176,7 @@ fn top_level_calls_go(items, decoded_blocks, acc) {
       } else {
         match json.try_parse(args_json) {
           result.Err(_) -> bad("toolCall argumentsJson must be an object")
-          result.Ok(args) -> if bool.not(json.is_object(args)) {
+          result.Ok(args) -> if !(json.is_object(args)) {
             bad("toolCall argumentsJson must be an object")
           } else {
             let block = json.JObj(dict.str_from_list([
@@ -226,7 +234,7 @@ fn decode_canonical(source, entry_id) {
   match format.decode_message(source) {
     result.Err(err) -> result.Err(err)
     result.Ok(m) -> {
-      let decoded_blocks = json.array_items(json.object_get(m, "content"))
+      let decoded_blocks = arr_of(m, "content")
       match top_level_calls(source, decoded_blocks) {
         result.Err(err) -> result.Err(err)
         result.Ok(pairs) -> {
@@ -256,7 +264,7 @@ fn decode_canonical(source, entry_id) {
 }
 
 pub fn decode_entry(entry) {
-  if bool.not(json.is_object(entry)) { bad("entry is not an object") } else {
+  if !(json.is_object(entry)) { bad("entry is not an object") } else {
     let ty = field(entry, "type", "")
     if ty == "" { decode_canonical(entry, "") }
     else if ty == "message" {
@@ -272,7 +280,7 @@ pub fn decode_entry(entry) {
 // replay(store) 的快照 + 近期窗口：每条 canonical 消息都走同一个解码器；
 // 快照有摘要而窗口中没有时，把摘要放在最前面（原版 buildSessionContext 的顺序）。
 pub fn decode_history(state) {
-  if bool.not(json.is_object(state)) { bad("state is not an object") } else {
+  if !(json.is_object(state)) { bad("state is not an object") } else {
     let decoded = list.foldl(fn(acc, m) {
       match decode_canonical(m, "") {
         result.Err(err) -> result.Err(err)
@@ -283,13 +291,13 @@ pub fn decode_history(state) {
           } else { result.Ok(list.append(hs, cons(h, nil))) }
         }
       }
-    }, result.Ok(nil), json.array_items(json.object_get(state, "messages")))
+    }, result.Ok(nil), arr_of(state, "messages"))
     match decoded {
       result.Err(err) -> result.Err(err)
       result.Ok(hs) -> {
         let has_summary = list.foldl(fn(yes, h) { yes || kind(h) != "message" }, false, hs)
         let compaction = json.object_get(state, "lastCompaction")
-        if has_summary || bool.not(json.is_object(compaction)) || field(compaction, "summary", "") == "" { result.Ok(hs) } else {
+        if has_summary || !(json.is_object(compaction)) || field(compaction, "summary", "") == "" { result.Ok(hs) } else {
           let summary_entry = if field(compaction, "type", "") == "" {
             json.JObj(dict.insert(json.object_dict(compaction), "type", jstr("compaction")))
           } else { compaction }

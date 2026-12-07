@@ -1,0 +1,129 @@
+// tests/corpus_list.ta — L1 真实语料采样清单生成（make test-corpus 用）。
+// W15：由 Makefile 内联 python3 移植为 ta，消除门禁的 python3 依赖。
+// 语义与 python 版逐条等价：
+//   root = $HOME/.ai/sessions
+//   allp = root/*/messages.jsonl + root/*/*/messages.jsonl
+//   keep = sort([p for p in allp if p 是文件 且 p.parent/compactions 是目录
+//                且 size(p) < 2MiB])
+//   sel  = keep[::20][:24]
+//   写出 sel 各向量的会话目录（p.parent），每行一个；打印 count/candidates。
+//
+// 用法: $(TA) run tests/corpus_list.ta <输出清单路径>
+
+import "tinyactor:lib/cmp"
+import "tinyactor:lib/fs"
+import "tinyactor:lib/list"
+import "tinyactor:lib/option"
+import "tinyactor:lib/os"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+
+fn is_file(p) {
+  match fs.stat(p) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+}
+
+fn is_dir(p) {
+  match fs.list_dir(p) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+}
+
+fn size_lt(p, limit) {
+  match fs.stat(p) {
+    result.Ok(st) -> fs.stat_size(st) < limit
+    result.Err(_) -> false
+  }
+}
+
+// 一层会话目录下的 messages.jsonl（会话目录 = dir 的子目录）。
+fn session_dirs(sessions_root, depth, acc) {
+  if depth == 0 {
+    acc
+  } else {
+    match fs.list_dir(sessions_root) {
+      result.Err(_) -> acc
+      result.Ok(entries) -> collect_dirs(list.sort(cmp.str_cmp, entries),
+        sessions_root, depth, acc)
+    }
+  }
+}
+
+fn collect_dirs(entries, parent, depth, acc) {
+  if null?(entries) {
+    acc
+  } else {
+    let d = str.concat(str.concat(parent, "/"), car(entries))
+    let acc2 = if is_dir(d) { cons(d, acc) } else { acc }
+    if depth == 1 {
+      collect_dirs(cdr(entries), parent, depth, acc2)
+    } else {
+      collect_dirs(cdr(entries), parent, depth,
+        session_dirs(d, depth - 1, acc2))
+    }
+  }
+}
+
+// keep 谓词 + 排序 + keep[::20][:24]。
+fn eligible(session_dirs_list, acc) {
+  if null?(session_dirs_list) {
+    acc
+  } else {
+    let d = car(session_dirs_list)
+    let m = str.concat(d, "/messages.jsonl")
+    let acc2 = if is_file(m) && is_dir(str.concat(d, "/compactions")) &&
+        size_lt(m, 2 * 1024 * 1024) {
+      cons(d, acc)
+    } else {
+      acc
+    }
+    eligible(cdr(session_dirs_list), acc2)
+  }
+}
+
+fn main() {
+  let argv = os.args()
+  if list.length(argv) < 2 {
+    print("corpus-list: 用法: $(TA) run tests/corpus_list.ta <输出清单路径>")
+    os.exit(2)
+  }
+  let out_path = list.nth(argv, 1)
+  let home = match os.getenv("HOME") {
+    option.Some(h) -> h
+    option.None -> ""
+  }
+  let root = str.concat(home, "/.ai/sessions")
+  // python glob：一层（*/messages.jsonl）+ 两层（*/*/messages.jsonl）。
+  let dirs = eligible(
+    list.sort(cmp.str_cmp,
+      session_dirs(root, 2, session_dirs(root, 1, nil))), nil)
+  let keep = list.sort(cmp.str_cmp, dirs)
+  // keep[::20][:24]
+  let sel = list.take(24, strided(keep, 0))
+  let text = str.join(list.map(fn(d) { str.concat(d, "\n") }, sel), "")
+  match fs.write_sync(out_path, text) {
+    result.Err(_) -> {
+      print(str.concat("corpus-list: cannot write ", out_path))
+      os.exit(1)
+    }
+    result.Ok(_) -> {
+      print(str.concat(str.concat("corpus-list: ", out_path),
+        str.concat(str.concat(" count= ", str.from_int(list.length(sel))),
+          str.concat(" candidates= ", str.from_int(list.length(keep))))))
+    }
+  }
+}
+
+// lst[step::]（python 切片步进）。
+fn strided(lst, i) {
+  if null?(lst) {
+    nil
+  } else if i == 0 {
+    cons(car(lst), strided(cdr(lst), 19))
+  } else {
+    strided(cdr(lst), i - 1)
+  }
+}

@@ -1,0 +1,21 @@
+import "ai6:src/main" as mainmod
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+
+fn jobj1() {
+  json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("text")),
+    dict.Entry("text", json.JStr("hello"))
+  ]))
+}
+
+fn main() {
+  let msg = json.JObj(dict.str_from_list([
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("content", json.JArr([jobj1()]))
+  ]))
+  let state = json.JObj(dict.str_from_list([dict.Entry("messages", json.JArr([msg]))]))
+  let h = mainmod.acp_history_from_wal(state)
+  print(list.length(h))
+}

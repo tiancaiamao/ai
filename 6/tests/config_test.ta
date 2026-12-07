@@ -12,21 +12,39 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 
 fn string_dict(v) {
-  dict.str_from_list(list.map(fn(f) {
-    let value = json.field_value(f)
-    dict.Entry(json.string_value(json.field_key(f)),
-      if json.is_string(value) { json.string_value(value) } else { "" })
-  }, json.object_fields(v)))
+  if json.is_object(v) {
+    dict.str_from_list(list.map(fn(f) {
+      let value = json.field_value(f)
+      dict.Entry(json.string_value(json.field_key(f)),
+        if json.is_string(value) { json.string_value(value) } else { "" })
+    }, json.object_fields(v)))
+  } else { dict.str_from_list(nil) }
 }
 
 fn strings(v) {
-  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+  if json.is_array(v) {
+    list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
+  } else { nil }
 }
 
 fn entry(k, v) {
   dict.Entry(k, v)
+}
+
+fn js(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn jstr(s) { json.JStr(s) }
@@ -51,7 +69,7 @@ fn model_view(m) {
 }
 
 fn found_view(cfg, expect) {
-  let id = json.string_value(json.object_get(expect, "found.id"))
+  let id = js(expect, "found.id", "")
   match config.find_model(cfg, id) {
     option.Some(m) -> list.map(fn(e) {
       let k = dict.entry_key(e)
@@ -200,9 +218,8 @@ fn run_case(vec, path, case) {
   let env = string_dict(json.object_get(case, "env"))
   let fs = string_dict(json.object_get(case, "files"))
   let expect = json.object_get(case, "expect")
-  let cli = json.string_value(json.object_get(case, "cli"))
-  let label_path = str.concat(path, str.concat("#",
-    json.string_value(json.object_get(case, "name"))))
+  let cli = js(case, "cli", "")
+  let label_path = str.concat(path, str.concat("#", js(case, "name", "")))
   if null?(json.object_get(expect, "error")) {
     match config.load(env, fs) {
       result.Err(msg) -> {
@@ -219,7 +236,7 @@ fn run_case(vec, path, case) {
 
 fn run_vector(path) {
   let vec = harness.load_vector(path)
-  let cases = json.array_items(json.object_get(json.object_get(vec, "input"), "cases"))
+  let cases = arr_of(json.object_get(vec, "input"), "cases")
   if list.length(cases) > 0 {
     list.foldl(fn(n, case) { n + run_case(vec, path, case) }, 0, cases)
   } else {
@@ -235,7 +252,7 @@ fn run_vector(path) {
           1
         }
         result.Ok(cfg) -> check_expect(vec, path, expect, cfg_view(cfg, expect,
-          json.string_value(json.object_get(input, "cli"))), 0)
+          js(input, "cli", "")), 0)
       }
     } else {
       load_error(vec, path, env, fs, expect)

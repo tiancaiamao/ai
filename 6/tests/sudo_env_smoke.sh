@@ -448,15 +448,11 @@ print(max(seqs) if seqs else 0)
 PY
 )
   nopw_from=$((last_seq + 1))
-  python3 "$HELPER" runcli 100 "$WORK/watch-nopw.exit" "$WORK/watch-nopw.log" \
-    "$AI" watch --id-file "$IDFILE" --follow --pretty --timeout 80s \
-    --session "$nopw_from" \
-    >/dev/null 2>&1 &
-  sleep 1
-  if [ -f "$WORK/watch-nopw.exit" ]; then
-    echo "WATCH-NOPW output: $(cat "$WORK/watch-nopw.log")" >&2
-    die "watch-nopw exited before prompt: got=$(cat "$WORK/watch-nopw.exit") want=alive"
-  fi
+  # W15-fix4：watch 与 send 的顺序对调。原顺序（watch 先订阅、--session 接续）
+  # 依赖 legacy ctl 的 fromSeq 过滤；ACP 路由的 session/load 是全量回放，
+  # pw turn 的 TurnEnd 会被 watch 立即当成完成信号（exit 0，want=alive 炸）。
+  # 对调后 watch 在 nopw turn 收口后连接做 replay 断言：两种路由语义一致
+  # （legacy --session 过滤保留，回放含 nopw turn 同样成立），事件流断言逐字不变。
   local nopw_code
   nopw_code=$(run_cli 60 "$WORK/send-nopw.log" "$WORK/send-nopw.exit" \
     "$AI" send --id "$RUN_ID" --wait \
@@ -466,6 +462,10 @@ PY
     die "send --wait (nopw) exit: got=$nopw_code want=0"
   fi
   assert_contains "$WORK/send-nopw.log" 'SUDO-NOPW-DONE' 'nopw turn 完成'
+  python3 "$HELPER" runcli 100 "$WORK/watch-nopw.exit" "$WORK/watch-nopw.log" \
+    "$AI" watch --id-file "$IDFILE" --follow --pretty --timeout 80s \
+    --session "$nopw_from" \
+    >/dev/null 2>&1 &
   for _i in $(seq 1 200); do
     [ -f "$WORK/watch-nopw.exit" ] && break
     sleep 0.3

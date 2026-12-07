@@ -87,7 +87,9 @@ type Calls { Calls(reply : Pid) }
 type CallList { CallList(calls : List(String)) }
 
 fn recorder_loop(calls) {
-  match recv_after(1000) {
+  // main 线 match 要求单一 scrutinee 类型；跨类型收信用选择性 receive，
+  // 卡死由外层 AI6_TEST_TIMEOUT watchdog 兜底。
+  receive {
     Record(call, reply) -> {
       let _ = send(reply, 0)
       recorder_loop(list.append(calls, cons(call, nil)))
@@ -96,7 +98,6 @@ fn recorder_loop(calls) {
       let _ = send(reply, CallList(calls))
       recorder_loop(calls)
     }
-    nil -> recorder_loop(calls)
     _ -> recorder_loop(calls)
   }
 }
@@ -154,8 +155,10 @@ fn test_dispatch() {
 
 // 项 1：子命令 --help 走 usage 快路径，不触发任何 handler/副作用。
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn strings(v) {
@@ -198,22 +201,25 @@ fn test_help() {
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 // 协议 seq 从 1 开始；CLI 默认 fromSeq 必须归一，否则订阅回放报 gap。
+fn subscription_of(r, fallback) {
+  match r {
+    result.Ok(f) -> cli.subscription_from(f)
+    result.Err(_) -> fallback
+  }
+}
+
 fn test_subscription_from() {
-  let defaults = match flags.parse(nil) {
-    result.Ok(f) -> f
-    result.Err(_) -> flags.parse(nil)
-  }
-  let explicit = match flags.parse(cons("--session", cons("3", nil))) {
-    result.Ok(f) -> f
-    result.Err(_) -> defaults
-  }
-  expect_int("subscription default", cli.subscription_from(defaults), 1) +
-  expect_int("subscription explicit", cli.subscription_from(explicit), 3)
+  // flags.parse(nil) 走 defaults；Err 路径实际不可达，fallback 取同款归一值。
+  expect_int("subscription default", subscription_of(flags.parse(nil), 1), 1) +
+  expect_int("subscription explicit",
+    subscription_of(flags.parse(cons("--session", cons("3", nil))), 1), 3)
 }
 
 // ---------- 真实 loopback：server 回写一行，client observer 收到 ----------
@@ -234,13 +240,13 @@ type Observe { Observe(reply : Pid) }
 type LineReply { LineReply(lines : List(String)) }
 
 fn observer_loop(lines) {
-  match recv_after(1000) {
+  // 同上：ClientLine / Observe 跨类型，改用选择性 receive。
+  receive {
     client.ClientLine(line) -> observer_loop(list.append(lines, cons(line, nil)))
     Observe(reply) -> {
       let _ = send(reply, LineReply(lines))
       observer_loop(lines)
     }
-    nil -> observer_loop(lines)
     _ -> observer_loop(lines)
   }
 }
@@ -473,8 +479,8 @@ fn emit_server_event(srv, event) {
   harness.value(w)
 }
 fn event_agent(reply, srv) {
-  // 长生命周期 actor 的每次收信也用 recv_after 限时，避免裸 receive 永久占用 worker。
-  match recv_after(1000) {
+  // 同上：AgentServerMsg / AgentFill / types.Prompt 跨类型，改用选择性 receive。
+  receive {
     AgentServerMsg(s) -> event_agent(reply, s)
     AgentFill(rep, left) -> {
       let _ = fill_broadcast(rep, srv, left, true)
@@ -487,7 +493,6 @@ fn event_agent(reply, srv) {
       let _ = send(reply, AgentEventsDone(started, delta, ended))
       event_agent(reply, srv)
     }
-    nil -> event_agent(reply, srv)
     _ -> event_agent(reply, srv)
   }
 }

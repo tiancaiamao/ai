@@ -13,6 +13,13 @@ import "tinyactor:lib/list" as list
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 type ShutdownMsg { ShutdownMsg(reply : Pid) }
 type Fx { Fx(fc : fake_conn.FakeConn, pid : Pid, rec : Pid) }
 
@@ -45,13 +52,17 @@ fn idle_agent() {
 }
 
 fn jstr(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn jint(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn new_fx(id) {
@@ -95,8 +106,8 @@ fn test_split() {
   let v = harness.load_vector("tests/vectors/transport/framing-split-fake-conn.json")
   let input = json.object_get(v, "input")
   let expect = json.object_get(v, "expect")
-  let ids = json.array_items(json.object_get(input, "conn_ids"))
-  let chunks = json.array_items(json.object_get(input, "chunks"))
+  let ids = arr_of(input, "conn_ids")
+  let chunks = arr_of(input, "chunks")
   let want_count = jint(expect, "writes", 0)
   let want_frame = jstr(expect, "frame", "")
   let f1 = new_fx(json.string_value(list.nth(ids, 0)))
@@ -119,7 +130,7 @@ fn test_tail_eof() {
   let v = harness.load_vector("tests/vectors/transport/framing-tail-eof.json")
   let input = json.object_get(v, "input")
   let expect = json.object_get(v, "expect")
-  let ids = json.array_items(json.object_get(input, "conn_ids"))
+  let ids = arr_of(input, "conn_ids")
   let tail = jstr(input, "tail", "")
   let want_count = jint(expect, "writes", 0)
   let want_frame = jstr(expect, "frame", "")
@@ -164,7 +175,7 @@ fn test_identity_close() {
   let v = harness.load_vector("tests/vectors/transport/conn-identity-close.json")
   let input = json.object_get(v, "input")
   let expect = json.object_get(v, "expect")
-  let ids = json.array_items(json.object_get(input, "conn_ids"))
+  let ids = arr_of(input, "conn_ids")
   let want_shutdown = jint(expect, "shutdown_calls", 0)
   let want_closed = json.bool_value(json.object_get(expect, "closed")) == true ||
     jint(expect, "closed", 0) == 2

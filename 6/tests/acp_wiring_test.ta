@@ -28,6 +28,13 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 const SID = "acp-wiring-1"
 
 fn lab(id, what) { str.concat(id, str.concat(" (", str.concat(what, ")"))) }
@@ -46,11 +53,13 @@ fn jparse(text) {
 fn write_value(line) { jparse(line) }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
-fn jobj(v, key) { json.object_get(v, key) }
+fn jobj(v, key) { if json.is_object(v) { json.object_get(v, key) } else { nil } }
 
 fn strings(v) {
   list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
@@ -492,13 +501,17 @@ fn run_slash_last_line_conditions() {
 // ---- W4-3：sid→actor 复用 / 多 session 隔离（fake ACP + 真实 agent loop） ----
 
 fn vint(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn vbool(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn uniq(xs) {
@@ -524,7 +537,7 @@ fn body_texts(body) {
   let parsed = json.parse(body)
   match parsed {
     json.JObj(_) -> list.map(fn(m) { js(m, "content", "") },
-      json.array_items(json.object_get(parsed, "messages")))
+      arr_of(parsed, "messages"))
     _ -> nil
   }
 }
@@ -533,7 +546,7 @@ fn body_roles(body) {
   let parsed = json.parse(body)
   match parsed {
     json.JObj(_) -> list.map(fn(m) { js(m, "role", "") },
-      json.array_items(json.object_get(parsed, "messages")))
+      arr_of(parsed, "messages"))
     _ -> nil
   }
 }
@@ -544,7 +557,7 @@ fn body_tool_ids(body) {
     json.JObj(_) -> list.foldl(fn(acc, m) {
       let id = js(m, "tool_call_id", "")
       if id == "" { acc } else { list.append(acc, [id]) }
-    }, nil, json.array_items(json.object_get(parsed, "messages")))
+    }, nil, arr_of(parsed, "messages"))
     _ -> nil
   }
 }
@@ -682,7 +695,7 @@ fn body_call_ids(body) {
       if json.is_array(calls) {
         list.map(fn(c) { js(c, "id", "") }, json.array_items(calls))
       } else { nil }
-    }, json.array_items(json.object_get(parsed, "messages")))
+    }, arr_of(parsed, "messages"))
     _ -> nil
   }
 }
@@ -692,7 +705,7 @@ fn body_result_ids(body) {
   match parsed {
     json.JObj(_) -> list.flat_map(fn(m) {
       if js(m, "role", "") == "tool" { [js(m, "tool_call_id", "")] } else { nil }
-    }, json.array_items(json.object_get(parsed, "messages")))
+    }, arr_of(parsed, "messages"))
     _ -> nil
   }
 }
@@ -956,8 +969,8 @@ fn run_session_load_hydrate() {
   let input = json.object_get(v, "input")
   let e = json.object_get(v, "expect")
   let sid = js(input, "sessionId", "")
-  let states = json.array_items(json.object_get(input, "replay_states"))
-  let history_messages = json.array_items(json.object_get(input, "replay_messages"))
+  let states = arr_of(input, "replay_states")
+  let history_messages = arr_of(input, "replay_messages")
   let reg = main.acp_agent_registry_new()
   let provider = spawn(fn { replay_provider(states, 0) })
   let fx = fixture_hydrate_with(reg, sid, input, provider, history_messages)

@@ -10,6 +10,13 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 
 fn label(v, what) {
   str.concat(harness.vector_id(v), str.concat(": ", what))
@@ -49,7 +56,7 @@ fn input_of(v) { json.object_get(v, "input") }
 fn expect_of(v) { json.object_get(v, "expect") }
 
 fn lines_of(v) {
-  list.map(json.string_value, json.array_items(json.object_get(input_of(v), "lines")))
+  list.map(json.string_value, arr_of(input_of(v), "lines"))
 }
 
 fn tail(items) {
@@ -150,8 +157,8 @@ fn run_meta(path) {
 fn run_sanitize(path) {
   let v = harness.load_vector(path)
   let paths = list.map(json.string_value,
-    json.array_items(json.object_get(input_of(v), "paths")))
-  let want = list.map(json.string_value, json.array_items(json.object_get(expect_of(v), "paths")))
+    arr_of(input_of(v), "paths"))
+  let want = list.map(json.string_value, arr_of(expect_of(v), "paths"))
   vec_list(v, "sanitized directories", list.map(format.sanitize, paths), want)
 }
 
@@ -172,9 +179,9 @@ fn run_parent_chain(path) {
   let parents = list.map(fn(e) { json.write(json.object_get(e, "parentId")) }, entries)
   let want = expect_of(v)
   vec_list(v, "entry ids", ids,
-    list.map(json.string_value, json.array_items(json.object_get(want, "ids")))) +
+    list.map(json.string_value, arr_of(want, "ids"))) +
   vec_list(v, "parentId chain", parents,
-    list.map(json.write, json.array_items(json.object_get(want, "parentIds")))) +
+    list.map(json.write, arr_of(want, "parentIds"))) +
   match format.replay(lines_of(v)) {
     result.Err(err) -> vec_err(v, "replay error", err, "")
     result.Ok(s) -> vec_str(v, "lastEntryId",

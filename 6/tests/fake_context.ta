@@ -73,7 +73,7 @@ fn compact_view(m) {
 }
 
 fn recorder(st) {
-  match recv() {
+  receive {  // main 线 match 要求单一 scrutinee 类型；跨类型收信用选择性 receive
     AskCall(req, reply) -> {
       match st {
         Recorder(a, b, asks, summaries, events, entries, nextReq, logs, compacted, ai, si) -> {
@@ -257,7 +257,7 @@ type IdleRecorder {
 }
 
 fn idle_recorder(st) {
-  match recv() {
+  receive {  // main 线 match 要求单一 scrutinee 类型；跨类型收信用选择性 receive
     IArm(epoch, delay, reply) -> {
       match st {
         IdleRecorder(now, _, _, trace, prompts, results) -> {

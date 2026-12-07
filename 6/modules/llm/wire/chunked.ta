@@ -1,0 +1,155 @@
+// lib/chunked.ta — incremental HTTP/1.1 chunked transfer-encoding
+// decoder (pure TA), in the same shape as lib/sse.ta:
+//
+//   decode(chunk, st) -> Decoded(parts, rest)
+//
+// `parts` are the payload pieces completed by this chunk (one per HTTP
+// chunk), in stream order. Chunk-size lines, their CRLF, extensions
+// (`1;ext=value`) and trailers are removed; payload bytes — including
+// NUL and CRLF inside the data — are preserved verbatim. Any split of
+// the byte stream across chunk boundaries produces the same parts.
+//
+// `done(st)` recognizes the terminating `0\r\n` + trailer section;
+// `finish(st)` closes the stream at EOF and marks an unfinished body
+// with `error(st)`. After done/error, further decode calls emit nothing.
+//
+// Modes are internal strings: size line -> data -> data CRLF -> size
+// line ... -> trailer lines -> done. Unparsed bytes stay in the state's
+// buffer, so a size line or CRLF can be cut anywhere.
+
+import "tinyactor:lib/list"
+import "tinyactor:lib/str"
+
+pub type ChunkState {
+  ChunkState(buf, mode, remaining, err)
+}
+
+pub type Decoded {
+  Decoded(parts, rest)
+}
+
+pub fn state_new() -> ChunkState {
+  ChunkState("", "size", 0, "")
+}
+
+pub fn done(st : ChunkState) -> Bool {
+  match st {
+    ChunkState(_, mode, _, err) -> mode == "done" || err != ""
+  }
+}
+
+pub fn error(st : ChunkState) -> String {
+  match st {
+    ChunkState(_, _, _, err) -> err
+  }
+}
+
+fn drop(s, n) {
+  str.substr(s, n, str.length(s) - n)
+}
+
+// Index of the LF ending a CRLF-terminated line; -1 = line incomplete,
+// -2 = a bare LF (or stray CR) in the line. A trailing CR alone is not
+// an error: the LF may arrive in the next chunk.
+fn find_line(s) {
+  let lf = str.index_of_char(s, 0, '\n')
+  if lf < 0 { -1 }
+  else if lf == 0 || str.char_at(s, lf - 1) != '\r' { -2 }
+  else { lf }
+}
+
+// Hex size digits, optionally followed by `;` extensions. from_base
+// accepts upper/lowercase hex and rejects any non-digit.
+fn parse_size(line) {
+  let semi = str.index_of_char(line, 0, ';')
+  let digits = if semi < 0 { line } else { str.substr(line, 0, semi) }
+  let n = str.from_base(digits, 16)
+  if str.length(digits) > 12 { -1 } else if n < 0 { -1 } else { n }
+}
+
+fn fail(buf, mode, n, msg, out) {
+  Decoded(list.reverse(out), ChunkState(buf, mode, n, msg))
+}
+
+fn run(buf, mode, n, out) {
+  if mode == "done" {
+    Decoded(list.reverse(out), ChunkState("", mode, 0, ""))
+  } else if mode == "size" {
+    let lf = find_line(buf)
+    if lf == -1 { Decoded(list.reverse(out), ChunkState(buf, mode, n, "")) }
+    else if lf == -2 { fail(buf, mode, n, "malformed chunk size line", out) }
+    else {
+      let size = parse_size(str.substr(buf, 0, lf - 1))
+      if size < 0 { fail(buf, mode, n, "bad chunk size", out) }
+      else if size == 0 { run(drop(buf, lf + 1), "trailer", 0, out) }
+      else { run(drop(buf, lf + 1), "data", size, out) }
+    }
+  } else if mode == "data" {
+    let len = str.length(buf)
+    if n <= 0 { run(buf, "crlf", 0, out) }
+    else if len == 0 { Decoded(list.reverse(out), ChunkState(buf, mode, n, "")) }
+    else {
+      let take = if n < len { n } else { len }
+      let parts = if take == 0 { out } else { cons(str.substr(buf, 0, take), out) }
+      run(drop(buf, take), if n == take { "crlf" } else { "data" }, n - take, parts)
+    }
+  } else if mode == "crlf" {
+    let len = str.length(buf)
+    if len == 0 || (len == 1 && str.char_at(buf, 0) == '\r') {
+      Decoded(list.reverse(out), ChunkState(buf, mode, n, ""))
+    } else if str.char_at(buf, 0) != '\r' || str.char_at(buf, 1) != '\n' {
+      fail(buf, mode, n, "missing CRLF after chunk data", out)
+    } else {
+      run(drop(buf, 2), "size", 0, out)
+    }
+  } else {
+    // trailer: every line is ignored; an empty line ends the body.
+    let lf = find_line(buf)
+    if lf == -1 { Decoded(list.reverse(out), ChunkState(buf, mode, n, "")) }
+    else if lf == -2 { fail(buf, mode, n, "malformed trailer line", out) }
+    else if lf == 1 { Decoded(list.reverse(out), ChunkState("", "done", 0, "")) }
+    else { run(drop(buf, lf + 1), mode, 0, out) }
+  }
+}
+
+pub fn decode(chunk : String, st : ChunkState) -> Decoded {
+  if done(st) { Decoded(nil, st) }
+  else {
+    match st {
+      ChunkState(buf, mode, n, _) -> run(str.concat(buf, chunk), mode, n, nil)
+    }
+  }
+}
+
+// EOF: a truncated body reports an error; payload bytes already read
+// from an unfinished chunk are still returned, not silently dropped.
+pub fn finish(st : ChunkState) -> Decoded {
+  if done(st) { Decoded(nil, st) }
+  else {
+    match st {
+      ChunkState(buf, mode, n, _) -> {
+        let parts = if mode == "data" && n > 0 && str.length(buf) > 0 {
+          cons(buf, nil)
+        } else { nil }
+        Decoded(parts, ChunkState("", "done", 0, "incomplete chunked body"))
+      }
+    }
+  }
+}
+
+// Convenience for tests and replay: decode every chunk, then close EOF.
+pub fn decode_all(chunks : List(String)) -> String {
+  loop(chunks, state_new(), "")
+}
+
+fn loop(chunks, st, acc) {
+  if null?(chunks) {
+    match finish(st) {
+      Decoded(parts, _) -> str.concat(acc, str.join(parts, ""))
+    }
+  } else {
+    match decode(car(chunks), st) {
+      Decoded(parts, rest) -> loop(cdr(chunks), rest, str.concat(acc, str.join(parts, "")))
+    }
+  }
+}

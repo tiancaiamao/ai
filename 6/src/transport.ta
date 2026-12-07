@@ -18,6 +18,7 @@ import "tinyactor:lib/tcp"
 import "tinyactor:lib/timer"
 import "tinyactor:lib/time"
 import "tinyactor:lib/down" as down
+import "tinyactor:lib/file"
 
 // 有界同步收口（健壮性补强）：对外同步 API 都带唯一 tag + timer 兜底超时，
 // conns/ctl actor 死亡或无响应时调用方得到 -1，不永久阻塞。tag = time.now_ms()：
@@ -101,11 +102,16 @@ fn reserve_port(next) {
   }
 }
 
-// accept worker：只做 accept + 注册连接；listener 由 controller 持有并在 stop 时关闭。
+// accept worker：只做 accept + 注册连接；listener 所有权在 controller——
+// TStop 同步 close 后才发 TAcceptStop，worker **不得**再 close（迟到的 close
+// 会命中被下一个 listen 复用的 fd 号，误关新 listener），也不得在 Err 后
+// 继续 accept：controller 关旧 listener 后，同 fd 号可能被新 listen 复用，
+// 旧 worker 的 accept 会挂到新 listener 上变成僵尸 accepter，把新 transport
+// 的连接抢走（writer-stop/backpressure accept 超时、delivery-failure warn
+// 超时，W15-fix5）。Err 只能是 stop 关闭唤醒 → 阻塞等 TAcceptStop 再退。
 fn accept_loop(listener, conns, ctl_pid, server_pid) {
   receive {
     TAcceptStop -> {
-      let _ = tcp.close(listener)
       0
     }
     TAccept -> {
@@ -115,17 +121,22 @@ fn accept_loop(listener, conns, ctl_pid, server_pid) {
           let _ = send(self(), TAccept)
           accept_loop(listener, conns, ctl_pid, server_pid)
         }
-        result.Err(_) -> {
-          // 可能是 stop 关闭 listener 唤醒；先查看待处理 stop，再决定是否继续。
-          match recv_after(0) {
+                result.Err(e) -> {
+          // finding #1 最小缓解（tests/ORIGIN.md「已知开放项 accept_loop 瞬态
+          // Err 静默」）：非 EAGAIN errno 全归 Err(IoErr)，与 stop 的 EBADF
+          // 唤醒不可区分，fd 耗尽/ECONNABORTED 等瞬态此前无任何日志。这里只补
+          // 一行 stderr 可观测（格式对齐 main.ta 的 "ai: " 前缀 + deps.ta 的
+          // "errno N" 风格），控制流不变——仍只对 TAcceptStop 唤醒退出。
+          let clue = match e {
+            tcp.IoErr(n) -> str.concat("errno ", str.from_int(n))
+            _ -> "non-io err"
+          }
+          let _ = file.write("/dev/stderr",
+            str.concat("ai: transport accept error (",
+              str.concat(clue, ")\n")))
+          receive {
             TAcceptStop -> {
-              let _ = tcp.close(listener)
               0
-            }
-            _ -> {
-              let _ = time.sleep(5)
-              let _ = send(self(), TAccept)
-              accept_loop(listener, conns, ctl_pid, server_pid)
             }
           }
         }

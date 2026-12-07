@@ -1,0 +1,212 @@
+// lib/sse.ta — incremental Server-Sent Events decoder (pure TA).
+//
+// contract (mirrors ai6 docs/modules/02-llm.md R2.3):
+//   decode(chunk, st) -> Decoded(frames, rest)
+//   Feeding the same byte stream in any chunk boundaries yields the same
+//   frame sequence. Frame fields follow the WHATWG event-stream spec:
+//     data   — all `data:` lines joined with "\n"
+//     event  — last `event:` value ("" when absent)
+//     id     — last `id:` value (persists across frames)
+//     retry  — last `retry:` value (persists across frames)
+//
+// CRLF crossing a chunk boundary is handled by the `pendingCr` flag: a
+// trailing '\r' is not emitted as a line until the next chunk decides
+// whether it is followed by '\n'. A lone '\r' is still a line terminator.
+//
+// Comments (lines starting with ':') and frames with no data field are
+// ignored. `data:` values strip exactly one leading space. `id:` values
+// containing NUL are ignored. Invalid `retry:` values are ignored.
+// `finish` flushes a trailing unterminated line at EOF.
+//
+// No sockets, no mutable state, no events emitted here — callers map
+// SseFrame to their own domain events (e.g. LLMEvent).
+
+import "tinyactor:lib/list"
+import "tinyactor:lib/str"
+
+pub type SseFrame {
+  SseFrame(data, event, id, retry)
+}
+
+pub type SseState {
+  SseState(buf, data, event, id, retry, pendingCr)
+}
+
+pub type Decoded {
+  Decoded(frames, rest)
+}
+
+type Pair {
+  Pair(state, frames)
+}
+
+type Dispatched {
+  Dispatched(rest, frames)
+}
+
+pub fn state_new() -> SseState {
+  SseState("", nil, "", "", 0, false)
+}
+
+fn buf_push(st, ch) {
+  match st {
+    SseState(buf, data, event, id, retry, pc) ->
+    SseState(str.concat(buf, ch), data, event, id, retry, pc)
+  }
+}
+
+fn clear_pending(st) {
+  match st {
+    SseState(buf, data, event, id, retry, _) -> SseState(buf, data, event, id, retry, false)
+  }
+}
+
+fn strip_space(s) {
+  if str.length(s) > 0 {
+    if str.char_at(s, 0) == ' ' { str.substr(s, 1, str.length(s) - 1) } else { s }
+  } else { s }
+}
+
+fn has_nul(s, i) {
+  if i >= str.length(s) { false }
+  else if str.char_at(s, i) == 0 { true }
+  else { has_nul(s, i + 1) }
+}
+
+// Apply one field line to the state (blank/comment lines handled by caller).
+fn apply_line(st, line) {
+  if line == "" { st }
+  else if str.char_at(line, 0) == ':' { st }
+  else {
+    let ci = str.index_of_char(line, 0, ':')
+    let name = if ci < 0 { line } else { str.substr(line, 0, ci) }
+    let raw = if ci < 0 { "" } else { str.substr(line, ci + 1, str.length(line) - ci - 1) }
+    let value = strip_space(raw)
+    match st {
+      SseState(buf, data, event, id, retry, pc) -> {
+        if name == "data" { SseState(buf, cons(value, data), event, id, retry, pc) }
+        else if name == "event" { SseState(buf, data, value, id, retry, pc) }
+        else if name == "id" {
+          if has_nul(value, 0) { st } else { SseState(buf, data, event, value, retry, pc) }
+        }
+        else if name == "retry" {
+          let n = str.to_int(value)
+          if n > 0 { SseState(buf, data, event, id, n, pc) } else { st }
+        }
+        else { st }
+      }
+    }
+  }
+}
+
+// Dispatch the buffered event. `id` and `retry` persist; `data` and
+// `event` reset. Frames accumulate in reverse order.
+fn dispatch(st, frames) {
+  match st {
+    SseState(buf, data, event, id, retry, pc) -> {
+      if null?(data) {
+        Dispatched(SseState(buf, nil, "", id, retry, pc), frames)
+      } else {
+        let text = str.join(list.reverse(data), "\n")
+        let frame = SseFrame(text, event, id, retry)
+        Dispatched(SseState(buf, nil, "", id, retry, pc), cons(frame, frames))
+      }
+    }
+  }
+}
+
+// End one line: a blank line dispatches the buffered event; a field
+// line only updates the state. Either way the line buffer is cleared.
+fn handle_line(st, frames) {
+  match st {
+    SseState(buf, _, _, _, _, _) -> {
+      if buf == "" {
+        match dispatch(st, frames) {
+          Dispatched(rest, frames2) -> match rest {
+            SseState(_, data, event, id, retry, pc) ->
+            Pair(SseState("", data, event, id, retry, pc), frames2)
+          }
+        }
+      } else {
+        match apply_line(st, buf) {
+          SseState(_, data, event, id, retry, pc) ->
+          Pair(SseState("", data, event, id, retry, pc), frames)
+        }
+      }
+    }
+  }
+}
+
+fn scan(chunk, i, n, st, frames) {
+  if i >= n { Decoded(list.reverse(frames), st) }
+  else {
+    match st {
+      SseState(buf, data, event, id, retry, pc) -> {
+        let c = str.char_at(chunk, i)
+        // A CR held from the previous chunk is a lone CR if this chunk
+        // does not start with LF: dispatch it before reading this char.
+        if pc && c != '\n' {
+          match handle_line(SseState(buf, data, event, id, retry, false), frames) {
+            Pair(st2, frames2) -> scan(chunk, i, n, st2, frames2)
+          }
+        }
+        else if c == '\n' {
+          match handle_line(SseState(buf, data, event, id, retry, false), frames) {
+            Pair(st2, frames2) -> scan(chunk, i + 1, n, st2, frames2)
+          }
+        }
+        else if c == '\r' {
+          if i + 1 == n {
+            scan(chunk, i + 1, n, SseState(buf, data, event, id, retry, true), frames)
+          } else {
+            let skip = if str.char_at(chunk, i + 1) == '\n' { 2 } else { 1 }
+            match handle_line(SseState(buf, data, event, id, retry, false), frames) {
+              Pair(st2, frames2) -> scan(chunk, i + skip, n, st2, frames2)
+            }
+          }
+        }
+        else {
+          scan(chunk, i + 1, n,
+          SseState(str.concat(buf, str.substr(chunk, i, 1)), data, event, id, retry, false),
+          frames)
+        }
+      }
+    }
+  }
+}
+
+pub fn decode(chunk : String, st : SseState) -> Decoded {
+  scan(chunk, 0, str.length(chunk), st, nil)
+}
+
+// EOF: flush a trailing line and/or buffered data even without a blank
+// line (WHATWG: end of stream dispatches what is pending).
+pub fn finish(st : SseState) -> Decoded {
+  match st {
+    SseState(buf, data, _, _, _, pc) -> {
+      if buf == "" && null?(data) && pc == false { Decoded(nil, st) }
+      else {
+        match dispatch(apply_line(st, buf), nil) {
+          Dispatched(rest, frames) -> Decoded(frames, rest)
+        }
+      }
+    }
+  }
+}
+
+// Convenience for tests and replay: decode every chunk, then flush EOF.
+pub fn decode_all(chunks : List(String)) -> List(SseFrame) {
+  loop(chunks, state_new(), nil)
+}
+
+fn loop(chunks, st, acc) {
+  if null?(chunks) {
+    match finish(st) {
+      Decoded(tail, _) -> list.append(acc, tail)
+    }
+  } else {
+    match decode(car(chunks), st) {
+      Decoded(frames, rest) -> loop(cdr(chunks), rest, list.append(acc, frames))
+    }
+  }
+}

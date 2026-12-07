@@ -20,19 +20,32 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
-fn js(v, key, default) {
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
   let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
+fn js(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn has(v, key) {
@@ -374,7 +387,7 @@ fn injection_prefix_fails(v, path, requests) {
 fn request_details(requests) { list.flat_map(request_messages, requests) }
 
 fn block_text(payload) {
-  let blocks = json.array_items(json.object_get(payload, "content"))
+  let blocks = arr_of(payload, "content")
   match blocks {
     nil -> ""
     cons(b, _) -> js(b, "text", "")
@@ -382,7 +395,7 @@ fn block_text(payload) {
 }
 
 fn calls_text(payload) {
-  let calls = json.array_items(json.object_get(payload, "toolCalls"))
+  let calls = arr_of(payload, "toolCalls")
   str.join(list.map(fn(c) {
     str.concat(js(c, "id", ""), str.concat(":", str.concat(js(c, "name", ""),
       str.concat(":", js(c, "argumentsJson", "")))))
@@ -432,9 +445,9 @@ fn wal_semantic_ok(entries) {
   list.foldl(fn(ok, payload) {
     let op = js(payload, "op", "")
     ok && (op == "message" || op == "compaction") &&
-      has(payload, "timestamp") && bool.not(has(payload, "seq")) &&
-      bool.not(has(payload, "type")) && bool.not(has(payload, "ts")) &&
-      bool.not(has(payload, "payload"))
+      has(payload, "timestamp") && !(has(payload, "seq")) &&
+      !(has(payload, "type")) && !(has(payload, "ts")) &&
+      !(has(payload, "payload"))
   }, true, entries)
 }
 
@@ -491,7 +504,7 @@ fn compact_summaries(entries) {
 fn compact_archived_entries(entries) {
   list.flat_map(fn(payload) {
     if js(payload, "op", "") == "compaction" {
-      json.array_items(json.object_get(payload, "archived"))
+      arr_of(payload, "archived")
     } else { nil }
   }, entries)
 }
@@ -510,7 +523,7 @@ fn compact_archived_call_ids(entries) {
 
 // tool_call 从 content block 读回（不再放顶层 toolCalls）。
 fn archived_calls_text(payload) {
-  let blocks = json.array_items(json.object_get(payload, "content"))
+  let blocks = arr_of(payload, "content")
   str.join(list.flat_map(fn(b) {
         if js(b, "type", "") == "tool_call" {
       let args = json.object_get(b, "arguments")
@@ -528,7 +541,7 @@ fn compact_archived_calls(entries) {
 fn compact_archived_block_types(entries) {
   list.map(fn(m) {
     str.join(list.map(fn(b) { js(b, "type", "") },
-      json.array_items(json.object_get(m, "content"))), ",")
+      arr_of(m, "content")), ",")
   }, compact_archived_entries(entries))
 }
 
@@ -685,7 +698,7 @@ fn run_vector(path) {
   let agent = if has(input, "hydrate_full_entries") {
     // W4-5：完整 Hydrated（含 toolName/stopReason/isError/摘要/unknown）进入外层 actor。
     let idle = loop.spawn_idle(deps, fake_agent.sink(ff))
-    let hs = decode_hydrated(json.array_items(json.object_get(input, "hydrate_full_entries")))
+    let hs = decode_hydrated(arr_of(input, "hydrate_full_entries"))
     let full = match hs { result.Err(_) -> nil; result.Ok(decoded) -> decoded }
     loop.hydrate_full(idle, full, ji(input, "hydrate_seq", 1))
     loop.enqueue(idle, prompt_of(input))
@@ -693,7 +706,7 @@ fn run_vector(path) {
   } else if has(input, "hydrate_entries") {
     // 空闲外层 actor：先灌入 W4-1 解码出的历史，再让真实 prompt 走既有 turn 路径。
     let idle = loop.spawn_idle(deps, fake_agent.sink(ff))
-    let hs = decode_hydrated(json.array_items(json.object_get(input, "hydrate_entries")))
+    let hs = decode_hydrated(arr_of(input, "hydrate_entries"))
     let messages = match hs {
       result.Err(_) -> nil
       result.Ok(decoded) -> hydrate.llm_messages(decoded)
@@ -782,7 +795,7 @@ fn run_vector(path) {
     expect_if_list(v, path, e, "events_mirror_calls", observation_values(observations, "mirror|"))
   let meta_fails = if has(e, "meta_check") {
     let want = expected_meta_snapshot(
-      json.array_items(json.object_get(input, "hydrate_full_entries")))
+      arr_of(input, "hydrate_full_entries"))
     vec_str(v, path, "Hydrated 元数据进入 actor",
       loop.hydrate_meta_snapshot(agent), want)
   } else { 0 }
@@ -797,14 +810,14 @@ fn run_runtime_state_vector(path) {
   let v = harness.load_vector(path)
   let input = json.object_get(v, "input")
   let e = json.object_get(v, "expect")
-  let steps = list.length(json.array_items(json.object_get(input, "runtime_identity_steps")))
+  let steps = list.length(arr_of(input, "runtime_identity_steps"))
   print(str.concat("== ", str.concat(harness.vector_id(v),
     str.concat(" (", str.concat(path, ") ==")))))
   let shape_fails = vec_bool(v, path, "runtime identity steps provided", steps > 1, true)
   let ff = fake_agent.new(input)
   let deps = fake_agent.deps(ff, input)
   let agent = loop.run_turn(prompt_of(input), deps, fake_agent.sink(ff))
-  let extras = json.array_items(json.object_get(input, "enqueue_prompts"))
+  let extras = arr_of(input, "enqueue_prompts")
   let enqueued = list.length(extras) > 0
   let _ = vec_bool(v, path, "observed events before enqueue",
     fake_agent.wait_events(ff, ji(input, "enqueue_after_events", 1), 3000), true)
@@ -962,7 +975,7 @@ fn run_prefix_trace_case(v, path, input, e) {
   let ff = fake_agent.new(input)
   let deps = fake_agent.deps(ff, input)
   let agent = loop.spawn_idle(deps, fake_agent.sink(ff))
-    let prompts = json.array_items(json.object_get(input, "prompts"))
+    let prompts = arr_of(input, "prompts")
   let want_events = want_strings(e, "events")
   // 逐 turn 等待完成后再 enqueue：recv() 取 id / ctx_build 序号时不能被后续 prompt 抢占邮箱。
   let _ = list.foldl(fn(i, p) {
@@ -996,8 +1009,8 @@ fn run_prefix_cache_vector(path) {
   let e = json.object_get(v, "expect")
   print(str.concat("== ", str.concat(harness.vector_id(v),
     str.concat(" (", str.concat(path, ") ==")))))
-  let inputs = json.array_items(json.object_get(input, "rule_cases"))
-  let expects = json.array_items(json.object_get(e, "rule_cases"))
+  let inputs = arr_of(input, "rule_cases")
+  let expects = arr_of(e, "rule_cases")
   let shape = json.is_array(json.object_get(input, "rule_cases")) &&
     json.is_array(json.object_get(e, "rule_cases")) &&
     list.length(inputs) == list.length(expects)
@@ -1039,8 +1052,8 @@ fn run_recovery_vector(path) {
   let v = harness.load_vector(path)
   let input = json.object_get(v, "input")
   let e = json.object_get(v, "expect")
-  let inputs = json.array_items(json.object_get(input, "cases"))
-  let expects = json.array_items(json.object_get(e, "cases"))
+  let inputs = arr_of(input, "cases")
+  let expects = arr_of(e, "cases")
   print(str.concat("== ", str.concat(harness.vector_id(v),
     str.concat(" (", str.concat(path, ") ==")))))
   let shape = json.is_object(input) && json.is_object(e) &&

@@ -2,13 +2,19 @@
 // 时间由调用方注入整数逻辑时钟；文件读写只经注入的 StatsIo，本模块不碰真实文件系统。
 
 import "ai6:modules/config" as config
-import "tinyactor:lib/bool" as bool
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/math" as math
 import "tinyactor:lib/option" as option
 import "tinyactor:lib/str" as str
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
 
 pub type Entry {
   Entry(name : String, count : Int, score : Float, lastDecay : Int,
@@ -30,13 +36,17 @@ fn session_factor() { math.pow(0.5, 0.25) }
 fn max_int(a, b) { if a > b { a } else { b } }
 
 fn jstr(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn jint(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn entry_name(e) { match e { Entry(n, _, _, _, _, _) -> n } }
@@ -150,7 +160,7 @@ fn decode_entry(v) {
 pub fn decode(v) {
   Stats(version: jint(v, "version", 1), topN: jint(v, "topN", 10),
     decayStep: jint(v, "decayStep", 0),
-    entries: list.map(decode_entry, json.array_items(json.object_get(v, "entries"))),
+    entries: list.map(decode_entry, arr_of(v, "entries")),
     path: "")
 }
 
@@ -340,7 +350,7 @@ pub fn select(skills, st) {
       let used = list.take(exploit_n, list.map(entry_name, ranked))
       let base = if list.length(used) > 0 {
         let remaining = top - list.length(used)
-        let unselected = list.filter(fn(s) { bool.not(list.member(skill_name(s), used)) }, visible)
+        let unselected = list.filter(fn(s) { !(list.member(skill_name(s), used)) }, visible)
         let explore = list.take(remaining,
           list.map(skill_name, list.sort(fn(a, b) { cmp_shown(a, b, st) }, unselected)))
         list.concat([used, explore])
@@ -348,7 +358,7 @@ pub fn select(skills, st) {
         list.take(top, visible_names)
       }
       let selected = list.foldl(fn(names, s) {
-        if skill_always(s) && bool.not(list.member(skill_name(s), names)) {
+        if skill_always(s) && !(list.member(skill_name(s), names)) {
           list.append(names, cons(skill_name(s), nil))
         } else {
           names
@@ -356,7 +366,7 @@ pub fn select(skills, st) {
       }, base, visible)
       let omitted = list.take(10,
         list.map(skill_name, list.sort(fn(a, b) { cmp_score(a, b, st) },
-          list.filter(fn(s) { bool.not(list.member(skill_name(s), selected)) }, visible))))
+          list.filter(fn(s) { !(list.member(skill_name(s), selected)) }, visible))))
       Selection(selected, omitted)
     }
   }

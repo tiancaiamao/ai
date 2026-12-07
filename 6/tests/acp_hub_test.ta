@@ -14,6 +14,13 @@ import "tinyactor:lib/str" as str
 
 import "tinyactor:lib/time" as time
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 type ReadDone { ReadDone(tag : String, text : String) }
 type RpcWrite { RpcWrite(frame : String) }
 type RpcDone { RpcDone(code : Int, order : List(String)) }
@@ -22,8 +29,10 @@ type StallNever { StallNever }
 
 
 fn jstr(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn feed_line(fc, text) {
@@ -316,7 +325,7 @@ fn case_mailbox_rpc_events(path) {
     let writes = fake_conn.wait_writes(fc, 1, 200)
   let want_order = list.map(fn(x) {
     if json.is_string(x) { json.string_value(x) } else { "" }
-  }, json.array_items(json.object_get(expect, "order")))
+  }, arr_of(expect, "order"))
   harness.failed(got) +
   match harness.value(got) {
     RpcDone(code, order) ->

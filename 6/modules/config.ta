@@ -2,7 +2,6 @@
 // 约束：不 import 上层模块，不写文件，不启动进程；警告作为数据返回，由后续 CLI 写 stderr。
 
 import "ai6:modules/common" as common
-import "tinyactor:lib/bool" as bool
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -10,6 +9,13 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/path" as path
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
 
 // 原版 pkg/app/rpc_helpers.go:31-34 + pkg/prompt/builder.go:14 //go:embed "prompt.md"：
 // 无 role / role system_prompt 缺失时的内嵌默认 system prompt，与原版逐字一致（9029 字节，
@@ -90,6 +96,9 @@ fn role_thinking(x) { match x { RoleResult(_, _, t, _) -> t } }
 
 fn empty_json() { json.JObj(dict.str_new()) }
 
+// main 线 object_get 缺 key 返回裸 nil，二次 object_get 会 fail-fast；统一 coerce 成空对象。
+fn coerce_obj(v) { if json.is_object(v) { v } else { empty_json() } }
+
 fn read_text(fs, p) {
   match dict.get(fs, p) {
     option.Some(v) -> option.Some(v)
@@ -111,7 +120,9 @@ fn read_json(fs, p, missing_warn, bad_warn) {
 // ---------- config.json ----------
 
 fn config_from(root, config_path, path_source, log_file) {
-  let model_obj = json.object_get(root, "model")
+  // root 可能为裸 nil（配置缺失/坏 JSON）：main 线 object_get 对非 Json fail-fast。
+  let root = if json.is_object(root) { root } else { empty_json() }
+  let model_obj = coerce_obj(json.object_get(root, "model"))
   let model = Model(
     id: common.json_str(model_obj, "id", "glm-4.5-air"),
     provider: common.json_str(model_obj, "provider", "zai"),
@@ -122,7 +133,7 @@ fn config_from(root, config_path, path_source, log_file) {
     reasoning: common.json_bool(model_obj, "reasoning", false),
     input: common.json_strings(json.object_get(model_obj, "input")), name: common.json_str(model_obj, "name", ""))
 
-  let comp = json.object_get(root, "compactor")
+  let comp = coerce_obj(json.object_get(root, "compactor"))
   let compactor = Compactor(
     maxTokens: common.json_int(comp, "MaxTokens", 8000),
     keepRecentTokens: common.json_int(comp, "KeepRecentTokens", 20000),
@@ -132,15 +143,15 @@ fn config_from(root, config_path, path_source, log_file) {
     gracePeriod: common.json_int(comp, "GracePeriod", 1),
     autoCompact: common.json_bool(comp, "AutoCompact", true))
 
-  let conc = json.object_get(root, "concurrency")
+  let conc = coerce_obj(json.object_get(root, "concurrency"))
   let concurrency = Concurrency(
     maxConcurrentTools: common.json_int(conc, "maxConcurrentTools", 5),
     queueTimeout: common.json_int(conc, "queueTimeout", 60))
 
-  let output = json.object_get(root, "toolOutput")
+  let output = coerce_obj(json.object_get(root, "toolOutput"))
   let tool_output = ToolOutput(maxChars: common.json_int(output, "maxChars", 10000))
 
-  let log_obj = json.object_get(root, "log")
+  let log_obj = coerce_obj(json.object_get(root, "log"))
   let log = Log(
     level: common.json_str(log_obj, "level", "info"),
     file: common.json_str(log_obj, "file", log_file))
@@ -192,7 +203,8 @@ fn load_models(fs, p) {
   let loaded = read_json(fs, p,
     str.concat("WARN models ", str.concat(p, ": missing, using empty list")),
     str.concat("WARN models ", str.concat(p, ": bad JSON, using empty list")))
-  match json.object_fields(json.object_get(json_root(loaded), "providers")) {
+    let providers = json.object_get(json_root(loaded), "providers")
+  match if json.is_object(providers) { json.object_fields(providers) } else { nil } {
     nil -> ModelsResult(nil, json_warning(loaded))
     fields -> list.foldl(fn(acc, f) {
       let provider = json.string_value(json.field_key(f))
@@ -431,7 +443,7 @@ pub fn parse_skill_index(text) {
           useWhen: common.json_strings(json.object_get(item, "use_when")),
           categories: common.json_strings(json.object_get(item, "categories")),
                     pinned: false, source: "index", disableModelInvocation: false), acc)
-      }, nil, json.array_items(json.object_get(root, "entries"))))
+      }, nil, arr_of(root, "entries")))
   }
 }
 
@@ -547,7 +559,7 @@ fn load_role(fs, ai_dir, name, skills) {
   } else {
     let role_dir = path.join(path.join(ai_dir, "roles"), name)
         let yaml_path = path.join(role_dir, "agent.yaml")
-    if bool.not(dict.has_key(fs, yaml_path)) {
+    if !(dict.has_key(fs, yaml_path)) {
       result.Err(str.concat("role not found: ", name))
     } else {
       let text = common.dict_str(fs, yaml_path, "")
@@ -581,13 +593,13 @@ fn load_role(fs, ai_dir, name, skills) {
             } else {
               base_prompt
             }
-                                  let warning = if str.length(prompt_path) > 0 && bool.not(dict.has_key(fs, prompt_path)) {
+                                  let warning = if str.length(prompt_path) > 0 && !(dict.has_key(fs, prompt_path)) {
               cons(str.concat("WARN role ", str.concat(name, ": system_prompt missing, using default")), nil)
             } else {
               nil
             }
             let thinking_value = str.lower(str.trim(thinking))
-            if str.length(thinking_value) > 0 && bool.not(valid_thinking(thinking_value)) {
+            if str.length(thinking_value) > 0 && !(valid_thinking(thinking_value)) {
               result.Err(str.concat("invalid thinking_level \"", str.concat(thinking,
                 "\" in agent config: valid values are off, minimal, low, medium, high, xhigh")))
             } else {

@@ -9,18 +9,29 @@ import "ai6:tests/harness" as harness
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
-import "tinyactor:lib/path" as path
+import "tinyactor:lib/path" as path_lib
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
-fn js(v, key, default) {
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
   let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
+fn js(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn label(v, case, what) {
@@ -45,7 +56,7 @@ fn vec_list(v, case, what, got, want) {
 fn input_of(v) { json.object_get(v, "input") }
 fn expect_of(v) { json.object_get(v, "expect") }
 fn lines_of(v) {
-  list.map(json.string_value, json.array_items(json.object_get(input_of(v), "lines")))
+  list.map(json.string_value, arr_of(input_of(v), "lines"))
 }
 fn wal_of(v) { str.join(lines_of(v), "") }
 fn wal_path(input) {
@@ -62,7 +73,7 @@ fn replay_failures(v, case) {
 }
 fn messages_of(v) {
   match state_of(v) {
-    result.Ok(s) -> json.array_items(json.object_get(s, "messages"))
+    result.Ok(s) -> arr_of(s, "messages")
     result.Err(_) -> nil
   }
 }
@@ -111,11 +122,11 @@ fn run_windows(v, path) {
     vec_str(v, path, "tokens_before",
     str.join(list.map(str.from_int, list.map(history.window_tokens_before, wins)), "|"),
     str.join(list.map(str.from_int, list.map(json.int_value,
-      json.array_items(json.object_get(e, "tokens")))), "|")) +
+      arr_of(e, "tokens"))), "|")) +
   vec_str(v, path, "generation",
     str.join(list.map(str.from_int, list.map(history.window_generation, wins)), "|"),
     str.join(list.map(str.from_int, list.map(json.int_value,
-      json.array_items(json.object_get(e, "generation")))), "|")) +
+      arr_of(e, "generation"))), "|")) +
 
   vec_list(v, path, "window id kind", list.map(fn(w) {
     history.kind_name(history.window_kind(w))
@@ -158,7 +169,7 @@ fn run_entry_address(v, path) {
     result.Ok(m) -> js(m, "entryId", "")
     result.Err(err) -> format.error_kind(err)
   }
-  let raw = json.array_items(json.object_get(input, "raw_messages"))
+  let raw = arr_of(input, "raw_messages")
   let got_raw = match history.entry_id_at(raw, 0) {
     result.Ok(id) -> id
     result.Err(err) -> format.error_kind(err)
@@ -196,7 +207,7 @@ fn check_kind_cases(v, path, cases, wants, wins, msgs, i, failures) {
 }
 
 fn run_id_kind(v, path) {
-  check_kind_cases(v, path, json.array_items(json.object_get(input_of(v), "cases")),
+  check_kind_cases(v, path, arr_of(input_of(v), "cases"),
         strings_of(json.object_get(expect_of(v), "kinds")), windows_of(v), messages_of(v),
     0, replay_failures(v, path))
 }
@@ -208,7 +219,7 @@ fn check_gate_cases(v, cases, wants, cdir, input, i, failures) {
     cons(c, rest) -> {
       let name = js(c, "name", "")
       let names = strings_of(json.object_get(c, "names"))
-      let files = list.foldl(fn(d, n) { dict.insert(d, path.join(cdir, n), "dir") },
+      let files = list.foldl(fn(d, n) { dict.insert(d, path_lib.join(cdir, n), "dir") },
         dict.str_new(), names)
       let ff = fake_session.new_fs(files, nil)
       let want = jb(c, "gate", false)
@@ -226,8 +237,8 @@ fn run_gate(v, path) {
   let input = input_of(v)
   let cdir = actor.compactions_dir(js(input, "home", ""), js(input, "gitRoot", ""),
     js(input, "sessionId", ""))
-  check_gate_cases(v, json.array_items(json.object_get(input, "cases")),
-    json.array_items(json.object_get(expect_of(v), "gates")), cdir, input, 0, 0)
+  check_gate_cases(v, arr_of(input, "cases"),
+    arr_of(expect_of(v), "gates"), cdir, input, 0, 0)
 }
 
 // ---- W8-3b：归档页/快照读取 + 全量加载 + warn-跳过 ----
@@ -264,12 +275,12 @@ fn ensure_count(counter) {
 }
 
 fn lines_of_obj(f) {
-  list.map(json.string_value, json.array_items(json.object_get(f, "lines")))
+  list.map(json.string_value, arr_of(f, "lines"))
 }
 
 // 快照/归档行是 message JSON 本体；断言 role + 首个 text block 的精确内容。
 fn msg_text(m) {
-  let blocks = json.array_items(json.object_get(m, "content"))
+  let blocks = arr_of(m, "content")
   let texts = list.filter(fn(b) {
     json.is_object(b) && js(b, "type", "") == "text"
   }, blocks)
@@ -287,10 +298,10 @@ fn run_recovery(v, path) {
   let sid = js(input, "sessionId", "")
   let p = wal_path(input)
   let wal = wal_of(v)
-  let compactions = json.array_items(json.object_get(input, "compactions"))
+  let compactions = arr_of(input, "compactions")
   let cdir = actor.compactions_dir(home, root, sid)
   let files = list.foldl(fn(d, f) {
-    dict.insert(d, path.join(cdir, js(f, "name", "")), str.join(lines_of_obj(f), ""))
+    dict.insert(d, path_lib.join(cdir, js(f, "name", "")), str.join(lines_of_obj(f), ""))
   }, dict.insert(dict.str_new(), p, wal), compactions)
   let ff = fake_session.new_fs(files, nil)
   let counter = spawn(fn { ensure_counter(0) })

@@ -18,11 +18,20 @@ import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // ---------- 断言 helpers（对齐 history_test 风格） ----------
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn label(v, case, what) {
@@ -62,7 +71,7 @@ type OutGet { OutGet(reply : Pid) }
 type OutLines { OutLines(xs : List(String)) }
 
 fn collector(xs) {
-  match recv() {
+  receive {
     OutMsg(line, reply) -> {
       let _ = send(reply, 0)
       collector(cons(line, xs))
@@ -94,7 +103,7 @@ type RecGet { RecGet(reply : Pid) }
 type RecList { RecList(xs : List(String)) }
 
 fn recorder(xs) {
-  match recv() {
+  receive {
     RecMsg(call, reply) -> {
       let _ = send(reply, 0)
       recorder(cons(call, xs))
@@ -262,7 +271,7 @@ fn run_addressing(v, path) {
   let git_root = js(input, "gitRoot", "")
   let root_of = fn(cwd) { if str.length(cwd) == 0 { git_root } else { cwd } }
   run_address_cases(v, js(input, "home", ""), ctl_fs_of(ff), root_of,
-    json.array_items(json.object_get(input, "cases")), 0)
+    arr_of(input, "cases"), 0)
 }
 
 // ---------- flag matrix（O10） ----------
@@ -301,8 +310,8 @@ fn run_flag_cases(v, cases, acc) {
 }
 
 fn run_flag_matrix(v, path) {
-  run_flag_cases(v, json.array_items(json.object_get(
-    json.object_get(v, "input"), "cases")), 0)
+  run_flag_cases(v, arr_of(
+    json.object_get(v, "input"), "cases"), 0)
 }
 
 // ---------- misuse + exit codes（H5；--session 逃生门寻址避免 runs fixture） ----------
@@ -332,7 +341,7 @@ fn run_misuse(v, path) {
     dict.insert(dict.str_new(), "/x/sess-h/messages.jsonl", wal), nil)
   run_misuse_cases(v, ctl_fs_of(ff), spawn(fn { collector(nil) }),
     spawn(fn { collector(nil) }),
-    json.array_items(json.object_get(input, "cases")), 0)
+    arr_of(input, "cases"), 0)
 }
 
 // ---------- windows / 四 action 端到端（AC1 + H1 只读负向断言） ----------
@@ -382,7 +391,7 @@ fn run_windows_cli(v, path) {
     dict.insert(acc,
       str.concat(sess, str.concat("/", js(f, "path", ""))),
       str.join(strings_of(json.object_get(f, "lines")), ""))
-  }, files0, json.array_items(json.object_get(input, "files")))
+  }, files0, arr_of(input, "files"))
   let ff = fake_session.new_fs(files, nil)
   let before = fake_session.fs_content(ff, wal_path)
   // P2-2 口径：cwd 直接当作已解析的 session 根，缺失回退 gitRoot（测试无真 git）。
@@ -390,7 +399,7 @@ fn run_windows_cli(v, path) {
   let root_of = fn(cwd) { if str.length(cwd) == 0 { git_root } else { cwd } }
   let failures = run_actions(v, ctl_fs_of(ff), home, root_of, nil,
     spawn(fn { collector(nil) }), spawn(fn { collector(nil) }),
-    json.array_items(json.object_get(input, "actions")), 0)
+    arr_of(input, "actions"), 0)
   let calls = fake_session.fs_calls(ff)
   let mutations = list.filter(fn(c) {
     str.index_of(c, "write:") >= 0 || str.index_of(c, "append:") >= 0 ||
@@ -434,7 +443,7 @@ fn run_fix_vec(v, path) {
   let files = list.foldl(fn(acc, f) {
     dict.insert(acc, str.concat(sdir, str.concat("/", js(f, "path", ""))),
       str.join(strings_of(json.object_get(f, "lines")), ""))
-  }, files1, json.array_items(json.object_get(input, "files")))
+  }, files1, arr_of(input, "files"))
   let ff = fake_session.new_fs(files, nil)
   let before = fake_session.fs_content(ff, wal_path)
   let extra = if str.length(sess_dir_flag) > 0 {
@@ -445,7 +454,7 @@ fn run_fix_vec(v, path) {
   let root_of = fn(cwd) { if str.length(cwd) == 0 { git_root } else { cwd } }
   let failures = run_actions(v, ctl_fs_of(ff), home, root_of, extra,
     spawn(fn { collector(nil) }), spawn(fn { collector(nil) }),
-    json.array_items(json.object_get(input, "actions")), 0)
+    arr_of(input, "actions"), 0)
   let calls = fake_session.fs_calls(ff)
   let mutations = list.filter(fn(c) {
     str.index_of(c, "write:") >= 0 || str.index_of(c, "append:") >= 0 ||

@@ -4,13 +4,22 @@
 // 字段名与 omitempty 以 /Users/genius/project/ai/pkg/session/{entries,manager,session}.go
 // 与 docs/design/session-and-resume.md §2/§3 为准；ai6 只追加 seq。
 
-import "tinyactor:lib/bool" as bool
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/strconv" as strconv
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  // v 可为裸 nil（object_get 缺 key）；main 线二次 object_get fail-fast。
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_array(x) { json.array_items(x) } else { nil }
+  } else { nil }
+}
 
 const VERSION = 1
 
@@ -160,7 +169,7 @@ fn header_from(v) {
       result.Err(error("bad-header", "type is not session"))
     } else {
       let ver = json.object_get(v, "version")
-      if bool.not(json.is_int(ver)) || json.int_value(ver) != VERSION {
+      if !(json.is_int(ver)) || json.int_value(ver) != VERSION {
         result.Err(error("bad-header", "unsupported session version"))
       } else {
         match text_field(v, "id", "bad-header") {
@@ -209,7 +218,7 @@ pub fn encode_header(header) {
 // ---------- message / content blocks ----------
 
 fn decode_block(b) {
-  if bool.not(json.is_object(b)) {
+  if !(json.is_object(b)) {
     result.Err(error("bad-entry", "content block is not an object"))
   } else {
     match text_field(b, "type", "bad-entry") {
@@ -241,7 +250,7 @@ fn decode_block(b) {
             result.Err(err) -> result.Err(err)
             result.Ok(name) -> {
               let args = json.object_get(b, "arguments")
-              if bool.not(json.is_object(args)) {
+              if !(json.is_object(args)) {
                 result.Err(error("bad-entry", "toolCall arguments must be a map"))
               } else {
                 result.Ok(obj([
@@ -292,7 +301,7 @@ fn content_from(m) {
 
 // decode_message: 消息对象（也用于 compaction 快照行）的规范化；entryId 由 replay 注入。
 pub fn decode_message(m) {
-  if bool.not(json.is_object(m)) {
+  if !(json.is_object(m)) {
     result.Err(error("bad-entry", "message is not an object"))
   } else {
     match text_field(m, "role", "bad-entry") {
@@ -601,7 +610,7 @@ fn compaction_state(e) {
 pub fn apply(s, e) {
   let t = json.string_value(json.object_get(e, "type"))
   let id = json.string_value(json.object_get(e, "id"))
-  let messages = json.array_items(json.object_get(s, "messages"))
+  let messages = arr_of(s, "messages")
   let old_seq = json.int_value(json.object_get(s, "lastSeq"))
   let new_seq = seq_of(e)
   let last_seq = if new_seq > old_seq { new_seq } else { old_seq }
@@ -641,9 +650,9 @@ pub fn unknown_block_count(line) {
     result.Err(_) -> 0
     result.Ok(entry) -> {
       let m = json.object_get(entry, "message")
-      let blocks = json.array_items(json.object_get(m, "content"))
+      let blocks = arr_of(m, "content")
       list.foldl(fn(n, b) {
-        if bool.not(json.is_object(b)) { n } else {
+        if !(json.is_object(b)) { n } else {
           let t = json.object_get(b, "type")
           if json.is_string(t) && list.member(json.string_value(t),
             ["text", "thinking", "image", "toolCall"]) { n } else { n + 1 }

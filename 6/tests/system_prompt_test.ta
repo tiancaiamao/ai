@@ -6,6 +6,13 @@ import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 type WarnRec { WarnRec(text : String) }
 type WarnAsk { WarnAsk(reply : Pid) }
 
@@ -20,13 +27,17 @@ fn warn_recorder(lines) {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn repeat(text, n) {
@@ -79,6 +90,6 @@ pub fn main() {
   let files = json.object_get(input, "files")
   let role = js(input, "role", "")
   let failures = list.foldl(fn(n, c) { n + run_case(v, files, role, c) }, 0,
-    json.array_items(json.object_get(input, "cases")))
+    arr_of(input, "cases"))
   harness.finish("system prompt", failures)
 }

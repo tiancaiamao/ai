@@ -29,6 +29,13 @@ import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 // ---------- 单一 fake recorder：按顺序记录全部被注入的副作用 ----------
 
 type RecordOp {
@@ -298,18 +305,24 @@ fn snap_files(s) {
 // ---------- 向量读取与带 id/path/got/want 的断言 ----------
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn strings(v) {
@@ -321,9 +334,11 @@ fn ints(v) {
 }
 
 fn files_from(v) {
-  dict.str_from_list(list.map(fn(f) {
-    dict.Entry(json.string_value(json.field_key(f)), json.string_value(json.field_value(f)))
-  }, json.object_fields(v)))
+  if json.is_object(v) {
+    dict.str_from_list(list.map(fn(f) {
+      dict.Entry(json.string_value(json.field_key(f)), json.string_value(json.field_value(f)))
+    }, json.object_fields(v)))
+  } else { dict.str_from_list(nil) }
 }
 
 fn label(v, path, what) {
@@ -351,8 +366,10 @@ fn field_text(obj, key) {
 }
 
 fn field_int(obj, key, default) {
-  let v = json.object_get(obj, key)
-  if json.is_int(v) { json.int_value(v) } else { default }
+  if json.is_object(obj) {
+    let v = json.object_get(obj, key)
+    if json.is_int(v) { json.int_value(v) } else { default }
+  } else { default }
 }
 
 fn no_forbidden_word(lines, word) {
@@ -928,8 +945,10 @@ fn event_of(v) {
 }
 
 fn entries_of(v) {
-  list.map(fn(x) { protocol.Entry(ji(x, "seq", 0), event_of(json.object_get(x, "event"))) },
-    json.array_items(v))
+  if json.is_array(v) {
+    list.map(fn(x) { protocol.Entry(ji(x, "seq", 0), event_of(json.object_get(x, "event"))) },
+      json.array_items(v))
+  } else { nil }
 }
 
 fn post_line(srv, target, line) {
@@ -1104,7 +1123,7 @@ fn run_protocol_unknown(path) {
     post_line(srv, target, protocol.request_line(ji(m, "id", 0), js(m, "method", ""),
       json.object_get(m, "params")))
     0
-  }, json.array_items(json.object_get(input, "messages")))
+  }, arr_of(input, "messages"))
   let sent = fetch_lines(rec, target, 0)
   let calls = snap_calls(snap(rec))
   let first = list.nth(sent, 0)
@@ -1220,7 +1239,7 @@ fn run_watch_cold_start(path) {
   let f2 = f1 + vec_bool(v, path, "follow stays subscribed after empty replay",
     client.is_done(observer) == false, jb(expect, "stay_subscribed", true))
   list.each(fn(ev) { let _ = post_event(srv, event_of(json.object_get(ev, "event"))); 0 },
-    json.array_items(json.object_get(input, "live_events")))
+    arr_of(input, "live_events"))
   feed_client(observer, rec, target, n + list.length(sub_lines))
   let result = client_result(observer)
     let updates = line_entries(watch_printed(result))
@@ -1926,8 +1945,8 @@ fn run_set_config(path) {
     cfg_agent(rec, idle.new_state(true), delay, ji(input, "fire_tokens", 0), ctxdeps, idle_deps)
   })
   let srv = new_server(agent, deps, nil)
-  let messages = json.array_items(json.object_get(input, "messages"))
-  let responses = json.array_items(json.object_get(expect, "responses"))
+  let messages = arr_of(input, "messages")
+  let responses = arr_of(expect, "responses")
   let n0 = 0
   let _ = post_line(srv, target, json.write(list.nth(messages, 0)))
   let _ = wait_for_detail(rec, "agent|config|", "auto_compaction|false|", 1000)
@@ -2007,7 +2026,7 @@ fn run_session_id(path) {
   vector_header(v, path)
   let home = js(input, "home", "")
   let files = files_from(json.object_get(input, "files"))
-  let runs = json.array_items(json.object_get(input, "runs"))
+  let runs = arr_of(input, "runs")
   let calls_a = session_run(list.nth(runs, 0), files, home)
   let calls_b = session_run(list.nth(runs, 1), files, home)
   let sid_a = session_of(list.nth(calls_a, 0))
@@ -2059,7 +2078,7 @@ fn run_id_resolution(path) {
     recorder(files, nil, cons("", nil), cons(0, nil), 9101, "t-fake", 0, 0, nil)
   })
   let deps = new_deps_with_ops(rec, home, "9101", "alive")
-  let cases = json.array_items(json.object_get(input, "cases"))
+  let cases = arr_of(input, "cases")
   let r_explicit = resolve.resolve(deps, js(list.nth(cases, 0), "id", ""), js(list.nth(cases, 0), "id_file", ""))
   let r_exact = resolve.resolve(deps, js(list.nth(cases, 1), "id", ""), js(list.nth(cases, 1), "id_file", ""))
   let r_amb = resolve.resolve(deps, js(list.nth(cases, 2), "id", ""), js(list.nth(cases, 2), "id_file", ""))
@@ -2364,9 +2383,9 @@ fn r5_steps(path) {
       let _ = post_event(srv, types.TurnStart)
       0
     } else { 0 }
-  }, json.array_items(json.object_get(input, "steps")))
+  }, arr_of(input, "steps"))
   let sent = fetch_lines(rec, target, 0)
-  let wants = json.array_items(json.object_get(expect, "responses"))
+  let wants = arr_of(expect, "responses")
   let response_checks = list.foldl(fn(acc, pair) {
     match pair {
       list.Zip(i, want_json) -> {
@@ -2491,7 +2510,7 @@ fn machine_runs_files(input) {
     let id = js(r, "id", "")
     dict.insert(acc, str.concat(paths.run_dir(js(input, "home", ""), id), "/run.json"),
       json.write(r))
-  }, dict.str_new(), json.array_items(json.object_get(input, "runs")))
+  }, dict.str_new(), arr_of(input, "runs"))
 }
 
 fn run_machine_resolution(path) {
@@ -2504,7 +2523,7 @@ fn run_machine_resolution(path) {
     recorder(machine_runs_files(input), nil, cons("", nil), cons(0, nil), 4242, "t-fake", 0, 0, nil)
   })
   let deps = new_deps_with_ops(rec, home, "4242", "alive")
-  let cases = json.array_items(json.object_get(input, "cases"))
+  let cases = arr_of(input, "cases")
   let done = resolve.machine(deps, js(list.nth(cases, 0), "id", ""), "")
   let prefix = resolve.machine(deps, js(list.nth(cases, 1), "id", ""), "")
   let amb = resolve.machine(deps, js(list.nth(cases, 2), "id", ""), "")

@@ -84,18 +84,26 @@ fn st_stall(s) { match s { State(_, _, _, _, _, _, _, _, a) -> a } }
 
 fn load_uid_of(text) {
   let v = json.parse(text)
-  let m = json.object_get(v, "method")
-  let id = request_id(v)
-  if json.is_string(m) && json.string_value(m) == "session/load" && null?(id) == false {
-    option.Some(json.int_value(id))
+  if json.is_object(v) {
+    let m = json.object_get(v, "method")
+    let id = request_id(v)
+    if json.is_string(m) && json.string_value(m) == "session/load" && null?(id) == false {
+      option.Some(json.int_value(id))
+    } else {
+      option.None
+    }
   } else {
     option.None
   }
 }
 
 fn response_has_error(v) {
-  let e = json.object_get(v, "error")
-  null?(e) == false && json.is_null(e) == false
+  if json.is_object(v) {
+    let e = json.object_get(v, "error")
+    null?(e) == false && json.is_null(e) == false
+  } else {
+    false
+  }
 }
 
 fn abort_active(s, idx) {
@@ -144,9 +152,14 @@ fn deliver_target(target, text, s) {
 }
 
 fn request_id(v) {
-  let id = json.object_get(v, "id")
-  if json.is_object(v) && null?(id) == false && json.is_null(id) == false {
-    id
+  // main 线 object_get 对非 Json 输入 fail-fast：非对象帧直接判无 id。
+  if json.is_object(v) {
+    let id = json.object_get(v, "id")
+    if null?(id) == false && json.is_null(id) == false {
+      id
+    } else {
+      nil
+    }
   } else {
     nil
   }
@@ -158,7 +171,8 @@ fn method_of(v) {
 
 fn rewrite_request(text, uid) {
   let v = json.parse(text)
-  if null?(request_id(v)) == false {
+  // main 线 json.parse 失败返回裸 nil（非 Json），非对象帧按原样透传。
+  if json.is_object(v) && null?(request_id(v)) == false {
     json.write(json.JObj(dict.insert(json.object_dict(v), "id", json.JInt(uid))))
   } else {
     text

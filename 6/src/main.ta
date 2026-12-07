@@ -17,6 +17,7 @@ import "ai6:modules/ctl/kill" as killctl
 import "ai6:modules/ctl/list" as listctl
 import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/resolve" as resolve
+import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/ctl/send" as sendctl
 import "ai6:modules/ctl/serve" as servectl
 import "ai6:modules/ctl/types" as ctl
@@ -43,6 +44,13 @@ import "tinyactor:lib/result" as result
 import "tinyactor:lib/strconv" as strconv
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
+
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
 
 pub type CliHandlers {
   CliHandlers(serve, watch, send, kill, ls, history, help, unknown)
@@ -463,7 +471,7 @@ fn history_text_of(msg) {
     if json.is_object(b) && history_sfield(b, "type") == "text" {
       str.concat(acc, history_sfield(b, "text"))
     } else { acc }
-  }, "", json.array_items(json.object_get(msg, "content")))
+  }, "", arr_of(msg, "content"))
 }
 
 fn history_role_of(msg) {
@@ -1309,8 +1317,10 @@ fn role_flag(args) {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn id_path(home, id, explicit) {
@@ -1331,15 +1341,17 @@ fn addr_of(text) {
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 // W2-4：按 run.json 自动选路；legacy JSONL 仍是原路径，ACP 握手失败才降级。
 const ACP_HANDSHAKE_MS = 1000
 
-fn route_of_file(cdep, file) {
-  let text = ctl.fs_read(ctl.deps_fs(cdep), file)
+fn route_of_file(cdep, fpath) {
+  let text = ctl.fs_read(ctl.deps_fs(cdep), fpath)
   let meta = match json.try_parse(text) {
     result.Err(_) -> json.JObj(dict.str_new())
     result.Ok(v) -> v
@@ -1504,15 +1516,18 @@ fn real_serve_started(f, rd, args, run_id) {
 fn client_fetch(pid) {
 
   let _ = send(pid, client.FetchClient(self()))
-  match recv() {
+  receive {
     client.ClientReply(client.WatchResult(code, _)) -> code
+    // W15-fix4：跳过无关消息（如握手 timer 的竞态残留），只认 probe 应答。
+    _ -> client_fetch(pid)
   }
 }
 
 fn client_fetch_count(pid) {
   let _ = send(pid, client.FetchClient(self()))
-  match recv() {
+  receive {
     client.ClientReply(client.WatchResult(_, printed)) -> list.length(printed)
+    _ -> client_fetch_count(pid)
   }
 }
 
@@ -1568,7 +1583,7 @@ fn real_watch(args) {
         } else { resolve.resolve(cdep, id, explicit) }
         match target {
           resolve.Failed(code, msg) -> fail_with(code, msg)
-          resolve.Resolved(rid, file) -> if bypass {
+          resolve.Resolved(rid, fpath) -> if bypass {
             watch_since(rd, rid, since)
           } else {
             let from = subscription_from(f)
@@ -1576,7 +1591,7 @@ fn real_watch(args) {
               flags.string(f, "timeout", "")
             } else { "10m" }
             let deadline = deadline_for(timeout_text, "watch")
-            match route_of_file(cdep, file) {
+            match route_of_file(cdep, fpath) {
               acpclient.Acp(c, sid, _) -> {
                 let from_seq = servectl.read_watch_seq(cdep, rid)
                 let pid = acpclient.watch(c, sid, flags.bool(f, "follow"), timeout_text,
@@ -1585,7 +1600,7 @@ fn real_watch(args) {
               }
               acpclient.Legacy(addr) -> {
                 if str.length(addr) == 0 {
-                  fail_with(1, str.concat("bad id file: ", file))
+                  fail_with(1, str.concat("bad id file: ", fpath))
                 } else {
                   let pid = client.watch(addr, from, flags.bool(f, "follow"),
                     timeout_text, cdep)
@@ -1623,13 +1638,13 @@ fn real_send(args) {
         let cdep = deps.deps_of(rd)
         match resolve.resolve(cdep, id, explicit) {
           resolve.Failed(code, msg) -> fail_with(code, msg)
-          resolve.Resolved(rid, file) -> {
+          resolve.Resolved(rid, fpath) -> {
             let from = subscription_from(f)
             let timeout_text = if str.length(flags.string(f, "timeout", "")) > 0 {
               flags.string(f, "timeout", "")
             } else { "4m" }
             let deadline = deadline_for(timeout_text, "send")
-            match route_of_file(cdep, file) {
+            match route_of_file(cdep, fpath) {
               acpclient.Acp(c, sid, _) -> {
                 let pid = acpclient.send_start(c, sid, positional_text(args),
                   flags.bool(f, "wait"), flags.bool(f, "summary"), rid, cdep)
@@ -1637,7 +1652,7 @@ fn real_send(args) {
               }
               acpclient.Legacy(addr) -> {
                 if str.length(addr) == 0 {
-                  fail_with(1, str.concat("bad id file: ", file))
+                  fail_with(1, str.concat("bad id file: ", fpath))
                 } else {
                   let connect = ctl.deps_connect(cdep)
                   let sid = ctl.socket_id(connect(addr, "cli-send"))
@@ -1709,19 +1724,19 @@ fn real_kill(args) {
             let cdep = deps.deps_of(rd)
             match resolve.resolve(cdep, target, explicit) {
               resolve.Failed(code, msg) -> fail_with(code, msg)
-                                          resolve.Resolved(rid, file) -> {
-                let code = match route_of_file(cdep, file) {
+                                          resolve.Resolved(rid, fpath) -> {
+                let code = match route_of_file(cdep, fpath) {
                   acpclient.Acp(c, sid, _) -> {
                                                             let cancel = fn() { acpclient.cancel(c, sid, cdep) }
-                    killctl.run_file_acp(cdep, rid, file, flags.bool(f, "force"), cancel)
+                    killctl.run_file_acp(cdep, rid, fpath, flags.bool(f, "force"), cancel)
                   }
                   acpclient.Legacy(_) -> {
-                    let addr = addr_of(ctl.fs_read(ctl.deps_fs(cdep), file))
+                    let addr = addr_of(ctl.fs_read(ctl.deps_fs(cdep), fpath))
                     let _ = if str.length(addr) > 0 {
                       let _ = ctl.deps_connect(cdep)(addr, "cli-kill")
                       0
                     } else { 0 }
-                    killctl.run_file(cdep, rid, file, flags.bool(f, "force"))
+                    killctl.run_file(cdep, rid, fpath, flags.bool(f, "force"))
                   }
                   acpclient.Unusable(msg) -> fail_with(1, msg)
                 }
@@ -1890,6 +1905,9 @@ fn acp_reuse_start_one(registry, agent_deps, sid, text, sink) {
     // W13-M：常驻 actor 复用前先同步当前活跃 deps（模型逐请求生效）；
     // 在途 turn 不中断，随后 probe/enqueue 的 prompt 全部落在新 deps 上。
     let _ = agent_loop.update_deps(pid, agent_deps)
+    // W15-fix4：常驻 actor 的 sink 固化在首轮创建时；复用必须换成本次的
+    // 事件镜像，否则后续 turn 的事件既不进本轮 acp_server 也不进 ctl 总线。
+    let _ = agent_loop.update_sink(pid, sink)
         match agent_loop.try_prompt_if_idle_timed(pid, prompt) {
       agent_loop.ProbeAccepted -> pid
       // 忙时拒绝：排到同一常驻 actor 的队列，保持与外部语义「prompt 依次执行」一致。
@@ -1935,6 +1953,34 @@ pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
   let _ = send(broker, AcpReuseStart(agent_deps, sid, text, sink, self()))
   receive {
     AcpReuseStarted(pid) -> pid
+  }
+}
+
+// W15-fix4：ACP 发起 turn 的事件镜像。agent loop 只向单一 sink 投递 TurnEventValue；
+// sink 直连 acp_server 时，legacy ctl 事件总线（ServerEvent → broadcast，cache-second
+// 探针与 legacy watch 的数据源）看不到该 turn 的任何事件——serve --input-file 与
+// legacy send 的 turn 都经 holder_loop.deliver_event 汇入同一总线，唯 ACP 路径缺失。
+// 镜像 actor 常驻、目标可重定（MirrorSink）：每条事件双写——原样转发当前 acp_server
+// sink（ACP 连接侧语义不变），并作为 ServerEvent 汇入 ctl server（与 legacy turn
+// 同一汇入点 holder_loop.deliver_event）。ServerAck 由本 actor 吞掉。
+type MirrorSink { MirrorSink(sink : Pid) }
+
+fn acp_event_mirror_loop(ctl_srv, cur) {
+  receive {
+    MirrorSink(sink) -> acp_event_mirror_loop(ctl_srv, sink)
+    agent_types.TurnEventValue(event) -> {
+      let _ = send(cur, agent_types.TurnEventValue(event))
+      // ctl_srv 可为 nil（L1 测试装配 RealDeps 用 nil 占位；与 holder_loop 同纪律）：
+      // send(nil) 会让本 actor 死亡并吞掉后续所有事件的转发。
+      let _ = if null?(ctl_srv) {
+        0
+      } else {
+        let _ = send(ctl_srv, ctl_server.ServerEvent(event, self()))
+        0
+      }
+      acp_event_mirror_loop(ctl_srv, cur)
+    }
+    ctl_server.ServerAck(_) -> acp_event_mirror_loop(ctl_srv, cur)
   }
 }
 
@@ -2037,8 +2083,10 @@ fn acp_array(v) {
 }
 
 fn acp_bool(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn acp_skip_payload(payload) {
@@ -2168,7 +2216,7 @@ fn acp_message_history(results, payload) {
 }
 
 pub fn acp_history_from_wal(s) {
-  acp_history_from_messages(json.array_items(json.object_get(s, "messages")))
+  acp_history_from_messages(arr_of(s, "messages"))
 }
 
 // D24：终态 reason 为 stop/end_turn/length；tool_calls/toolUse 仅在该 turn
@@ -2252,15 +2300,26 @@ pub fn acp_runtime(rd, owner) {
   let acp_registry = acp_agent_registry_new()
   let acp_broker = acp_reuse_broker_new(acp_registry)
   let models = acp_models(cfg)
-  let commands = acp_commands(cfg)
+  let acp_cmds = acp_commands(cfg)
   let new_session = fn() {
     let sid = deps.session_id(rd)
     let _ = send(sids, SetSid(sid))
     sid
   }
   let has_session = fn(sid) {
-    // deps.session_root 已是 <home>/.ai/sessions/<git-root>，不要再当 git root 传一次。
-    file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
+    // W15-fix4：idle serve（无 prompt）的 messages.jsonl 惰性落盘前不存在；本进程
+    // 自建的当前 session（sid_box 持有）必须视为可 load，否则 ACP cold attach 立即
+    // 收到 load error、watch --follow 秒退（CI cold 场景炸：exit 2 vs want alive）。
+    // 非 当前 session 仍按磁盘全量判断。deps.session_root 已是
+    // <home>/.ai/sessions/<git-root>，不要再当 git root 传一次。
+    // 注意数据源：real_serve_started 已把 ctl 记录的 session 写进 deps 的 sid_box
+    // （deps.session_id），而 acp_runtime 自己的 sids box 只有 session/new 才置值——
+    // idle serve 时为空，不能用。
+    if deps.session_id(rd) == sid {
+      true
+    } else {
+      file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
+    }
   }
   let history = fn(sid) {
     let _ = send(sids, SetSid(sid))
@@ -2279,10 +2338,14 @@ pub fn acp_runtime(rd, owner) {
     acp_load_hydrate(acp_current_model_deps(depref), acp_registry, load_sid, sink, state)
   }
   let cmd_deps = deps.command_deps_of(rd)
+  let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
   let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
+    // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
+    // acp_event_mirror_loop。
+    let _ = send(acp_mirror, MirrorSink(sink))
     acp_real_start_turn_reuse_broker(acp_broker, acp_current_model_deps(depref),
-      prompt_sid, expanded, sink)
+      prompt_sid, expanded, acp_mirror)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {
@@ -2324,7 +2387,7 @@ pub fn acp_runtime(rd, owner) {
       }
     }
   }
-  acp_server.Runtime(new_session, fn() { models }, fn() { commands },
+  acp_server.Runtime(new_session, fn() { models }, fn() { acp_cmds },
     has_session, history, hydrate_session, start_turn, cancel, enqueue, set_model,
     run_command, shutdown, get_config)
 }

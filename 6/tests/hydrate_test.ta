@@ -19,6 +19,13 @@ import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/time" as time
 
+// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
+// on non-Json input, and a missing key hands back bare nil.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 fn input_of(v) { json.object_get(v, "input") }
 fn expect_of(v) { json.object_get(v, "expect") }
 fn strs(x) { list.map(json.string_value, json.array_items(x)) }
@@ -65,7 +72,7 @@ fn canonical_identity(v, path, entries, rs) {
 fn run_signatures(path) {
   let v = harness.load_vector(path)
   let ex = expect_of(v)
-  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let entries = arr_of(input_of(v), "entries")
   let rs = decode_all(entries)
     let want = match json.object_get(ex, "signatures") {
     json.JArr(items) -> str.join(list.map(json.string_value, items), "\n")
@@ -79,7 +86,7 @@ fn run_signatures(path) {
 
 fn run_pairs(path) {
   let v = harness.load_vector(path)
-  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let entries = arr_of(input_of(v), "entries")
   let hs = list.foldl(fn(acc, r) {
     match r { result.Ok(h) -> list.append(acc, cons(h, nil)); result.Err(_) -> acc }
   }, nil, decode_all(entries))
@@ -101,7 +108,7 @@ fn run_pairs(path) {
 
 fn run_errors(path) {
   let v = harness.load_vector(path)
-  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let entries = arr_of(input_of(v), "entries")
   let got = list.map(fn(r) {
     match r { result.Ok(_) -> ""; result.Err(e) -> format.error_kind(e) }
   }, decode_all(entries))
@@ -110,12 +117,12 @@ fn run_errors(path) {
 
 fn content_types(h) {
   list.map(fn(b) { json.string_value(json.object_get(b, "type")) },
-    json.array_items(json.object_get(hydrate.canonical(h), "content")))
+    arr_of(hydrate.canonical(h), "content"))
 }
 
 fn run_content_types(path) {
   let v = harness.load_vector(path)
-  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let entries = arr_of(input_of(v), "entries")
   let got = match decode_all(entries) {
     cons(result.Ok(h), _) -> content_types(h)
     _ -> nil
@@ -126,7 +133,7 @@ fn run_content_types(path) {
 
 fn run_history(path) {
   let v = harness.load_vector(path)
-  let states = json.array_items(json.object_get(input_of(v), "states"))
+  let states = arr_of(input_of(v), "states")
   let got = list.map(fn(s) {
     match hydrate.decode_history(s) {
       result.Err(e) -> str.concat("ERR:", e)
@@ -134,13 +141,13 @@ fn run_history(path) {
     }
   }, states)
     let want = list.map(fn(items) { str.join(strs(items), "\n") },
-    json.array_items(json.object_get(expect_of(v), "signatures")))
+    arr_of(expect_of(v), "signatures"))
   vec_list(v, path, "history signatures", got, want)
 }
 
 fn run_real_sample(path) {
   let v = harness.load_vector(path)
-  let entries = json.array_items(json.object_get(input_of(v), "entries"))
+  let entries = arr_of(input_of(v), "entries")
   let rs = decode_all(entries)
   let got_ids = list.map(fn(r) {
     match r { result.Ok(h) -> hydrate.entry_id(h); result.Err(_) -> "" }

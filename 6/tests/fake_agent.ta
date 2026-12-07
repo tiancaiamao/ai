@@ -76,23 +76,31 @@ pub type Fake {
 }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 fn ji(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_int(x) { json.int_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
 }
 
 fn jb(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_bool(x) { json.bool_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
 }
 
 fn strings(v) {
-  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
-    json.array_items(v))
+  if json.is_array(v) {
+    list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+      json.array_items(v))
+  } else { nil }
 }
 
 // W5-11b：向量里的 runtime_identity_steps 按外层 turn 顺序消费；缺失即全空身份。
@@ -100,7 +108,7 @@ fn identity_steps_of(input) {
   list.map(fn(step) {
     types.RuntimeIdentity(js(step, "run_id", ""), js(step, "role", ""),
       js(step, "current_workdir", ""), js(step, "startup_path", ""))
-  }, json.array_items(json.object_get(input, "runtime_identity_steps")))
+  }, arr_of(input, "runtime_identity_steps"))
 }
 
 fn runtime_state_text(payload) {
@@ -109,13 +117,22 @@ fn runtime_state_text(payload) {
     list.foldl(fn(found, block) {
       let t = js(block, "text", "")
       if str.length(t) > 0 { t } else { found }
-    }, "", json.array_items(json.object_get(payload, "content")))
+    }, "", arr_of(payload, "content"))
   }
 }
 
+// arr_of: nil-safe array reader — main-line json.array_items fails fast on
+// non-Json input, and object_get hands back bare nil for a missing key.
+fn arr_of(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_array(x) { json.array_items(x) } else { nil }
+}
+
 fn ints(v) {
-  list.map(fn(x) { if json.is_int(x) { json.int_value(x) } else { -1 } },
-    json.array_items(v))
+  if json.is_array(v) {
+    list.map(fn(x) { if json.is_int(x) { json.int_value(x) } else { -1 } },
+      json.array_items(v))
+  } else { nil }
 }
 
 fn after(prefix, s) {
@@ -165,7 +182,7 @@ fn parse_event(s) {
 }
 
 fn scripts_of(input) {
-  let raw = json.array_items(json.object_get(input, "llm_script"))
+  let raw = arr_of(input, "llm_script")
   let rounds = match raw {
         nil -> nil
     cons(first, _) -> if json.is_string(first) { cons(json.JArr(raw), nil) } else { raw }
@@ -177,7 +194,7 @@ fn scripts_of(input) {
 fn tool_specs_of(input) {
   list.map(fn(v) {
     ToolSpecFake(js(v, "name", ""), jb(v, "ok", true), js(v, "output", ""))
-  }, json.array_items(json.object_get(input, "tools")))
+  }, arr_of(input, "tools"))
 }
 
 // llm_tool_specs：喂给 agent Deps 的 LLM 侧工具定义（真实 deps 传 tools 注册表
@@ -186,7 +203,7 @@ fn llm_tool_specs(input) {
   list.map(fn(v) {
     llm.ToolSpec(js(v, "name", ""), "fake tool",
       json.parse_or_fail("{\"type\":\"object\",\"properties\":{}}"))
-  }, json.array_items(json.object_get(input, "tools")))
+  }, arr_of(input, "tools"))
 }
 
 fn output_for(specs, name) {
@@ -667,7 +684,7 @@ fn set_message_content(messages, i, content) {
 }
 
 fn apply_message_edits(input, messages, idx) {
-  let edits = json.array_items(json.object_get(input, "message_edits"))
+  let edits = arr_of(input, "message_edits")
   let edit = list.nth(edits, idx)
   if json.is_object(edit) {
     let n = ji(edit, "drop_tail", 0)

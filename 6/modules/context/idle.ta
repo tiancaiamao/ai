@@ -19,8 +19,10 @@ pub type IdleState {
 pub type IdleDeps { IdleDeps(arm, cancel, note, prompt, run) }
 
 fn js(v, key, default) {
-  let x = json.object_get(v, key)
-  if json.is_string(x) { json.string_value(x) } else { default }
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
 }
 
 pub fn new_state(auto) { IdleState(0, -1, false, auto, nil) }
