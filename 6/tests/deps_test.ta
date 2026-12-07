@@ -2561,9 +2561,31 @@ fn w82_refresh_vector(path) {
     json.bool_value(json.object_get(e, "missing_run_id_unchanged")))
 }
 
+// W16 回归（W15 probe5 挂死根因）：once_get / meta_cwd_get 必须是带标签
+// 回应 + 选择性 receive。调用方邮箱里预先排队的外来消息不得被当作回应
+// 吞掉 —— 旧裸 match recv() 会把它当头弹掉且无缓冲丢弃。
+fn w16_tagged_recv_vector() {
+  let box = deps.sid_box_new("sid-A")
+  let cwd_cell = deps.meta_cwd_cell_new("/w16/cwd")
+  // 预塞外来消息（int + string 各一条）：旧行为下第一次裸 recv 就会把
+  // int 当 sid 读回、string 被后续消费吞掉。
+  let _ = send(self(), 4242)
+  let _ = send(self(), "/w16/foreign")
+  let sid = deps.sid_box_get(box)
+  let cwd = deps.meta_cwd_cell_get(cwd_cell)
+  // 外来消息必须原封不动留在邮箱里，按原序可继续消费
+  let f1 = receive { n -> n }
+  let f2 = receive { s -> s }
+  harness.expect_str("W16/tagged-recv: sid_box_get returns cell value", sid, "sid-A") +
+    harness.expect_str("W16/tagged-recv: meta_cwd_get returns cell value", cwd, "/w16/cwd") +
+    harness.expect_int("W16/tagged-recv: foreign int stays in mailbox", f1, 4242) +
+    harness.expect_str("W16/tagged-recv: foreign string stays in mailbox", f2, "/w16/foreign")
+}
+
 pub fn main() {
 
-  let n = run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
+  let n = w16_tagged_recv_vector() +
+    run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
     run_vector("tests/vectors/deps/bash-timeout-no-output.json") +
     run_vector("tests/vectors/deps/bash-timeout-partial-hang.json") +
         run_id_unique_vector("tests/vectors/deps/run-id-unique.json") +

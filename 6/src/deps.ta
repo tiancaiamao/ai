@@ -1003,16 +1003,11 @@ fn new_id(actor) {
   }
 }
 
-type GetOnce { GetOnce(reply : Pid) }
 type GetOnceTagged { GetOnceTagged(reply : Pid) }
 type OnceValue { OnceValue(value : String) }
 
 fn once_loop(v) {
   receive {
-    GetOnce(reply) -> {
-      let _ = send(reply, v)
-      once_loop(v)
-    }
     GetOnceTagged(reply) -> {
       let _ = send(reply, OnceValue(v))
       once_loop(v)
@@ -1023,8 +1018,11 @@ fn once_loop(v) {
 
 
 fn once_get(actor) {
-  let _ = send(actor, GetOnce(self()))
-  match recv() { v -> v }
+  // W16：带标签回应 + 选择性 receive。裸 recv() 会把调用方邮箱里已排队的
+  // AgentDepsAsk / SetAgentModel 等消息当头弹掉（W15 probe5 挂死根因），
+  // wrapper 的 recompute / ctx_build 路径都会走到这里。
+  let _ = send(actor, GetOnceTagged(self()))
+  receive { OnceValue(v) -> v }
 }
 
 // W4-6：统一 session id 切换入口。测试可构造同款 box，断言 box + store 一起切。
@@ -1052,13 +1050,14 @@ pub fn sid_box_set(sid_box, sid) {
 
 // A2：meta.json 的 currentWorkdir 由独立 cell 持有；工具 change_workspace
 // 成功后由注入层更新，session actor 只经 metaCtx 读取。
-type MetaCwdGet { MetaCwdGet(reply : Pid) }
+type MetaCwdGetTagged { MetaCwdGetTagged(reply : Pid) }
+type MetaCwdValue { MetaCwdValue(path : String) }
 type MetaCwdSet { MetaCwdSet(path : String) }
 
 fn meta_cwd_loop(path) {
   receive {
-    MetaCwdGet(reply) -> {
-      let _ = send(reply, path)
+    MetaCwdGetTagged(reply) -> {
+      let _ = send(reply, MetaCwdValue(path))
       meta_cwd_loop(path)
     }
     MetaCwdSet(next) -> meta_cwd_loop(next)
@@ -1066,14 +1065,20 @@ fn meta_cwd_loop(path) {
 }
 
 fn meta_cwd_get(actor) {
-  let _ = send(actor, MetaCwdGet(self()))
-  match recv() { path -> path }
+  // W16：同 once_get —— 裸 recv() 会吞掉邮箱里排队的外来消息，必须 tag 化。
+  let _ = send(actor, MetaCwdGetTagged(self()))
+  receive { MetaCwdValue(path) -> path }
 }
 
 fn meta_cwd_set(actor, path) {
   let _ = send(actor, MetaCwdSet(path))
   0
 }
+
+// W16：测试入口（同 sid_box_new/sid_box_get 先例）—— deps_test 回归向量
+// 需要构造同款 cell 并在调用方邮箱预塞外来消息验证选择性 receive。
+pub fn meta_cwd_cell_new(path) { spawn(fn { meta_cwd_loop(path) }) }
+pub fn meta_cwd_cell_get(cell) { meta_cwd_get(cell) }
 
 // tools/fs.ta 的 change_workspace 成功输出形如
 // "Workspace changed to: <path>\nAll subsequent file operations..."。
