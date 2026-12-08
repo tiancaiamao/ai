@@ -317,17 +317,6 @@ fn candidates_in(fs, root, include_root_files) {
   }
 }
 
-fn candidates_explicit(fs, raw) {
-  let p = str.trim(raw)
-  if str.length(p) == 0 {
-    nil
-  } else if dict.has_key(fs, p) && common.ends_with(p, ".md") {
-    [p]
-  } else {
-    candidates_in(fs, p, true)
-  }
-}
-
 fn parse_aliases(text) {
   list.foldl(fn(d, pair) {
     let i = str.index_of(pair, "=")
@@ -398,14 +387,12 @@ fn load_skills(fs, env) {
   let cwd = common.dict_str(env, "AI_CWD", "")
   let user_root = path.join(path.join(home, ".ai"), "skills")
   let project_root = path.join(path.join(cwd, ".agents"), "skills")
-  let explicit = list.flat_map(fn(raw) { candidates_explicit(fs, raw) },
-    list.filter(fn(s) { str.length(str.trim(s)) > 0 },
-      str.split(common.dict_str(env, "AI_SKILL_PATHS", ""), ":")))
-    let tagged = fn(ps, src) {
-      list.map(fn(p) { ScannedPath(p, src) }, ps)
-    }
-    let paths = list.concat([tagged(candidates_in(fs, user_root, true), "user"),
-    tagged(candidates_in(fs, project_root, true), "project"), tagged(explicit, "path")])
+  // #470：原版 SkillPaths 在生产恒为 nil；显式 AI_SKILL_PATHS 已删除。
+  let tagged = fn(ps, src) {
+    list.map(fn(p) { ScannedPath(p, src) }, ps)
+  }
+  let paths = list.concat([tagged(candidates_in(fs, user_root, true), "user"),
+    tagged(candidates_in(fs, project_root, true), "project")])
   let aliases = parse_aliases(common.dict_str(env, "AI_SKILL_ALIASES", ""))
   let scanned = list.foldl(fn(acc, sp) {
     match sp { ScannedPath(p, source) -> scan_one(fs, aliases, source, acc, p) }

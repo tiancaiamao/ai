@@ -35,6 +35,7 @@ import "ai6:modules/tools/env" as env_lib
 import "ai6:modules/tools/exec" as tools_exec
 import "ai6:modules/tools/registry" as tools_registry
 import "ai6:modules/tools/types" as tools
+import "ai6:modules/tools/skills" as skills
 import "ai6:modules/tools/skill_stats" as skill_stats
 import "ai6:modules/trace/actor" as trace_actor
 import "ai6:modules/trace/config" as trace_config
@@ -582,33 +583,13 @@ fn walk_skill_paths(depth, seen, dir, include_root_files) {
   }
 }
 
-fn explicit_skill_paths(raw, cwd) {
-  let one = fn(s) {
-    let t = str.trim(s)
-    if str.length(t) == 0 { "" } else if common.starts_with(t, "/") { t } else { path.join(cwd, t) }
-  }
-  list.reverse(list.filter(fn(p) { str.length(p) > 0 },
-    list.map(one, str.split(raw, ":"))))
-}
-
-fn explicit_candidates(raw, cwd) {
-  list.flat_map(fn(p) {
-    if is_dir(p) {
-      walk_skill_paths(0, nil, p, true)
-        } else if common.ends_with(p, ".md") && null?(file.read(p)) == false {
-      [p]
-    } else {
-      nil
-    }
-  }, explicit_skill_paths(raw, cwd))
-}
-
-fn all_skill_candidates(home, cwd, skill_paths) {
+// #470：原版 SkillPaths 在生产装配里恒为 nil（rpc_setup.go:440-445），
+// ai6 自造的 AI_SKILL_PATHS 第三来源已删除；候选集只含 user / project 两处。
+fn all_skill_candidates(home, cwd) {
   let user_root = path.join(path.join(home, ".ai"), "skills")
   let project_root = path.join(path.join(cwd, ".agents"), "skills")
   list.concat([walk_skill_paths(0, nil, user_root, true),
-    walk_skill_paths(0, nil, project_root, true),
-    explicit_candidates(skill_paths, cwd)])
+    walk_skill_paths(0, nil, project_root, true)])
 }
 
 // 同一 stat+正文身份的后续路径映射到首条路径；config 据此静默跳过 symlink 重复。
@@ -652,14 +633,13 @@ fn config_files(home, override, role, candidates) {
   }
 }
 
-fn env_files(home, override, role, cwd, skill_paths, candidates) {
+fn env_files(home, override, role, cwd, candidates) {
   let legacy = if is_dir(path.join(path.join(cwd, ".ai"), "skills")) { "1" } else { "" }
   dict.str_from_list([
   dict.Entry("HOME", home),
   dict.Entry("AI_CONFIG_PATH", override),
   dict.Entry("AI_ROLE", role),
   dict.Entry("AI_CWD", cwd),
-  dict.Entry("AI_SKILL_PATHS", skill_paths),
   dict.Entry("AI_SKILL_ALIASES", skill_alias_env(candidates)),
   dict.Entry("AI_LEGACY_SKILLS", legacy)
   ])
@@ -1692,9 +1672,9 @@ fn role_dir_present(home, role) {
   }
 }
 
-fn build_config(home, override, role, cwd, skill_paths) {
-  let candidates = all_skill_candidates(home, cwd, skill_paths)
-  let env = env_files(home, override, role, cwd, skill_paths, candidates)
+fn build_config(home, override, role, cwd) {
+  let candidates = all_skill_candidates(home, cwd)
+  let env = env_files(home, override, role, cwd, candidates)
   let files = config_files(home, override, role, candidates)
   if role_dir_present(home, role) {
     match config.load(env, files) {
@@ -1775,28 +1755,49 @@ fn skill_line(name, skills) {
   }
 }
 
-// W5-2 的候选集（topN / 衰减 / 探索位）提供 skills 内容；W5-13 再做 per-role stats 路径。
-fn skill_names(skills, stats) {
-  match skill_stats.select(skills, stats) {
-    skill_stats.Selection(names, _) -> names
+// #470：装配期接一次 session 衰减，锚 rpc_setup.go:447 与 stats.go:105-126。
+// 只在进程启动时调用，不进 prefix 冻结的 miss 分支，避免同 session 重复推进。
+pub fn decay_at_session_start(stats_path, stats_io) {
+  skill_stats.decay_session(skill_stats.load(stats_path, stats_io), stats_io)
+}
+
+// #470：生产 find_skill runner 用真实 stats 记账（原版 Register(NewFindSkillTool(..., stats))）。
+// clock 由调用方注入，测试可用固定值；本函数不碰文件系统。
+pub fn find_skill_runner(stats_path, stats_io, clock) {
+  fn(args, ctx, _proc) {
+    let st = skill_stats.load(stats_path, stats_io)
+    let outcome = skills.find_skill_with_stats(args, ctx, st, clock())
+    let _ = skill_stats.save(outcome.stats, stats_io)
+    outcome.result
   }
 }
 
 // W5-D16：冻结 key 变化时，展示记账必须 save（原版 formatter 的 RecordShown + Save）。
 // 只在 build_prefix 的 miss 分支调用，命中同 key 不读也不写 stats。
+// #470：Selection.omitted 不再丢弃，按原版 formatter.go:148-176 追加 find_skill 提示。
 pub fn skill_stats_prefix(skills, warnings, stats_path, stats_io, step) {
   let stats = skill_stats.load(stats_path, stats_io)
-  let names = skill_names(skills, stats)
-  let shown = skill_stats.record_shown(stats, names, step)
-  let _ = skill_stats.save(shown, stats_io)
-  skills_content(skills, warnings, skill_names(skills, shown))
+  match skill_stats.select(skills, stats) {
+    skill_stats.Selection(names, omitted) -> {
+      let shown = skill_stats.record_shown(stats, names, step)
+      let _ = skill_stats.save(shown, stats_io)
+      skills_content(skills, warnings, names, omitted)
+    }
+  }
 }
 
-fn skills_content(skills, warnings, names) {
+fn omitted_hint(omitted) {
+  if null?(omitted) { nil } else {
+    cons("", cons(str.concat("*Additional skills are available via `find_skill`. Try names: ",
+      str.concat(str.join(omitted, ", "), ".")), nil))
+  }
+}
+
+fn skills_content(skills, warnings, names, omitted) {
   let alerts = list.filter(fn(w) { str.length(w) > 0 },
     list.map(skill_warning, warnings))
   let lines = list.map(fn(name) { skill_line(name, skills) }, names)
-  str.join(list.concat([alerts, lines]), "\n")
+  str.join(list.concat([alerts, lines, omitted_hint(omitted)]), "\n")
 }
 
 // W5-1 的两级加载：读文件发生在 deps 边界，agent 源码不碰文件系统。
@@ -3241,8 +3242,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
   } else { "" }
   let role = resolve_startup_role(home, session_repo_root, role,
     startup_sid, file.read, warn_sink)
-  let skill_paths = getenv("AI_SKILL_PATHS", "")
-  match build_config(home, override, role, cwd, skill_paths) {
+  match build_config(home, override, role, cwd) {
     result.Err(msg) -> result.Err(msg)
     result.Ok(cfg) -> {
       match flags.resolve_system_prompt(prompt_override, config.role_prompt(cfg),
@@ -3262,6 +3262,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
             fn(p) { file.exists(p) == 1 },
             fn(p, text) { file.write(p, text) == 1 })
           let _ = ensure_skill_stats_file(stats_path, role, setup_io, warn_sink)
+          let _ = decay_at_session_start(stats_path, stats_io)
           let rotation = spawn(fn { rotation_loop(1) })
           let resolved = match config.find_model(cfg, match model {
             config.Model(id, _, _, _, _, _, _, _, _) -> id
@@ -3380,7 +3381,13 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           list.map(fn(p) {
             match p { commands.EnvPair(n, v) -> tools.EnvPair(n, v) }
           }, env_base))
-          let registry = tools_registry.new()
+          let registry0 = tools_registry.new()
+          let registry = match tools_registry.lookup(registry0, "find_skill") {
+            tools.ToolEntry(find_skill_spec, _) -> tools_registry.register(registry0,
+              "find_skill", find_skill_spec,
+              find_skill_runner(stats_path, stats_io, fn() { time.now_ms() }))
+            _ -> registry0
+          }
           let tool_specs = tools_registry.specs(registry, exec_ctx)
           match conc {
             config.Concurrency(max_tools, queue_timeout) -> {
