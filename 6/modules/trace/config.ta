@@ -61,7 +61,7 @@ pub fn is_dynamic(name) {
 // （pkg/traceevent/config.go:252-255 注释掉），ai6 与之对齐；text_delta 仍默认开。
 pub fn default_state() {
   list.foldl(fn(acc, n) {
-    dict.insert(acc, n, json.JBool(n != "tool_call_delta"))
+    if n == "tool_call_delta" { acc } else { dict.insert(acc, n, json.JBool(true)) }
   }, dict.str_new(), known_events())
 }
 

@@ -73,7 +73,8 @@ type ProbeDone { ProbeDone(result : ProbeOutcome) }
 // 恢复许可与 turn span 只由外层持有；new_id/now 仍由 Deps 注入。
 // hydrated 只表示「历史已灌入、尚未启动首个 turn」，不产生任何 WAL/TurnEvent 副作用。
 // #469：原版 agent.go/prompt.go 的 prompt/agent/event_loop 三层 trace。
-// spanId 由 turn span 派生，start/duration 走注入时钟；message 是 prompt 原文。
+// 三层 spanId 各由 new_id 分配，parentSpanId 串成 prompt→agent_start→event_loop；
+// start/duration 走注入时钟，message 是 prompt 原文。
 type PromptTrace {
   PromptTrace(span : String, agentSpan : String, loopSpan : String,
     start : String, message : String, turnCount : Int)
@@ -299,6 +300,16 @@ fn emit_cancel_trace(st, call) {
   ])
   emit_trace(deps, session_id(st), "tool.cancel", "X", call_id(call), st_turn_span(st),
     "tool", fields)
+}
+
+fn emit_tool_cancel_end_trace(st, call, start) {
+  let deps = st_deps(st)
+  let dur = str.to_int(deps_now(deps)()) - str.to_int(start)
+  let fields = dict.insert(tool_span_fields(call), "duration_ms", json.JInt(dur))
+  let withError = dict.insert(fields, "error", json.JBool(true))
+  emit_trace(deps, session_id(st), "tool_execution", "E", call_id(call),
+    st_turn_span(st), "tool",
+    dict.insert(withError, "error_message", json.JStr("cancelled")))
 }
 
 // W11-3b E3/A5：原版 delta 三兄弟（pkg/agent/llm_stream.go:149/167/186）。
@@ -1075,9 +1086,12 @@ fn append_cancel_results(st, calls) {
 }
 
 // 任何「工具已开始 → 取消」都补 tool.cancel + 合成 toolResult；assistant 已在 message_end 落盘。
-fn cancelled_result(st, tools_started : Bool) {
+fn cancelled_result(st, tools_started : Bool, tool_started_at) {
   let next = if tools_started {
-    let _ = list.each(fn(call) { emit_cancel_trace(st, call) }, st_calls(st))
+    let _ = list.each(fn(call) {
+      emit_cancel_trace(st, call)
+      emit_tool_cancel_end_trace(st, call, tool_started_at)
+    }, st_calls(st))
     append_cancel_results(st, st_calls(st))
   } else { st }
   types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
@@ -1142,7 +1156,7 @@ fn run_tools(st, calls, usage, owner, synthetic) {
     dispatch_tool(st, i, call, owner)
   }, idxs)
   match collect(nil, idxs, owner, synthetic) {
-        CollectCancelled(_, _) -> cancelled_result(st, true)
+        CollectCancelled(_, _) -> cancelled_result(st, true, tool_started_at)
     CollectDone(dones) -> {
       match apply_tools(dones, st, idxs, nil, tool_started_at, calls) {
         ToolPhase(next, toolMessages) -> {
@@ -1176,13 +1190,13 @@ fn recover_context(st, owner, kind, message, synthetic) {
         error_result(st)
       }
     }
-        InnerCancel(_, _) -> cancelled_result(st, false)
+        InnerCancel(_, _) -> cancelled_result(st, false, "")
   }
 }
 
 fn consume(st, streamer, owner, synthetic) {
   receive {
-    InnerCancel(_, _) -> cancelled_result(st, false)
+    InnerCancel(_, _) -> cancelled_result(st, false, "")
     llm.Start -> consume(st, streamer, owner, synthetic)
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))

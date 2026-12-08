@@ -7,6 +7,10 @@
   "ops": [
    {
     "op": "check",
+    "name": "tool_call_delta"
+   },
+   {
+    "op": "check",
     "name": "llm_call"
    },
    {
@@ -125,6 +129,7 @@
  },
  "expect": {
   "results": [
+   "off",
    "on",
    "on",
    "ok:events: ",
@@ -151,7 +156,7 @@
    "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
    "on",
    "off",
-   "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
+   "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
    "on",
    "on"
   ]

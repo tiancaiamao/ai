@@ -10,7 +10,9 @@ for request bodies, tool calls, and prompt-level spans. `llm_request_json` uses
 the original `json`/`bytes` fields and oversized string fields are clipped by
 bytes with an explicit `truncated` marker; tool execution is a `tool_execution`
 B/E span surrounded by `tool_start`/`tool_end` I events, and
-`tool_call_delta` is off by default again; each prompt emits `prompt`,
+`tool_call_delta` is off by default again, with production filtering checked by
+golden vectors. Canceled tool calls now close their `tool_execution` span with
+an error end event, keeping B/E pairing intact. Each prompt emits `prompt`,
 `agent_start`/`agent_end`, `event_loop`, and message I events at prompt
 completion (after the turn's end, as in the Go agent). Golden vectors and the origin registry were re-pinned to the
 actual emit order. The remaining `llm_call` end-field gap was audited and

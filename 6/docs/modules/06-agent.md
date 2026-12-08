@@ -108,7 +108,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **R6.13** 每次 LLM 请求前由注入的 `ctx_build` 在 `messages[0]` 放**一条** `role=user` 消息：`<agent:skills>` 在前、`<agent:instructions>` 在后，以 `\n\n` 拼接；空块省略，两块皆空则整段省略，请求从真实 user 输入开始。system 保持顶层字段且不含 skills / instructions / cwd。旧文案的 instructions→skills 两条消息顺序错误，**非等价行为**，已撤销。
 - **R6.14** `Error(kind=context_length)`：每个 session 最多一次自动恢复——调用注入的 `ctx_compact` 写 compact entry 后以相同请求重试；再次 `context_length` 则发 `Error` + `TurnEnd(reason=error)`，不再恢复。
 - **R6.15** 同一 session 内每个 LLM 请求的顶层 `tools` 数组集合与顺序固定：`Deps.tool_specs` 在装配期算定并逐请求复用，agent 不重排、不去重；wire 形状按 `llm_request_json` `json` 中的 `tools` 数组逐字比较（顺序变化会改变 tools hash，属缓存前缀破坏）。
-- **R6.23**（#469 对齐原版 agent.go/prompt.go）一次 prompt 的外层边界发 `prompt B/E`（args.message）、`agent_start/agent_end I`、`event_loop B/E`（turn_count）；user/assistant 消息发 `message_start/message_end I`（role/stop_reason）。spanId 由本 turn 的 id 派生；三层 E 在本 turn 的 `turn E` 之后、prompt 收尾时发出（对齐原版 `defer span.End()`）。jsonl 逐条落盘不丢尾部事件；perfetto 只在 `turn E` flush，故末 prompt 的尾部事件要等下一次 flush（文件切分另案）。
+- **R6.23**（#469 对齐原版 agent.go/prompt.go）一次 prompt 的外层边界发 `prompt B/E`（args.message）、`agent_start/agent_end I`、`event_loop B/E`（turn_count）；user/assistant 消息发 `message_start/message_end I`（role/stop_reason）。三层 spanId 各由 `new_id` 分配，`parentSpanId` 串成 `prompt→agent_start→event_loop`；三层 E 在本 turn 的 `turn E` 之后、prompt 收尾时发出（对齐原版 `defer span.End()`）。jsonl 逐条落盘不丢尾部事件；perfetto 只在 `turn E` flush，故末 prompt 的尾部事件要等下一次 flush（文件切分另案）。
 
 ## 6. 错误与边界
 

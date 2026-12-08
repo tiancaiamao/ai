@@ -2099,7 +2099,13 @@ fn w11_prod_filter_vector() {
     dict.str_new())
   let eTurnE = trace_types.event("3", "turn", "E", "t1", "sp-1", "", "event",
     dict.str_from_list([dict.Entry("reason", json.JStr("done"))]))
+  let eDelta = trace_types.event("4", "tool_call_delta", "C", "t1", "sp-1", "sp-1", "llm",
+    dict.str_new())
 
+  let oDelta = match deps.prod_emit_step(filter, trace, eDelta) {
+    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B tool_call_delta default off",
+      allowed == false && flushed == false)
+  }
   let o1 = match deps.prod_emit_step(filter, trace, eTurnB) {
     deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn B allowed and not flushed",
       allowed == true && flushed == false)
@@ -2117,13 +2123,15 @@ fn w11_prod_filter_vector() {
       allowed == true && flushed == true)
   }
   let text = fake_trace.content(ff, "tests/tmp/w11-prod-filter/trace.jsonl")
-  o1 + o2 + o3 +
+  oDelta + o1 + o2 + o3 +
     harness.check("W11T3B flushed jsonl has turn B",
       str.index_of(text, "\"name\":\"turn\",\"phase\":\"B\"") >= 0) +
     harness.check("W11T3B flushed jsonl has turn E",
       str.index_of(text, "\"phase\":\"E\"") >= 0) +
     harness.check("W11T3B filtered tool.cancel absent from jsonl",
-      str.index_of(text, "tool.cancel") < 0)
+      str.index_of(text, "tool.cancel") < 0) +
+    harness.check("W11T3B default-off tool_call_delta absent from jsonl",
+      str.index_of(text, "tool_call_delta") < 0)
 }
 
 // 失败/no-op 后 sinceCheck 必须按原版 lastAskCount=当前计数语义归零：

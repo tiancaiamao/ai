@@ -2390,8 +2390,9 @@ sink / 并发多连接，该结构性竞态会被踩。
 - 生产行为：`tool_start` 带完整参数 JSON 字符串（`args`/`tool`/`tool_call_id`）；
   `tool_execution` 改回 B/E，B fields `raw_name`/`tool`/`tool_call_id`，E fields
   追加 `duration_ms`/`error`（失败另加 `error_message`）；`tool_end` 带
-  `duration_ms`/`error`/`raw_name`/`tool`/`tool_call_id`；`tool_call_delta`
-  保留 selector 但默认关闭。
+  `duration_ms`/`error`/`raw_name`/`tool`/`tool_call_id`；`tool_call_delta` 保留 selector
+  但默认关闭；取消路径在 `tool.cancel X` 后补 `tool_execution E`
+  （`error:true`、`error_message:cancelled`），保持 B/E 配平。
 - 覆盖向量：`agent/trace-event-catalog`（事件序、category、`tool_start_fields`/
   `tool_end_fields` 与 B/E phase）、`agent/r5c-tool-shape`（成功/失败 `tool_execution`
   B/E fields 逐键相等）、`deps/trace-events-settings`（默认启用集）。规则见
@@ -2404,7 +2405,8 @@ sink / 并发多连接，该结构性竞态会被踩。
   `:277`（sink 事件镜像 `I/event`）。
 - 生产行为：一次 prompt 发 `prompt B/E`、`agent_start/agent_end I`、
   `event_loop B/E`（`turn_count`）、`message_start/message_end I`（`role`/
-  `stop_reason`）；spanId 由本 turn span 派生，三层 E 在本 turn 的 `turn E` 之后、prompt
+  `stop_reason`）；三层 spanId 各由 `new_id` 分配，`parentSpanId` 串成
+  `prompt→agent_start→event_loop`；三层 E 在本 turn 的 `turn E` 之后、prompt
   收尾时发出（对齐原版 `defer span.End()`）；jsonl 逐条落盘，perfetto
   要等下一次 flush 才包含末 prompt 的尾部事件（R8.22 登记，文件切分另案）。
 - 覆盖向量：`agent/trace-event-catalog`（`prompt_fields`/`agent_start_fields`/
@@ -2425,6 +2427,8 @@ sink / 并发多连接，该结构性竞态会被踩。
   `total_tokens`/`duration_ms`/`cache_read`/`prefix_cache_hit`/
   `prefix_cache_reason`）。本次只登记缺口，不改 emit 时机或补字段，另案排期。
   规则登记见 `docs/modules/08-trace.md` R8.21。
+  附带登记：`prompt E.error` / `agent_end.error` 仅取 `reason=="error"`，未把工具失败或
+  `types.Error` 折入原版 `hadError`；这是既有行为，不在 #469 范围内。
 
 ### 不在本次范围
 
