@@ -1,82 +1,82 @@
 {
-  "id": "deps/trace-events-settings",
-  "module": "deps",
-  "source": "原版锚点 pkg/app/rpc_config_handlers.go:304-370（trace-events on/off/all/default/enable/disable、unknown selector 报错、enable/disable 需至少一个 selector、空值返回当前启用集）；ai6 settings_apply 经 deps.command_settings_probe 实测（W11-3a T1，settings 存启用集 CSV）；R8.11",
-  "normalize": [
-    "trim:trailing"
-  ],
-  "input": {
-    "model": {
-      "id": "hy4-flash-free",
-      "provider": "opencode",
-      "name": "Hy4 flash Free",
-      "contextWindow": 1048576,
-      "maxTokens": 8000
-    },
-    "thinking": "medium",
-    "compactor": {
-      "maxTokens": 8000,
-      "keepRecentTokens": 20000,
-      "reserveTokens": 16384,
-      "autoCompact": true
-    },
-    "sets": [
-      [
-        "trace-events",
-        ""
-      ],
-      [
-        "trace-events",
-        "off"
-      ],
-      [
-        "trace-events",
-        "enable llm tool"
-      ],
-      [
-        "trace-events",
-        "disable llm_call"
-      ],
-      [
-        "trace-events",
-        ""
-      ],
-      [
-        "trace-events",
-        "bogus"
-      ],
-      [
-        "trace-events",
-        "enable nope"
-      ],
-      [
-        "trace-events",
-        "enable"
-      ],
-      [
-        "trace-events",
-        "disable"
-      ],
-      [
-        "trace-events",
-        "on"
-      ]
-    ]
+ "id": "deps/trace-events-settings",
+ "module": "deps",
+ "source": "原版锚点 pkg/app/rpc_config_handlers.go:304-370（trace-events on/off/all/default/enable/disable、unknown selector 报错、enable/disable 需至少一个 selector、空值返回当前启用集）；ai6 settings_apply 经 deps.command_settings_probe 实测（W11-3a T1，settings 存启用集 CSV）；R8.11",
+ "normalize": [
+  "trim:trailing"
+ ],
+ "input": {
+  "model": {
+   "id": "hy4-flash-free",
+   "provider": "opencode",
+   "name": "Hy4 flash Free",
+   "contextWindow": 1048576,
+   "maxTokens": 8000
   },
-  "expect": {
-    "outcomes": [
-      "ok:events: turn,turn_start,turn_end,tool_execution,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
-      "ok:events: ",
-      "ok:events: tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
-      "ok:events: tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
-      "ok:events: tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
-      "err:unknown trace events/selectors: bogus",
-      "err:unknown trace events/selectors: nope",
-      "err:trace-events enable requires at least one selector",
-      "err:trace-events disable requires at least one selector",
-      "ok:events: turn,turn_start,turn_end,tool_execution,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error"
-    ],
-    "before": "Display Settings:\n  model: opencode/hy4-flash-free\n  show-thinking: on\n  tools: on\n  prefix: on\n  thinking-level: medium\n  busy-mode: steer\n  auto-compaction: on\n  compaction-context-window: 1048576\n  compaction-reserve-tokens: 16384\n  compaction-token-limit: 1032192 (context-window)\n  compaction-max-tokens: 8000\n  compaction-keep-recent-tokens: 20000",
-    "after": "Display Settings:\n  model: opencode/hy4-flash-free\n  show-thinking: on\n  tools: on\n  prefix: on\n  thinking-level: medium\n  busy-mode: steer\n  auto-compaction: on\n  compaction-context-window: 1048576\n  compaction-reserve-tokens: 16384\n  compaction-token-limit: 1032192 (context-window)\n  compaction-max-tokens: 8000\n  compaction-keep-recent-tokens: 20000"
-  }
+  "thinking": "medium",
+  "compactor": {
+   "maxTokens": 8000,
+   "keepRecentTokens": 20000,
+   "reserveTokens": 16384,
+   "autoCompact": true
+  },
+  "sets": [
+   [
+    "trace-events",
+    ""
+   ],
+   [
+    "trace-events",
+    "off"
+   ],
+   [
+    "trace-events",
+    "enable llm tool"
+   ],
+   [
+    "trace-events",
+    "disable llm_call"
+   ],
+   [
+    "trace-events",
+    ""
+   ],
+   [
+    "trace-events",
+    "bogus"
+   ],
+   [
+    "trace-events",
+    "enable nope"
+   ],
+   [
+    "trace-events",
+    "enable"
+   ],
+   [
+    "trace-events",
+    "disable"
+   ],
+   [
+    "trace-events",
+    "on"
+   ]
+  ]
+ },
+ "expect": {
+  "outcomes": [
+   "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
+   "ok:events: ",
+   "ok:events: tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
+   "ok:events: tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
+   "ok:events: tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
+   "err:unknown trace events/selectors: bogus",
+   "err:unknown trace events/selectors: nope",
+   "err:trace-events enable requires at least one selector",
+   "err:trace-events disable requires at least one selector",
+   "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error"
+  ],
+  "before": "Display Settings:\n  model: opencode/hy4-flash-free\n  show-thinking: on\n  tools: on\n  prefix: on\n  thinking-level: medium\n  busy-mode: steer\n  auto-compaction: on\n  compaction-context-window: 1048576\n  compaction-reserve-tokens: 16384\n  compaction-token-limit: 1032192 (context-window)\n  compaction-max-tokens: 8000\n  compaction-keep-recent-tokens: 20000",
+  "after": "Display Settings:\n  model: opencode/hy4-flash-free\n  show-thinking: on\n  tools: on\n  prefix: on\n  thinking-level: medium\n  busy-mode: steer\n  auto-compaction: on\n  compaction-context-window: 1048576\n  compaction-reserve-tokens: 16384\n  compaction-token-limit: 1032192 (context-window)\n  compaction-max-tokens: 8000\n  compaction-keep-recent-tokens: 20000"
+ }
 }

@@ -103,11 +103,12 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **R6.8** `TextDelta`/`ThinkingDelta` 直接转发到 sink；`Done` 时发 `TokenUsage` 并把完整 assistant message（含 toolCalls 或文本）写 WAL；内层不把 `Done` 变成 `TurnEnd`。
 - **R6.9** cancel：外层向 LLM actor 与所有在途工具发 cancel；等待内层返回后由外层发 `TurnEnd(reason=cancelled)`；不写 assistant/tool message，user message 保留。
 - **R6.10** `send --wait` 入队的 prompt 在**外层**当前 TurnEnd 后启动新 turn，使用同一 session 的上下文（因此能看到上一轮结果）。
-- **R6.11** trace：`TurnStart/TurnEnd` 为 X span；每个工具调用为嵌套 X span；`CompactionStart/End` 为嵌套 X span；`TextDelta` 为 C 事件（见 08-trace.md）。
+- **R6.11** trace：`turn` 为 B/E span，`turn_start`/`turn_end` 为 I 镜像；工具调用为 `tool_execution` B/E + `tool_start`/`tool_end` I（#469 对齐原版）；`CompactionStart/End` 为 I 镜像；`TextDelta` 为 C 事件（见 08-trace.md）。
 - **R6.12** 双层边界：一次 prompt 内无论内层跑几个工具回合，外层只发一次 `TurnStart` 与一次 `TurnEnd`；`TurnEnd.reason` 取自内层 `LoopResult`（`done`/`max_turns`/`cancelled`/`error`）。
 - **R6.13** 每次 LLM 请求前由注入的 `ctx_build` 在 `messages[0]` 放**一条** `role=user` 消息：`<agent:skills>` 在前、`<agent:instructions>` 在后，以 `\n\n` 拼接；空块省略，两块皆空则整段省略，请求从真实 user 输入开始。system 保持顶层字段且不含 skills / instructions / cwd。旧文案的 instructions→skills 两条消息顺序错误，**非等价行为**，已撤销。
 - **R6.14** `Error(kind=context_length)`：每个 session 最多一次自动恢复——调用注入的 `ctx_compact` 写 compact entry 后以相同请求重试；再次 `context_length` 则发 `Error` + `TurnEnd(reason=error)`，不再恢复。
-- **R6.15** 同一 session 内每个 LLM 请求的顶层 `tools` 数组集合与顺序固定：`Deps.tool_specs` 在装配期算定并逐请求复用，agent 不重排、不去重；wire 形状按 `llm_request_json` body 中的 `tools` 数组逐字比较（顺序变化会改变 tools hash，属缓存前缀破坏）。
+- **R6.15** 同一 session 内每个 LLM 请求的顶层 `tools` 数组集合与顺序固定：`Deps.tool_specs` 在装配期算定并逐请求复用，agent 不重排、不去重；wire 形状按 `llm_request_json` `json` 中的 `tools` 数组逐字比较（顺序变化会改变 tools hash，属缓存前缀破坏）。
+- **R6.23**（#469 对齐原版 agent.go/prompt.go）一次 prompt 的外层边界发 `prompt B/E`（args.message）、`agent_start/agent_end I`、`event_loop B/E`（turn_count）；user/assistant 消息发 `message_start/message_end I`（role/stop_reason）。spanId 由本 turn 的 id 派生；三层 E 在本 turn 的 `turn E` 之后、prompt 收尾时发出（对齐原版 `defer span.End()`）。jsonl 逐条落盘不丢尾部事件；perfetto 只在 `turn E` flush，故末 prompt 的尾部事件要等下一次 flush（文件切分另案）。
 
 ## 6. 错误与边界
 
@@ -214,7 +215,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **公开 API**：`loop.spawn_idle(deps, sink)` 造一个没有首 prompt 的外层 actor；`loop.hydrate(agent, messages, seq)` 只发消息，不等待、不返回结果。当前生产装配尚未调用它（D7 先旁路，`session/load` 切换留给 W4-5）。
 - **可调时机与幂等性**：只有「未 running、队列为空、尚未水合」的外层 actor 接受；重复 hydrate 有动态负对照（`.pge/eval-W4-2.md` 的 repeat-bad 会红）。**忙时分支未动态验证**：`busy-bad` 负对照未红，因为运行中被接受的 hydrate 会被 `os_idle(result_messages(...))` 覆盖；只能按代码路径说「不会改变最终请求体」，不能宣称已观测到守卫生效。
 - **副作用边界**：接受后仅更新 `OuterState.messages/seq` 与 `hydrated` 标志；**不写 WAL、不发 TurnStart、不发 TurnEnd**。真正的 user 行和 turn 边界仍由后续首个 `EnqueueAgent` → `outer_start` 产生，因此一个完整 turn 仍恰好一个 TurnEnd。
-- **可观测向量**：`agent/hydrate-entry`（sentinel 进首个 `llm_request_json.body`、WAL 仅两行、一个 TurnEnd、无额外 Turn 事件）；`agent/outer-state-accessors`（一次跑完 14 个字段的最终值，不保证每个 setter 路径）；`agent/outer-state-setters`（逐 setter 构造 base，任一 setter 漏透传必红）。
+- **可观测向量**：`agent/hydrate-entry`（sentinel 进首个 `llm_request_json.json`、WAL 仅两行、一个 TurnEnd、无额外 Turn 事件）；`agent/outer-state-accessors`（一次跑完 14 个字段的最终值，不保证每个 setter 路径）；`agent/outer-state-setters`（逐 setter 构造 base，任一 setter 漏透传必红）。
 
 ### 10.2 `OuterState` 字段变更与访问器保险
 

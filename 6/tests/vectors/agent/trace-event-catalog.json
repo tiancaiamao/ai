@@ -100,35 +100,59 @@
    "read|{\"path\":\"a\"}"
   ],
   "trace_events": [
+   "prompt|B|id-2||",
+   "agent_start|I|id-3|id-2|",
+   "event_loop|B|id-4|id-3|",
    "turn|B|id-1||",
+   "message_start|I|id-4|id-3|",
+   "message_end|I|id-4|id-3|",
    "turn_start|I|id-1||",
    "llm_request_json|I|id-1|id-1|",
    "thinking_delta|C|id-1|id-1|chars=4",
    "text_delta|C|id-1|id-1|chars=2",
    "tool_call_delta|C|id-1|id-1|",
+   "tool_start|I|t1|id-1|",
+   "tool_execution|B|t1|id-1|",
    "tool_execution_start|I|t1|id-1|",
    "tool_execution_end|I|t1|id-1|",
-   "tool_execution|X|id-2|id-1|",
+   "tool_end|I|t1|id-1|",
+   "tool_execution|E|t1|id-1|",
    "llm_request_json|I|id-1|id-1|",
    "tool_call_delta|C|id-1|id-1|",
+   "tool_start|I|t2|id-1|",
+   "tool_execution|B|t2|id-1|",
    "tool_execution_start|I|t2|id-1|",
    "tool_call_invalid_args|I|t2|id-1|",
    "error|I|id-1|id-1|",
    "tool_execution_end|I|t2|id-1|",
-   "tool_execution|X|id-3|id-1|",
+   "tool_end|I|t2|id-1|",
+   "tool_execution|E|t2|id-1|",
    "llm_request_json|I|id-1|id-1|",
    "tool_call_delta|C|id-1|id-1|",
+   "tool_start|I|t3|id-1|",
+   "tool_execution|B|t3|id-1|",
    "tool_execution_start|I|t3|id-1|",
    "tool_call_unresolved|I|t3|id-1|",
    "tool_execution_end|I|t3|id-1|",
-   "tool_execution|X|id-4|id-1|",
+   "tool_end|I|t3|id-1|",
+   "tool_execution|E|t3|id-1|",
    "llm_request_json|I|id-1|id-1|",
    "text_delta|C|id-1|id-1|chars=2",
+   "message_start|I|id-4|id-3|",
+   "message_end|I|id-4|id-3|",
    "turn_end|I|id-1||",
-   "turn|E|id-1||"
+   "turn|E|id-1||",
+   "event_loop|E|id-4|id-3|",
+   "agent_end|I|id-3|id-2|",
+   "prompt|E|id-2||"
   ],
   "trace_event_shapes": [
+   "prompt|B|event",
+   "agent_start|I|event",
+   "event_loop|B|event",
    "turn|B|event",
+   "message_start|I|event",
+   "message_end|I|event",
    "turn_start|I|event",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
@@ -137,32 +161,46 @@
    "text_delta|C|llm",
    "tool_call_delta|C|llm",
    "llm_call|E|llm",
+   "tool_start|I|tool",
+   "tool_execution|B|tool",
    "tool_execution_start|I|event",
    "tool_execution_end|I|event",
-   "tool_execution|X|tool",
+   "tool_end|I|tool",
+   "tool_execution|E|tool",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
    "tool_call_delta|C|llm",
    "llm_call|E|llm",
+   "tool_start|I|tool",
+   "tool_execution|B|tool",
    "tool_execution_start|I|event",
    "tool_call_invalid_args|I|tool",
    "error|I|event",
    "tool_execution_end|I|event",
-   "tool_execution|X|tool",
+   "tool_end|I|tool",
+   "tool_execution|E|tool",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
    "tool_call_delta|C|llm",
    "llm_call|E|llm",
+   "tool_start|I|tool",
+   "tool_execution|B|tool",
    "tool_execution_start|I|event",
    "tool_call_unresolved|I|tool",
    "tool_execution_end|I|event",
-   "tool_execution|X|tool",
+   "tool_end|I|tool",
+   "tool_execution|E|tool",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
    "text_delta|C|llm",
    "llm_call|E|llm",
+   "message_start|I|event",
+   "message_end|I|event",
    "turn_end|I|event",
-   "turn|E|event"
+   "turn|E|event",
+   "event_loop|E|event",
+   "agent_end|I|event",
+   "prompt|E|event"
   ],
   "thinking_delta_fields": [
    "thinking_delta|C|{\"chars\":4,\"delta\":\"plan\"}"
@@ -177,9 +215,12 @@
    "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t3\",\"tool_name\":\"nope\"}"
   ],
   "tool_exec_fields": [
-   "tool_execution|X|{\"duration_ms\":0,\"name\":\"read\",\"tool_call_id\":\"t1\"}",
-   "tool_execution|X|{\"duration_ms\":0,\"name\":\"write\",\"ok\":false,\"tool_call_id\":\"t2\"}",
-   "tool_execution|X|{\"duration_ms\":0,\"name\":\"nope\",\"ok\":false,\"tool_call_id\":\"t3\"}"
+   "tool_execution|B|{\"raw_name\":\"read\",\"tool\":\"read\",\"tool_call_id\":\"t1\"}",
+   "tool_execution|E|{\"duration_ms\":0,\"error\":false,\"raw_name\":\"read\",\"tool\":\"read\",\"tool_call_id\":\"t1\"}",
+   "tool_execution|B|{\"raw_name\":\"write\",\"tool\":\"write\",\"tool_call_id\":\"t2\"}",
+   "tool_execution|E|{\"duration_ms\":0,\"error\":true,\"error_message\":\"invalid tool args: not-json\",\"raw_name\":\"write\",\"tool\":\"write\",\"tool_call_id\":\"t2\"}",
+   "tool_execution|B|{\"raw_name\":\"nope\",\"tool\":\"nope\",\"tool_call_id\":\"t3\"}",
+   "tool_execution|E|{\"duration_ms\":0,\"error\":true,\"error_message\":\"unknown tool: nope\",\"raw_name\":\"nope\",\"tool\":\"nope\",\"tool_call_id\":\"t3\"}"
   ],
   "tool_call_invalid_args_fields": [
    "tool_call_invalid_args|I|{\"error\":\"invalid tool args\",\"raw_args\":\"not-json\",\"tool\":\"write\",\"tool_call_id\":\"t2\"}"
@@ -205,6 +246,36 @@
   ],
   "turn_end_mirror_fields": [
    "turn_end|I|{\"reason\":\"done\"}"
+  ],
+  "tool_start_fields": [
+   "tool_start|I|{\"args\":\"{\\\"path\\\":\\\"a\\\"}\",\"tool\":\"read\",\"tool_call_id\":\"t1\"}",
+   "tool_start|I|{\"args\":\"not-json\",\"tool\":\"write\",\"tool_call_id\":\"t2\"}",
+   "tool_start|I|{\"args\":\"{}\",\"tool\":\"nope\",\"tool_call_id\":\"t3\"}"
+  ],
+  "tool_end_fields": [
+   "tool_end|I|{\"duration_ms\":0,\"error\":false,\"raw_name\":\"read\",\"tool\":\"read\",\"tool_call_id\":\"t1\"}",
+   "tool_end|I|{\"duration_ms\":0,\"error\":true,\"error_message\":\"invalid tool args: not-json\",\"raw_name\":\"write\",\"tool\":\"write\",\"tool_call_id\":\"t2\"}",
+   "tool_end|I|{\"duration_ms\":0,\"error\":true,\"error_message\":\"unknown tool: nope\",\"raw_name\":\"nope\",\"tool\":\"nope\",\"tool_call_id\":\"t3\"}"
+  ],
+  "prompt_fields": [
+   "prompt|B|{\"message\":\"catalog run\"}",
+   "prompt|E|{\"duration_ms\":0,\"error\":false,\"message\":\"catalog run\"}"
+  ],
+  "agent_start_fields": [
+   "agent_start|I|{}"
+  ],
+  "agent_end_fields": [
+   "agent_end|I|{\"error\":false}"
+  ],
+  "event_loop_fields": [
+   "event_loop|B|{\"turn_count\":0}",
+   "event_loop|E|{\"duration_ms\":0,\"turn_count\":0}"
+  ],
+  "message_fields": [
+   "message_start|I|{\"role\":\"user\",\"stop_reason\":\"\"}",
+   "message_start|I|{\"role\":\"assistant\",\"stop_reason\":\"done\"}",
+   "message_end|I|{\"role\":\"user\",\"stop_reason\":\"\"}",
+   "message_end|I|{\"role\":\"assistant\",\"stop_reason\":\"done\"}"
   ]
  }
 }

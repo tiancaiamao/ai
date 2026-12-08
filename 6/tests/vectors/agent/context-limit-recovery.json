@@ -106,18 +106,28 @@
      "TurnEnd:done"
     ],
     "trace_events": [
+     "prompt|B|id-2||",
+     "agent_start|I|id-3|id-2|",
+     "event_loop|B|id-4|id-3|",
      "turn|B|id-1||",
+     "message_start|I|id-4|id-3|",
+     "message_end|I|id-4|id-3|",
      "turn_start|I|id-1||",
      "llm_request_json|I|id-1|id-1|",
      "llm_response_json|I|id-1|id-1|",
-     "compaction|B|id-2|id-1|",
+     "compaction|B|id-5|id-1|",
      "compaction_start|I|id-1|id-1|",
      "compaction_end|I|id-1|id-1|",
-     "compaction|E|id-2|id-1|",
+     "compaction|E|id-5|id-1|",
      "llm_request_json|I|id-1|id-1|",
      "text_delta|C|id-1|id-1|chars=9",
+     "message_start|I|id-4|id-3|",
+     "message_end|I|id-4|id-3|",
      "turn_end|I|id-1||",
-     "turn|E|id-1||"
+     "turn|E|id-1||",
+     "event_loop|E|id-4|id-3|",
+     "agent_end|I|id-3|id-2|",
+     "prompt|E|id-2||"
     ],
     "wal_messages": [
      "user",
@@ -169,19 +179,29 @@
      "TurnEnd:error"
     ],
     "trace_events": [
+     "prompt|B|id-2||",
+     "agent_start|I|id-3|id-2|",
+     "event_loop|B|id-4|id-3|",
      "turn|B|id-1||",
+     "message_start|I|id-4|id-3|",
+     "message_end|I|id-4|id-3|",
      "turn_start|I|id-1||",
      "llm_request_json|I|id-1|id-1|",
      "llm_response_json|I|id-1|id-1|",
-     "compaction|B|id-2|id-1|",
+     "compaction|B|id-5|id-1|",
      "compaction_start|I|id-1|id-1|",
      "compaction_end|I|id-1|id-1|",
-     "compaction|E|id-2|id-1|",
+     "compaction|E|id-5|id-1|",
      "llm_request_json|I|id-1|id-1|",
      "llm_response_json|I|id-1|id-1|",
      "error|I|id-1|id-1|",
+     "message_start|I|id-4|id-3|",
+     "message_end|I|id-4|id-3|",
      "turn_end|I|id-1||",
-     "turn|E|id-1||"
+     "turn|E|id-1||",
+     "event_loop|E|id-4|id-3|",
+     "agent_end|I|id-3|id-2|",
+     "prompt|E|id-2||"
     ],
     "wal_messages": [
      "user",
@@ -217,13 +237,23 @@
      "TurnEnd:error"
     ],
     "trace_events": [
+     "prompt|B|id-2||",
+     "agent_start|I|id-3|id-2|",
+     "event_loop|B|id-4|id-3|",
      "turn|B|id-1||",
+     "message_start|I|id-4|id-3|",
+     "message_end|I|id-4|id-3|",
      "turn_start|I|id-1||",
      "llm_request_json|I|id-1|id-1|",
      "llm_response_json|I|id-1|id-1|",
      "error|I|id-1|id-1|",
+     "message_start|I|id-4|id-3|",
+     "message_end|I|id-4|id-3|",
      "turn_end|I|id-1||",
-     "turn|E|id-1||"
+     "turn|E|id-1||",
+     "event_loop|E|id-4|id-3|",
+     "agent_end|I|id-3|id-2|",
+     "prompt|E|id-2||"
     ],
     "wal_messages": [
      "user"

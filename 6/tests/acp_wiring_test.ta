@@ -525,8 +525,9 @@ fn llm_traces(ff) {
 fn trace_field(e, key) { js(json.JObj(trace.fields(e)), key, "") }
 fn trace_pid(e) { trace_field(e, "actor_pid") }
 fn trace_body(e) {
-  match dict.get(trace.fields(e), "body") {
-    option.Some(body) -> body
+    match dict.get(trace.fields(e), "json") {
+    option.Some(body) -> json.string_value(body)
+
     option.None -> ""
   }
 }

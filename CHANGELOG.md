@@ -3,6 +3,27 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## ai6 trace parity with the Go agent (2026-12)
+
+**What changed**: ai6's trace stream now matches the Go agent's observable shape
+for request bodies, tool calls, and prompt-level spans. `llm_request_json` uses
+the original `json`/`bytes` fields and oversized string fields are clipped by
+bytes with an explicit `truncated` marker; tool execution is a `tool_execution`
+B/E span surrounded by `tool_start`/`tool_end` I events, and
+`tool_call_delta` is off by default again; each prompt emits `prompt`,
+`agent_start`/`agent_end`, `event_loop`, and message I events at prompt
+completion (after the turn's end, as in the Go agent). Golden vectors and the origin registry were re-pinned to the
+actual emit order. The remaining `llm_call` end-field gap was audited and
+recorded, not changed.
+
+**Why**: Trace is the forensic record for long agent runs. Silent byte
+truncation made request bodies unusable, the X-only tool event lost the call
+arguments and error state present in the Go trace, and without prompt-level
+spans there was no way to tell which turns belonged to one user prompt. File
+rotation, prompt-based file naming, and the trace actor's unbounded event
+retention were deliberately left out and tracked separately; they need a
+storage/lifecycle design rather than an event-shape change.
+
 ## Removal of the `--max-turns` turn limit (2026-11)
 
 **What changed**: Removed `--max-turns` from `run`, `serve` and `acp`, along with
