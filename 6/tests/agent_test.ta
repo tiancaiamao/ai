@@ -313,7 +313,38 @@ fn expect_if_trace_fields(v, path, e, ff) {
     vec_list(v, path, "turn_end mirror fields", named_trace_fields(events, "turn_end"),
       want_strings(e, "turn_end_mirror_fields"))
   } else { 0 }
-  a + b + c + d + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11
+  // #469：原版 trace 事件目录新增 tool_start/tool_end 与 prompt/agent/message/event_loop。
+  let f12 = if has(e, "tool_start_fields") {
+    vec_list(v, path, "tool_start fields", named_trace_fields(events, "tool_start"),
+      want_strings(e, "tool_start_fields"))
+  } else { 0 }
+  let f13 = if has(e, "tool_end_fields") {
+    vec_list(v, path, "tool_end fields", named_trace_fields(events, "tool_end"),
+      want_strings(e, "tool_end_fields"))
+  } else { 0 }
+  let f14 = if has(e, "prompt_fields") {
+    vec_list(v, path, "prompt fields", named_trace_fields(events, "prompt"),
+      want_strings(e, "prompt_fields"))
+  } else { 0 }
+  let f15 = if has(e, "agent_start_fields") {
+    vec_list(v, path, "agent_start fields", named_trace_fields(events, "agent_start"),
+      want_strings(e, "agent_start_fields"))
+  } else { 0 }
+  let f16 = if has(e, "agent_end_fields") {
+    vec_list(v, path, "agent_end fields", named_trace_fields(events, "agent_end"),
+      want_strings(e, "agent_end_fields"))
+  } else { 0 }
+  let f17 = if has(e, "event_loop_fields") {
+    vec_list(v, path, "event_loop fields", named_trace_fields(events, "event_loop"),
+      want_strings(e, "event_loop_fields"))
+  } else { 0 }
+  let f18 = if has(e, "message_fields") {
+    vec_list(v, path, "message fields",
+      list.append(named_trace_fields(events, "message_start"),
+        named_trace_fields(events, "message_end")), want_strings(e, "message_fields"))
+  } else { 0 }
+  a + b + c + d + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 +
+    f12 + f13 + f14 + f15 + f16 + f17 + f18
 }
 
 fn turn_invariants(v, path, events, ff, reasons) {
@@ -608,31 +639,56 @@ fn expect_if_bool(v, path, e, key, got) {
   if has(e, key) { vec_bool(v, path, key, got, jb(e, key, false)) } else { 0 }
 }
 
-// llm_request_json trace 事件的 body 字段逐字包含 system prompt 与技能全文。
+// llm_request_json trace 事件的 json 字段逐字包含 system prompt 与技能全文。
 fn request_bodies(xs) {
   list.foldl(fn(acc, e) {
     if trace.name(e) == "llm_request_json" {
-      match dict.get(trace.fields(e), "body") {
-        option.Some(body) -> list.append(acc, [body])
+            match dict.get(trace.fields(e), "json") {
+        option.Some(body) -> list.append(acc, [json.string_value(body)])
+
         option.None -> acc
       }
     } else { acc }
   }, nil, xs)
 }
 
+// #469：生产 emit 传 String；钉死 bytes/截断标记/裁剪字节数，避免 10000 长向量。
+fn request_trace_bounds(e) {
+    let d = json.JObj(trace.normalize_fields(trace.fields(e)))
+  let b = json.object_get(d, "bytes")
+  let j = json.object_get(d, "json")
+  let t = json.object_get(d, "truncated")
+  str.join([
+    if json.is_int(b) && json.int_value(b) > 10000 { "bytes>10000" } else { "bytes<=10000" },
+    str.concat("json-bytes=", str.from_int(str.length(json.string_value(j)))),
+    str.concat("truncated=", if json.is_bool(t) && json.bool_value(t) { "true" } else { "false" })
+  ], "|")
+}
+
 fn expect_request_contains(v, path, e, ff) {
   if has(e, "trace_request_contains") {
+
     let bodies = request_bodies(fake_agent.trace_events(ff))
     let want = strings(json.object_get(e, "trace_request_contains"))
     let ok = list.foldl(fn(acc, needle) {
       acc && list.foldl(fn(hit, body) { hit || str.index_of(body, needle) >= 0 },
         false, bodies)
     }, true, want)
-    vec_bool(v, path, "trace_request_contains", ok, true)
+        vec_bool(v, path, "trace_request_contains", ok, true)
+  } else { 0 }
+  if has(e, "llm_request_bounds") {
+    let bounds = list.foldl(fn(acc, ev) {
+      if trace.name(ev) == "llm_request_json" {
+        list.append(acc, cons(request_trace_bounds(ev), nil))
+      } else { acc }
+    }, nil, fake_agent.trace_events(ff))
+    vec_list(v, path, "llm_request_bounds", bounds,
+      want_strings(e, "llm_request_bounds"))
   } else { 0 }
 }
 
-// W5-10：tools 顺序的 wire 级证据只取 llm_request_json body 的顶层 tools 数组。
+
+// W5-10：tools 顺序的 wire 级证据只取 llm_request_json json 的顶层 tools 数组。
 // json.write 后的数组文本是逐字比较对象；名字列表额外钉死集合与顺序。
 fn wire_tools_json(body) {
   let parsed = json.parse(body)

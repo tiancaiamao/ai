@@ -1,159 +1,164 @@
 {
-  "id": "trace/events-toggle",
-  "module": "trace",
-  "source": "原版锚点 /Users/genius/project/ai/pkg/traceevent/config.go:33-117（EnableEvent/DisableEvent/IsEventEnabled/ResetToDefaultEvents）、:121-178（ExpandEventSelectors）、:272-312（selector 组 llm/tool/event/log）；pkg/app/rpc_config_handlers.go:304-370（on/off/all/default/enable/disable，unknown selector 报错，enable/disable 需至少一个 selector）；R8.11；ai6 事件集按生产 emit 裁剪（R8.16，tests/ORIGIN.md W11-3a/W11-3b：W11-3b 起目录含事件镜像 turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end 与 llm_response_json、tool_call_* 诊断事件，tool.exec 改名 tool_execution）",
-  "normalize": [],
-  "input": {
-    "ops": [
-      {
-        "op": "check",
-        "name": "llm_call"
-      },
-      {
-        "op": "check",
-        "name": "tool_execution"
-      },
-      {
-        "op": "apply",
-        "args": "off"
-      },
-      {
-        "op": "check",
-        "name": "llm_call"
-      },
-      {
-        "op": "check",
-        "name": "turn"
-      },
-      {
-        "op": "check",
-        "name": "log:warn"
-      },
-      {
-        "op": "apply",
-        "args": "enable llm tool"
-      },
-      {
-        "op": "check",
-        "name": "llm_call"
-      },
-      {
-        "op": "check",
-        "name": "turn"
-      },
-      {
-        "op": "check",
-        "name": "tool_execution"
-      },
-      {
-        "op": "apply",
-        "args": "disable llm_call"
-      },
-      {
-        "op": "check",
-        "name": "llm_call"
-      },
-      {
-        "op": "check",
-        "name": "tool_execution"
-      },
-      {
-        "op": "apply",
-        "args": "disable log"
-      },
-      {
-        "op": "check",
-        "name": "log:warn"
-      },
-      {
-        "op": "apply",
-        "args": "bogus"
-      },
-      {
-        "op": "apply",
-        "args": "enable nope"
-      },
-      {
-        "op": "apply",
-        "args": "disable nope"
-      },
-      {
-        "op": "apply",
-        "args": "enable"
-      },
-      {
-        "op": "apply",
-        "args": "disable"
-      },
-      {
-        "op": "apply",
-        "args": "log:custom"
-      },
-      {
-        "op": "check",
-        "name": "log:custom"
-      },
-      {
-        "op": "check",
-        "name": "log:warn"
-      },
-      {
-        "op": "apply",
-        "args": "all"
-      },
-      {
-        "op": "check",
-        "name": "tool.cancel"
-      },
-      {
-        "op": "check",
-        "name": "log:custom"
-      },
-      {
-        "op": "apply",
-        "args": "on"
-      },
-      {
-        "op": "check",
-        "name": "text_delta"
-      },
-      {
-        "op": "check",
-        "name": "compaction"
-      }
-    ]
-  },
-  "expect": {
-    "results": [
-      "on",
-      "on",
-      "ok:events: ",
-      "off",
-      "off",
-      "off",
-      "ok:events: tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
-      "on",
-      "off",
-      "on",
-      "ok:events: tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
-      "off",
-      "on",
-      "ok:events: tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
-      "off",
-      "err:unknown trace events/selectors: bogus",
-      "err:unknown trace events/selectors: nope",
-      "err:unknown trace events/selectors: nope",
-      "err:trace-events enable requires at least one selector",
-      "err:trace-events disable requires at least one selector",
-      "ok:events: log:custom",
-      "on",
-      "off",
-      "ok:events: turn,turn_start,turn_end,tool_execution,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
-      "on",
-      "off",
-      "ok:events: turn,turn_start,turn_end,tool_execution,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
-      "on",
-      "on"
-    ]
-  }
+ "id": "trace/events-toggle",
+ "module": "trace",
+ "source": "原版锚点 /Users/genius/project/ai/pkg/traceevent/config.go:33-117（EnableEvent/DisableEvent/IsEventEnabled/ResetToDefaultEvents）、:121-178（ExpandEventSelectors）、:272-312（selector 组 llm/tool/event/log）；pkg/app/rpc_config_handlers.go:304-370（on/off/all/default/enable/disable，unknown selector 报错，enable/disable 需至少一个 selector）；R8.11；ai6 事件集按生产 emit 裁剪（R8.16，tests/ORIGIN.md W11-3a/W11-3b：W11-3b 起目录含事件镜像 turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end 与 llm_response_json、tool_call_* 诊断事件，tool.exec 改名 tool_execution）",
+ "normalize": [],
+ "input": {
+  "ops": [
+   {
+    "op": "check",
+    "name": "tool_call_delta"
+   },
+   {
+    "op": "check",
+    "name": "llm_call"
+   },
+   {
+    "op": "check",
+    "name": "tool_execution"
+   },
+   {
+    "op": "apply",
+    "args": "off"
+   },
+   {
+    "op": "check",
+    "name": "llm_call"
+   },
+   {
+    "op": "check",
+    "name": "turn"
+   },
+   {
+    "op": "check",
+    "name": "log:warn"
+   },
+   {
+    "op": "apply",
+    "args": "enable llm tool"
+   },
+   {
+    "op": "check",
+    "name": "llm_call"
+   },
+   {
+    "op": "check",
+    "name": "turn"
+   },
+   {
+    "op": "check",
+    "name": "tool_execution"
+   },
+   {
+    "op": "apply",
+    "args": "disable llm_call"
+   },
+   {
+    "op": "check",
+    "name": "llm_call"
+   },
+   {
+    "op": "check",
+    "name": "tool_execution"
+   },
+   {
+    "op": "apply",
+    "args": "disable log"
+   },
+   {
+    "op": "check",
+    "name": "log:warn"
+   },
+   {
+    "op": "apply",
+    "args": "bogus"
+   },
+   {
+    "op": "apply",
+    "args": "enable nope"
+   },
+   {
+    "op": "apply",
+    "args": "disable nope"
+   },
+   {
+    "op": "apply",
+    "args": "enable"
+   },
+   {
+    "op": "apply",
+    "args": "disable"
+   },
+   {
+    "op": "apply",
+    "args": "log:custom"
+   },
+   {
+    "op": "check",
+    "name": "log:custom"
+   },
+   {
+    "op": "check",
+    "name": "log:warn"
+   },
+   {
+    "op": "apply",
+    "args": "all"
+   },
+   {
+    "op": "check",
+    "name": "tool.cancel"
+   },
+   {
+    "op": "check",
+    "name": "log:custom"
+   },
+   {
+    "op": "apply",
+    "args": "on"
+   },
+   {
+    "op": "check",
+    "name": "text_delta"
+   },
+   {
+    "op": "check",
+    "name": "compaction"
+   }
+  ]
+ },
+ "expect": {
+  "results": [
+   "off",
+   "on",
+   "on",
+   "ok:events: ",
+   "off",
+   "off",
+   "off",
+   "ok:events: tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
+   "on",
+   "off",
+   "on",
+   "ok:events: tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
+   "off",
+   "on",
+   "ok:events: tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json",
+   "off",
+   "err:unknown trace events/selectors: bogus",
+   "err:unknown trace events/selectors: nope",
+   "err:unknown trace events/selectors: nope",
+   "err:trace-events enable requires at least one selector",
+   "err:trace-events disable requires at least one selector",
+   "ok:events: log:custom",
+   "on",
+   "off",
+   "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
+   "on",
+   "off",
+   "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
+   "on",
+   "on"
+  ]
+ }
 }

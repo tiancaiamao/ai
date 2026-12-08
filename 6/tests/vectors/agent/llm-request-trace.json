@@ -34,23 +34,43 @@
    "TurnEnd(done)"
   ],
   "trace_events": [
+   "prompt|B|id-2||",
+   "agent_start|I|id-3|id-2|",
+   "event_loop|B|id-4|id-3|",
    "turn|B|id-1||",
+   "message_start|I|id-4|id-3|",
+   "message_end|I|id-4|id-3|",
    "turn_start|I|id-1||",
    "llm_request_json|I|id-1|id-1|",
    "text_delta|C|id-1|id-1|chars=2",
+   "message_start|I|id-4|id-3|",
+   "message_end|I|id-4|id-3|",
    "turn_end|I|id-1||",
-   "turn|E|id-1||"
+   "turn|E|id-1||",
+   "event_loop|E|id-4|id-3|",
+   "agent_end|I|id-3|id-2|",
+   "prompt|E|id-2||"
   ],
   "trace_event_shapes": [
+   "prompt|B|event",
+   "agent_start|I|event",
+   "event_loop|B|event",
    "turn|B|event",
+   "message_start|I|event",
+   "message_end|I|event",
    "turn_start|I|event",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
    "llm_prefix_cache_check|I|llm",
    "text_delta|C|llm",
    "llm_call|E|llm",
+   "message_start|I|event",
+   "message_end|I|event",
    "turn_end|I|event",
-   "turn|E|event"
+   "turn|E|event",
+   "event_loop|E|event",
+   "agent_end|I|event",
+   "prompt|E|event"
   ],
   "llm_requests": [
    [

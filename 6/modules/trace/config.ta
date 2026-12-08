@@ -17,38 +17,34 @@ import "tinyactor:lib/str" as str
 // 目录：ai6 生产路径实际会 emit 的事件名；canonical 名即 ai6 事件名字面
 // （原版 lower-case 归一化不做：ai6 名含大写与点号，trim 后精确匹配，见 ORIGIN）。
 pub fn known_events() {
-  cons("turn",
-    cons("turn_start", cons("turn_end",
-      cons("tool_execution", cons("tool_execution_start", cons("tool_execution_end",
-        cons("tool.cancel", cons("tool_call_invalid_args", cons("tool_call_unresolved",
-          cons("error", cons("compaction", cons("compaction_start", cons("compaction_end",
-            cons("llm_call", cons("llm_prefix_cache_check",
-              cons("text_delta", cons("thinking_delta", cons("tool_call_delta",
-                cons("llm_request_json", cons("llm_response_json",
-                  cons("log:info", cons("log:warn", cons("log:error", nil)))))))))))))))))))))))
+  list.foldr(fn(n, acc) { cons(n, acc) }, nil, [
+    "prompt", "agent_start", "agent_end", "message_start", "message_end", "event_loop",
+    "turn", "turn_start", "turn_end", "tool_execution", "tool_start", "tool_end",
+    "tool_execution_start", "tool_execution_end", "tool.cancel",
+    "tool_call_invalid_args", "tool_call_unresolved", "error", "compaction",
+    "compaction_start", "compaction_end", "llm_call", "llm_prefix_cache_check",
+    "text_delta", "thinking_delta", "tool_call_delta", "llm_request_json",
+    "llm_response_json", "log:info", "log:warn", "log:error"
+  ])
 }
 
 
 // selector 组按 ai6 事件集裁剪（原版组名保留：llm/tool/event/log；metrics 已划掉）。
 fn group_members(group) {
   if group == "llm" {
-    cons("llm_call", cons("llm_request_json", cons("llm_prefix_cache_check",
-      cons("llm_response_json", cons("text_delta", cons("thinking_delta",
-        cons("tool_call_delta", nil)))))))
+    ["llm_call", "llm_request_json", "llm_prefix_cache_check", "llm_response_json",
+      "text_delta", "thinking_delta", "tool_call_delta"]
   } else {
     if group == "tool" {
-      cons("tool_execution", cons("tool.cancel", cons("tool_call_invalid_args",
-        cons("tool_call_unresolved", nil))))
+      ["tool_execution", "tool_start", "tool_end", "tool.cancel",
+        "tool_call_invalid_args", "tool_call_unresolved"]
     } else {
       if group == "event" {
-        cons("turn", cons("turn_start", cons("turn_end",
-          cons("tool_execution_start", cons("tool_execution_end", cons("error",
-            cons("compaction", cons("compaction_start", cons("compaction_end",
-              nil)))))))))
+        ["prompt", "agent_start", "agent_end", "message_start", "message_end",
+          "event_loop", "turn", "turn_start", "turn_end", "tool_execution_start",
+          "tool_execution_end", "error", "compaction", "compaction_start", "compaction_end"]
       } else {
-        if group == "log" {
-          cons("log:info", cons("log:warn", cons("log:error", nil)))
-        } else { nil }
+        if group == "log" { ["log:info", "log:warn", "log:error"] } else { [] }
       }
     }
   }
@@ -61,11 +57,12 @@ pub fn is_dynamic(name) {
   str.length(name) >= 4 && str.substr(name, 0, 4) == "log:"
 }
 
-// 开关状态：canonical/dynamic 名 -> true。默认全开（ai6 目录内全部事件都属于
-// 原版默认启用集的对齐范围；TextDelta 为 ai6 自有粗粒度事件，默认开，见 ORIGIN）。
+// 开关状态：canonical/dynamic 名 -> Bool。原版默认集不含 tool_call_delta
+// （pkg/traceevent/config.go:252-255 注释掉），ai6 与之对齐；text_delta 仍默认开。
 pub fn default_state() {
-  list.foldl(fn(acc, n) { dict.insert(acc, n, json.JBool(true)) },
-    dict.str_new(), known_events())
+  list.foldl(fn(acc, n) {
+    if n == "tool_call_delta" { acc } else { dict.insert(acc, n, json.JBool(true)) }
+  }, dict.str_new(), known_events())
 }
 
 pub fn empty_state() { dict.str_new() }

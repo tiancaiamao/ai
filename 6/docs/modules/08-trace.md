@@ -10,7 +10,7 @@
 
 | 观测点 | 形式 | 例子 |
 |---|---|---|
-| 输入 | 发给 trace actor 的 `TraceEvent` 消息 | `{Name:"tool_execution", Phase:"X", Category:"tool"}`（W11-3b E7 改名，原 `tool.exec`） |
+| 输入 | 发给 trace actor 的 `TraceEvent` 消息 | `{Name:"tool_execution", Phase:"B", Category:"tool"}`（#469 改回 B/E span，原为 X） |
 | 输出 1 | `trace.jsonl` 的字节行 | 每行一个 JSON 对象 |
 | 输出 2 | `trace.perfetto.json` 的字节内容 | `{"traceEvents":[...]}` |
 | 输出 3 | stderr 警告（flush 失败时） | `WARN trace flush failed: ...` |
@@ -55,23 +55,25 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 
 - **R8.1** 每个 `emit` 追加一行 JSON 到 `trace.jsonl`；字段顺序固定为 `ts,name,phase,traceId,spanId,parentSpanId,category,fields`，便于逐字节比较。
 - **R8.2** `span_begin` 生成 spanId、发 `B`；`span_end` 发 `E` 并带上传入 fields；父子通过 `parentSpanId` 关联。
-- **R8.3** `span_begin/end` 用于 turn 与 compaction；单次工具调用用 `X`（complete）事件，包含 `duration_ms` 字段（W11-3b E7：原 `dur_ms` 改名对齐原版）。
+- **R8.3** `span_begin/end` 用于 turn、compaction、prompt/agent/event_loop 与单次工具调用；工具 span 的 `duration_ms` 由 E 事件补（#469 由 X 改回 B/E）。
 - **R8.4** delta 事件为 `C`（counter）、category=`llm`：`text_delta`/`thinking_delta` fields `chars`（本片段长度）+ `delta`（本片段逐字原文，W11-3b E3 改名并补字段，锚 pkg/agent/llm_stream.go:149/167）；`tool_call_delta` fields `content_index`/`tool_call_id`/`tool_name`（锚 :186）。
 - **R8.5**（修订，R8.5-D）每条事件（emit/`B`/`E`）处理时即逐条 append 到 `trace.jsonl`（append 失败输出 WARN、事件丢弃，尽力而为）；`flush` 只整体写 `trace.perfetto.json`（可由 jsonl 重建）后返回。修订原因：旧「turn 边界整体覆盖写 jsonl」下，进程在 turn 中途崩溃会丢掉整个 turn 的 trace（运行事故 run a1796471943638：末 turn 24 次 llm_call span 随崩溃丢失），且每次 flush 全量重写随 run 时长 O(n²) 增长。
 - **R8.6** Perfetto 输出结构：`{"traceEvents":[{"name","cat","ph","ts","pid":1,"tid":1,["dur"],["s"],"args"}],"displayTimeUnit":"ms"}`；`ts` 为注入时间换算的微秒整数；每事件含 `cat`（category 字符串）；X 事件含 `dur`（毫秒字段 ×1000 微秒；读 `duration_ms`，回退 ai6 自有的 `dur_ms`）；I 事件含 `"s":"t"`（原版 perfetto.go:66-108）。
 - **R8.7** 文件写失败：输出一条 stderr WARN，业务事件流不受影响；trace actor 继续接收事件（尽力而为）。R8.5 修订后 jsonl 的失败点在逐条 append：失败的那一行丢弃（无 buffer 重试语义，trace 本身尽力而为），后续 append 不受影响。
 - **R8.8** 不实现 `metrics` category；若收到该 category，降级为 `log` 并输出 WARN（避免旧调用方崩溃）。
 - **R8.9** 每个 turn（无论 `done` / `cancelled` / `max_turns` / 错误退出）必须恰好发一个 `turn E`；`E` 的 `fields.reason` 记录收尾原因。被取消的 turn 同样发 `E`，保证 flush 不被后续 turn 的存在与否决定。
-- **R8.10** 单次工具调用在**完成时**发 `tool_execution X`（W11-3b E7 改名）：`fields` 含 `duration_ms`（注入时钟的结束时间减开始时间，毫秒）、`name`、`tool_call_id`；调用失败（非法参数/未知名）另加 `ok:false`。取消路径只发 `tool.cancel X`，不再重复发 `tool_execution`。
+- **R8.10**（#469 对齐原版 `pkg/agent/tool_exec.go:62/88-115`）工具 dispatch 前发 `tool_start I`（category=tool，fields 为完整参数 `args`/`tool`/`tool_call_id`）并开 `tool_execution B`（fields `raw_name`/`tool`/`tool_call_id`）；结束时发 `tool_end I` 与 `tool_execution E`（B fields + `duration_ms`/`error`，失败另加 `error_message`）。`duration_ms` 取注入时钟差值。取消路径在 `tool.cancel X` 后补 `tool_execution E`（`error:true`、`error_message:cancelled`），保持 B/E 配平。
 - **R8.17**（W11-3b E1，锚 pkg/agent/agent.go:277）事件镜像：sink 事件发生处发同名镜像事件，phase=`I`、category=`event`、fields 为事件自有字段（`turn_start`{}`turn_end`{reason}、`tool_execution_start`{tool_call_id,tool_name}、`tool_execution_end`{tool_call_id}、`error`{error_message,error_stack}、`compaction_start`{}、`compaction_end`{}）；spanId 为新分配子 span、parentSpanId=turnSpan；`turn_end` 镜像在内层结束后独立发，与唯一 `turn E` 一一对应。W11-3b-fix 补 flush 时序契约：`turn_end` 镜像必须先于本 turn 的 `turn E`（全仓唯一 flush 触发点，R8.9/R8.5）发出——否则滞后行会在下一 turn 的 flush 点泄出（`/set trace-events off` 后破「零增长」契约），且末 turn 无后续 flush 时永不落盘（单 turn 会话 trace.jsonl 缺 `turn_end`）。
-- **R8.18**（W11-3b E4，锚 pkg/agent/tool_exec.go:76/97）工具诊断事件：dispatch 失败发 `tool_call_invalid_args`（fields `tool`/`tool_call_id`/`raw_args`/`error`）与 `tool_call_unresolved`（fields `raw_name`/`args`/`available_tools`），phase=`I`、category=`tool`、spanId=call_id、parentSpanId=turnSpan；失败 dispatch 仍收 `tool_execution X`（`ok:false`）。
-- **R8.11** 事件开关真实生效：`/set trace-events <on|off|all|default|enable <selectors>|disable <selectors>>`；selector 组 `llm/tool/event/log`（成员按 ai6 事件集裁剪，见 R8.16）；unknown selector 报错 `unknown trace events/selectors: <names>`；`enable/disable` 缺 selector 报错；空值显示当前启用集（CSV）；生产 emit 闭包每条事件 emit 前按事件名过滤（默认全启用，语义锚点原版 config.go:33-117 + rpc_config_handlers.go:304-370）。
+- **R8.18**（W11-3b E4，锚 pkg/agent/tool_exec.go:76/97）工具诊断事件：dispatch 失败发 `tool_call_invalid_args`（fields `tool`/`tool_call_id`/`raw_args`/`error`）与 `tool_call_unresolved`（fields `raw_name`/`args`/`available_tools`），phase=`I`、category=`tool`、spanId=call_id、parentSpanId=turnSpan；失败 dispatch 仍收 `tool_execution B/E` 与 `tool_end I`（`error:true`）。
+- **R8.11** 事件开关真实生效：`/set trace-events <on|off|all|default|enable <selectors>|disable <selectors>>`；selector 组 `llm/tool/event/log`（成员按 ai6 事件集裁剪，见 R8.16）；unknown selector 报错 `unknown trace events/selectors: <names>`；`enable/disable` 缺 selector 报错；空值显示当前启用集（CSV）；生产 emit 闭包每条事件 emit 前按事件名过滤（默认除 `tool_call_delta` 外全启用，语义锚点原版 config.go:33-117 + rpc_config_handlers.go:304-370）。
 - **R8.12** log 桥：warn sink 同步镜像 `log:warn` 进 trace（category=log，fields `level/source/message`）；`log_event` 纯函数支持 info/warn/error；目录内任意 `log:*` 动态名可单独 enable/disable（原版 slog_bridge.go + config.go isDynamicEventName）。
-- **R8.13** `llm_request_json` 是 `I`（instant 请求快照，非计数器）、category=`llm`、fields 含逐字请求体 `body`（原版 client.go:157-163）。
+- **R8.13** `llm_request_json` 是 `I`（instant 请求快照，非计数器）、category=`llm`、fields 含逐字请求体 `json` 与字节数 `bytes`（原版 client.go:157-163）；`actor_pid` 为 ai6 扩展。`normalize_fields` 对 String/JStr 统一按字节截断到 10000 并加 `truncated:true`（#469，字节口径见 types.ta）。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 的第三路即时事件（idle skip、compact 错误/ask、manual no-op）用 `I`。
-- **R8.16** ai6 事件目录（23 名，全部默认启用；delta 三件套默认开的偏离登记 tests/ORIGIN.md W11-3b 偏离 4）：`turn、turn_start、turn_end、tool_execution、tool_execution_start、tool_execution_end、tool.cancel、tool_call_invalid_args、tool_call_unresolved、error、compaction、compaction_start、compaction_end、llm_call、llm_prefix_cache_check、text_delta、thinking_delta、tool_call_delta、llm_request_json、llm_response_json、log:info、log:warn、log:error`；组成员：event={turn,turn_start,turn_end,tool_execution_start,tool_execution_end,error,compaction,compaction_start,compaction_end}、tool={tool_execution,tool.cancel,tool_call_invalid_args,tool_call_unresolved}、llm={llm_call,llm_request_json,llm_prefix_cache_check,llm_response_json,text_delta,thinking_delta,tool_call_delta}、log 不变（W11-3b E1/E2/E3/E7 后的目录）。
+- **R8.16** ai6 事件目录（31 名；`tool_call_delta` 保留但默认关闭，与原版 config.go:252-255 对齐）：`prompt、agent_start、agent_end、message_start、message_end、event_loop、turn、turn_start、turn_end、tool_execution、tool_start、tool_end、tool_execution_start、tool_execution_end、tool.cancel、tool_call_invalid_args、tool_call_unresolved、error、compaction、compaction_start、compaction_end、llm_call、llm_prefix_cache_check、text_delta、thinking_delta、tool_call_delta、llm_request_json、llm_response_json、log:info、log:warn、log:error`；组成员：event={prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution_start,tool_execution_end,error,compaction,compaction_start,compaction_end}、tool={tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved}、llm={llm_call,llm_request_json,llm_prefix_cache_check,llm_response_json,text_delta,thinking_delta,tool_call_delta}、log 不变。
 - **R8.19**（W11-3b E2，锚 pkg/llm/client.go:209-213）LLM 非 200 响应：consume Error 分支（kind ∈ {api,rate_limit,reasoning_required,context_length}）发 `llm_response_json`，phase=`I`、category=`llm`，fields `error_type`（kind）+`http_error:true`+`json`（逐字响应体）；位于 recover/错误处理之前。
 - **R8.20**（W11-3b E6，锚 pkg/agent/llm_stream.go:98-108/200-233）`llm_call` span fields：B 含 `model`/`provider`/`api`；E 含 `input_tokens`/`output_tokens`/`total_tokens`/`duration_ms`（及既有 prefix cache 字段）。
+- **R8.22**（#469 问题 3 的 flush 边界）`prompt E`/`agent_end`/`event_loop E` 在本 turn 的 `turn E` 之后发出（对齐原版 `defer span.End()`）；R8.5 的 jsonl 是逐条 append，所以尾部事件不会丢，perfetto 仍只在 `turn E` flush，末 prompt 的尾部事件要等下一次 flush。文件级切分/轮转不在本次范围。
+- **R8.21**（#469 问题 4，只核对不改 emit）原版 `llm_call E` 另有 `stop_reason`/`prompt_processed_tokens`/`prompt_ms`/`prompt_tokens_per_second`/`input_tokens_per_sec`/`output_tokens_per_sec`/`total_tokens_per_sec`/`first_token_ms` 与重试 `attempt`；ai6 当前未发这些字段，登记为独立字段缺口。`llm_prefix_cache_check` 仅 miss 发、命中留在 `llm_call` fields，与原版 `pkg/agent/llm_prefix_cache.go:27-33` 一致。
 
 ## 6. 错误与边界
 
@@ -114,7 +116,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 | R8.7 | `trace/write-fail` |
 | R8.8 | `trace/metrics-degraded` |
 | R8.9 | `trace/cancel-turn-pair` |
-| R8.10 | `trace/phase-x`, `trace/cancel-turn-pair` |
+| R8.10 | `agent/trace-event-catalog`, `agent/r5c-tool-shape`, `trace/cancel-turn-pair` |
 | R8.11 | `trace/events-toggle`, `deps/trace-events-settings` |
 | R8.12 | `trace/log-bridge` |
 | R8.13 | `agent/llm-request-trace` |

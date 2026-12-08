@@ -208,12 +208,14 @@ fn count_end(events, reason) {
 
 // trace 标签：name|phase|spanId|parent|fields；fields 用 json.write 消除字段表达差异。
 // 请求编码正确性由 tests/llm_test.ta 的 request-encoding 向量覆盖；这里只断言事件序列，
-// llm_request_json 的 body 统一归一化成占位符，不把自身输出当金标准。
+// llm_request_json 的 json 统一归一化成占位符，不把自身输出当金标准。
 fn trace_label(e) {
   let fields = dict.remove(trace.normalize_fields(trace.fields(e)), "actor_pid")
   let shown = if trace.name(e) == "llm_request_json" {
-    json.write(json.JObj(dict.insert(fields, "body", json.JStr("<request-body>"))))
+    let stripped = dict.remove(dict.remove(fields, "json"), "bytes")
+    json.write(json.JObj(dict.insert(stripped, "json", json.JStr("<request-body>"))))
   } else { json.write(json.JObj(fields)) }
+
   str.join([trace.name(e), trace.phase(e), trace.span_id(e),
     trace.parent_span_id(e), shown], "|")
 }

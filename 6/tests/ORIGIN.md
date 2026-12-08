@@ -795,8 +795,8 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `deps/model-keys` | 原源码 + R5 任务 5 | `/Users/genius/project/ai/pkg/app/rpc_config_handlers.go:482-520,139-167`；`pkg/config/model_helpers.go:76-84`；`pkg/app/render.go:596-600`（`name` 缺失回落 id）；用户 R3 追加要求 6 实测 | `trim:trailing` | `tests/vectors/deps/model-keys.json` | `/model` 列表与整数索引都基于「可解析 API key」的过滤后列表；越界/空 provider/id/未知 selector 文案逐字对齐；R5 追加断言显示名取 `models.json` 的 `name`。 |
 | `deps/model-no-keys` | 原源码 + 用户 R3 追加要求 6 | `/Users/genius/project/ai/pkg/app/rpc_config_handlers.go:139-167`（过滤后为空返回 `no models available`）；`pkg/config/model_helpers.go:76-84` | `trim:trailing` | `tests/vectors/deps/model-no-keys.json` | 全部模型都无 key 时列表为空，数字下标与 selector 都返回 `no models available`，不得泄露 key 内容。 |
 | `deps/context-stats` | 原源码 + 用户 R3 校正 4 | `pkg/context/token_estimation.go`（字符串长度估算）＋ ai6 `modules/context/budget.ta`；WAL `toolCalls` / role=tool / compact 条目 | — | `tests/deps_test.ta` | `/context` 的 tokensUsed/System prompt/System tools/Messages 用真实估算；Tools 与 Compactions 从 WAL 统计，禁止硬编码 0。 |
-| `agent/llm-request-trace/events` | 原源码 | `/Users/genius/project/ai/pkg/traceevent/config.go:241-282`（defaultEnabledEvents 含 `llm_request_json`）；`pkg/llm/client.go:157`（请求打点） | `drop:ts`, `sort:fields` | `tests/vectors/scenarios/*.json` | scenario 的 trace_labels 期望包含 `llm_request_json`，位于 `turn|B` 之后、首个 `TextDelta` 之前（多轮每轮一行）；body 在 tests/scenarios_test.ta 里归一化为 `<request-body>`——请求编码正确性归 `tests/llm_test.ta` 的 request-encoding 向量，scenarios 只断言事件序列；不得删除事件来让向量变绿。 |
-| `agent/llm-request-trace` | 用户 R3 硬要求 | R3 附加项 A/B 验收（system prompt 逐字可证；`/skill:<name>` 技能全文进上下文）；原版 `llm_request_json` 观测形状 | `drop:ts`, `sort:fields` | `tests/vectors/agent/llm-request-trace.json` | agent 在每次 LLM stream 前发出 `llm_request_json` trace 事件，`fields.body` 是 providers 编码后的请求 JSON；断言逐字含 system 与技能全文。 |
+| `agent/llm-request-trace/events` | 原源码 | `/Users/genius/project/ai/pkg/traceevent/config.go:241-282`（defaultEnabledEvents 含 `llm_request_json`）；`pkg/llm/client.go:157`（请求打点） | `drop:ts`, `sort:fields` | `tests/vectors/scenarios/*.json` | scenario 的 trace_labels 期望包含 `llm_request_json`，位于 `turn|B` 之后、首个 `TextDelta` 之前（多轮每轮一行）；body 在 tests/scenarios_test.ta 里归一化为 `<request-body>`（#469 后字段名为 `json`）——请求编码正确性归 `tests/llm_test.ta` 的 request-encoding 向量，scenarios 只断言事件序列；不得删除事件来让向量变绿。 |
+| `agent/llm-request-trace` | 用户 R3 硬要求 | R3 附加项 A/B 验收（system prompt 逐字可证；`/skill:<name>` 技能全文进上下文）；原版 `llm_request_json` 观测形状 | `drop:ts`, `sort:fields` | `tests/vectors/agent/llm-request-trace.json` | agent 在每次 LLM stream 前发出 `llm_request_json` trace 事件，`fields.body` 是 providers 编码后的请求 JSON；断言逐字含 system 与技能全文；#469 起字段名改为原版 `json`/`bytes`（`actor_pid` 保留 ai6 扩展）。 |
 | `deps/model-info` | 原版实测金标准 + R5 任务 5 | `/tmp/a10-orig-golden.txt`（`/model` 行形如 `N: provider/id - Name [current]`）；`/Users/genius/project/ai/pkg/config/models.go` 的 `name` 字段、`pkg/app/render.go:596-600`；R5 任务 5 要求显示 `name`，缺失回落 id（原向量断言 id 是 config.Model 未保留 name 时的旧行为） | — | `tests/deps_test.ta` | `cmd_model_info` 生成的 `ref` 必须是 `provider/id`，显示名用 models.json 的 `name`，缺失回落 id。 |
 | `commands/discovery-readonly` | 原源码 + 原版实测金标准 | `/Users/genius/project/ai/pkg/app/rpc_help_handlers.go:88-125`；`rpc_config_handlers.go:549-613`；`rpc_session_handlers.go:441-465`；`rpc_message_handlers.go:158-170`；`pkg/app/render.go:433-466,556-604,706-733`；`rpc_app.go:358-390`；`/tmp/a10-orig-golden.txt`（原版实测 6 条命令完整输出） | `trim:trailing` | `tests/vectors/commands/discovery-readonly.json` | 命令目录含完整 21 条 slash 命令描述；`/help` 只列 slash 命令，`/skills` 是完整 availableCommands：先每条技能 `[slash] /skill:<name> - <desc>`，后 21 条真实命令；`/session` 18 字段按金标准顺序；`/context` 含 Context Usage/Session Stats/Cost/Context window/Session total；breakdown 行一位小数，messagesTokens 从 active window 派生（`pkg/app/render.go:305-341`）；实测未知 `/xxx`、裸 `/` 落回普通 prompt（LLM）；命令 handler 失败文案 `/<name> failed: <err>`。 |
 | `commands/state-changes` | 原源码 | `/Users/genius/project/ai/pkg/app/rpc_config_handlers.go:403-480,482-518,519-545`（`/set` 子键面、`/model`、`/toggle`、`/show`）；`rpc_session_handlers.go:441-465`（`/new`、`/resume`）；`rpc_message_handlers.go:162`（`/compact`）；`pkg/app/render.go:487-545`（设置/模型输出）；W6-F3c 三态锚点 `rpc_message_handlers.go:17-30,37-111`、`docs/design/context-management.md` §7 | `trim:trailing` | `tests/vectors/commands/state-changes.json` | 状态变更命令只经 `Effects` 闭包执行；Ok→Reply、Err→Fail，错误文案逐字对齐原版（如 `model index out of range`、`unknown setting: ...`）；真实实现只在 `src/deps.ta` 注入。本向量自身只断言 `catalog_names`/`available_last`；W6-F3c 的 `/compact` 三态具体回包/trace 在 `ctl/r5-slash-guards.json` 与 `deps_test.ta#f3c_*` 内联断言中。 |
@@ -2381,3 +2381,63 @@ sink / 并发多连接，该结构性竞态会被踩。
 | 向量ID | 来源类型 | 来源 | 归一化规则 | 对应向量文件 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | `deps/skill-progressive-wiring` | 原源码 + 有意补齐 | `/Users/genius/project/ai/pkg/app/rpc_setup.go:438-470`（`NewFindSkillTool(..., stats)` 与装配期 decay）、`pkg/skill/formatter.go:148-176`（omitted footer）、`pkg/skill/stats.go:105-126`（session 衰减）；W5-D16 延后项的 #470 解除 | 无（假 StatsIo 逐调用/逐字节比较） | `tests/vectors/deps/skill-progressive-wiring.json`；`tests/deps_test.ta#progressive_wiring_vector` | ①装配层把真实 stats 注入 `find_skill` runner：命中 skill 后 `load→record_returned→save(temp+rename)`，断言 Count=1、LastUsed=注入时钟；②`Selection.omitted` 不再丢弃，按分数降序拼 `*Additional skills are available via \`find_skill\`. Try names: ….*`，断言 12 选 10 后 omitted=skill-k/skill-l 且 shown 记账落盘；③装配期 `decay_session`：有 entries 时 step+1 落盘，空 entries 只返回内存 step+1、零写。**非等价**：ai6 用装配期注入的 `find_skill` runner 覆写 registry 条目（不新增 `ExecCtx` 字段），原版在 `NewFindSkillTool` 构造时持有 stats；`clock` 为注入函数而非 `time.Now`，只比较先后。 |
+## #469 — ai6 trace 等价性缺口修复（2026-12-08）
+
+| 向量ID | 来源类型 | 来源锚点 | 归一化 | 向量文件 | 备注 |
+|---|---|---|---|---|---|
+| `agent/llm-request-trace-oversize` | 原源码 + 用户 issue | `/Users/genius/project/ai/pkg/llm/client.go:157-163`（原版字段 `json`/`bytes`）；issue #469 问题 1（普通 String 静默截断且无 marker）；TinyActor `lib/str.c` 字节口径 | `drop:ts`, `sort:fields` | `tests/vectors/agent/llm-request-trace-oversize.json` | 生产 emit 传 String 时 `normalize_fields` 必须加 `truncated:true`，裁剪到 10000 字节；`llm_request_json` 字段与原版对齐为 `json`/`bytes`，`actor_pid` 保留为 ai6 扩展。 |
+
+### 问题 2 — 工具事件形状对齐
+
+- 来源：issue #469 问题 2；原版 `pkg/agent/tool_exec.go:88/111/147/177/248/261`
+  （`tool_start`/`tool_end` 的 I 事件与 `tool_execution` B/E span）、
+  `pkg/traceevent/config.go:252-255`（`tool_call_delta` 默认关闭）。
+- 生产行为：`tool_start` 带完整参数 JSON 字符串（`args`/`tool`/`tool_call_id`）；
+  `tool_execution` 改回 B/E，B fields `raw_name`/`tool`/`tool_call_id`，E fields
+  追加 `duration_ms`/`error`（失败另加 `error_message`）；`tool_end` 带
+  `duration_ms`/`error`/`raw_name`/`tool`/`tool_call_id`；`tool_call_delta` 保留 selector
+  但默认关闭；取消路径在 `tool.cancel X` 后补 `tool_execution E`
+  （`error:true`、`error_message:cancelled`），保持 B/E 配平。
+- 覆盖向量：`agent/trace-event-catalog`（事件序、category、`tool_start_fields`/
+  `tool_end_fields` 与 B/E phase）、`agent/r5c-tool-shape`（成功/失败 `tool_execution`
+  B/E fields 逐键相等）、`deps/trace-events-settings`（默认启用集）。规则见
+  `docs/modules/08-trace.md` R8.10/R8.16。
+
+### 问题 3 — prompt 层事件
+
+- 来源：issue #469 问题 3；原版 `pkg/agent/agent.go:233-239`
+  （`prompt` span + `event_loop` child span、`message` field 与 `turn_count`）、
+  `:277`（sink 事件镜像 `I/event`）。
+- 生产行为：一次 prompt 发 `prompt B/E`、`agent_start/agent_end I`、
+  `event_loop B/E`（`turn_count`）、`message_start/message_end I`（`role`/
+  `stop_reason`）；三层 spanId 各由 `new_id` 分配，`parentSpanId` 串成
+  `prompt→agent_start→event_loop`；三层 E 在本 turn 的 `turn E` 之后、prompt
+  收尾时发出（对齐原版 `defer span.End()`）；jsonl 逐条落盘，perfetto
+  要等下一次 flush 才包含末 prompt 的尾部事件（R8.22 登记，文件切分另案）。
+- 覆盖向量：`agent/trace-event-catalog`（`prompt_fields`/`agent_start_fields`/
+  `agent_end_fields`/`event_loop_fields`/`message_fields` 与完整事件序）及重钉的
+  6 个 scenarios 向量。规则见 `docs/modules/06-agent.md` R6.23 与
+  `docs/modules/08-trace.md` R8.16。
+
+### 问题 4 — `llm_call` E fields 等价性核对（只登记，不改 emit）
+
+- 来源：issue #469 问题 4；原版 `pkg/agent/llm_stream.go:188-240`
+  （`ChunkDone` E fields）、`pkg/agent/llm_prefix_cache.go:27-33`（仅 miss 发
+  `llm_prefix_cache_check`，命中留在 `llm_call` fields）、
+  `pkg/traceevent/types.go:144`（`Span.End` = B fields + `duration_ms`）。
+- 核对结论：ai6 的「仅 miss emit prefix cache check」与原版一致，不是 bug；
+  `llm_call E` 仍有字段缺口（原版 `stop_reason`/`attempt`/`first_token_ms`/
+  `*_tokens_per_sec`/`prompt_ms`/`prompt_processed_tokens`/`prompt_tokens_per_second`/
+  `prefix_diverge_index`，ai6 主要只有 `input_tokens`/`output_tokens`/
+  `total_tokens`/`duration_ms`/`cache_read`/`prefix_cache_hit`/
+  `prefix_cache_reason`）。本次只登记缺口，不改 emit 时机或补字段，另案排期。
+  规则登记见 `docs/modules/08-trace.md` R8.21。
+  附带登记：`prompt E.error` / `agent_end.error` 仅取 `reason=="error"`，未把工具失败或
+  `types.Error` 折入原版 `hadError`；这是既有行为，不在 #469 范围内。
+
+### 不在本次范围
+
+- issue #469 问题 5 的 trace 文件按 prompt 切分 / 4MB 轮转 / `pid-sess.N`
+  命名，以及用户后续问题 4，均不实施；ai6 继续保持单一 `trace.jsonl` +
+  flush 导出 `trace.perfetto.json` 的现有契约（R8.5/R8.22）。
+- issue #472（trace actor events 无界增长 / heap 耗尽）完全不处理。

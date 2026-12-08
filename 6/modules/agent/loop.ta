@@ -72,13 +72,24 @@ type ProbeDone { ProbeDone(result : ProbeOutcome) }
 
 // 恢复许可与 turn span 只由外层持有；new_id/now 仍由 Deps 注入。
 // hydrated 只表示「历史已灌入、尚未启动首个 turn」，不产生任何 WAL/TurnEvent 副作用。
+// #469：原版 agent.go/prompt.go 的 prompt/agent/event_loop 三层 trace。
+// 三层 spanId 各由 new_id 分配，parentSpanId 串成 prompt→agent_start→event_loop；
+// start/duration 走注入时钟，message 是 prompt 原文。
+type PromptTrace {
+  PromptTrace(span : String, agentSpan : String, loopSpan : String,
+    start : String, message : String, turnCount : Int)
+}
+
+fn empty_prompt_trace() { PromptTrace("", "", "", "", "", 0) }
+
 type OuterState {
   OuterState(deps, sink, queue : List(types.Prompt), cancelled : Bool,
     running : Bool, inner : Pid, streams : List(Pid), tools : List(Pid),
     messages : List(llm.Message), seq : Int, traceId : String,
     turnSpan : String, recovered : Bool, hydrated : Bool,
     meta : List(hydrate.Hydrated),
-    fingerprint : option.Option(prefix_cache.Fingerprint))
+    fingerprint : option.Option(prefix_cache.Fingerprint),
+    promptTrace : PromptTrace)
 }
 
 // St 是内层工具回合状态。seq 由外层传入：user 已用当前 seq 写 WAL。
@@ -161,23 +172,123 @@ fn session_id(st) {
   match st_req(st) { types.Prompt(sessionId, _, _, _, _) -> sessionId }
 }
 
-fn emit_tool_trace(st, call, start, ok) {
+// #469：原版 prompt.go/agent.go/run_loop.go 的三层 span 与消息 instant 事件。
+// spanId 全部由外层构造；duration 只在 span E 补，字段顺序由 dict 归一化。
+fn prompt_fields(pt) {
+  match pt {
+    PromptTrace(_, _, _, _, message, _) ->
+      dict.str_from_list([dict.Entry("message", json.JStr(message))])
+  }
+}
+
+fn prompt_span(pt) {
+  match pt { PromptTrace(span, _, _, _, _, _) -> span }
+}
+
+fn agent_span(pt) {
+  match pt { PromptTrace(_, agent, _, _, _, _) -> agent }
+}
+
+fn loop_span(pt) {
+  match pt { PromptTrace(_, _, loop, _, _, _) -> loop }
+}
+
+fn prompt_start(pt) {
+  match pt { PromptTrace(_, _, _, start, _, _) -> start }
+}
+
+fn prompt_duration(pt, now) {
+  str.to_int(now) - str.to_int(prompt_start(pt))
+}
+
+fn prompt_message(pt) {
+  match pt { PromptTrace(_, _, _, _, message, _) -> message }
+}
+
+fn turn_count(pt) {
+  match pt { PromptTrace(_, _, _, _, _, count) -> count }
+}
+
+fn emit_prompt_begin_trace(deps, traceId, pt) {
+  emit_trace(deps, traceId, "prompt", "B", prompt_span(pt), "", "event",
+    prompt_fields(pt))
+}
+
+fn emit_prompt_end_trace(deps, traceId, pt, now, failed) {
+  let withDur = dict.insert(prompt_fields(pt), "duration_ms",
+    json.JInt(prompt_duration(pt, now)))
+  emit_trace(deps, traceId, "prompt", "E", prompt_span(pt), "", "event",
+    dict.insert(withDur, "error", json.JBool(failed)))
+}
+
+fn emit_agent_start_trace(deps, traceId, pt) {
+  emit_trace(deps, traceId, "agent_start", "I", agent_span(pt),
+    prompt_span(pt), "event", dict.str_new())
+}
+
+fn emit_agent_end_trace(deps, traceId, pt, failed) {
+  emit_trace(deps, traceId, "agent_end", "I", agent_span(pt),
+    prompt_span(pt), "event",
+    dict.str_from_list([dict.Entry("error", json.JBool(failed))]))
+}
+
+fn emit_event_loop_begin_trace(deps, traceId, pt) {
+  emit_trace(deps, traceId, "event_loop", "B", loop_span(pt),
+    agent_span(pt), "event",
+    dict.str_from_list([dict.Entry("turn_count", json.JInt(turn_count(pt)))]))
+}
+
+fn emit_event_loop_end_trace(deps, traceId, pt, now) {
+  let fields = dict.str_from_list([
+    dict.Entry("turn_count", json.JInt(turn_count(pt))),
+    dict.Entry("duration_ms", json.JInt(prompt_duration(pt, now)))])
+  emit_trace(deps, traceId, "event_loop", "E", loop_span(pt),
+    agent_span(pt), "event", fields)
+}
+
+fn emit_message_trace(deps, traceId, pt, name, role, stopReason) {
+  let fields = dict.str_from_list([
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("stop_reason", json.JStr(stopReason))])
+  emit_trace(deps, traceId, name, "I", loop_span(pt), agent_span(pt),
+    "event", fields)
+}
+
+// #469：按原版 tool_exec.go:62/88-115 拆成 tool_execution B/E + tool_start/tool_end I。
+// spanId 用 call_id，B/E 同 span；并发批次沿用外层注入的同一个起始时刻。
+fn tool_span_fields(call) {
+  dict.str_from_list([
+    dict.Entry("raw_name", json.JStr(call_name(call))),
+    dict.Entry("tool", json.JStr(call_name(call))),
+    dict.Entry("tool_call_id", json.JStr(call_id(call)))])
+}
+
+fn emit_tool_begin_trace(st, call) {
   let deps = st_deps(st)
-  let new_id = deps_new_id(deps)
-  let end = deps_now(deps)()
-  let dur = str.to_int(end) - str.to_int(start)
-  let entries = [
-    dict.Entry("name", json.JStr(call_name(call))),
-    dict.Entry("tool_call_id", json.JStr(call_id(call))),
-    dict.Entry("duration_ms", json.JInt(dur))
-  ]
-  let fields = if ok { dict.str_from_list(entries) }
-    else { dict.str_from_list(list.append(entries,
-      cons(dict.Entry("ok", json.JBool(false)), nil))) }
-  // W11-3b E7/A10：改名 tool_execution、dur_ms→duration_ms（原版 tool_exec.go:88-115
-  // 的 tool_start/tool_end 汇成单张 X 事件；并发批次共用一个 span 语义不变）。
-  emit_trace(deps, session_id(st), "tool_execution", "X", new_id(), st_turn_span(st),
-    "tool", fields)
+  let fields = dict.str_from_list([
+    dict.Entry("args", json.JStr(call_args(call))),
+    dict.Entry("tool", json.JStr(call_name(call))),
+    dict.Entry("tool_call_id", json.JStr(call_id(call)))])
+  emit_trace(deps, session_id(st), "tool_start", "I", call_id(call),
+    st_turn_span(st), "tool", fields)
+  emit_trace(deps, session_id(st), "tool_execution", "B", call_id(call),
+    st_turn_span(st), "tool", tool_span_fields(call))
+}
+
+fn emit_tool_end_trace(st, call, start, ok, output) {
+  let deps = st_deps(st)
+  let dur = str.to_int(deps_now(deps)()) - str.to_int(start)
+  let base = tool_span_fields(call)
+  let withDur = dict.insert(base, "duration_ms", json.JInt(dur))
+  let fields = if ok { dict.insert(withDur, "error", json.JBool(false)) }
+    else {
+      let e = dict.insert(withDur, "error", json.JBool(true))
+      dict.insert(e, "error_message", json.JStr(output))
+    }
+  emit_trace(deps, session_id(st), "tool_end", "I", call_id(call),
+    st_turn_span(st), "tool", fields)
+  emit_trace(deps, session_id(st), "tool_execution", "E", call_id(call),
+    st_turn_span(st), "tool", fields)
 }
 
 fn emit_cancel_trace(st, call) {
@@ -189,6 +300,16 @@ fn emit_cancel_trace(st, call) {
   ])
   emit_trace(deps, session_id(st), "tool.cancel", "X", call_id(call), st_turn_span(st),
     "tool", fields)
+}
+
+fn emit_tool_cancel_end_trace(st, call, start) {
+  let deps = st_deps(st)
+  let dur = str.to_int(deps_now(deps)()) - str.to_int(start)
+  let fields = dict.insert(tool_span_fields(call), "duration_ms", json.JInt(dur))
+  let withError = dict.insert(fields, "error", json.JBool(true))
+  emit_trace(deps, session_id(st), "tool_execution", "E", call_id(call),
+    st_turn_span(st), "tool",
+    dict.insert(withError, "error_message", json.JStr("cancelled")))
 }
 
 // W11-3b E3/A5：原版 delta 三兄弟（pkg/agent/llm_stream.go:149/167/186）。
@@ -565,75 +686,90 @@ fn bump_step(st) {
 }
 
 fn os_deps(st) {
-  match st { OuterState(deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
+  match st { OuterState(deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
 }
 
 fn os_sink(st) {
-  match st { OuterState(_, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
+  match st { OuterState(_, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
 }
 
 fn os_queue(st) {
-  match st { OuterState(_, _, queue, _, _, _, _, _, _, _, _, _, _, _, _, _) -> queue }
+  match st { OuterState(_, _, queue, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> queue }
 }
 
 fn os_running(st) {
-  match st { OuterState(_, _, _, _, running, _, _, _, _, _, _, _, _, _, _, _) -> running }
+  match st { OuterState(_, _, _, _, running, _, _, _, _, _, _, _, _, _, _, _, _) -> running }
 }
 
 fn os_cancelled(st) {
-  match st { OuterState(_, _, _, cancelled, _, _, _, _, _, _, _, _, _, _, _, _) -> cancelled }
+  match st { OuterState(_, _, _, cancelled, _, _, _, _, _, _, _, _, _, _, _, _, _) -> cancelled }
 }
 
 fn os_inner(st) {
-  match st { OuterState(_, _, _, _, _, inner, _, _, _, _, _, _, _, _, _, _) -> inner }
+  match st { OuterState(_, _, _, _, _, inner, _, _, _, _, _, _, _, _, _, _, _) -> inner }
 }
 
 fn os_streams(st) {
-  match st { OuterState(_, _, _, _, _, _, streams, _, _, _, _, _, _, _, _, _) -> streams }
+  match st { OuterState(_, _, _, _, _, _, streams, _, _, _, _, _, _, _, _, _, _) -> streams }
 }
 
 fn os_tools(st) {
-  match st { OuterState(_, _, _, _, _, _, _, tools, _, _, _, _, _, _, _, _) -> tools }
+  match st { OuterState(_, _, _, _, _, _, _, tools, _, _, _, _, _, _, _, _, _) -> tools }
 }
 
 fn os_messages(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, messages, _, _, _, _, _, _, _) -> messages }
+  match st { OuterState(_, _, _, _, _, _, _, _, messages, _, _, _, _, _, _, _, _) -> messages }
 }
 
 fn os_seq(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, seq, _, _, _, _, _, _) -> seq }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, seq, _, _, _, _, _, _, _) -> seq }
 }
 
 fn os_trace_id(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, traceId, _, _, _, _, _) -> traceId }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, traceId, _, _, _, _, _, _) -> traceId }
 }
 
 fn os_turn_span(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _) -> turnSpan }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _, _) -> turnSpan }
 }
 
 fn os_recovered(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, recovered, _, _, _) -> recovered }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, recovered, _, _, _, _) -> recovered }
 }
 
 fn os_hydrated(st) {
-    match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, hydrated, _, _) -> hydrated }
+    match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, hydrated, _, _, _) -> hydrated }
 }
 
 fn os_meta(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, meta, _) -> meta }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, meta, _, _) -> meta }
 }
 
 fn os_fingerprint(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, fp) -> fp }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, _) -> fp }
 }
 
 fn os_set_fingerprint(st, fp) {
   match st {
     OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, _) ->
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, _, pt) ->
       OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+  }
+}
+
+fn os_prompt_trace(st) {
+  match st {
+    OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, pt) -> pt
+  }
+}
+
+fn os_set_prompt_trace(st, pt) {
+  match st {
+    OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, _) ->
+      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
   }
 }
 
@@ -641,18 +777,18 @@ fn os_set_fingerprint(st, fp) {
 fn os_set_sink(st, next) {
   match st {
     OuterState(deps, _, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp) ->
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
       OuterState(deps, next, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
   }
 }
 
 fn os_set_deps(st, next) {
   match st {
     OuterState(_, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp) ->
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
       OuterState(next, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
   }
 }
 
@@ -664,9 +800,9 @@ fn os_update(st, queue, cancelled, running, inner, streams, tools, messages,
 
     seq, traceId, turnSpan, recovered, hydrated, meta) {
   match st {
-    OuterState(deps, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, fp) ->
+    OuterState(deps, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, pt) ->
       OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
   }
 }
 
@@ -703,9 +839,9 @@ fn os_set_recovered(st, recovered) {
 
 fn os_idle(st, result, seq) {
   match st {
-    OuterState(deps, sink, _, _, _, inner, _, _, _, _, traceId, turnSpan, recovered, hydrated, meta, fp) ->
+    OuterState(deps, sink, _, _, _, inner, _, _, _, _, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
       OuterState(deps, sink, nil, false, false, inner, nil, nil,
-        result_messages(result), seq, traceId, turnSpan, recovered, hydrated, meta, fp)
+        result_messages(result), seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
   }
 }
 
@@ -950,9 +1086,12 @@ fn append_cancel_results(st, calls) {
 }
 
 // 任何「工具已开始 → 取消」都补 tool.cancel + 合成 toolResult；assistant 已在 message_end 落盘。
-fn cancelled_result(st, tools_started : Bool) {
+fn cancelled_result(st, tools_started : Bool, tool_started_at) {
   let next = if tools_started {
-    let _ = list.each(fn(call) { emit_cancel_trace(st, call) }, st_calls(st))
+    let _ = list.each(fn(call) {
+      emit_cancel_trace(st, call)
+      emit_tool_cancel_end_trace(st, call, tool_started_at)
+    }, st_calls(st))
     append_cancel_results(st, st_calls(st))
   } else { st }
   types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
@@ -993,7 +1132,7 @@ fn apply_tools(dones, st, idxs, messages, start, calls) {
             tools.ToolResult(id, ok, output) -> {
               let call = call_at(calls, i)
               emit(st, types.ToolEnd(id, ok, output))
-              emit_tool_trace(st, call, start, ok)
+              emit_tool_end_trace(st, call, start, ok, output)
               let st2 = append_tool_result(st, call_name(call), id, output)
               let msg = llm.Message("toolResult", output, id, nil, "")
               apply_tools(dones, st2, rest, list.append(messages, cons(msg, nil)),
@@ -1012,11 +1151,12 @@ fn run_tools(st, calls, usage, owner, synthetic) {
   let tool_started_at = deps_now(st_deps(st))()
   list.each(fn(i) {
     let call = call_at(calls, i)
+    emit_tool_begin_trace(st, call)
     emit(st, types.ToolStart(call_id(call), call_name(call), call_args(call)))
     dispatch_tool(st, i, call, owner)
   }, idxs)
   match collect(nil, idxs, owner, synthetic) {
-        CollectCancelled(_, _) -> cancelled_result(st, true)
+        CollectCancelled(_, _) -> cancelled_result(st, true, tool_started_at)
     CollectDone(dones) -> {
       match apply_tools(dones, st, idxs, nil, tool_started_at, calls) {
         ToolPhase(next, toolMessages) -> {
@@ -1050,13 +1190,13 @@ fn recover_context(st, owner, kind, message, synthetic) {
         error_result(st)
       }
     }
-        InnerCancel(_, _) -> cancelled_result(st, false)
+        InnerCancel(_, _) -> cancelled_result(st, false, "")
   }
 }
 
 fn consume(st, streamer, owner, synthetic) {
   receive {
-    InnerCancel(_, _) -> cancelled_result(st, false)
+    InnerCancel(_, _) -> cancelled_result(st, false, "")
     llm.Start -> consume(st, streamer, owner, synthetic)
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))
@@ -1517,11 +1657,14 @@ fn send_request(st, owner, synthetic) {
       let api = match model {
         config.Model(_, _, _, value, _, _, _, _, _) -> value
       }
+            // #469：与原版 client.go 的 json/bytes 字段对齐；actor_pid 是 ai6 扩展。
       let body = providers.encode_request(api, request)
-      let fields = dict.insert(dict.str_new(), "body", body)
+      let fields = dict.str_from_list([
+        dict.Entry("bytes", json.JInt(str.length(body))),
+        dict.Entry("json", json.JStr(body)),
+        dict.Entry("actor_pid", json.JStr(pid_text(owner)))])
       emit_trace(deps, sessionId, "llm_request_json", "I", st_turn_span(marked),
-        st_turn_span(marked), "llm",
-        dict.insert(fields, "actor_pid", json.JStr(pid_text(owner))))
+        st_turn_span(marked), "llm", fields)
       if prefix_cache.hit(verdict) == false { emit_cache_check(beginMarked) }
       // 外层是 fp 的唯一所有者；内层持有副本供同一 turn 的后续工具回合比较。
       let _ = send(owner, FingerprintUpdate(fp))
@@ -1572,6 +1715,14 @@ fn outer_start(st: OuterState, p) {
     else { nil }
   let new_id = deps_new_id(deps)
   let span = new_id()
+  let promptSpan = new_id()
+  let agentSpan = new_id()
+  let loopSpan = new_id()
+  let promptTrace = PromptTrace(promptSpan, agentSpan, loopSpan, deps_now(deps)(),
+    text, list.length(list.append(os_messages(st), runtimeMsgs)))
+  emit_prompt_begin_trace(deps, sessionId, promptTrace)
+  emit_agent_start_trace(deps, sessionId, promptTrace)
+  emit_event_loop_begin_trace(deps, sessionId, promptTrace)
   emit_turn_trace(deps, sessionId, span, "B", "", pid_text(self()))
   let user = llm.Message("user", text, "", nil, "")
   let st0 = St(p, deps, sink,
@@ -1581,6 +1732,8 @@ fn outer_start(st: OuterState, p) {
   let stR = if fresh { append_wal(st0, "user", snapshot, "", nil, false, "runtimeState") }
     else { st0 }
   let st1 = append_wal(stR, "user", text, "", nil, false, "")
+  emit_message_trace(deps, sessionId, promptTrace, "message_start", "user", "")
+  emit_message_trace(deps, sessionId, promptTrace, "message_end", "user", "")
   emit(st1, types.TurnStart)
   let owner = self()
   let innerState = st1
@@ -1589,8 +1742,11 @@ fn outer_start(st: OuterState, p) {
     let _ = send(owner, InnerDone(result))
     0
   })
-  os_update(st, os_queue(st), false, true, inner, nil, nil,
-    st_messages(st1), st_seq(st1), sessionId, span, os_recovered(st), os_hydrated(st), os_meta(st))
+  os_set_prompt_trace(
+    os_update(st, os_queue(st), false, true, inner, nil, nil,
+      st_messages(st1), st_seq(st1), sessionId, span, os_recovered(st),
+      os_hydrated(st), os_meta(st)),
+    promptTrace)
 }
 
 fn notify_cancel(pid) {
@@ -1712,6 +1868,15 @@ fn outer_loop(st: OuterState) {
         } else { result_seq(result) }
         // W3-2：events.jsonl 镜像——每 turn 恰一次的单点（原版 mirror 只跟 _turn_end）。
         let _ = deps_events_mirror(os_deps(st))(mirror_success(reason), mirror_error(reason))
+        let promptTrace = os_prompt_trace(st)
+        let traceId = os_trace_id(st)
+        let traceDeps = os_deps(st)
+        let now = deps_now(traceDeps)()
+        // 原版 assistant message instant 在 _turn_end 之前；role/stop_reason 沿用消息事件字段。
+        emit_message_trace(traceDeps, traceId, promptTrace, "message_start",
+          "assistant", reason)
+        emit_message_trace(traceDeps, traceId, promptTrace, "message_end",
+          "assistant", reason)
         // W11-3b E1：TurnEnd 直发 sink 绕过 emit 漏斗，镜像在这里补。
         // W11-3b-fix FAIL-1：turn_end 镜像必须先于 turn E（flush 触发点）发出，
         // 才能随本 turn 批次落盘——否则 off 后滞后的 turn_end 会在下一 turn 的
@@ -1722,8 +1887,14 @@ fn outer_loop(st: OuterState) {
         deps_trace_emit(os_deps(st))(trace.event(deps_now(os_deps(st))(),
           "turn_end", "I", os_trace_id(st), os_turn_span(st), "", "event",
           turnEndFields))
-        emit_turn_trace(os_deps(st), os_trace_id(st), os_turn_span(st), "E", reason,
+        emit_turn_trace(traceDeps, traceId, os_turn_span(st), "E", reason,
           pid_text(self()))
+        // 三层 span 的 E/agent_end 在 turn E 之后、prompt 收尾时发出（对齐原版 defer span.End）；
+        // jsonl 逐条落盘，perfetto 的下一次 flush 才包含这些尾部事件。
+        let failed = reason == "error"
+        emit_event_loop_end_trace(traceDeps, traceId, promptTrace, now)
+        emit_agent_end_trace(traceDeps, traceId, promptTrace, failed)
+        emit_prompt_end_trace(traceDeps, traceId, promptTrace, now, failed)
         emit_to(os_sink(st), types.TurnEnd(reason))
         let idle = os_idle(st, result, seq)
         match os_queue(st) {
@@ -1747,7 +1918,7 @@ pub fn mirror_error(reason) {
 
 pub fn run_turn(req, deps, sink) -> Pid {
   spawn(fn {
-    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None)
+    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace())
     outer_loop(outer_start(base, req))
   })
 }
@@ -1755,7 +1926,7 @@ pub fn run_turn(req, deps, sink) -> Pid {
 // 空闲外层 actor：没有 prompt、没有 WAL/TurnEvent，等待 Hydrate + Enqueue。
 pub fn spawn_idle(deps, sink) -> Pid {
   spawn(fn {
-    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None)
+    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace())
     outer_loop(base)
   })
 }
@@ -1772,7 +1943,7 @@ pub fn outer_state_probe(deps, sink) -> String {
   let other = spawn(fn { 0 })
   let q0 = cons(types.Prompt("probe-sid", "q", "user", 0, "user"), nil)
   let base = OuterState(deps, sink, q0, false, false, other, nil, nil, nil,
-    7, "old-trace", "old-span", false, false, nil, option.None)
+    7, "old-trace", "old-span", false, false, nil, option.None, empty_prompt_trace())
   let s1 = os_set_queue(base,
     cons(types.Prompt("probe-sid", "q2", "user", 0, "user"), nil))
   let s2 = os_set_cancelled(s1, true)
@@ -1848,7 +2019,7 @@ pub fn outer_state_setters_probe(deps, sink) -> String {
   let meta1 = hydrate.Hydrated(llm.Message("user", "setter-summary", "", nil, ""),
     json.JNull, "", "", false, false, "compactionSummary", "setter-summary", nil, "e-summary")
   let base = OuterState(deps, sink, q0, false, false, other, cons(other, nil),
-    cons(other, nil), cons(msg0, nil), 31, "setter-t0", "setter-s0", false, false, cons(meta0, nil), option.None)
+    cons(other, nil), cons(msg0, nil), 31, "setter-t0", "setter-s0", false, false, cons(meta0, nil), option.None, empty_prompt_trace())
   let s_queue = os_set_queue(base, q1)
   let s_cancelled = os_set_cancelled(base, true)
   let s_streams = os_set_streams(base, nil)

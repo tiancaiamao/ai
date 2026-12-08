@@ -101,6 +101,8 @@ pub fn thinking_delta(text, ts, traceId, spanId, parentSpanId, category) {
   delta("ThinkingDelta", text, ts, traceId, spanId, parentSpanId, category)
 }
 
+// is_oversize 与 clip 都在 field_value 之后判定，避免普通 String 静默截断却无标记。
+// 口径为字节：TinyActor str.length/str.substr 是字节操作，与现有 10000 上限一致。
 fn is_oversize(v) {
   match v {
     json.JStr(s) -> str.length(s) > max_field_chars
@@ -123,7 +125,7 @@ fn clip(v) {
 pub fn normalize_fields(f) {
   let clipped = dict.fold(f,
     fn(acc, k, v) { dict.insert(acc, k, clip(field_value(v))) }, dict.str_new())
-  let any = dict.fold(f, fn(flag, k, v) { flag || is_oversize(v) }, false)
+    let any = dict.fold(f, fn(flag, k, v) { flag || is_oversize(field_value(v)) }, false)
   if any { dict.insert(clipped, "truncated", json.JBool(true)) } else { clipped }
 }
 
