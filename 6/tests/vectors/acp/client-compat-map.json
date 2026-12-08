@@ -30,7 +30,14 @@
         "name": "tool call maps to ToolStart",
         "replay": false,
         "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "read", "kind": "read", "status": "pending", "rawInput": {}}}},
-                "lines": [{"method": "update", "params": {"event": {"type": "ToolStart", "id": "c1", "name": "read", "args": "{}"}, "seq": 1}}],
+                "lines": [{"method": "update", "params": {"event": {"type": "ToolStart", "id": "c1", "name": "read", "args": {}}, "seq": 1}}],
+        "turn_end": false
+      },
+      {
+        "name": "tool call args stay a JSON object for TUI",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "bash", "kind": "bash", "status": "pending", "rawInput": {"command": "echo hi", "timeout": "2"}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "ToolStart", "id": "c2", "name": "bash", "args": {"command": "echo hi", "timeout": "2"}}, "seq": 1}}],
         "turn_end": false
       },
       {
