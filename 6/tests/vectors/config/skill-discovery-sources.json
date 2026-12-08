@@ -1,7 +1,7 @@
 {
   "id": "config/skill-discovery-sources",
   "module": "config",
-  "source": "原项目 pkg/skill/loader.go:94-110（user→project→SkillPaths；legacy .ai/skills 警告）；用户 R4 验收 3",
+  "source": "原项目 pkg/app/rpc_setup.go:440-445（生产 SkillPaths 恒为 nil）+ pkg/skill/loader.go:94-110（user→project；legacy .ai/skills 警告）；#470 不再支持 AI_SKILL_PATHS",
   "normalize": [
     "sort:fields",
     "trim:trailing"
@@ -23,16 +23,14 @@
     }
   },
   "expect": {
-    "skills.count": 3,
+    "skills.count": 2,
     "skills.names": [
       "user-one",
-      "project-one",
-      "explicit-one"
+      "project-one"
     ],
     "skills.paths": [
       "/home/ai6/.ai/skills/user-one/SKILL.md",
-      "/work/.agents/skills/project-one/SKILL.md",
-      "/extra/skills/explicit-one/SKILL.md"
+      "/work/.agents/skills/project-one/SKILL.md"
     ],
     "warnings": [
       "WARN legacy project skills directory .ai/skills is no longer loaded; move skills to .agents/skills"

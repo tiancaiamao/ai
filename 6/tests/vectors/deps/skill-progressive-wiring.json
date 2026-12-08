@@ -1,0 +1,87 @@
+{
+  "id": "deps/skill-progressive-wiring",
+  "module": "deps",
+  "source": "原项目 pkg/app/rpc_setup.go:438-470（NewFindSkillTool 接真实 stats）、pkg/skill/formatter.go:148-176（omitted footer）、pkg/skill/stats.go:105-126（session 衰减）；#470",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "statsPath": "/w5p/stats.json",
+    "clock": 777,
+    "usageArgs": {
+      "name": "alpha"
+    },
+    "usageSkills": [
+      "alpha",
+      "beta"
+    ],
+    "usageStats": {
+      "version": 1,
+      "topN": 10,
+      "decayStep": 3,
+      "entries": []
+    },
+    "omittedStep": 7,
+    "omittedSkills": [
+      "skill-a",
+      "skill-b",
+      "skill-c",
+      "skill-d",
+      "skill-e",
+      "skill-f",
+      "skill-g",
+      "skill-h",
+      "skill-i",
+      "skill-j",
+      "skill-k",
+      "skill-l"
+    ],
+    "omittedStats": {
+      "version": 1,
+      "topN": 10,
+      "decayStep": 3,
+      "entries": [
+        {
+          "name": "skill-a",
+          "count": 4,
+          "score": 100.0,
+          "lastDecay": 0,
+          "lastUsed": 11,
+          "lastShown": 2
+        }
+      ]
+    },
+    "wantOmitted": [
+      "skill-k",
+      "skill-l"
+    ],
+    "decayStats": {
+      "version": 1,
+      "topN": 10,
+      "decayStep": 3,
+      "entries": [
+        {
+          "name": "skill-a",
+          "count": 1,
+          "score": 1.0,
+          "lastDecay": 0,
+          "lastUsed": 11,
+          "lastShown": 0
+        }
+      ]
+    },
+    "emptyStats": {
+      "version": 1,
+      "topN": 10,
+      "decayStep": 3,
+      "entries": []
+    },
+    "wantDecayStep": 4
+  },
+  "expect": {
+    "usage": "find_skill 经装配 runner 写回 Count/LastUsed",
+    "omitted": "prompt 前缀保留 omitted 名并追加 find_skill 提示",
+    "decay": "装配期 session 衰减只在有 entries 时落盘"
+  }
+}

@@ -47,6 +47,21 @@ fn jb(v, key, default) {
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
 
+// #471：ToolStart.args 内部是 JSON 字符串，stdout 消费者（Go TUI 的
+// formatToolDetail）按对象读取。编码时还原合法 JSON 对象，其余原样传。
+fn tool_args_json(args) {
+  match json.try_parse(args) {
+    result.Ok(v) -> v
+    result.Err(_) -> json.JStr(args)
+  }
+}
+
+fn tool_args_text(v) {
+  if json.is_string(v) { json.string_value(v) }
+  else if json.is_object(v) { json.write(v) }
+  else { "" }
+}
+
 // TurnEvent 的 JSON 形状只来自 agent/types.ta 的真实构造器字段。
 pub fn event_to_json(event) {
   match event {
@@ -67,7 +82,7 @@ pub fn event_to_json(event) {
       dict.Entry("type", json.JStr("ToolStart")),
       dict.Entry("id", json.JStr(id)),
       dict.Entry("name", json.JStr(name)),
-      dict.Entry("args", json.JStr(args))
+      dict.Entry("args", tool_args_json(args))
     ])
     types.ToolEnd(id, ok, output) -> obj([
       dict.Entry("type", json.JStr("ToolEnd")),
@@ -110,7 +125,8 @@ pub fn event_from_json(v) {
   } else if t == "ThinkingDelta" {
     result.Ok(types.ThinkingDelta(js(v, "text", "")))
   } else if t == "ToolStart" {
-    result.Ok(types.ToolStart(js(v, "id", ""), js(v, "name", ""), js(v, "args", "")))
+    result.Ok(types.ToolStart(js(v, "id", ""), js(v, "name", ""),
+      tool_args_text(json.object_get(v, "args"))))
   } else if t == "ToolEnd" {
     result.Ok(types.ToolEnd(js(v, "id", ""), jb(v, "ok", false), js(v, "output", "")))
   } else if t == "TokenUsage" {
