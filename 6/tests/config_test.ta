@@ -290,7 +290,7 @@ fn main() {
     "tests/vectors/config/skill-discovery-sources.json",
     "tests/vectors/config/skill-discovery-collision.json",
     "tests/vectors/config/skill-discovery-symlink.json",
-    "tests/vectors/config/skill-discovery-explicit-file.json",
+        "tests/vectors/config/skill-discovery-explicit-path-ignored.json",
     "tests/vectors/config/role-whitelist.json",
     "tests/vectors/config/missing-all.json",
     "tests/vectors/config/role-missing.json",

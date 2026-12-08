@@ -881,6 +881,13 @@ fn stats_skills(names) {
     names)
 }
 
+fn stats_skills_with_path(names) {
+  list.map(fn(n) {
+    config.Skill(n, "", str.concat("/w/skills/", str.concat(n, "/SKILL.md")),
+      nil, nil, nil, nil, false, "user", false)
+  }, names)
+}
+
 fn select_names(skills, stats) {
   match skill_stats.select(skills, stats) {
     skill_stats.Selection(names, _) -> names
@@ -2582,7 +2589,97 @@ fn w16_tagged_recv_vector() {
     harness.expect_str("W16/tagged-recv: foreign string stays in mailbox", f2, "/w16/foreign")
 }
 
+// #470：装配层接线向量 —— find_skill 真实 stats 回写、omitted 提示、session 衰减。
+// 来源见 tests/vectors/deps/skill-progressive-wiring.json 的 source 字段。
+fn progressive_wiring_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let label = str.concat(harness.vector_id(v), "#")
+  let p = js(input, "statsPath", "")
+  let clock = json.int_value(json.object_get(input, "clock"))
+  let claim_rename = str.concat("rename:", str.concat(str.concat(p, ".tmp"),
+    str.concat(":", p)))
+  let has_write = fn(calls) {
+    null?(list.filter(fn(s) { common.starts_with(s, "write:") }, calls)) == false
+  }
+
+  // find_skill 的 runner 由 deps 装配注入；这里用假 StatsIo 观察回写。
+  let usage_pid = spawn(fn {
+    ss_actor(ss_fake(dict.insert(dict.str_new(), p,
+      json.write(json.object_get(input, "usageStats"))), false))
+  })
+  let usage_io = ss_io(usage_pid)
+  let usage_ctx = tools.ExecCtx("/w", 10, 1000, nil, ["/w"], "/w", f3a_fs(),
+    stats_skills_with_path(strings(json.object_get(input, "usageSkills"))),
+    tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil)
+  let runner = deps.find_skill_runner(p, usage_io, fn() { clock })
+  let res = runner(json.object_get(input, "usageArgs"), usage_ctx,
+    tools.Proc(fn(_) { tools.ProcOutcome(0, "", "", false) }))
+  let output = match res {
+    tools.ToolResult(_, _, text) -> text
+  }
+  let usage_calls = ss_calls(ss_state(usage_pid))
+  let used = skill_stats.load(p, usage_io)
+  let usage_fails =
+    harness.check(str.concat(label, "usage: output names the skill"),
+      str.index_of(output, "alpha") >= 0) +
+    harness.expect_int(str.concat(label, "usage: count written back"),
+      skill_stats.count_of(used, "alpha"), 1) +
+    harness.expect_int(str.concat(label, "usage: lastUsed uses injected clock"),
+      skill_stats.last_used_of(used, "alpha"), clock) +
+    harness.check(str.concat(label, "usage: stats saved via temp+rename"),
+      list.member(claim_rename, usage_calls) && has_write(usage_calls))
+
+  // omitted 不再被丢弃；prompt 前缀末尾追加原版 find_skill 提示。
+  let omitted_pid = spawn(fn {
+    ss_actor(ss_fake(dict.insert(dict.str_new(), p,
+      json.write(json.object_get(input, "omittedStats"))), false))
+  })
+  let omitted_io = ss_io(omitted_pid)
+  let omitted_names = strings(json.object_get(input, "omittedSkills"))
+  let want_omitted = strings(json.object_get(input, "wantOmitted"))
+  let step = json.int_value(json.object_get(input, "omittedStep"))
+  let text = deps.skill_stats_prefix(stats_skills(omitted_names), nil, p, omitted_io, step)
+  let shown = skill_stats.load(p, omitted_io)
+  let omitted_fails =
+    harness.check(str.concat(label, "omitted: footer lists omitted names"),
+      str.index_of(text, str.concat("Try names: ",
+        str.concat(str.join(want_omitted, ", "), "."))) >= 0) +
+    harness.check(str.concat(label, "omitted: footer points at find_skill"),
+      str.index_of(text, "Additional skills are available via `find_skill`.") >= 0) +
+    harness.expect_int(str.concat(label, "omitted: shown skill still recorded"),
+      skill_stats.last_shown_of(shown, "skill-a"), step)
+
+  // 装配期 decay：有 entries 时 save(step+1)，空 entries 只返回内存 step+1。
+  let decay_pid = spawn(fn {
+    ss_actor(ss_fake(dict.insert(dict.str_new(), p,
+      json.write(json.object_get(input, "decayStats"))), false))
+  })
+  let decay_io = ss_io(decay_pid)
+  let want_step = json.int_value(json.object_get(input, "wantDecayStep"))
+  let decayed = deps.decay_at_session_start(p, decay_io)
+  let empty_pid = spawn(fn {
+    ss_actor(ss_fake(dict.insert(dict.str_new(), p,
+      json.write(json.object_get(input, "emptyStats"))), false))
+  })
+  let empty_io = ss_io(empty_pid)
+  let empty_decayed = deps.decay_at_session_start(p, empty_io)
+  let decay_fails =
+    harness.expect_int(str.concat(label, "decay: persisted step"),
+      skill_stats.decay_step(skill_stats.load(p, decay_io)), want_step) +
+    harness.expect_int(str.concat(label, "decay: returned step"),
+      skill_stats.decay_step(decayed), want_step) +
+    harness.check(str.concat(label, "decay: saved via temp+rename"),
+      list.member(claim_rename, ss_calls(ss_state(decay_pid)))) +
+    harness.expect_int(str.concat(label, "decay: empty stats step in memory"),
+      skill_stats.decay_step(empty_decayed), want_step) +
+    harness.check(str.concat(label, "decay: empty stats writes nothing"),
+      has_write(ss_calls(ss_state(empty_pid))) == false)
+  usage_fails + omitted_fails + decay_fails
+}
+
 pub fn main() {
+
 
   let n = w16_tagged_recv_vector() +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
@@ -2605,6 +2702,7 @@ pub fn main() {
     legacy_hint_vector() +
         role_restore_vector("tests/vectors/deps/role-restore.json") +
         skill_stats_per_role_vector("tests/vectors/deps/skill-stats-per-role.json") +
+    progressive_wiring_vector("tests/vectors/deps/skill-progressive-wiring.json") +
     session_clock_vector("tests/vectors/deps/session-clock-rfc3339.json") +
     f3a_collector_vector() +
     f3a_ask_verdict_vector() +

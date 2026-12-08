@@ -1,7 +1,7 @@
 {
-  "id": "config/skill-discovery-explicit-file",
+  "id": "config/skill-discovery-explicit-path-ignored",
   "module": "config",
-  "source": "原项目 pkg/skill/loader.go:115-134（SkillPaths 指向 .md 文件时直接加载）；用户 R4 任务 1 显式路径规则",
+  "source": "原项目 pkg/app/rpc_setup.go:440-445（生产装配 SkillPaths 恒为 nil）；pkg/skill/loader.go:94-110（只有 user/project 两个来源）；#470 删除 ai6 自造的 AI_SKILL_PATHS",
   "normalize": [
     "sort:fields",
     "trim:trailing"
@@ -18,13 +18,9 @@
     }
   },
   "expect": {
-    "skills.count": 1,
-    "skills.names": [
-      "standalone"
-    ],
-    "skills.paths": [
-      "/extra/standalone.md"
-    ],
+    "skills.count": 0,
+    "skills.names": [],
+    "skills.paths": [],
     "warnings": []
   }
 }
