@@ -77,12 +77,18 @@
     "b_jsonl": "{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"b1\",\"phase\":\"I\",\"traceId\":\"tr-b\",\"spanId\":\"sb1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":3}}\n",
     "a_calls": [
       "append:/run/trace/run-a/trace.jsonl",
+      "write:/run/trace/run-a/trace.perfetto.json",
+      "append:/run/trace/run-a/trace.perfetto.json",
       "append:/run/trace/run-a/trace.perfetto.json",
       "append:/run/trace/run-a/trace.jsonl",
+      "write:/run/trace/run-a/trace.perfetto.json",
+      "append:/run/trace/run-a/trace.perfetto.json",
       "append:/run/trace/run-a/trace.perfetto.json"
     ],
     "b_calls": [
       "append:/run/trace/run-b/trace.jsonl",
+      "write:/run/trace/run-b/trace.perfetto.json",
+      "append:/run/trace/run-b/trace.perfetto.json",
       "append:/run/trace/run-b/trace.perfetto.json"
     ]
   }

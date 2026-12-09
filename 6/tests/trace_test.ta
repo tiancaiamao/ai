@@ -103,9 +103,11 @@ fn lines_of(text) {
   if str.length(text) == 0 { nil } else { str.split(str.substr(text, 0, str.length(text) - 1), "\n") }
 }
 
-// pj: R8.23 后的 perfetto 产物形态 —— 每事件一行 Chrome trace event（jsonl 流）。
+// pj: R8.24 后的 perfetto 产物形态 —— {"traceEvents":[...]} 包装（合法 Chrome
+// trace JSON；trace_processor 不认 NDJSON，见 R8.24）。事件间以 ",\n" 分隔。
 fn pj(events) {
-  str.concat(str.join(list.map(perfetto.event_json, events), "\n"), "\n")
+  str.concat("{\"traceEvents\":[",
+    str.concat(str.join(list.map(perfetto.event_json, events), ",\n"), "\n]}"))
 }
 
 // quote_ts_numbers: TA 的 json.parse 不接受 >48 位整数；解析前只把向量声明的
@@ -116,9 +118,21 @@ fn quote_ts_numbers(text, want_ts) {
   }, text, want_ts)
 }
 
-// items_of: perfetto 产物（jsonl）逐行解析。
+// items_of: perfetto 产物（traceEvents 包装）剥壳后逐事件解析。
+// 壳 = 16 字节前缀 {"traceEvents":[ + 3 字节后缀 \n]}。事件编码后的字符串内
+// 不可能出现裸 ",\n"（换行在 JSON 字符串里必须转义），按 ",\n" 切分安全。
 fn items_of(text, want_ts) {
-  list.map(parse, lines_of(quote_ts_numbers(text, want_ts)))
+  let quoted = quote_ts_numbers(text, want_ts)
+  if str.length(quoted) < 19 {
+    nil
+  } else {
+    let body = str.substr(quoted, 16, str.length(quoted) - 19)
+    if str.length(body) == 0 {
+      nil
+    } else {
+      list.map(parse, str.split(body, ",\n"))
+    }
+  }
 }
 
 fn item_str(item, key) { js(item, key, "") }

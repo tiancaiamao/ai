@@ -45,7 +45,7 @@
     ],
     "repeat": 100,
     "hash_same": true,
-    "hash": "5e36c219930e29ed045d5bbb3ce8bc53fe3249e0f14dc315a2efa3c484d29ebe",
-    "output": "{\"name\":\"later-ts-first\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":1}}\n{\"name\":\"earlier-ts-second\",\"cat\":\"log\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":2}}\n"
+    "hash": "e6384645fe111e19e6f266ecf291118d77096e3d9b02fd5a18f9f6746e2c760e",
+    "output": "{\"traceEvents\":[{\"name\":\"later-ts-first\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":1}},\n{\"name\":\"earlier-ts-second\",\"cat\":\"log\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":2}}\n]}"
   }
 }

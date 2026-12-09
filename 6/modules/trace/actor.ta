@@ -8,12 +8,15 @@
 // 全部随崩溃丢失）。
 //
 // R8.23（#472 根治）：jsonl 是唯一事实来源（SSOT）。事件落盘后不进任何内存
-// 列表；flush 从上次转换偏移起读 jsonl 增量段，逐行再生为 Chrome trace events
-// 并 append 到 perfetto 产物（append-only jsonl 流，可由 jsonl 全量重建）。
-// 内存态只剩未闭合 span 记账与转换偏移量：占用 = 未闭合 span 数，与 session
-// 事件总量无关。已闭合 span 即刻 prune；double-end 走 None 分支丢弃，与旧
-// ended 标记行为一致；prune 后晚到子 span 的 parent 校验降级挂到根（perfetto
-// 格式本就容忍孤儿事件）。
+// 列表。已闭合 span 即刻 prune；double-end 走 None 分支丢弃，与旧 ended 标记
+// 行为一致；prune 后晚到子 span 的 parent 校验降级挂到根（perfetto 格式本就
+// 容忍孤儿事件）。
+//
+// R8.24：perfetto 产物必须是合法 Chrome trace JSON（{"traceEvents":[...]}）。
+// trace_processor 不认 NDJSON——一行一事件会被静默吞成 0 事件（perfetto UI
+// 显示 Empty workspace，实证见 ORIGIN R8.24）。每次 flush 由 jsonl 全量重建：
+// write 截断写头，分块流式转换 append，末尾补 ]}；内存峰值 ≤ 块大小 + 最长行，
+// 任意 flush 点产物均合法，代价是写放大 O(n)/flush。
 
 import "ai6:modules/trace/perfetto" as perfetto
 import "ai6:modules/trace/types" as types
@@ -128,10 +131,12 @@ fn append_jsonl(deps, dir, e) {
 }
 
 // 把若干完整 jsonl 行转成 Chrome trace events 并 append 到 perfetto 产物。
-// 解析失败的行跳过（WARN）；空批不产生 append 调用。
-fn append_batch(deps, ppath, complete) {
+// 解析失败的行跳过（WARN）；空批不产生 append 调用。数组元素以逗号分隔：
+// 批内事件以 ",\n" 连接，非首批在批前补一个逗号（跨批分隔）。
+// 返回本批是否产出过事件，供下一批判断是否首批。
+fn emit_batch(deps, ppath, complete, first) {
   if str.length(complete) == 0 {
-    0
+    first
   } else {
     let body = if str.char_at(complete, str.length(complete) - 1) == '\n' {
       str.substr(complete, 0, str.length(complete) - 1)
@@ -150,14 +155,15 @@ fn append_batch(deps, ppath, complete) {
         }
       }, str.split(body, "\n")))
     if list.length(converted) == 0 {
-      0
+      first
     } else {
-      let pcode = deps_append(deps, ppath,
-        str.concat(str.join(converted, "\n"), "\n"))
+      let text = str.concat(if first { "" } else { "," },
+        str.join(converted, ",\n"))
+      let pcode = deps_append(deps, ppath, text)
       let _ = if pcode == 0 { 0 } else {
         deps_warn(deps, str.concat("WARN trace flush failed: ", ppath))
       }
-      0
+      false
     }
   }
 }
@@ -171,41 +177,51 @@ fn last_newline(s, i) {
   }
 }
 
-// 增量转换：从 off 起按块读 jsonl，完整行转换 append，返回新的转换偏移。
-// tail 是上一块末尾的未完整行，留在内存直到凑齐换行或到达 EOF。
-fn flush_loop(deps, jpath, ppath, off, tail) {
+// R8.24 全量重建：从 off 起按块读 jsonl（tail 携带跨块残行，内存峰值
+// ≤ 块大小 + 最长行），完整行逐块转换 append。调用前 ppath 已被 write
+// 截断为 {"traceEvents":[。
+fn regen_loop(deps, jpath, ppath, off, tail, first) {
   match deps_read_range(deps, jpath, off, read_chunk) {
-    // EOF 或读失败：tail 即剩余全部，消费完返回。
-    nil -> {
-      let _ = append_batch(deps, ppath, tail)
-      off
-    }
+    // EOF 或读失败：tail 即剩余全部，消费完收尾。
+    nil -> emit_batch(deps, ppath, tail, first)
     t -> {
       let all = str.concat(tail, t)
       if str.length(t) < read_chunk {
-        let _ = append_batch(deps, ppath, all)
-        off + str.length(t)
+        emit_batch(deps, ppath, all, first)
       } else {
         let nl = last_newline(all, str.length(all) - 1)
         if nl < 0 {
           // 整块无换行（单行超过块大小）：全部留作 tail，偏移推进本块。
-          flush_loop(deps, jpath, ppath, off + str.length(t), all)
+          regen_loop(deps, jpath, ppath, off + str.length(t), all, first)
         } else {
-          let _ = append_batch(deps, ppath, str.substr(all, 0, nl + 1))
-          flush_loop(deps, jpath, ppath, off + str.length(t),
-            str.substr(all, nl + 1, str.length(all) - nl - 1))
+          let next = emit_batch(deps, ppath, str.substr(all, 0, nl + 1), first)
+          regen_loop(deps, jpath, ppath, off + str.length(t),
+            str.substr(all, nl + 1, str.length(all) - nl - 1), next)
         }
       }
     }
   }
 }
 
-fn owner(deps, dir, traceId, spans, convOff) {
+// flush = perfetto 产物全量重建（R8.24）：先截断写头，流式追加事件，补尾巴。
+// 空 jsonl 得到空数组 {"traceEvents":[]}。
+fn flush_perfetto(deps, dir) {
+  let ppath = perfetto_path(dir)
+  let wcode = deps_write(deps, ppath, "{\"traceEvents\":[")
+  let _ = if wcode == 0 { 0 } else {
+    deps_warn(deps, str.concat("WARN trace perfetto write failed: ", ppath))
+  }
+  let _ = regen_loop(deps, jsonl_path(dir), ppath, 0, "", true)
+  deps_append(deps, ppath, "\n]}")
+  0
+}
+
+fn owner(deps, dir, traceId, spans) {
   receive {
     EmitMsg(e) -> {
       let next = normalize_event(deps, traceId, e)
       let _ = append_jsonl(deps, dir, next)
-      owner(deps, dir, traceId, spans, convOff)
+      owner(deps, dir, traceId, spans)
     }
     BeginMsg(name, category, parent, reply) -> {
       let sid = deps_new_id(deps)
@@ -216,7 +232,7 @@ fn owner(deps, dir, traceId, spans, convOff) {
         types.event("", name, "B", traceId, sid, real_parent, category, dict.str_new()))
       let _ = append_jsonl(deps, dir, e)
       let _ = send(reply, BeginReply(sid))
-      owner(deps, dir, traceId, next_spans, convOff)
+      owner(deps, dir, traceId, next_spans)
     }
     EndMsg(sid, fields) -> {
       match dict.get(spans, sid) {
@@ -224,15 +240,15 @@ fn owner(deps, dir, traceId, spans, convOff) {
           let e = stamp(deps, traceId,
             types.event("", name, "E", traceId, sid, parent, category, fields))
           let _ = append_jsonl(deps, dir, e)
-          owner(deps, dir, traceId, dict.remove(spans, sid), convOff)
+          owner(deps, dir, traceId, dict.remove(spans, sid))
         }
-        option.None -> owner(deps, dir, traceId, spans, convOff)
+        option.None -> owner(deps, dir, traceId, spans)
       }
     }
     FlushMsg(reply) -> {
-      let next_off = flush_loop(deps, jsonl_path(dir), perfetto_path(dir), convOff, "")
+      let _ = flush_perfetto(deps, dir)
       let _ = send(reply, 'flushed)
-      owner(deps, dir, traceId, spans, next_off)
+      owner(deps, dir, traceId, spans)
     }
   }
 }
@@ -240,7 +256,7 @@ fn owner(deps, dir, traceId, spans, convOff) {
 pub fn start(dir, deps) {
   // traceId 在调用方生成，避免 actor 启动时与业务消息竞争 fake 的回复通道。
   let trace_id = deps_new_id(deps)
-  let pid = spawn(fn { owner(deps, dir, trace_id, dict.str_new(), 0) })
+  let pid = spawn(fn { owner(deps, dir, trace_id, dict.str_new()) })
   TraceActor(pid)
 }
 

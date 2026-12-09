@@ -454,26 +454,32 @@ def check_trace(path, perfetto_path):
             stop('trace.jsonl missing %r; got=%r' % (pair, sorted(names)))
         if not os.path.exists(perfetto_path):
             stop('trace.perfetto.json missing: got=no-file want=jsonl at ' + perfetto_path)
-    # R8.23：perfetto 产物是 append-only 的 Chrome trace events jsonl 流（无外层包裹）。
+        # R8.24：perfetto 产物是合法 Chrome trace JSON（{"traceEvents":[...]} 包装），
+    # 可直接被 ui.perfetto.dev / trace_processor 解析（NDJSON 会被静默吞成 0 事件）。
     # R8.22：末 turn 的尾部事件（prompt E/agent_end/event_loop E）只在下一次 flush
-    # 转换，故 perfetto 行数 <= jsonl 行数，且 name/phase 序列是 jsonl 的前缀。
+    # 重建，故 traceEvents 序列是 jsonl 事件序列的前缀。
     perf_raw = open(perfetto_path, 'rb').read()
-    perf_lines = [l for l in perf_raw.decode('utf-8').splitlines() if l.strip()]
-    if not perf_lines:
-        stop('trace.perfetto.json empty')
-    if len(perf_lines) > len(events):
+    try:
+        perf_doc = json.loads(perf_raw.decode('utf-8'))
+    except ValueError as exc:
+        stop('trace.perfetto.json invalid JSON: %s' % exc)
+    perf_events = perf_doc.get('traceEvents') if isinstance(perf_doc, dict) else None
+    if not isinstance(perf_events, list):
+        stop('trace.perfetto.json missing traceEvents array')
+    if not perf_events:
+        stop('trace.perfetto.json traceEvents empty')
+    if len(perf_events) > len(events):
         stop('trace.perfetto.json has more events than trace.jsonl: %d > %d'
-             % (len(perf_lines), len(events)))
-    for i, line in enumerate(perf_lines, 1):
-        ev = json.loads(line)  # invalid JSON → ValueError propagates as smoke failure
+             % (len(perf_events), len(events)))
+    for i, ev in enumerate(perf_events, 1):
         for key in ('name', 'cat', 'ph', 'ts', 'pid', 'tid'):
             if key not in ev:
-                stop('trace.perfetto.json line %d missing %s' % (i, key))
+                stop('trace.perfetto.json event %d missing %s' % (i, key))
         if (ev['name'], ev['ph']) != (events[i - 1]['name'], events[i - 1]['phase']):
-            stop('trace.perfetto.json line %d not prefix of trace.jsonl: %r vs %r'
+            stop('trace.perfetto.json event %d not prefix of trace.jsonl: %r vs %r'
                  % (i, (ev['name'], ev['ph']),
                     (events[i - 1]['name'], events[i - 1]['phase'])))
-    print('TRACE-OK lines=%d perfetto_events=%d' % (len(events), len(perf_lines)))
+    print('TRACE-OK lines=%d perfetto_events=%d' % (len(events), len(perf_events)))
 
 
 def check_llm_log(path, want):

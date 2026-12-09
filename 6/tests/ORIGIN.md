@@ -2489,3 +2489,22 @@ sink / 并发多连接，该结构性竞态会被踩。
   budget hard=1000、注入恒失败的 ctx_compact，断言恰好 1 次 llm 请求、
   `Error` 事件、唯一 `TurnEnd(error)`；既有的 `agent/compaction#failure`
   向量（decide 脚本耗尽 → none）继续钉「低于硬阈值 turn 继续」的 R5.9 语义。
+
+## R8.24 — perfetto 产物必须是 {"traceEvents":[...]} 包装（修正 R8.23 的格式偏离）
+
+- 来源：用户手动验证（ui.perfetto.dev 打开 `trace.perfetto.json`）发现 Empty
+  workspace、Duration 0s。干净浏览器会话对照实验（同一批事件两种形态，同一
+  trace_processor 引擎）：NDJSON（R8.23 的产物形态）→ 引擎 0 事件；包成
+  `{"traceEvents":[...]}` → 正常渲染。结论：trace_processor 的 JSON importer
+  只认 JSON 数组或 `{"traceEvents"}` 包装，**不认一行一事件的 NDJSON，且静默
+  丢弃**（无报错、Duration 0s）。R8.23 有意偏离时声称「Perfetto UI 对逐行 JSON
+  原生兼容」是错误的，该声称已在 docs R8.6 修正。
+- **修正（部分回退 R8.23 的偏离）**：产物恢复为与原版 `perfetto.go` 同构的
+  `{"traceEvents":[...]}` 包装；`flush` 改为从 jsonl SSOT 全量重建（write 截断
+  写头 → 分块流式转换 append → 补 `]}`），内存峰值 ≤ 块大小 + 最长行（保持
+  R8.23 的有界内存承诺），任意 flush 点产物均合法、可直接拖入 ui.perfetto.dev。
+  不走「增量 append + 定位重写尾巴」：Fs 原语只有 write/append/read_range，
+  定位写要动 VM 层（分层原则禁止），全量重建同时删掉了 convOff 偏移量状态
+  （净简化）。代价：写放大 O(n)/flush（jsonl 由事件逐条 append 保持 append-only）。
+  向量：`trace/perfetto-shape`（字节级钉死包装格式）、`trace/flush-order`
+  （重建写序：write + append×2 每次 flush）。
