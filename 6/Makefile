@@ -62,6 +62,11 @@ AI6_TEST_TIMEOUT ?= 300
 # 不让 shell 以 127 静默退出。可用 make TIMEOUT=/path/to/timeout 覆盖。
 TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
 
+# tests/pool.sh（test target）的 worker 契约：靠环境传达，不用命令行拼接。
+# TEST_JOBS 未定义时 pool.sh 自取核数（封顶 8）；显式 TEST_JOBS=1 退回串行。
+# 注意：export 指令会把未定义变量定格成空变量，必须放在上述定义之后。
+export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS
+
 
 .PHONY: all vendor toolchain build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress
 
@@ -100,6 +105,8 @@ rule-vector-check: | toolchain ta-gate
 # 发现并运行所有已存在的 tests/*_test.ta；没有测试文件时空 glob 不算失败。
 # W9-6-fix：把 W9-2 的 skip 契约门并入常规 L1 聚合门（离线可跑），
 # 防止 run_cases.py 的 opt-in SKIP 语义回归时常规门仍全绿。
+# 并发由 tests/pool.sh 调度（每文件独立进程，输出落盘后按原序重放；
+# 语义与串行一致：按序第一个失败即以其 rc 退出。TEST_JOBS 覆盖 worker 数）。
 test: vendor origin-check test-e2e-skip-gate | toolchain ta-gate
 	@set -e; \
 	if [ -z "$(TIMEOUT)" ]; then \
@@ -108,18 +115,8 @@ test: vendor origin-check test-e2e-skip-gate | toolchain ta-gate
 	fi; \
 	mkdir -p tests/tmp; \
 	files="$(TESTS)"; \
-	if [ -z "$$files" ]; then echo "test: 未发现 tests/*_test.ta，跳过"; exit 0; fi; \
-		for f in $$files; do \
-	  echo "== $$f =="; \
-	  if $(TIMEOUT) --signal=TERM --kill-after=5s $(AI6_TEST_TIMEOUT) \
-	    env TA_ACTOR_HEAP=$(TA_TEST_HEAP) $(TA) run "$$f"; then :; else \
-	    rc=$$?; \
-	    if [ "$$rc" -eq 124 ] || [ "$$rc" -eq 137 ]; then \
-	      echo "FAIL - $$f: wall-clock timeout after $(AI6_TEST_TIMEOUT)s" >&2; \
-	    fi; \
-	    exit "$$rc"; \
-	  fi; \
-	done; \
+		if [ -z "$$files" ]; then echo "test: 未发现 tests/*_test.ta，跳过"; exit 0; fi; \
+	bash tests/pool.sh tests/tmp/pool $$files; \
 	echo "test: PASS"
 
 test-module: vendor origin-check | toolchain ta-gate
