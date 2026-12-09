@@ -1577,12 +1577,25 @@ fn compact_history(st, owner, source, synthetic) {
         emit(st, types.CompactionEnd(""))
         emit_compact_trace(st, source, "E", span)
         send_request(st_with_check(st, 0), owner, synthetic)
-      } else if compact_is_success(kind) == false {
-        // 失败：保留原消息、不发成功事件/WAL、不置 reset 标记；流程继续。
-        // 原版每次 Ask 都记 lastAskCount=当前计数；等价地让下一轮的 sinceCheck 从 0 起。
+            } else if compact_is_success(kind) == false {
+        // 失败：保留原消息、不发成功事件/WAL、不置 reset 标记。
+        // R5.16：压缩失败且 context 仍在硬阈值之上时明确终止 turn（reason=error），
+        // 不再继续循环——压缩是阻止 context 无界增长的唯一机制，tokens ≥ 硬阈值
+        // 时每轮 LLM 请求前都会 Force 重压再失败（try_summary 内部已退避重试 3 次），
+        // #472 即此形态（100k+ tokens 持续循环）。低于硬阈值保持 R5.9 no-op 语义：
+        // turn 继续（Ask 路径用户已通过 Error 事件知情）。session WAL 完好，
+        // 人工 /compact 或 LLM 恢复后可继续。
         // W6-FINAL/F6：B 必须闭合，即使 End 的形状与原版不同（见 ORIGIN）。
-        emit_compact_trace(st, source, "E", span)
-        send_request(st_with_check(st, 0), owner, synthetic)
+                emit_compact_trace(st, source, "E", span)
+        let tokens = deps_ctx_tokens(deps)(st_messages(st))
+        match deps_decide(deps)(tokens, 0, deps_budget(deps)) {
+          context.Force -> {
+            emit(st, types.Error("compact-llm-failed",
+              "context still over hard limit after failed compaction"))
+            error_result(st)
+          }
+          _ -> send_request(st_with_check(st, 0), owner, synthetic)
+        }
       } else {
         emit(st, types.CompactionEnd(summary))
         emit_compact_trace(st, source, "E", span)

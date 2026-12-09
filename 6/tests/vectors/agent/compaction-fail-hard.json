@@ -1,0 +1,88 @@
+{
+  "id": "agent/compaction-fail-hard",
+  "rule": "R6.24",
+  "source": "规格推导：docs/modules/06-agent.md §5 R6.24（压缩失败且 context 仍 ≥ 硬阈值 → 发 Error 后终止 turn，reason=error；低于硬阈值保持 R5.9 no-op 继续）。诱因 issue #472：compact-llm-failed 后带着 100k+ tokens 继续循环。",
+  "input": {
+    "prompt": {
+      "sessionId": "s-compact-fail-hard",
+      "text": "question-before-compact",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "budget": {
+      "soft": 0,
+      "hard": 1000
+    },
+    "tokens_by_call": [
+      10,
+      90000,
+      90000
+    ],
+    "decide_script": [
+      "none",
+      "force",
+      "force"
+    ],
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "OLD-TOOL-RESULT"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{}",
+        "done:1:1"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "CompactionStart",
+      "Error",
+      "TurnEnd(error)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|OLD-TOOL-RESULT",
+      "TokenUsage:1|1",
+      "CompactionStart",
+      "Error:compact-llm-failed|context still over hard limit after failed compaction",
+      "TurnEnd:error"
+    ],
+    "wal_types": [
+      "msg",
+      "msg",
+      "msg"
+    ],
+    "compact_summaries": [],
+    "llm_calls": 1,
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "error"
+    ]
+  },
+  "module": "agent",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ]
+}

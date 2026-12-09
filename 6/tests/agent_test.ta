@@ -1171,6 +1171,31 @@ fn run_compaction_failure_case(path) {
     turn_invariants(v, here, events, ff, want_strings(e, "turn_end_reasons"))
 }
 
+fn run_compaction_fail_hard(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  print(str.concat("== ", str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, ") ==")))))
+  let ff = fake_agent.new(input)
+  let agent = loop.run_turn(prompt_of(input), deps_with_failing_compact(ff, input),
+    fake_agent.sink(ff))
+  let want_events = want_strings(e, "events")
+  let ready = fake_agent.wait_events(ff, list.length(want_events), 3000)
+  let events = fake_agent.events(ff)
+  let entries = fake_agent.wal_entries(ff)
+  vec_bool(v, path, "sink received expected event count", ready, true) +
+    expect_if_list(v, path, e, "events", list.map(event_label, events)) +
+    expect_if_list(v, path, e, "event_details", list.map(event_detail, events)) +
+    expect_if_list(v, path, e, "wal_types", wal_types(entries)) +
+    expect_if_list(v, path, e, "compact_summaries", compact_summaries(entries)) +
+    expect_if_int(v, path, e, "llm_calls", list.length(fake_agent.llm_requests(ff))) +
+    expect_if_int(v, path, e, "turn_start_count", count_label(events, ["TurnStart"])) +
+    expect_if_int(v, path, e, "turn_end_count", list.length(turn_end_reasons(events))) +
+    expect_if_list(v, path, e, "turn_end_reasons", turn_end_reasons(events)) +
+    turn_invariants(v, path, events, ff, want_strings(e, "turn_end_reasons"))
+}
+
 // G6.14：producer 侧 archived 上限与分片策略。造 N 条带序号的归档 JSON，
 // 直接钉死 shard_archived 的条数/字节上限、保留尾部与元数据。
 fn repeat_text(text, n, acc) {
@@ -1268,7 +1293,8 @@ fn main() {
     run_vector("tests/vectors/agent/cancel-tool.json") +
     run_vector("tests/vectors/agent/queue.json") +
         run_vector("tests/vectors/agent/compaction.json") +
-    run_compaction_failure_case("tests/vectors/agent/compaction.json") +
+        run_compaction_failure_case("tests/vectors/agent/compaction.json") +
+    run_compaction_fail_hard("tests/vectors/agent/compaction-fail-hard.json") +
     run_archived_cap_case("tests/vectors/agent/compaction.json") +
     run_vector("tests/vectors/agent/injection-order.json") +
     run_runtime_state_vector("tests/vectors/agent/runtime-state.json") +

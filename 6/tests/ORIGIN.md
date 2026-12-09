@@ -2465,3 +2465,27 @@ sink / 并发多连接，该结构性竞态会被踩。
   `trace/deterministic`、`trace/flush-order`、`trace/per-run-isolation`、
   `trace/write-fail`、`trace/perfetto-fields`、`trace/oversize-field`；
   新增 `trace/span-prune`。
+
+## R6.24 — 压缩失败且 context 超硬阈值时明确终止 turn
+
+- 来源：issue #472 复盘遗留项 3（「compact-llm-failed 后 context 无法压缩，应触发
+  更早/更激进的策略或明确终止，而不是带着 100k+ tokens 继续循环」）。run
+  a1796710384673：`pre_llm_threshold` Force 压缩失败后继续 `llm_call`，input tokens
+  从 79,381 涨到 103,872 直至 actor heap 触顶。
+- **有意偏离 R5.9（局部）**：R5.9 原语义「压缩失败 → 内存 no-op、turn 继续」在
+  context 仍 ≥ 硬阈值时不再适用。理由：压缩是阻止 context 无界增长的唯一机制，
+  tokens ≥ 硬阈值意味着每次 LLM 请求前都会 Force 重压再失败（`try_summary` 内部
+  已退避重试 3 次，走到 `compact-llm-failed` 时 LLM 已连败 3 次），继续循环只会
+  重复失败并让 context 单调增长。低于硬阈值时保留 R5.9 no-op 语义不变（Ask 路径
+  用户已通过 Error 事件知情）。
+- 行为：失败分支内重新 `decide(tokens, 0)`，仍为 Force 则发
+  `Error("compact-llm-failed", "context still over hard limit after failed
+  compaction")` 并走 `error_result`（turn 终止，reason=error）；否则维持原
+  「check 归零 + send_request 继续」。session WAL 完好，人工 `/compact` 或 LLM
+  恢复后可继续。
+- 实现层：`modules/agent/loop.ta` 失败分支一个条件（用户应用层）；不改
+  context 模块、编译器、VM。
+- 新向量 `agent/compaction-fail-hard`：decide_script=[none,force,force]、
+  budget hard=1000、注入恒失败的 ctx_compact，断言恰好 1 次 llm 请求、
+  `Error` 事件、唯一 `TurnEnd(error)`；既有的 `agent/compaction#failure`
+  向量（decide 脚本耗尽 → none）继续钉「低于硬阈值 turn 继续」的 R5.9 语义。

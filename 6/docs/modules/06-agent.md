@@ -109,6 +109,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **R6.14** `Error(kind=context_length)`：每个 session 最多一次自动恢复——调用注入的 `ctx_compact` 写 compact entry 后以相同请求重试；再次 `context_length` 则发 `Error` + `TurnEnd(reason=error)`，不再恢复。
 - **R6.15** 同一 session 内每个 LLM 请求的顶层 `tools` 数组集合与顺序固定：`Deps.tool_specs` 在装配期算定并逐请求复用，agent 不重排、不去重；wire 形状按 `llm_request_json` `json` 中的 `tools` 数组逐字比较（顺序变化会改变 tools hash，属缓存前缀破坏）。
 - **R6.23**（#469 对齐原版 agent.go/prompt.go）一次 prompt 的外层边界发 `prompt B/E`（args.message）、`agent_start/agent_end I`、`event_loop B/E`（turn_count）；user/assistant 消息发 `message_start/message_end I`（role/stop_reason）。三层 spanId 各由 `new_id` 分配，`parentSpanId` 串成 `prompt→agent_start→event_loop`；三层 E 在本 turn 的 `turn E` 之后、prompt 收尾时发出（对齐原版 `defer span.End()`）。jsonl 逐条落盘不丢尾部事件；perfetto 只在 `turn E` flush，故末 prompt 的尾部事件要等下一次 flush（文件切分另案）。
+- **R6.24**（#472 遗留，局部偏离 R5.9）压缩失败（`compact-llm-failed`/`failed`）且重新 decide 仍为 Force（context ≥ 硬阈值）→ 发 `Error("compact-llm-failed")` 后以 `TurnEnd(reason=error)` 终止 turn，不再循环重压；低于硬阈值保持 R5.9 no-op 继续。session WAL 完好，人工 `/compact` 或 LLM 恢复后可继续。诱因 run a1796710384673：压缩失败后带着 100k+ tokens 继续循环直至 heap 触顶。
 
 ## 6. 错误与边界
 
@@ -140,6 +141,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 | `agent/trace-order` | text + 1 tool | trace 记录中 TurnStart X(B) 早于 Tool X(B)，Tool X(E) 早于 TurnEnd X(E) |
 | `agent/injection-order` | 首轮 + 一次工具回合后的第二轮请求 | 每轮 `messages[0]` 是同一条 user prefix：`<agent:skills>` 在前、`<agent:instructions>` 在后，`\n\n` 相连，随后才是 user 输入 / tool 结果；两轮 system 内容相等且不含 `<agent:` 标签。空块省略由 `prompt/prefix-blocks` 独立覆盖 |
 | `agent/context-limit-recovery` | 第一次 context_length，压缩后第二次成功；另一路第二次仍 context_length | 成功路：WAL 有 compact entry，第二次请求含 summary，恰好 1 个 TurnEnd(done)；失败路：TurnEnd(error)，无第二次恢复 |
+| `agent/compaction-fail-hard` | 第 2 轮 Force 压缩恒失败，且 tokens 仍 ≥ 硬阈值 | `Error(compact-llm-failed)`；唯一 `TurnEnd(error)`；恰好 1 次 llm 请求；WAL 无 compact entry |
 
 运行：`make test-module M=agent`（L1）+ `make test-scenarios`（L2，组合 fake llm/tools/session）。
 
@@ -161,6 +163,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 | R6.12 | `agent/single-turn-end`, `agent/tool-loop`, `agent/max-turns` |
 | R6.13 | `agent/injection-order` |
 | R6.14 | `agent/context-limit-recovery` |
+| R6.24 | `agent/compaction-fail-hard` |
 
 ## 8. 与原版的锚点
 
