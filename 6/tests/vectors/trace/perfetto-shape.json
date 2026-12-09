@@ -1,7 +1,7 @@
 {
   "id": "trace/perfetto-shape",
   "module": "trace",
-  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/perfetto.go:36-47（WriteEvents / displayTimeUnit / traceEvents）、:66-84（name,ph,ts,pid,tid,args）；规格推导：docs/modules/08-trace.md §3 R8.6、§7（pid/tid 固定 1，字段顺序按任务约束）",
+  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/perfetto.go:36-47（WriteEvents / displayTimeUnit / traceEvents）、:66-84（name,ph,ts,pid,tid,args）；规格推导：docs/modules/08-trace.md §3 R8.6、§7（pid/tid 固定 1，字段顺序按任务约束）；R8.24 修正：产物为 {\"traceEvents\":[...]} 包装，NDJSON 会被 trace_processor 静默吞成 0 事件",
   "normalize": [
     "replace:ts=quote (TA 48-bit Int: JSON 解析前把微秒整数加引号)"
   ],
@@ -64,7 +64,7 @@
         "ok": true
       }
     ],
-    "output": "{\"name\":\"turn\",\"cat\":\"event\",\"ph\":\"B\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"kind\":\"outer\"}}\n{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219201500000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"ok\":true}}\n",
+    "output": "{\"traceEvents\":[{\"name\":\"turn\",\"cat\":\"event\",\"ph\":\"B\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"kind\":\"outer\"}},\n{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219201500000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"ok\":true}}\n]}",
     "all_lines_parse_as_json": true,
     "line_count": 2
   }

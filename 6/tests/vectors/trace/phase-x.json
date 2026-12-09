@@ -41,6 +41,6 @@
     "ts": [
       "1795219200000000"
     ],
-    "output": "{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"tool\":\"bash\"}}\n"
+    "output": "{\"traceEvents\":[{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"tool\":\"bash\"}}\n]}"
   }
 }
