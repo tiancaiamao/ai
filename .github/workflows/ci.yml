@@ -73,7 +73,17 @@ jobs:
           echo "pinning tinyactor to $sha"
           git -C tinyactor checkout --detach "$sha"
 
+      # 安装根按 6/tinyactor.lock 全文做缓存 key：lock 不变（绝大多数 PR）
+      # 直接命中，跳过下面两步从零构建（bootstrap fixed-point ×2 是 CI 大头）。
+      - name: Restore toolchain install root (ta-home)
+        id: ta-home
+        uses: actions/cache@v4
+        with:
+          path: ta-home
+          key: ta-home-${{ hashFiles('6/tinyactor.lock') }}
+
       - name: Build tinyactor toolchain
+        if: steps.ta-home.outputs.cache-hit != 'true'
         run: make -C tinyactor
 
       # 安装根契约（tinyactor #573 / PR #575）：分发单位是安装根——tavm /
@@ -86,6 +96,7 @@ jobs:
       # lib/bootstrap.tabc 最后拷，与手工拼装布局逐项一致）。
       # 裸 clone 只用于构建，不作为 TINYACTOR_HOME。
       - name: Install toolchain into install root (ta-home)
+        if: steps.ta-home.outputs.cache-hit != 'true'
         run: make -C tinyactor install PREFIX=$GITHUB_WORKSPACE/ta-home
 
       - name: Vendor pinned deps
