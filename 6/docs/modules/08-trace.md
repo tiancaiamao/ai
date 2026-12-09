@@ -57,8 +57,8 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 - **R8.2** `span_begin` 生成 spanId、发 `B`；`span_end` 发 `E` 并带上传入 fields；父子通过 `parentSpanId` 关联。
 - **R8.3** `span_begin/end` 用于 turn、compaction、prompt/agent/event_loop 与单次工具调用；工具 span 的 `duration_ms` 由 E 事件补（#469 由 X 改回 B/E）。
 - **R8.4** delta 事件为 `C`（counter）、category=`llm`：`text_delta`/`thinking_delta` fields `chars`（本片段长度）+ `delta`（本片段逐字原文，W11-3b E3 改名并补字段，锚 pkg/agent/llm_stream.go:149/167）；`tool_call_delta` fields `content_index`/`tool_call_id`/`tool_name`（锚 :186）。
-- **R8.5**（修订，R8.5-D）每条事件（emit/`B`/`E`）处理时即逐条 append 到 `trace.jsonl`（append 失败输出 WARN、事件丢弃，尽力而为）；`flush` 只整体写 `trace.perfetto.json`（可由 jsonl 重建）后返回。修订原因：旧「turn 边界整体覆盖写 jsonl」下，进程在 turn 中途崩溃会丢掉整个 turn 的 trace（运行事故 run a1796471943638：末 turn 24 次 llm_call span 随崩溃丢失），且每次 flush 全量重写随 run 时长 O(n²) 增长。
-- **R8.6** Perfetto 输出结构：`{"traceEvents":[{"name","cat","ph","ts","pid":1,"tid":1,["dur"],["s"],"args"}],"displayTimeUnit":"ms"}`；`ts` 为注入时间换算的微秒整数；每事件含 `cat`（category 字符串）；X 事件含 `dur`（毫秒字段 ×1000 微秒；读 `duration_ms`，回退 ai6 自有的 `dur_ms`）；I 事件含 `"s":"t"`（原版 perfetto.go:66-108）。
+- **R8.5**（修订，R8.5-D）每条事件（emit/`B`/`E`）处理时即逐条 append 到 `trace.jsonl`（append 失败输出 WARN、事件丢弃，尽力而为）；`flush` 只把 `trace.jsonl` 上次转换偏移起的增量逐行转换为 Chrome trace event、append 到 `trace.perfetto.json`（R8.23）后返回。修订原因：旧「turn 边界整体覆盖写 jsonl」下，进程在 turn 中途崩溃会丢掉整个 turn 的 trace（运行事故 run a1796471943638：末 turn 24 次 llm_call span 随崩溃丢失），且每次 flush 全量重写随 run 时长 O(n²) 增长。
+- **R8.6** Perfetto 产物为 **append-only jsonl 流**（R8.23 有意偏离原版 perfetto.go 的包裹格式，见 tests/ORIGIN.md）：每行一个 Chrome trace event 对象，含 `"name"/"cat"/"ph"/"ts"/"pid":1/"tid":1/"traceId"/"spanId"/"parentSpanId"/"category"/"fields"`，无外层包裹、`displayTimeUnit` 不输出；`ts` 为注入时间换算的微秒整数；每事件含 `cat`（category 字符串）；X 事件含 `dur`（毫秒字段 ×1000 微秒；读 `duration_ms`，回退 ai6 自有的 `dur_ms`）；I 事件含 `"s":"t"`（原版 perfetto.go:66-108）。Perfetto UI 对逐行 JSON trace 原生兼容。
 - **R8.7** 文件写失败：输出一条 stderr WARN，业务事件流不受影响；trace actor 继续接收事件（尽力而为）。R8.5 修订后 jsonl 的失败点在逐条 append：失败的那一行丢弃（无 buffer 重试语义，trace 本身尽力而为），后续 append 不受影响。
 - **R8.8** 不实现 `metrics` category；若收到该 category，降级为 `log` 并输出 WARN（避免旧调用方崩溃）。
 - **R8.9** 每个 turn（无论 `done` / `cancelled` / `max_turns` / 错误退出）必须恰好发一个 `turn E`；`E` 的 `fields.reason` 记录收尾原因。被取消的 turn 同样发 `E`，保证 flush 不被后续 turn 的存在与否决定。
@@ -74,6 +74,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 - **R8.20**（W11-3b E6，锚 pkg/agent/llm_stream.go:98-108/200-233）`llm_call` span fields：B 含 `model`/`provider`/`api`；E 含 `input_tokens`/`output_tokens`/`total_tokens`/`duration_ms`（及既有 prefix cache 字段）。
 - **R8.22**（#469 问题 3 的 flush 边界）`prompt E`/`agent_end`/`event_loop E` 在本 turn 的 `turn E` 之后发出（对齐原版 `defer span.End()`）；R8.5 的 jsonl 是逐条 append，所以尾部事件不会丢，perfetto 仍只在 `turn E` flush，末 prompt 的尾部事件要等下一次 flush。文件级切分/轮转不在本次范围。
 - **R8.21**（#469 问题 4，只核对不改 emit）原版 `llm_call E` 另有 `stop_reason`/`prompt_processed_tokens`/`prompt_ms`/`prompt_tokens_per_second`/`input_tokens_per_sec`/`output_tokens_per_sec`/`total_tokens_per_sec`/`first_token_ms` 与重试 `attempt`；ai6 当前未发这些字段，登记为独立字段缺口。`llm_prefix_cache_check` 仅 miss 发、命中留在 `llm_call` fields，与原版 `pkg/agent/llm_prefix_cache.go:27-33` 一致。
+- **R8.23**（#472 根治，trace actor 有界化）jsonl 是唯一事实来源（SSOT）：事件落盘后不进任何内存列表，actor 状态只剩 `spans`（未闭合集合，End 即 `dict.remove` prune）与转换偏移量 `convOff`，内存占用 = 未闭合 span 数，与 session 事件总量无关。`flush` 按上次偏移增量读 jsonl、逐行转换、append 到 perfetto 产物（格式见 R8.6）；double-end 重复 End 走丢弃分支；prune 后晚到子 span 的 parent 校验降级挂根（`parentSpanId` 空）。语义向量 `trace/span-prune`。
 
 ## 6. 错误与边界
 
@@ -90,11 +91,12 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 | `trace/span-parent` | turn B → tool X → compaction B/E → turn E | parentSpanId 关系正确；B/E 配对 |
 | `trace/phase-x` | 工具 X 带 dur_ms=12 | Perfetto 中 ph=`X`，args.dur_ms=12 |
 | `trace/counter` | 3 个 TextDelta C | Perfetto 中 3 条 ph=`C`，chars 为片段长度 |
-| `trace/perfetto-shape` | 任意 2 事件 | 输出可被 `json.parse`；含 traceEvents 与 displayTimeUnit；每事件含 cat、X 含 dur |
+| `trace/span-prune` | outer B → inner B → inner E → inner E 重复 → late B(parent=inner) → late E → outer E | double-end 不多出 E 行；late 的 parentSpanId 降级为空（挂根） |
+| `trace/perfetto-shape` | 任意 2 事件 | 每行可被 `json.parse`；无外层包裹；每事件含 cat、X 含 dur |
 | `trace/perfetto-fields` | B/X/I/log 四类事件 | cat 按 category；X 的 dur=12000µs（dur_ms=12）；I 的 s="t" |
 | `trace/events-toggle` | on/off/enable/disable/all/动态 log:*/unknown selector 序列 | 每步后 is_enabled 结果与启用集 CSV；unknown 报错 |
 | `trace/log-bridge` | warn/error log_event | JSONL 字节：name=log:warn/log:error、phase=I、category=log、fields level/source/message |
-| `trace/flush-order` | emit 若干后 flush | jsonl 先完整，perfetto 后覆盖写；文件均可读 |
+| `trace/flush-order` | emit 若干后 flush | jsonl 先完整，perfetto 后 append 增量；文件均可读 |
 | `trace/write-fail` | 注入只读目录 | stderr 含 WARN；emit 不抛异常；其他模块不受影响 |
 | `trace/metrics-degraded` | category=metrics | 写为 log；stderr WARN |
 | `trace/cancel-turn-pair` | turn B → tool.cancel X → turn E(reason=cancelled) → flush | B/E 配平，E 带 reason，jsonl 存在且可解析 |
@@ -123,6 +125,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 | R8.14 | `agent/llm-request-trace`（I 大写）、`tests/deps_test.ta#W6G A4`（compaction 即时错误 I） |
 | R8.16 | `trace/events-toggle` |
 | 边界条件（§6） | `trace/oversize-field`, `trace/deterministic` |
+| R8.23 | `trace/span-prune`, `trace/write-fail`, `trace/flush-order`, `trace/per-run-isolation` |
 
 ## 8. 与原版的锚点
 

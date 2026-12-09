@@ -95,7 +95,9 @@ fn dur_micros(e) {
   }
 }
 
-fn event_json(e) {
+// event_json: 单个事件转 Chrome trace event JSON（不带换行）。事件顺序即
+// 因果顺序，不排序；由调用方逐行拼接为 jsonl 流（R8.23）。
+pub fn event_json(e) {
   // json.write(JStr) 包装函数会被 TA 推成 Symbol；在此直接内联（同 session/format.ta）。
   // W11-3a T5：补 cat（原版 perfetto.go:66-75）；X 补 dur 微秒（:103-108）；
   // I 补 s:"t"（:97-99）。pid/tid 恒 1 为已登记偏离（ORIGIN:396）。
@@ -115,8 +117,3 @@ fn event_json(e) {
   str.concat(str.concat("{", str.join(parts, ",")), "}")
 }
 
-// to_perfetto: 事件顺序即因果顺序，不排序；输出可被 json.parse 解析。
-pub fn to_perfetto(events) {
-  str.concat(str.concat("{\"traceEvents\":[", str.join(list.map(event_json, events), ",")),
-    "],\"displayTimeUnit\":\"ms\"}")
-}

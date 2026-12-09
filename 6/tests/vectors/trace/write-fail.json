@@ -53,17 +53,14 @@
     "warn_text": "WARN trace append failed: /run/trace/write-fail/trace.jsonl",
     "calls": [
       "append:/run/trace/write-fail/trace.jsonl",
-      "write:/run/trace/write-fail/trace.perfetto.json",
       "append:/run/trace/write-fail/trace.jsonl",
-      "write:/run/trace/write-fail/trace.perfetto.json"
+      "append:/run/trace/write-fail/trace.perfetto.json"
     ],
     "jsonl": "{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"second\",\"phase\":\"I\",\"traceId\":\"tr-4\",\"spanId\":\"s2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
     "names": [
-      "first",
       "second"
     ],
     "ts": [
-      "1795219200000000",
       "1795219200010000"
     ]
   }

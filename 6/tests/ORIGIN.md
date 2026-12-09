@@ -2441,3 +2441,27 @@ sink / 并发多连接，该结构性竞态会被踩。
   命名，以及用户后续问题 4，均不实施；ai6 继续保持单一 `trace.jsonl` +
   flush 导出 `trace.perfetto.json` 的现有契约（R8.5/R8.22）。
 - issue #472（trace actor events 无界增长 / heap 耗尽）完全不处理。
+
+## R8.23 — trace actor 有界化（issue #472 根治）
+
+- 来源：issue #472（trace actor 内存 events 列表无界累积 29,965 事件 → 62MB 触顶）；
+  设计讨论定稿：jsonl 自 R8.5 起已是每事件即落盘，内存 events 列表是磁盘数据的
+  冗余副本，整个砍掉。
+- **有意偏离（perfetto 产物格式）**：原版 `perfetto.go` 输出整体
+  `{"traceEvents":[...],"displayTimeUnit":"ms"}` JSON 文档且 flush 全量覆盖写；
+  ai6 改为 **append-only 的 Chrome trace events jsonl 流**（每行一个事件对象，
+  无外层包裹，`displayTimeUnit` 不再输出）。理由：flush 改为从 jsonl 上次转换
+  偏移起的增量转换 + append，O(新增事件) 而非 O(全量)；内存态只剩未闭合 span
+  记账与转换偏移量（占用 = 未闭合 span 数，与 session 事件总量无关）。
+  Perfetto UI 对逐行 JSON trace 原生兼容；B/E 跨段匹配按 (name, tid, spanId)，
+  与包裹格式一致。**代价**：jsonl append 失败的事件不再进入 perfetto
+  （write-fail 向量相应改为从 jsonl 再生的视角，perfetto 保真度 = jsonl 保真度）。
+- **spans prune 语义等价性**：spans dict 只保留未闭合集合，End 即 `dict.remove`；
+  double-end 重复 End 走 None 分支丢弃，与旧 `ended != 0` 分支行为一致；
+  prune 后晚到子 span 的 `valid_parent` 降级挂根（perfetto 格式容忍孤儿事件）。
+  新向量 `trace/span-prune` 钉死这三条语义。
+- 涉及向量（expect 字节按新格式重生成，非改弱断言；结构断言 names/phases/ts/
+  args 不变）：`trace/perfetto-shape`、`trace/counter`、`trace/phase-x`、
+  `trace/deterministic`、`trace/flush-order`、`trace/per-run-isolation`、
+  `trace/write-fail`、`trace/perfetto-fields`、`trace/oversize-field`；
+  新增 `trace/span-prune`。

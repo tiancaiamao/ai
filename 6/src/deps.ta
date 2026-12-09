@@ -3319,17 +3319,21 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
             paths.events_path(paths.run_dir(home, run_id))
           } else { "" }
                     let _ = file_mkdir(trace_dir)
-          // review #458：非 serve（ai acp stdio）的 trace_dir 是全局 ~/.ai/traces、
+                    // review #458：非 serve（ai acp stdio）的 trace_dir 是全局 ~/.ai/traces、
           // 无 run id 隔离。旧 flush 语义是整体覆盖写，文件只含最近进程；改为
           // 逐条 append 后会跨进程无界追加，故启动时截断一次，保持旧的
           // 「只保留当前进程内容」语义（serve 路径按 run 目录隔离，不受影响）。
+          // R8.10：perfetto 产物也是 append-only jsonl 流，随 jsonl 一起截断。
           let _ = if str.length(run_id) == 0 {
-            file_write(path.join(trace_dir, "trace.jsonl"), "")
+            file_write(trace_actor.jsonl_path(trace_dir), "")
+          } else { 0 }
+          let _ = if str.length(run_id) == 0 {
+            file_write(trace_actor.perfetto_path(trace_dir), "")
           } else { 0 }
           let trace_deps = trace_actor.TraceDeps(
           fn() { str.from_int(time.now_ms()) },
           fn() { new_id(ids) },
-                    trace_actor.Fs(file_write, file_append), warn_sink)
+                    trace_actor.Fs(file_write, file_append, file_read_range), warn_sink)
           let trace = trace_actor.start(trace_dir, trace_deps)
           // W11-3a T1：开关 box 初始为默认启用集；/set 更新后由 command_deps 同步。
           let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })

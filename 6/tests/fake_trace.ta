@@ -9,6 +9,7 @@ import "tinyactor:lib/str" as str
 
 type FsWriteMsg { FsWriteMsg(path : String, content : String, reply : Pid) }
 type FsAppendMsg { FsAppendMsg(path : String, content : String, reply : Pid) }
+type FsReadMsg { FsReadMsg(path : String, offset : Int, length : Int, reply : Pid) }
 type NextIdMsg { NextIdMsg(reply : Pid) }
 type NextTsMsg { NextTsMsg(reply : Pid) }
 type WarnMsg { WarnMsg(text : String, reply : Pid) }
@@ -61,6 +62,18 @@ fn recorder(files, calls, warns, ids, times, failing) {
       let _ = send(reply, IntReply(if fail { -1 } else { 0 }))
       recorder(stored, record(calls, "append", path), warns, ids, times, next_failing)
     }
+    FsReadMsg(path, offset, length, reply) -> {
+      // read_range 语义：offset 越界返回空串（EOF），否则返回该段内容。
+      // 读不记入 calls：调用序断言只关心写。
+      let content = option.unwrap_or("", dict.get(files, path))
+      let text = if offset >= str.length(content) {
+        ""
+      } else {
+        str.substr(content, offset, length)
+      }
+      let _ = send(reply, TextReply(text))
+      recorder(files, calls, warns, ids, times, failing)
+    }
     NextIdMsg(reply) -> {
       let _ = send(reply, TextReply(head_or(ids, "")))
       recorder(files, calls, warns, tail(ids), times, failing)
@@ -105,7 +118,13 @@ pub fn new(ids, times, failing) {
       IntReply(code) -> code
     }
   }
-  FakeTrace(actor.Fs(writer, appender), pid)
+  let reader = fn(path, offset, length) {
+    let _ = send(pid, FsReadMsg(path, offset, length, self()))
+    receive {
+      TextReply(text) -> text
+    }
+  }
+  FakeTrace(actor.Fs(writer, appender, reader), pid)
 }
 
 pub fn fs(ff) {

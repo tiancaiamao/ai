@@ -1,0 +1,107 @@
+{
+  "id": "trace/span-prune",
+  "module": "trace",
+  "source": "规格推导：docs/modules/08-trace.md §5 R8.23（spans 只保留未闭合集合，已闭合即刻 prune；double-end 走 None 分支丢弃；prune 后晚到子 span 的 parent 校验降级挂根）",
+  "normalize": [],
+  "input": {
+    "dir": "/run/trace/span-prune",
+    "ids": [
+      "tr-p",
+      "span-outer",
+      "span-inner",
+      "span-late"
+    ],
+    "times": [
+      "2026-11-21T00:00:00.000Z",
+      "2026-11-21T00:00:00.010Z",
+      "2026-11-21T00:00:00.020Z",
+      "2026-11-21T00:00:00.030Z",
+      "2026-11-21T00:00:00.040Z",
+      "2026-11-21T00:00:00.050Z"
+    ],
+    "ops": [
+      {
+        "op": "begin",
+        "name": "outer",
+        "category": "event",
+        "parent": ""
+      },
+      {
+        "op": "begin",
+        "name": "inner",
+        "category": "event",
+        "parent": "span-outer"
+      },
+      {
+        "op": "end",
+        "spanId": "span-inner",
+        "fields": {
+          "duration_ms": 5
+        }
+      },
+      {
+        "op": "end",
+        "spanId": "span-inner",
+        "fields": {
+          "duration_ms": 5
+        }
+      },
+      {
+        "op": "begin",
+        "name": "late",
+        "category": "event",
+        "parent": "span-inner"
+      },
+      {
+        "op": "end",
+        "spanId": "span-late",
+        "fields": {
+          "duration_ms": 3
+        }
+      },
+      {
+        "op": "end",
+        "spanId": "span-outer",
+        "fields": {
+          "duration_ms": 50
+        }
+      },
+      {
+        "op": "flush"
+      }
+    ]
+  },
+  "expect": {
+    "span_ids": [
+      "span-outer",
+      "span-inner",
+      "span-late"
+    ],
+    "names": [
+      "outer",
+      "inner",
+      "inner",
+      "late",
+      "late",
+      "outer"
+    ],
+    "phases": [
+      "B",
+      "B",
+      "E",
+      "B",
+      "E",
+      "E"
+    ],
+    "parent_span_ids": [
+      "",
+      "span-outer",
+      "span-outer",
+      "",
+      "",
+      ""
+    ],
+    "line_count": 6,
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"outer\",\"phase\":\"B\",\"traceId\":\"tr-p\",\"spanId\":\"span-outer\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"inner\",\"phase\":\"B\",\"traceId\":\"tr-p\",\"spanId\":\"span-inner\",\"parentSpanId\":\"span-outer\",\"category\":\"event\",\"fields\":{}}\n{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"inner\",\"phase\":\"E\",\"traceId\":\"tr-p\",\"spanId\":\"span-inner\",\"parentSpanId\":\"span-outer\",\"category\":\"event\",\"fields\":{\"duration_ms\":5}}\n{\"ts\":\"2026-11-21T00:00:00.030Z\",\"name\":\"late\",\"phase\":\"B\",\"traceId\":\"tr-p\",\"spanId\":\"span-late\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{}}\n{\"ts\":\"2026-11-21T00:00:00.040Z\",\"name\":\"late\",\"phase\":\"E\",\"traceId\":\"tr-p\",\"spanId\":\"span-late\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"duration_ms\":3}}\n{\"ts\":\"2026-11-21T00:00:00.050Z\",\"name\":\"outer\",\"phase\":\"E\",\"traceId\":\"tr-p\",\"spanId\":\"span-outer\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"duration_ms\":50}}\n"
+  }
+}
