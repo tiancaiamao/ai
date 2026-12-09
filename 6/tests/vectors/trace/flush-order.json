@@ -61,9 +61,9 @@
     "calls": [
       "append:/run/trace/flush-order/trace.jsonl",
       "append:/run/trace/flush-order/trace.jsonl",
-      "write:/run/trace/flush-order/trace.perfetto.json",
+      "append:/run/trace/flush-order/trace.perfetto.json",
       "append:/run/trace/flush-order/trace.jsonl",
-      "write:/run/trace/flush-order/trace.perfetto.json"
+      "append:/run/trace/flush-order/trace.perfetto.json"
     ],
     "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a\",\"phase\":\"I\",\"traceId\":\"tr-3\",\"spanId\":\"s1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"b\",\"phase\":\"I\",\"traceId\":\"tr-3\",\"spanId\":\"s2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"c\",\"phase\":\"I\",\"traceId\":\"tr-3\",\"spanId\":\"s3\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":3}}\n",
     "names": [
@@ -76,6 +76,6 @@
       "1795219200010000",
       "1795219200020000"
     ],
-    "perfetto": "{\"traceEvents\":[{\"name\":\"a\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":1}},{\"name\":\"b\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":2}},{\"name\":\"c\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":3}}],\"displayTimeUnit\":\"ms\"}"
+    "perfetto": "{\"name\":\"a\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":1}}\n{\"name\":\"b\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":2}}\n{\"name\":\"c\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":3}}\n"
   }
 }

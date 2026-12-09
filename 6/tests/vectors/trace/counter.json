@@ -49,6 +49,6 @@
       "1795219200010000",
       "1795219200020000"
     ],
-    "output": "{\"traceEvents\":[{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":3}},{\"name\":\"ThinkingDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":2}},{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":4}}],\"displayTimeUnit\":\"ms\"}"
+    "output": "{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":3}}\n{\"name\":\"ThinkingDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":2}}\n{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":4}}\n"
   }
 }

@@ -35,8 +35,6 @@
     ]
   },
   "expect": {
-    "json_parse_ok": true,
-    "displayTimeUnit": "ms",
     "names": [
       "turn",
       "tool.exec"
@@ -66,6 +64,8 @@
         "ok": true
       }
     ],
-    "output": "{\"traceEvents\":[{\"name\":\"turn\",\"cat\":\"event\",\"ph\":\"B\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"kind\":\"outer\"}},{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219201500000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"ok\":true}}],\"displayTimeUnit\":\"ms\"}"
+    "output": "{\"name\":\"turn\",\"cat\":\"event\",\"ph\":\"B\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"kind\":\"outer\"}}\n{\"name\":\"tool.exec\",\"cat\":\"tool\",\"ph\":\"X\",\"ts\":1795219201500000,\"pid\":1,\"tid\":1,\"dur\":12000,\"args\":{\"dur_ms\":12,\"ok\":true}}\n",
+    "all_lines_parse_as_json": true,
+    "line_count": 2
   }
 }

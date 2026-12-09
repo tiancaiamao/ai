@@ -45,7 +45,7 @@
     ],
     "repeat": 100,
     "hash_same": true,
-    "hash": "ce8121e1d371bc2b6f27ba8018d77cd4ac572235b3e1e764ad6f4e04d0f45ed8",
-    "output": "{\"traceEvents\":[{\"name\":\"later-ts-first\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":1}},{\"name\":\"earlier-ts-second\",\"cat\":\"log\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":2}}],\"displayTimeUnit\":\"ms\"}"
+    "hash": "5e36c219930e29ed045d5bbb3ce8bc53fe3249e0f14dc315a2efa3c484d29ebe",
+    "output": "{\"name\":\"later-ts-first\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":1}}\n{\"name\":\"earlier-ts-second\",\"cat\":\"log\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"seq\":2}}\n"
   }
 }
