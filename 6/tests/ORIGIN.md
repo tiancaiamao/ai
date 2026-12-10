@@ -2539,3 +2539,5 @@ sink / 并发多连接，该结构性竞态会被踩。
   全量 24199 字节逐字保存）。
 - 测试基建：`tests/trace_test.ta` 的 `repeat_text` 由 fold 逐字符拼接（O(n²)，
   1MB 输入跑不完）改为倍增拼接。
+
+| `deps/session-ai-cwd` | 原源码/原版锚点 | 原版 `pkg/app/rpc_session_handlers.go:394`（`AIWorkingDir: app.ws.GetCWD()`）、`pkg/tools/workspace.go:36`（`GetCWD` 返回当前 cwd）、`pkg/app/render.go:226`（逐字渲染）；对照 ai6 `src/deps.ta#command_deps` 旧值硬编码 `home` | 无 | `tests/vectors/deps/session-ai-cwd.json`；`tests/deps_test.ta#session_ai_cwd_vector` | `/session` 的 `ai-cwd` 取当前工作目录（原版语义，随 `/resume`、`change_workspace` 变化），不是 HOME；生产装配把已有 `meta_cwd` cell 的 getter 注入 `command_deps`，不引入新状态源。向量断言初始 cwd 与 cell 更新后的 cwd 两次都逐字命中。 |
