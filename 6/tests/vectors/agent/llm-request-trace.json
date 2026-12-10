@@ -42,7 +42,7 @@
    "message_end|I|id-4|id-3|",
    "turn_start|I|id-1||",
    "llm_request_json|I|id-1|id-1|",
-   "text_delta|C|id-1|id-1|chars=2",
+   "text_delta|I|id-1|id-1|chars=2",
    "message_start|I|id-4|id-3|",
    "message_end|I|id-4|id-3|",
    "turn_end|I|id-1||",
@@ -62,7 +62,7 @@
    "llm_call|B|llm",
    "llm_request_json|I|llm",
    "llm_prefix_cache_check|I|llm",
-   "text_delta|C|llm",
+   "text_delta|I|llm",
    "llm_call|E|llm",
    "message_start|I|event",
    "message_end|I|event",
@@ -86,7 +86,7 @@
    "done"
   ],
   "text_delta_fields": [
-   "text_delta|C|{\"chars\":2,\"delta\":\"ok\"}"
+   "text_delta|I|{\"chars\":2,\"delta\":\"ok\"}"
   ]
  }
 }
