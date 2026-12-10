@@ -1,0 +1,29 @@
+{
+  "id": "trace/field-verbatim",
+  "module": "trace",
+  "source": "规格推导：docs/modules/08-trace.md §6 + R8.13（单条事件 <=1MB 时 fields 字符串逐字保存、无 truncated；原版 pkg/llm/client.go:157-163 逐字全存 jsonBody）；用户验收：22KB llm_request_json 不得截断，run a1796829333808",
+  "normalize": [],
+  "input": {
+    "ts": "2026-11-21T00:00:00.000Z",
+    "name": "llm_request_json",
+    "phase": "I",
+    "traceId": "tr-9",
+    "spanId": "s-9",
+    "parentSpanId": "s-1",
+    "category": "llm",
+    "unit": "y",
+    "length": 22000,
+    "raw": "raw<&>\"value"
+  },
+  "expect": {
+    "blob_length": 22000,
+    "blob_prefix": "yyyyyyyyyy",
+    "raw": "raw<&>\"value",
+    "truncated": false,
+    "line_count": 1,
+    "jsonl_hash": "7c05e7945766dfc16cf3e7edebaa68f5f2ab845f8c3947a9b69e17390a385a47",
+    "perfetto_blob_length": 22000,
+    "perfetto_truncated": false,
+    "perfetto_ts": "1795219200000000"
+  }
+}

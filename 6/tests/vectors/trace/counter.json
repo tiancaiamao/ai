@@ -1,7 +1,7 @@
 {
   "id": "trace/counter",
   "module": "trace",
-  "source": "原源码 /Users/genius/project/ai/pkg/traceevent/types.go:29-34（PhaseCounter）、/Users/genius/project/ai/pkg/llm/types.go:GetEventType() 的 TextDelta/ThinkingDelta；规格推导：docs/modules/08-trace.md §5 R8.4、§7（C 事件 fields.chars = 片段长度）",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/llm_stream.go:149/167 + pkg/traceevent/trace.go:19-33（traceevent.Log → PhaseInstant）、/Users/genius/project/ai/pkg/llm/types.go:GetEventType() 的 TextDelta/ThinkingDelta；规格推导：docs/modules/08-trace.md §5 R8.4、§7（I 事件 fields.chars = 片段长度；C 相位偏离已回退——Perfetto counter 不接受字符串 args，实证 run a1796829333808）",
   "normalize": [
     "replace:ts=quote (TA 48-bit Int: JSON 解析前把微秒整数加引号)"
   ],
@@ -35,9 +35,9 @@
       "TextDelta"
     ],
     "phases": [
-      "C",
-      "C",
-      "C"
+      "I",
+      "I",
+      "I"
     ],
     "chars": [
       3,
@@ -49,6 +49,6 @@
       "1795219200010000",
       "1795219200020000"
     ],
-    "output": "{\"traceEvents\":[{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":3}},\n{\"name\":\"ThinkingDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":2}},\n{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"C\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"args\":{\"chars\":4}}\n]}"
+    "output": "{\"traceEvents\":[{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"chars\":3}},\n{\"name\":\"ThinkingDelta\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200010000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"chars\":2}},\n{\"name\":\"TextDelta\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200020000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"chars\":4}}\n]}"
   }
 }

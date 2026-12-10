@@ -120,7 +120,7 @@
      "compaction_end|I|id-1|id-1|",
      "compaction|E|id-5|id-1|",
      "llm_request_json|I|id-1|id-1|",
-     "text_delta|C|id-1|id-1|chars=9",
+     "text_delta|I|id-1|id-1|chars=9",
      "message_start|I|id-4|id-3|",
      "message_end|I|id-4|id-3|",
      "turn_end|I|id-1||",

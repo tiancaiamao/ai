@@ -840,7 +840,8 @@ fn run_vector(path) {
     expect_if_list(v, path, e, "wal_key_sets", wal_key_sets(entries)) +
     expect_if_list(v, path, e, "wal_stop_reasons", wal_field_values(entries, "stopReason")) +
     expect_if_list(v, path, e, "wal_tool_names", wal_field_values(entries, "toolName")) +
-    expect_if_trace(v, path, e, ff) +
+        expect_if_trace(v, path, e, ff) +
+    expect_request_contains(v, path, e, ff) +
     expect_if_wire_tools(v, path, e, ff) +
     expect_if_trace_fields(v, path, e, ff) +
     expect_actor_pid(v, path, e, ff) +
@@ -1301,7 +1302,8 @@ fn main() {
     run_vector("tests/vectors/agent/runtime-state-tool-round.json") +
     run_runtime_state_vector("tests/vectors/agent/runtime-state-snapshot-edge.json") +
     run_vector("tests/vectors/agent/trace-order.json") +
-        run_vector("tests/vectors/agent/llm-request-trace.json") +
+                run_vector("tests/vectors/agent/llm-request-trace.json") +
+            run_vector("tests/vectors/agent/llm-request-trace-oversize.json") +
             run_vector("tests/vectors/agent/tool-order-hash.json") +
     run_vector("tests/vectors/agent/trace-event-catalog.json") +
     run_vector("tests/vectors/agent/llm-call-fields.json") +

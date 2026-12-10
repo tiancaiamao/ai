@@ -71,7 +71,7 @@
    "message_end|I|id-4|id-3|",
    "turn_start|I|id-1||",
    "llm_request_json|I|id-1|id-1|",
-   "tool_call_delta|C|id-1|id-1|",
+   "tool_call_delta|I|id-1|id-1|",
    "tool_start|I|t1|id-1|",
    "tool_execution|B|t1|id-1|",
    "tool_execution_start|I|t1|id-1|",
@@ -79,7 +79,7 @@
    "tool_end|I|t1|id-1|",
    "tool_execution|E|t1|id-1|",
    "llm_request_json|I|id-1|id-1|",
-   "text_delta|C|id-1|id-1|chars=4",
+   "text_delta|I|id-1|id-1|chars=4",
    "message_start|I|id-4|id-3|",
    "message_end|I|id-4|id-3|",
    "turn_end|I|id-1||",
@@ -98,10 +98,10 @@
    "done"
   ],
   "text_delta_fields": [
-   "text_delta|C|{\"chars\":4,\"delta\":\"done\"}"
+   "text_delta|I|{\"chars\":4,\"delta\":\"done\"}"
   ],
   "tool_call_delta_fields": [
-   "tool_call_delta|C|{\"content_index\":-1,\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}"
+   "tool_call_delta|I|{\"content_index\":-1,\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}"
   ],
   "tool_execution_start_fields": [
    "tool_execution_start|I|{\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}"
