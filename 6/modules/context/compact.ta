@@ -633,12 +633,15 @@ fn backoff_ms(attempt) {
 }
 
 fn summary_request(old, recent, deps) {
+  // A1（run a1796906 修复）：shape 路径此前完全绕过 truncate_summary_input，
+  // 加上生产 wiring 的 toolResultChars=0，摘要输入无界 → 上游限流快速失败。
+  // 两条路径同源截断；chars<=0 时 truncate_text 原样返回（测试兼容）。
+  let bounded = truncate_summary_input(old, tool_result_chars(deps))
   if has_shape(deps) {
-    summary_request_for(shape_of(deps), old)
+    summary_request_for(shape_of(deps), bounded)
   } else {
     SummaryRequest(SUMMARY_PROMPT,
-      messages.build_llm_messages(truncate_summary_input(old, tool_result_chars(deps)),
-        system_of(deps)))
+      messages.build_llm_messages(bounded, system_of(deps)))
   }
 }
 
@@ -651,8 +654,12 @@ fn try_summary(old, recent, deps, attempt) {
       if is_retryable(e) && attempt < 3 {
         match plan {
           SummaryPlan(maxAttempts, _, _) -> {
-            let _ = emit(deps, Error(str.concat("summary-retry:", str.concat(str.from_int(attempt),
-              str.concat(":", str.from_int(backoff_ms(attempt)))))))
+            let _ = emit(deps, Error(str.concat("summary-retry:",
+              str.concat(str.from_int(attempt),
+                str.concat(":", str.concat(str.from_int(backoff_ms(attempt)),
+                  // A2（run a1796906 修复）：退避事件追加底层错误 kind，
+                  // 生产 trace 的 error 字段可观测真实失败原因。
+                  str.concat(":", e)))))))
             if attempt + 1 <= maxAttempts {
               try_summary(old, recent, deps, attempt + 1)
             } else {
@@ -704,14 +711,14 @@ fn full_compact(msgs, deps, idle) {
       let _ = emit(deps, CompactionStart)
     }
     match try_summary(old, recent, deps, 1) {
-      result.Err(_) -> {
-        if idle { idle_failure(before, msgs, deps) } else { failure(before, msgs, recent, deps) }
+      result.Err(e) -> {
+        if idle { idle_failure(before, msgs, deps, e) } else { failure(before, msgs, recent, deps, e) }
       }
       result.Ok(sr) -> {
         match sr {
           SummaryResult(summary, _, tooLarge) -> {
             if tooLarge {
-              if idle { idle_failure(before, msgs, deps) } else { failure(before, msgs, recent, deps) }
+              if idle { idle_failure(before, msgs, deps, "") } else { failure(before, msgs, recent, deps, "") }
             } else {
               let paired = pair_recent(recent, old)
               let note = archive_note(shape_run_id(shape), shape_session_dir(shape))
@@ -754,11 +761,11 @@ pub fn compact(msgs, deps) {
         let before = budget.estimate_tokens(system_of(deps), tools_of(deps), msgs)
         let _ = emit(deps, CompactionStart)
         match try_summary(old, recent, deps, 1) {
-          result.Err(_) -> failure(before, msgs, recent, deps)
+          result.Err(e) -> failure(before, msgs, recent, deps, e)
           result.Ok(sr) -> {
             match sr {
               SummaryResult(summary, _, tooLarge) -> {
-                if tooLarge { failure(before, msgs, recent, deps) } else {
+                if tooLarge { failure(before, msgs, recent, deps, "") } else {
                   let paired = pair_recent(recent, old)
                   let kept = list.append(cons(summary_message(summary), nil), paired)
                   let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
@@ -787,12 +794,12 @@ pub fn idle_compact(msgs, deps) {
         let before = budget.estimate_tokens(system_of(deps), tools_of(deps), msgs)
         let _ = emit(deps, CompactionStartSource("idle"))
         match try_summary(old, recent, deps, 1) {
-          result.Err(_) -> idle_failure(before, msgs, deps)
+          result.Err(e) -> idle_failure(before, msgs, deps, e)
           result.Ok(sr) -> {
             match sr {
               SummaryResult(summary, _, tooLarge) -> {
                 if tooLarge {
-                  idle_failure(before, msgs, deps)
+                  idle_failure(before, msgs, deps, "")
                 } else {
                   let paired = pair_recent(recent, old)
                   let kept = list.append(cons(summary_message(summary), nil), paired)
@@ -812,15 +819,25 @@ pub fn idle_compact(msgs, deps) {
   }
 }
 
-fn idle_failure(before, msgs, deps) {
-  let _ = emit(deps, CompactionEndSource("", before, before, "idle", "compact-llm-failed"))
+// A2（run a1796906 修复）：底层错误 kind 透传进终局事件文本；
+// err 为空（摘要成功但仍超 hard limit 的二段调用）保持原文本。
+fn failure_reason(err) {
+  if str.length(err) == 0 {
+    "compact-llm-failed"
+  } else {
+    str.concat("compact-llm-failed:", err)
+  }
+}
+
+fn idle_failure(before, msgs, deps, err) {
+  let _ = emit(deps, CompactionEndSource("", before, before, "idle", failure_reason(err)))
   CompactResult("", before, before, list.length(msgs), list.length(msgs),
     "compact-llm-failed", msgs)
 }
 
 // W6-D2: 摘要失败不改内存上下文，也不截断成最近 N 条。
-fn failure(before, msgs, _, deps) {
-  let _ = emit(deps, Error("compact-llm-failed"))
+fn failure(before, msgs, _, deps, err) {
+  let _ = emit(deps, Error(failure_reason(err)))
   CompactResult("", before, before, list.length(msgs), list.length(msgs),
     "failed", msgs)
 }
