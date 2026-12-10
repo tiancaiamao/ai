@@ -78,7 +78,7 @@ pub fn usage(cmd) {
     str.join(["usage: ai serve --id <id> --id-file <path> [options]",
       "  --id <id>            run id（默认自动生成）",
       "  --id-file <path>     id-file 路径（默认 ~/.ai/runs/<id>/id.json）",
-      "  --role <role>        agent 角色（default coder）",
+            "  --role <role>        agent 角色（默认空，走全局 skill stats）",
       "  --name <name>        run 名称（默认 id 前 8 位）",
       "  --input-file <path>  初始 prompt 文件（默认从 stdin 读）",
       "  --model <provider/id>  模型（默认 config 模型）",

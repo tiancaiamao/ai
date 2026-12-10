@@ -24,7 +24,7 @@
         "--model",
         "--timeout",
         "--help",
-        "default coder"
+                "默认空，走全局 skill stats"
       ],
       "send": [
         "--id",

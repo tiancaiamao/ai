@@ -167,8 +167,9 @@ fn start_flags(f, deps, id_file) {
   let id = if str.length(raw_id) == 0 { ctl.deps_new_id(deps) } else { raw_id }
   let raw_name = flags.string(f, "name", "")
   let name = if str.length(raw_name) == 0 { first_eight(id) } else { raw_name }
-  let raw_role = flags.string(f, "role", "")
-  let role = if str.length(raw_role) == 0 { "coder" } else { raw_role }
+    // Go leaves role empty unless --role/AI_ROLE is set; run.json must not invent
+  // "coder" or it misreports the stats path (role file vs global).
+  let role = flags.string(f, "role", "")
   let input_file = flags.string(f, "input-file", "")
   if str.length(input_file) == 0 {
     start_after_input(f, deps, id_file, id, name, role, option.None)

@@ -2013,6 +2013,109 @@
      "writes": 5,
      "renames": 5
     }
+   },
+   {
+    "name": "go-real-file-decode",
+    "skills": [
+     {
+      "name": "tmux",
+      "description": "d-tmux",
+      "path": "/skills/tmux/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "cold",
+      "description": "d-cold",
+      "path": "/skills/cold/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": null,
+    "disk": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 55,
+     "entries": {
+      "tmux": {
+       "name": "tmux",
+       "count": 24,
+       "score": 2.2961,
+       "lastDecay": 55,
+       "lastUsed": "2026-12-10T13:12:23.664332+08:00",
+       "lastShown": "2026-12-05T18:13:38.713038+08:00"
+      },
+      "cold": {
+       "name": "cold",
+       "count": 1,
+       "score": 0.5,
+       "lastDecay": 54,
+       "lastUsed": "0001-01-01T00:00:00Z",
+       "lastShown": "0001-01-01T00:00:00Z"
+      }
+     }
+    },
+    "ops": [
+     {
+      "op": "save"
+     }
+    ],
+    "expect": {
+     "calls": [
+      "read:<stats>",
+      "write:<stats>.tmp",
+      "rename:<stats>.tmp:<stats>"
+     ],
+     "reads": 1,
+     "writes": 1,
+     "renames": 1,
+     "scores": {
+      "tmux": 2.2961,
+      "cold": 0.420448
+     },
+     "counts": {
+      "tmux": 24,
+      "cold": 1
+     },
+     "last_used": {
+      "tmux": 1796879543,
+      "cold": 0
+     },
+     "last_shown": {
+      "tmux": 1796465618,
+      "cold": 0
+     },
+     "file": {
+      "decay_step": 55,
+      "entries": {
+       "tmux": {
+        "score": 2.2961,
+        "count": 24,
+        "lastDecay": 55,
+        "lastUsed": 1796879543,
+        "lastShown": 1796465618
+       },
+       "cold": {
+        "score": 0.420448,
+        "count": 1,
+        "lastDecay": 55,
+        "lastUsed": 0,
+        "lastShown": 0
+       }
+      }
+     }
+    }
    }
   ]
  }

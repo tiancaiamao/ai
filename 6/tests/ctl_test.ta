@@ -2576,7 +2576,8 @@ fn main() {
 
 
     run_flags("tests/vectors/ctl/flags.json") +
-        run_serve_idfile("tests/vectors/ctl/serve-idfile.json") +
+            run_serve_idfile("tests/vectors/ctl/serve-idfile.json") +
+    run_serve_idfile("tests/vectors/ctl/serve-idfile-no-role.json") +
     run_run_json_shape_w31("tests/vectors/ctl/run-json-shape-w31.json") +
     run_ls_scan_w31("tests/vectors/ctl/ls-scan-six-w31.json") +
     run_ls_reconcile_w31("tests/vectors/ctl/ls-pid-failed-w31.json") +
