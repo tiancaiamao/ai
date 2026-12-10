@@ -447,9 +447,56 @@ fn run_serve_model_l1(path) {
   f1 + f2 + f3 + f4
 }
 
+// HistoryMessage 的确定性标签（测试用）：窗口相等性比较输入。
+fn hm_label(m) {
+  match m {
+    acp.HistoryUser(t) -> str.concat("user|", t)
+    acp.HistoryAgent(t) -> str.concat("agent|", t)
+    acp.HistoryThought(t) -> str.concat("thought|", t)
+    acp.HistoryTool(i, n, a, r, ok) -> str.concat("tool|", str.concat(i,
+      str.concat("|", str.concat(n, str.concat("|", str.from_int(if ok { 1 } else { 0 }))))))
+    acp.HistoryTurnEnd(r) -> str.concat("end|", r)
+    acp.HistorySkip -> "skip"
+    acp.CommandEntry(n, _) -> str.concat("cmd|", n)
+  }
+}
+
+// B 回归（run a1796906 修复）：acp_history_bounded 的回放有界化。
+// 故障模式：handle_load 在 acp-server actor 内全量物化 1109 条历史 → arena OOM。
+// 修复后：read_messages 在短命 worker 内跑，且 messages 先做尾部窗口截断
+// （ACP_REPLAY_TAIL=400）：窗口外（更老的）消息不得进入回放，窗口内语义不变。
+fn check_history_bounded() {
+    let id = "acp/history-bounded"
+  // 410 条可见 user 消息 > 窗口 400：头 10 条（older-head-*）必须被截掉。
+  let messages = history_users(410, 0)
+  let ups = main.acp_history_bounded(fn() { messages })
+    let expected = main.acp_history_from_messages(history_users(400, 10))
+  let f1 = harness.expect_list_str(lab(id, "window == tail(400) history"),
+    list.map(hm_label, ups), list.map(hm_label, expected))
+    let labels = list.map(hm_label, ups)
+  let f2 = e_str(id, "window keeps last tail message", list.nth(labels, 399),
+    "user|tail-msg-409")
+  let f3 = e_str(id, "window drops head message", list.nth(labels, 0),
+    "user|tail-msg-10")
+  f1 + f2 + f3
+}
+
+// 造 n 条可见 user 消息，序号从 from 开始：older-head-* / tail-msg-* 可区分窗口内外。
+fn history_users(n, from) {
+  if n <= 0 {
+    nil
+  } else {
+    let name = if from < 10 { str.concat("older-head-", str.from_int(from)) } else {
+      str.concat("tail-msg-", str.from_int(from))
+    }
+    cons(store_msg(name, json.JNull), history_users(n - 1, from + 1))
+  }
+}
+
 pub fn run() {
   run_replay_adapter() + run_dangling() + check_runtime_state_skip() +
   check_store_metadata_kind_skip() + check_injected_runtime_skip() +
+  check_history_bounded() +
   run_completed_turn_replay("tests/vectors/acp/replay-completed-turn.json") +
   run_stop_reason_set("tests/vectors/acp/replay-stop-reason-set.json") +
   run_model_switch() + run_serve_model_vector() +

@@ -2247,6 +2247,66 @@ pub fn acp_history_from_messages(messages) {
   } else { history }
 }
 
+// ---- B（run a1796906 修复）：ACP 回放有界化 ----
+// 故障模式：handle_new / handle_load 在 acp-server actor（64MiB arena）内同步跑
+// read_messages() 全量解析（实测 1.36MB / 1109 条）+ acp_history_from_messages
+// 物化 + State.history + protocol.replay 更新帧，多份表示同时驻留 → arena OOM
+// （crash.log: watchdog acp-server exited reason=crash:oom）。
+// 修法两层：
+// 1. 解析/物化移入短命 worker actor，回包即返回，worker arena 随死亡释放；
+// 2. messages 先做尾部窗口截断（只回放近期窗口；与原版全量回放的有意偏离，
+//    已登记 tests/ORIGIN.md）。
+const ACP_REPLAY_TAIL = 400
+
+type AcpHistoryGo { AcpHistoryGo(reply : Pid) }
+type AcpHistoryDone { AcpHistoryDone(updates : List(acp.HistoryMessage)) }
+
+// 短命 worker：单次请求-回包后返回（actor 函数结束 = arena 释放）。
+fn acp_history_worker(read_messages) {
+  receive {
+    AcpHistoryGo(reply) -> {
+      let updates = acp_history_from_messages(acp_history_tail(read_messages(),
+        ACP_REPLAY_TAIL))
+      let _ = send(reply, AcpHistoryDone(updates))
+      0
+    }
+  }
+}
+
+fn acp_history_wait() {
+  match recv() {
+    AcpHistoryDone(updates) -> updates
+    _ -> acp_history_wait()
+  }
+}
+
+// 尾部窗口：只保留最后 n 条消息（保持原顺序）。
+fn acp_history_tail(messages, n) {
+  let count = list.length(messages)
+  if count <= n {
+    messages
+  } else {
+    acp_drop_front(count - n, messages)
+  }
+}
+
+fn acp_drop_front(n, messages) {
+  if n <= 0 {
+    messages
+  } else {
+    match messages {
+      cons(_, rest) -> acp_drop_front(n - 1, rest)
+      nil -> nil
+    }
+  }
+}
+
+pub fn acp_history_bounded(read_messages) {
+  let worker = spawn(fn { acp_history_worker(read_messages) })
+  let _ = send(worker, AcpHistoryGo(self()))
+  acp_history_wait()
+}
+
 // provider/id 与原版 ResolveModelOption 一致；纯 id 按 config.find_model 解析。
 pub fn acp_model_from_value(cfg, value) {
   let slash = str.index_of(value, "/")
@@ -2301,13 +2361,13 @@ pub fn acp_runtime(rd, owner) {
       file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
     }
   }
-  let history = fn(sid) {
+    let history = fn(sid) {
     let _ = send(sids, SetSid(sid))
     // D8：UI replay 仍读磁盘全量；先切 deps 的 sid_box，避免新进程里读到空会话。
     let _ = deps.set_session_id(rd, sid)
     match deps.command_deps_of(rd) {
       commands.Deps(commands.Read(_, _, _, read_messages, _, _), _) ->
-        acp_history_from_messages(read_messages())
+        acp_history_bounded(read_messages)
     }
   }
   let hydrate_session = fn(load_sid, sink) {
