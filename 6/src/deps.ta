@@ -279,7 +279,7 @@ pub fn home_of(rd) {
 pub fn agent_deps_of(rd) {
   match rd { RealDeps(_, _, _, _, _, _, d, _, _, _, _, _) -> d }
 }
-// wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP depref 初始值必须用它。
+// wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP turn / hydrate 逐次取它，避免旧模型快照。
 pub fn agent_deps_current(rd) {
   match rd {
     RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> {
