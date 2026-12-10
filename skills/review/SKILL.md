@@ -208,7 +208,7 @@ REVIEW_OUT="/tmp/review-${COMMIT}.json"
 
 ## ⚠️ 常见错误
 
-Spawn/watch/kill 的常见陷阱详见 `subagent` 技能 Common Pitfalls 章节。Review 特有的错误：
+Spawn/watch/kill 的常见陷阱详见 `subagent` 技能的 `references/troubleshooting.md`（Common Pitfalls 对照表）。Review 特有的错误：
 
 | 错误 | 说明 |
 |------|------|
