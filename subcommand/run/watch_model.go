@@ -410,10 +410,21 @@ func WatchSubcommand() {
 	idFlag := fs.String("id", "", "run ID or prefix (auto-selects by cwd if omitted)")
 	sinceFlag := fs.Int64("since", -1, "start reading from byte offset (machine-readable mode). Use 0 for beginning.")
 	followFlag := fs.Bool("follow", false, "follow mode: continuously stream events until the turn ends (machine-readable)")
-	watchTimeoutFlag := fs.Duration("timeout", defaultFollowWatchTimeout, "with --follow: max duration to wait before giving up (default 10m; 0 means no time limit)")
+	watchTimeoutFlag := fs.Duration("timeout", defaultFollowWatchTimeout, "max duration to wait before giving up (follow mode: default 10m; TUI mode: only when set explicitly; 0 means no time limit)")
 	prettyFlag := fs.Bool("pretty", false, "with --follow: format output as readable conversation instead of raw JSONL")
 	summaryFlag := fs.Bool("summary", false, "with --follow --pretty: only show final assistant text (no intermediate thinking/tools)")
 	fs.Parse(os.Args[1:])
+
+	// TUI watch (no --follow/--since) honors --timeout only when explicitly
+	// set: auto-quit after the duration so scripted watch calls don't block
+	// forever. Default (unset) keeps the old behavior — interactive TUI watch
+	// runs until the user quits.
+	timeoutExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			timeoutExplicit = true
+		}
+	})
 
 	machineMode := *followFlag || *sinceFlag >= 0
 
@@ -476,6 +487,10 @@ func WatchSubcommand() {
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	go model.consumeACP(client.Updates(), p)
 
+	if *watchTimeoutFlag > 0 && timeoutExplicit {
+		quitAfterTimeout(p, *watchTimeoutFlag)
+	}
+
 	// Replay persisted history. The agent rejects the replay while a prompt
 	// is in flight — in that case show live updates only.
 	if err := client.LoadSession(sid); err != nil {
@@ -486,6 +501,18 @@ func WatchSubcommand() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// quitAfterTimeout quits the TUI watch program after d. tea.Program.Quit is
+// safe to call from another goroutine (see bubbletea docs).
+func quitAfterTimeout(p interface{ Quit() }, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	go func() {
+		time.Sleep(d)
+		p.Quit()
+	}()
 }
 
 // consumeACP pumps ACP updates from the client into the tea program. It runs

@@ -436,3 +436,33 @@ func stripAnsi(s string) string {
 	}
 	return string(result)
 }
+
+// --- TUI watch --timeout ---
+
+type fakeQuitter struct {
+	quitCalled bool
+}
+
+func (f *fakeQuitter) Quit() { f.quitCalled = true }
+
+func TestQuitAfterTimeout_FiresQuit(t *testing.T) {
+	fq := &fakeQuitter{}
+	quitAfterTimeout(fq, 20*time.Millisecond)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !fq.quitCalled && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !fq.quitCalled {
+		t.Fatal("expected Quit to be called after the timeout duration")
+	}
+}
+
+func TestQuitAfterTimeout_ZeroDisables(t *testing.T) {
+	fq := &fakeQuitter{}
+	quitAfterTimeout(fq, 0)
+	time.Sleep(30 * time.Millisecond)
+	if fq.quitCalled {
+		t.Fatal("Quit must not be called when timeout is 0")
+	}
+}
