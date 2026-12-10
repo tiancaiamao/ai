@@ -2538,3 +2538,25 @@ sink / 并发多连接，该结构性竞态会被踩。
   全量 24199 字节逐字保存）。
 - 测试基建：`tests/trace_test.ta` 的 `repeat_text` 由 fold 逐字符拼接（O(n²)，
   1MB 输入跑不完）改为倍增拼接。
+
+## R2.12 — transport 读失败原因透传 + 零发射整流重试 + llm_call 错误/取消闭合（PR #486）
+
+- 来源：用户验收 bug 报告（run 级 trace 只见裸 `transport read failed`，llm_call
+  span B 无 E）：z.ai 提供方瞬时 RST —— HTTP 头已到、SSE body 读阶段被 reset，
+  稍后重放同一请求成功，属零 delta 的可整流瞬时故障。
+- **deps.ta**：新增 `io_reason(op, e)`（与 `connect_reason` 同思路）——
+  `ConnErr('timeout)` → `"timeout"`，`IoErr(errno)` → `"socket read failed
+  (errno 54)"` 等；`llm_read`/`llm_write` 八个失败分支改走该映射，不再压扁原因。
+- **llm/client.ta**：`Body`/`Step` 增 `emitted`（是否已向 caller 发射过事件）。
+  `sse_loop`/`error_loop` 读失败：超时或已有发射 → 终态 `Error`；**零发射**
+  transport 失败 → 断开连接按 `is_retryable("transport",…)` 整流重试（R2.11
+  预算共享与上限 1 不变）。非 2xx 的 error body 读失败也重试（status 保留参与
+  可重试判定，401/403 仍不重试）。R2.11-D「流中不重试」口径收窄为「流中超时 /
+  已发射后不重试」；零发射的流中 transport 读失败同头阶段待遇。
+- **agent/loop.ta**：consume 的不可恢复 `llm.Error` 与 `InnerCancel` 分支发
+  `llm_call|E|llm`（新 `emit_llm_call_error_end`，fields 只含
+  `duration_ms`/`error_kind`/`error_message`，spanId 同 B）；`context_length`
+  可恢复分支保持 span 开由 finish 闭合。见 08-trace.md R8.20b。
+- 向量：`agent/llm-response-json` error 场景 shapes 重钉——
+  `llm_response_json|I|llm` 之后插 `llm_call|E|llm`（闭合证据）；其余向量不变
+  （成功路径 E 序列不变，fake server 向量不触发新重试路径）。

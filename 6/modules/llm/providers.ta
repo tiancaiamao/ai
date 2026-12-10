@@ -342,7 +342,8 @@ pub fn is_retryable(kind : String, status : Int) -> Bool {
     // 函数判 true —— compact.ta 的 summary 请求复用 is_retryable，流中
     // EOF/TLS 错误会因此最多重试 3 次（每次新 stream actor、丢弃部分文本）。
     // 行为安全且更贴近原版 auto-retry，见 ORIGIN.md FIX-OBSERVED；client
-    // 自身的整流重试仍只发生在无 delta 的 connect 阶段。
+    // 自身的整流重试发生在无发射的 connect 阶段与零发射的流中 read 阶段
+    // （终端帧前 read 失败且未发出任何 delta 时同待遇，见 R2.11）。
     true
   } else {
     status == 429 || status == 500 || status == 502 || status == 503 || status == 504

@@ -82,6 +82,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
   - **读**：单次读 deadline = min(chunk 剩余, 总剩余)；总限耗尽 → `Error("timeout", "total timeout")`。
   - 头阶段（响应头到达前）超时：尚无 delta 发射，按可重试错误整流重试一次（换新连接），上限耗尽后 `Error("timeout", ...)`。写出超时同理（尚未发射 delta）。
   - 流中（终端帧前）超时：部分 delta 已发射，重试会重复发射，不重试，直接 `Error("timeout", ...)`。
+  - 流中（终端帧前）transport 读失败（EOF/TLS/RST）：`Body.emitted` 判零发射——未发出任何 delta 时与头阶段同待遇，断开连接按 `is_retryable("transport",…)` 整流重试（共享同一预算与上限）；已发射过任何 delta 则保持终态 `Error("transport", …)`，原因含底层 errno（deps.ta `io_reason`）。
   - 可观测形态：任何一层超时都只发一个 `Error("timeout", ...)` 终止事件（agent 层把它变成 `turn/E reason:"error"`），随后进程继续服务后续 prompt；**不会静默停在 `TurnStart`**。
   - 与 CLI 的关系：`ai send --wait` 的 4min 超时只是客户端等待上限；它先于 10min 总时限触发，因此真实长请求仍可能看到 `send` exit 2，但 turn 会以 `Error("timeout")` 收尾而不是永久在飞。
 
