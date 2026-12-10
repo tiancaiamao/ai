@@ -2541,3 +2541,16 @@ sink / 并发多连接，该结构性竞态会被踩。
   1MB 输入跑不完）改为倍增拼接。
 
 | `deps/session-ai-cwd` | 原源码/原版锚点 | 原版 `pkg/app/rpc_session_handlers.go:394`（`AIWorkingDir: app.ws.GetCWD()`）、`pkg/tools/workspace.go:36`（`GetCWD` 返回当前 cwd）、`pkg/app/render.go:226`（逐字渲染）；对照 ai6 `src/deps.ta#command_deps` 旧值硬编码 `home` | 无 | `tests/vectors/deps/session-ai-cwd.json`；`tests/deps_test.ta#session_ai_cwd_vector` | `/session` 的 `ai-cwd` 取当前工作目录（原版语义，随 `/resume`、`change_workspace` 变化），不是 HOME；生产装配把已有 `meta_cwd` cell 的 getter 注入 `command_deps`，不引入新状态源。向量断言初始 cwd 与 cell 更新后的 cwd 两次都逐字命中。 |
+
+
+## R8.26 — perfetto 分段导出（消除 flush 的 O(n) 写放大）
+
+- 来源：规格推导（`docs/modules/08-trace.md` §4/§5：flush 后产物立即可读、jsonl 为 SSOT）+ 设计推导（R8.24 每次 flush 全量重建，写放大 O(n)/flush；按 turn 边界触发时文件与耗时随 run 历史线性增长）。
+- **修正**：perfetto 从单文件全量重建改为有界分段：`trace.perfetto.json` 保留为第 0 段，第 n 段写 `trace.perfetto.part-<n>.json`，每段是独立合法的 `{"traceEvents":[...]}`。`trace.perfetto.state` 存 `<段起点字节> <段号>`，仅在切段时写；flush 从段起点流式读到 EOF，整体重写当前段（单段整体 write，不再 append 尾巴），单次读/写 ≤ 段阈值 + 一行。小 run 不切段，字节输出与 R8.24 相同（写序由 write+append×N 变为单次 write）。
+- **崩溃恢复**：state 指向当前段起点，重启后从该偏移重放当前段并整体重写；跨段边界的事件不会被跳过（段起点而非 jsonl 总长作游标），历史段只读不改。非 serve 启动截断 jsonl 时同步清空 state。
+- **不在范围**：不改 tinyactor 上游 Fs 原语（无 write_at）；段选择只在行边界，不做字节级重写。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `trace/segment-rotation` | 规格推导 | `docs/modules/08-trace.md` R8.5（flush 立即可读）、R8.26（阈值切段、state 游标、part 命名） | 无 | 3 条事件、阈值 200 字节 → 第 2 条触发切段；写序 append×3 + part0 + part1 + state；两段 perfetto 字节与 state `290 1` 逐字节钉死 | `tests/vectors/trace/segment-rotation.json` |
+| `trace/segment-restart` | 设计推导 | R8.26 的 state 重放语义（jsonl 为 SSOT，当前段可重写，历史段不可变） | 无 | 同一 fake 上连续启动 3 个 actor 模拟重启：第 1 个切段，第 2/3 个按 state 重写 part-1；写序、jsonl、part0/part1 与 state 全字节钉死 | `tests/vectors/trace/segment-restart.json` |

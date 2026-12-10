@@ -3319,10 +3319,15 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let _ = if str.length(run_id) == 0 {
             file_write(trace_actor.perfetto_path(trace_dir), "")
           } else { 0 }
+          // R8.26：全局 traces 目录跨进程复用，游标也要随 jsonl 一起重置。
+          let _ = if str.length(run_id) == 0 {
+            file_write(trace_actor.perfetto_state_path(trace_dir), "")
+          } else { 0 }
           let trace_deps = trace_actor.TraceDeps(
           fn() { str.from_int(time.now_ms()) },
           fn() { new_id(ids) },
-                    trace_actor.Fs(file_write, file_append, file_read_range), warn_sink)
+          trace_actor.Fs(file_write, file_append, file_read_range), warn_sink,
+          trace_actor.default_segment_bytes())
           let trace = trace_actor.start(trace_dir, trace_deps)
           // W11-3a T1：开关 box 初始为默认启用集；/set 更新后由 command_deps 同步。
           let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })

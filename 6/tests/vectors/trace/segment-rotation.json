@@ -1,0 +1,76 @@
+{
+  "id": "trace/segment-rotation",
+  "module": "trace",
+  "source": "规格推导（R8.26 分段导出：段大小阈值触发切段，part 按 seq 命名，state 记录段起点；R8.5 flush 后立即可读）",
+  "normalize": [],
+  "input": {
+    "dir": "/run/trace/segment-rotation",
+    "ids": [
+      "tr-seg"
+    ],
+    "times": [
+      "2026-11-21T00:00:00.000Z",
+      "2026-11-21T00:00:00.001Z",
+      "2026-11-21T00:00:00.002Z"
+    ],
+    "segment_bytes": 200,
+    "ops": [
+      {
+        "op": "emit",
+        "ts": "2026-11-21T00:00:00.000Z",
+        "name": "a",
+        "phase": "I",
+        "traceId": "tr-seg",
+        "spanId": "s-a",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "n": 0
+        }
+      },
+      {
+        "op": "emit",
+        "ts": "2026-11-21T00:00:00.001Z",
+        "name": "b",
+        "phase": "I",
+        "traceId": "tr-seg",
+        "spanId": "s-b",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "n": 1
+        }
+      },
+      {
+        "op": "emit",
+        "ts": "2026-11-21T00:00:00.002Z",
+        "name": "c",
+        "phase": "I",
+        "traceId": "tr-seg",
+        "spanId": "s-c",
+        "parentSpanId": "",
+        "category": "event",
+        "fields": {
+          "n": 2
+        }
+      },
+      {
+        "op": "flush"
+      }
+    ]
+  },
+  "expect": {
+    "calls": [
+      "append:/run/trace/segment-rotation/trace.jsonl",
+      "append:/run/trace/segment-rotation/trace.jsonl",
+      "append:/run/trace/segment-rotation/trace.jsonl",
+      "write:/run/trace/segment-rotation/trace.perfetto.json",
+      "write:/run/trace/segment-rotation/trace.perfetto.part-1.json",
+      "write:/run/trace/segment-rotation/trace.perfetto.state"
+    ],
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a\",\"phase\":\"I\",\"traceId\":\"tr-seg\",\"spanId\":\"s-a\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":0}}\n{\"ts\":\"2026-11-21T00:00:00.001Z\",\"name\":\"b\",\"phase\":\"I\",\"traceId\":\"tr-seg\",\"spanId\":\"s-b\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.002Z\",\"name\":\"c\",\"phase\":\"I\",\"traceId\":\"tr-seg\",\"spanId\":\"s-c\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
+    "state": "290 1",
+    "part0": "{\"traceEvents\":[{\"name\":\"a\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":0}},\n{\"name\":\"b\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200001000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":1}}\n]}",
+    "part1": "{\"traceEvents\":[{\"name\":\"c\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200002000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":2}}\n]}"
+  }
+}

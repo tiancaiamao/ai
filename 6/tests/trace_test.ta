@@ -291,14 +291,15 @@ fn make_fake(input) {
     strings_of(input, "failing"))
 }
 
-fn make_deps(ff) {
+fn make_deps(ff, input) {
   actor.TraceDeps(fn() { fake_trace.next_time(ff) },
     fn() { fake_trace.next_id(ff) }, fake_trace.fs(ff),
-    fn(text) { fake_trace.warn(ff, text) })
+    fn(text) { fake_trace.warn(ff, text) },
+    ji(input, "segment_bytes", actor.default_segment_bytes()))
 }
 
 fn make_actor(input, ff) {
-  actor.start(js(input, "dir", ""), make_deps(ff))
+  actor.start(js(input, "dir", ""), make_deps(ff, input))
 }
 
 // run_ops 返回 span_begin 生成的 spanId 列表，供父子关系断言。
@@ -459,8 +460,8 @@ fn run_per_run(v, pathname) {
   let b = list.nth(runs, 1)
   let fa = make_fake(a)
   let fb = make_fake(b)
-  let sa = actor.start(js(a, "dir", ""), make_deps(fa))
-  let sb = actor.start(js(b, "dir", ""), make_deps(fb))
+  let sa = actor.start(js(a, "dir", ""), make_deps(fa, a))
+  let sb = actor.start(js(b, "dir", ""), make_deps(fb, b))
   let _ = run_ops(sa, arr_of(a, "ops"), nil)
   let _ = run_ops(sb, arr_of(b, "ops"), nil)
   let adir = js(a, "dir", "")
@@ -526,6 +527,51 @@ fn run_metrics_degraded(v, pathname) {
       cons(js(e, "category", ""), nil)) +
     vec_int(v, pathname, "WARN count", list.length(warns), ji(e, "warn_count", 0)) +
     vec_list(v, pathname, "WARN text", warns, cons(js(e, "warn_text", ""), nil))
+}
+
+// R8.26：切段向量钉死 part 命名、state 游标与写序；重启向量复用同一 fake
+// 的持久文件重新启动 actor，验证按 state 重放当前段且不碰历史段。
+fn run_segment_rotation(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let sink = make_actor(input, ff)
+  let _ = run_ops(sink, arr_of(input, "ops"), nil)
+  let dir = js(input, "dir", "")
+  let p0 = fake_trace.content(ff, path.join(dir, "trace.perfetto.json"))
+  let p1 = fake_trace.content(ff, path.join(dir, "trace.perfetto.part-1.json"))
+  let st = fake_trace.content(ff, path.join(dir, "trace.perfetto.state"))
+  vec_list(v, pathname, "write calls", fake_trace.calls(ff), want_strings(e, "calls")) +
+    vec_str(v, pathname, "jsonl bytes", contents(ff, input, "trace.jsonl"),
+      js(e, "jsonl", "")) +
+    vec_str(v, pathname, "part 0 bytes", p0, js(e, "part0", "")) +
+    vec_str(v, pathname, "part 1 bytes", p1, js(e, "part1", "")) +
+    vec_str(v, pathname, "state bytes", st, js(e, "state", ""))
+}
+
+fn run_segment_restart(v, pathname) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = make_fake(input)
+  let deps = make_deps(ff, input)
+  let dir = js(input, "dir", "")
+  let phases = arr_of(input, "phases")
+  let phase = fn(i) { json.array_items(list.nth(phases, i)) }
+  let s1 = actor.start(dir, deps)
+  let _ = run_ops(s1, phase(0), nil)
+  let s2 = actor.start(dir, deps)
+  let _ = run_ops(s2, phase(1), nil)
+  let s3 = actor.start(dir, deps)
+  let _ = run_ops(s3, phase(2), nil)
+  let p0 = fake_trace.content(ff, path.join(dir, "trace.perfetto.json"))
+  let p1 = fake_trace.content(ff, path.join(dir, "trace.perfetto.part-1.json"))
+  let st = fake_trace.content(ff, path.join(dir, "trace.perfetto.state"))
+  vec_list(v, pathname, "write calls", fake_trace.calls(ff), want_strings(e, "calls")) +
+    vec_str(v, pathname, "jsonl bytes", fake_trace.content(ff,
+      path.join(dir, "trace.jsonl")), js(e, "jsonl", "")) +
+    vec_str(v, pathname, "part 0 bytes", p0, js(e, "part0", "")) +
+    vec_str(v, pathname, "part 1 bytes", p1, js(e, "part1", "")) +
+    vec_str(v, pathname, "state bytes", st, js(e, "state", ""))
 }
 
 fn run_vector(path, run) {
@@ -617,6 +663,8 @@ fn main() {
     run_vector("tests/vectors/trace/span-prune.json", run_span_prune) +
     run_vector("tests/vectors/trace/phase-x.json", run_phase_x) +
     run_vector("tests/vectors/trace/flush-order.json", run_flush_order) +
+    run_vector("tests/vectors/trace/segment-rotation.json", run_segment_rotation) +
+    run_vector("tests/vectors/trace/segment-restart.json", run_segment_restart) +
     run_vector("tests/vectors/trace/per-run-isolation.json", run_per_run) +
     run_vector("tests/vectors/trace/write-fail.json", run_write_fail) +
         run_vector("tests/vectors/trace/metrics-degraded.json", run_metrics_degraded) +
@@ -625,7 +673,7 @@ fn main() {
     run_vector("tests/vectors/trace/log-bridge.json", run_log_bridge) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_perfetto_fields)
   if failures == 0 {
-        print("trace: PASS (16 vectors)")
+        print("trace: PASS (18 vectors)")
     0
   } else {
     print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))
