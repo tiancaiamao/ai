@@ -46,13 +46,11 @@
     ]
   },
   "expect": {
-    "calls": [
+        "calls": [
       "append:/run/trace/cancel-turn-pair/trace.jsonl",
       "append:/run/trace/cancel-turn-pair/trace.jsonl",
       "append:/run/trace/cancel-turn-pair/trace.jsonl",
-      "write:/run/trace/cancel-turn-pair/trace.perfetto.json",
-      "append:/run/trace/cancel-turn-pair/trace.perfetto.json",
-      "append:/run/trace/cancel-turn-pair/trace.perfetto.json"
+      "write:/run/trace/cancel-turn-pair/trace.perfetto.json"
     ],
     "names": [
       "turn",
