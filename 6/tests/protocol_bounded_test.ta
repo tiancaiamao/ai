@@ -1,0 +1,100 @@
+// tests/protocol_bounded_test.ta — 事件缓存有界窗口不变量（ctl server OOM 治本）。
+// append_event 对齐 Go 原版 RingSize=4096：窗口有界、seq 单调不重置、
+// 窗口内无空洞（故 cache_from 只做窗口边界判断）。纯值测试，不起 server。
+
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/protocol" as protocol
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// 小窗口序列器：append n 条（走 protocol.append_capped 真实裁剪路径），返回最终窗口。
+fn fill(entries, i, n, cap) {
+  if i > n {
+    entries
+  } else {
+    fill(protocol.append_capped(entries, types.ThinkingDelta(str.from_int(i)), cap),
+      i + 1, n, cap)
+  }
+}
+
+fn seqs(entries) { list.map(fn(e) { protocol.entry_seq(e) }, entries) }
+
+// 窗口内连续性：从首元素 seq 起步逐个 +1，返回最末 seq（空洞 → Err）。
+fn contiguous(entries) {
+  match entries {
+    nil -> result.Ok(0)
+    cons(first, rest) -> list.foldl(fn(acc, e) {
+      match acc {
+        result.Ok(prev) -> if protocol.entry_seq(e) == prev + 1 {
+          result.Ok(protocol.entry_seq(e))
+        } else {
+          result.Err(str.concat("seq jump at ", str.from_int(prev)))
+        }
+        result.Err(msg) -> result.Err(msg)
+      }
+    }, result.Ok(protocol.entry_seq(first)), rest)
+  }
+}
+
+fn gap_code(r) {
+  match r {
+    result.Err(code) -> code
+    result.Ok(_) -> "<ok>"
+  }
+}
+
+fn main() {
+  let mut_fail = 0
+
+  // 空表起步：seq 从 1 开始；nil 缓存对任意 from 都 Ok(nil)（原有契约不变）。
+  let one = protocol.append_event(nil, types.TurnStart)
+  let mut_fail = mut_fail + harness.check("append on nil: single entry seq 1",
+    protocol.entry_seq(protocol.last_entry(one)) == 1)
+  let mut_fail = mut_fail + harness.check("cache_from(nil) → Ok(nil)",
+    match protocol.cache_from(nil, 7) { result.Ok(nil) -> true; _ -> false })
+
+  // 小窗口（cap=8）下 append 12 条：长度恒为 8，最旧 seq=5、最新 seq=12，窗口连续。
+  let win = fill(nil, 1, 12, 8)
+  let mut_fail = mut_fail + harness.check("window bounded: len 8 after 12 appends",
+    list.length(win) == 8)
+  let mut_fail = mut_fail + harness.check("window keeps newest: head seq 5, last seq 12",
+    protocol.entry_seq(list.nth(win, 0)) == 5
+    && protocol.entry_seq(protocol.last_entry(win)) == 12)
+  let mut_fail = mut_fail + harness.check("window seqs contiguous",
+    match contiguous(win) { result.Ok(12) -> true; result.Err(m) -> { print(m); false }; _ -> false })
+
+  // seq 不因裁剪重置：窗口满后继续 append，seq 递增到 13。
+  let next = protocol.append_capped(win, types.TextDelta("x"), 8)
+  let mut_fail = mut_fail + harness.check("seq monotonic after prune: next seq 13",
+    protocol.entry_seq(protocol.last_entry(next)) == 13 && list.length(next) == 8)
+
+  // cache_from 窗口语义：落后于窗口 → gap；窗口内/续订点 → Ok。
+  let mut_fail = mut_fail + harness.check("cache_from below window → gap",
+    gap_code(protocol.cache_from(win, 1)) == "gap"
+    && gap_code(protocol.cache_from(win, 4)) == "gap")
+  let mut_fail = mut_fail + harness.check("cache_from window start → full window",
+    match protocol.cache_from(win, 5) {
+      result.Ok(replay) -> list.length(replay) == 8
+        && protocol.entry_seq(list.nth(replay, 0)) == 5
+      result.Err(_) -> false
+    })
+  let mut_fail = mut_fail + harness.check("cache_from last+1 → Ok(nil) resume point",
+    match protocol.cache_from(win, 13) { result.Ok(nil) -> true; _ -> false })
+  let mut_fail = mut_fail + harness.check("cache_from beyond window → gap",
+    gap_code(protocol.cache_from(win, 14)) == "gap")
+
+  // 真实容量 EVENT_CAP=4096 级别冒烟：append 4100 条仍有界、seq 单调无重置。
+  let big = fill(nil, 1, 4100, 4096)  // 4096 == EVENT_CAP
+  let mut_fail = mut_fail + harness.check("EVENT_CAP smoke: len 4096 after 4100 appends",
+    list.length(big) == 4096)
+  let mut_fail = mut_fail + harness.check("EVENT_CAP smoke: window seqs 5..4100 contiguous",
+    protocol.entry_seq(list.nth(big, 0)) == 5
+    && protocol.entry_seq(protocol.last_entry(big)) == 4100
+    && match contiguous(big) { result.Ok(4100) -> true; _ -> false })
+
+  let _ = harness.finish("protocol-bounded", mut_fail)
+  print("PASS")
+  0
+}

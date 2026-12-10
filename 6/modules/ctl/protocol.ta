@@ -236,6 +236,16 @@ pub fn decode_update(line) {
   }
 }
 
+// 事件缓存真实容量（对齐 Go 原版 EventBroadcaster.RingSize=4096，ai serve #233）。
+// 回放缓存只服务断线重连；落后超过窗口的客户端按既有 gap 契约降级 live-only
+// （server.ta subscribe 错误路径仍登记订阅者）。生产路径 seq 连续分配、append
+// 只丢最旧且永不清空窗口，窗口内不可能有洞；但 server 状态可注入（golden 向量
+// 钉死 R7.7「缺段回 gap，不静默丢」契约），cache_from 保留单趟 O(cap) 的区间
+// 覆盖校验（covers_range）替代旧 has_seq×range 的 O(n²)。事件没有 events.jsonl
+// 式的落盘对账需求（原版正是因为 19GB 落盘才改的内存 ring），更旧的事件没有消费者。
+const EVENT_CAP = 4096
+
+// last_entry_from 线性走表；有界窗口下 O(cap) 是每事件常数成本。
 fn last_entry_from(entries, last) {
   match entries {
     nil -> last
@@ -249,30 +259,60 @@ pub fn last_entry(entries) {
 
 fn last_seq(entries) { entry_seq(last_entry(entries)) }
 
-pub fn append_event(entries, event) {
+// 丢掉最旧一条（列表头）。有界窗口下窗口永不空（cap ≥ 1），因此
+// append_event 的 seq 推导 last_seq+1 不会因裁剪归零重置。
+fn drop_first(entries) {
+  match entries {
+    cons(_, rest) -> rest
+    nil -> nil
+  }
+}
+
+pub fn append_capped(entries, event, cap) {
   let seq = last_seq(entries) + 1
-  list.append(entries, cons(Entry(seq, event), nil))
+  let next = list.append(entries, cons(Entry(seq, event), nil))
+  if list.length(next) > cap { drop_first(next) } else { next }
 }
 
-fn has_seq(entries, seq) {
-  list.foldl(fn(found, e) { found || entry_seq(e) == seq }, false, entries)
+pub fn append_event(entries, event) {
+  append_capped(entries, event, EVENT_CAP)
 }
 
-fn range_complete(entries, from, to) {
-  list.foldl(fn(ok, seq) { ok && has_seq(entries, seq) }, true, list.range(from, to + 1))
+// [from, last] 区间覆盖的单趟校验：扫描中 need 之外的旧 seq 跳过，need 处的
+// seq 推进，need 之前的 seq 缺失即洞。生产路径窗口连续恒真；可注入的洞状态
+// 返回 false（保持 R7.7 gap 契约，见 watch-replay/watch-cold-start 向量）。
+fn covers_range(entries, from, last) {
+  match list.foldl(fn(acc, e) {
+    match acc {
+      result.Ok(need) -> {
+        let s = entry_seq(e)
+        if s < need {
+          result.Ok(need)
+        } else if s == need {
+          result.Ok(need + 1)
+        } else {
+          result.Err(0)
+        }
+      }
+      result.Err(b) -> result.Err(b)
+    }
+  }, result.Ok(from), entries) {
+    result.Ok(need) -> need > last
+    result.Err(_) -> false
+  }
 }
 
-// 回放前先校验连续段：缺段返回 gap，不让 watch 静默丢事件。
-// 空缓存没有任何段，也就没有可缺的段：seq ≥ from 的回放为空，返回 Ok(nil)。
 pub fn cache_from(entries, from) {
   match entries {
     nil -> result.Ok(nil)
     cons(first, _) -> {
       let last = last_seq(entries)
-            // from == last+1 是断线重连的合法续订阅点：缓存里没有缺段，回放为空。
-      if from < entry_seq(first) || from > last + 1 {
+      if from < entry_seq(first) {
+        // 客户端落后于窗口：缺段返回 gap，不让 watch 静默丢事件。
         result.Err("gap")
-      } else if range_complete(entries, from, last) == false {
+      } else if from > last + 1 {
+        result.Err("gap")
+      } else if covers_range(entries, from, last) == false {
         result.Err("gap")
       } else {
         result.Ok(list.filter(fn(e) { entry_seq(e) >= from }, entries))
