@@ -1059,6 +1059,7 @@ fn meta_cwd_set(actor, path) {
 // 需要构造同款 cell 并在调用方邮箱预塞外来消息验证选择性 receive。
 pub fn meta_cwd_cell_new(path) { spawn(fn { meta_cwd_loop(path) }) }
 pub fn meta_cwd_cell_get(cell) { meta_cwd_get(cell) }
+pub fn meta_cwd_cell_set(cell, path) { meta_cwd_set(cell, path) }
 
 // tools/fs.ta 的 change_workspace 成功输出形如
 // "Workspace changed to: <path>\nAll subsequent file operations..."。
@@ -2535,6 +2536,9 @@ fn cmd_model_loop(model) {
   }
 }
 
+// 测试/装配入口：构造持有当前模型的 model actor，供 command_deps 向量直接驱动。
+pub fn model_box_new(model) { spawn(fn { cmd_model_loop(model) }) }
+
 fn cmd_model_get(actor) {
   let _ = send(actor, CmdModelGet(self()))
   match recv() { m -> m }
@@ -3088,7 +3092,7 @@ pub fn env_effect(box, base, log, op) {
 
 pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings, ids,
   system, tool_defs, busy, ask_ctx, manual_flag, manual_hydrate, resume_cwd_set,
-  env_box, env_base, env_log, resume_session_set, trace_filter) {
+  cwd_get, env_box, env_base, env_log, resume_session_set, trace_filter) {
   let current_id = cmd_model_id(cmd_model_get(model_box))
   let models = fn() {
     cmd_models(cfg, cmd_model_id(cmd_model_get(model_box)), fn(provider) {
@@ -3113,7 +3117,7 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
                   config.Role(role_name, _, _, _, _, _, _) ->
                     commands.SessionInfo(sid, "default", role_name,
                       session_messages_path(home, sid),
-                      str.from_int(current_pid()), "", home,
+                      str.from_int(current_pid()), "", cwd_get(),
                       cmd_model_display(cmd_model_get(model_box)), window,
                       window - reserve, reserve, keep, thinking, auto,
                       list.length(msgs), 0, busy(), false)
@@ -3568,7 +3572,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 // W8-1：/resume 恢复 meta.currentWorkdir 的写入缝（S5 ②）；
                 // 与 change_workspace 共用同一 meta_cwd cell。
                 fn(cwd) { meta_cwd_set(meta_cwd, cwd) },
-                            env_box, env_base, traced_warn,
+                fn() { meta_cwd_get(meta_cwd) },
+                env_box, env_base, traced_warn,
               fn(sid) { refresh_run_session(home, run_id, sid) }, trace_filter)
 
               let connect = fn(addr, tag) {

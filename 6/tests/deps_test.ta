@@ -8,6 +8,7 @@ import "ai6:modules/common" as common
 import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/ctl/types" as ctl
 import "ai6:modules/tools/types" as tools
+import "ai6:modules/tools/env" as env_lib
 import "ai6:modules/trace/types" as trace_types
 import "ai6:modules/config" as config
 import "ai6:modules/context/budget" as budget
@@ -2686,10 +2687,63 @@ fn progressive_wiring_vector(path) {
   usage_fails + omitted_fails + decay_fails
 }
 
+// 回归向量：/session 的 ai-cwd 必须是当前工作目录（原版 app.ws.GetCWD()），
+// 不能是 HOME。生产装配把 meta_cwd cell 的 getter 注入 command_deps；
+// /resume 或 change_workspace 后同一 cell 变更，下一次 /session 立即跟随。
+fn outcome_text_of(outcome) {
+  match outcome {
+    commands.Reply(t) -> t
+    commands.ReplyValue(t, _) -> t
+    commands.Fail(t) -> t
+    commands.Prompt(t) -> t
+    commands.Quit -> "quit"
+  }
+}
+
+fn session_ai_cwd_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let id = harness.vector_id(v)
+  let home = js(input, "home", "")
+  let sid = js(input, "sid", "")
+  let initial_cwd = js(input, "initialCwd", "")
+  let resumed_cwd = js(input, "resumedCwd", "")
+  let model = config.Model("m1", "p1", "", "api", 200000, 1000, false, nil, "m1")
+  let compactor = config.Compactor(1000, 20000, 16384, 0, "", 0, true)
+  let role = config.Role("default", "", "", dict.str_new(), nil, nil, "")
+  let cfg = config.Config(model, "medium", compactor,
+    config.Concurrency(4, 60), config.ToolOutput(1000), config.Log("", ""),
+    cons(model, nil), nil, role, "", "", nil)
+  let cwd_cell = deps.meta_cwd_cell_new(initial_cwd)
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-12-10T00:00:00Z" }, fn() { sid },
+    fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
+    fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let sink = spawn(fn { receive { _ -> 0 } })
+  let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
+    deps.sid_box_new(sid), sink, sink, sink, nil, "", nil, fn() { false },
+    nil, fn(_) { false }, fn(_) { false },
+    fn(_cwd) { 0 }, fn() { deps.meta_cwd_cell_get(cwd_cell) },
+    env_lib.box_new(), nil, fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
+  let cwd_field = fn(s) {
+    let lines = str.split(s, "\n")
+    let found = list.filter(fn(l) { common.starts_with(l, "  ai-cwd: ") }, lines)
+    if null?(found) { "" } else { str.substr(car(found), 10, str.length(car(found)) - 10) }
+  }
+  let first = cwd_field(outcome_text_of(commands.run(cdeps, "/session")))
+  let fails = harness.expect_str(str.concat(id, ": initial cwd"), first, initial_cwd)
+  // 同一 cell 被 /resume 或 change_workspace 更新后，命令侧无需重建 deps。
+  let _ = deps.meta_cwd_cell_set(cwd_cell, resumed_cwd)
+  let after = cwd_field(outcome_text_of(commands.run(cdeps, "/session")))
+  fails + harness.expect_str(str.concat(id, ": cwd after workspace change"), after, resumed_cwd)
+}
+
 pub fn main() {
 
 
   let n = w16_tagged_recv_vector() +
+    session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
     run_vector("tests/vectors/deps/bash-timeout-no-output.json") +
     run_vector("tests/vectors/deps/bash-timeout-partial-hang.json") +
