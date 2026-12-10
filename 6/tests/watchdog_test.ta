@@ -49,7 +49,7 @@ fn main() {
     let _ = file.append(log_path, str.concat(line, "\n"))
     0
   }
-  let _ = watchdog.start(log, [watchdog.Watch("crasher", crasher), watchdog.Watch("quitter", quitter)])
+    let _ = watchdog.start(log, [watchdog.Watch("crasher", crasher), watchdog.Watch("quitter", quitter)])
   let _ = time.sleep(10)
   let _ = send(crasher, Poison)
   let needles = list.map(fn(x) {
@@ -64,6 +64,44 @@ fn main() {
       harness.vector_id(v) == "ctl/watchdog-crash-log") +
     harness.expect_bool("watchdog: log has crash reason", contains(text, "reason=crash:"), true) +
     harness.expect_bool("watchdog: log has normal exit", contains(text, "reason=normal"), true)
+
+  // 升级回归（run a1796906 修复）：start_with 的 on_crash 只在非 normal 退出触发。
+  // crasher 收 Poison → 崩溃 → on_crash("c2")；quitter 正常退出 → 不得回调。
+  let crashed = spawn(fn { cb_loop(nil) })
+  let crasher2 = spawn(fn {
+    let _ = time.sleep(50)
+    receive {
+      Poison -> {
+        let x = 1 / 0
+        x
+      }
+    }
+  })
+  let quitter2 = spawn(fn { let _ = time.sleep(50); 0 })
+  let _ = watchdog.start_with(fn(name) { let _ = send(crashed, Cb(name)); 0 },
+    fn(_line) { 0 },
+    [watchdog.Watch("c2", crasher2), watchdog.Watch("q2", quitter2)])
+  let _ = time.sleep(10)
+  let _ = send(crasher2, Poison)
+  let _ = time.sleep(200)
+  let _ = send(crashed, FetchCrashed(self()))
+  let names = match recv() { CrashedList(xs) -> xs; _ -> nil }
+    let failed = failed +
+    harness.expect_list_str("watchdog: on_crash fires once on crash", names, ["c2"])
   let _ = file.remove(log_path)
   if failed != 0 { harness.finish("watchdog", failed) } else { print("watchdog: PASS") }
+}
+
+type Cb { Cb(name : String) }
+type FetchCrashed { FetchCrashed(reply : Pid) }
+
+fn cb_loop(acc) {
+  receive {
+    Cb(name) -> cb_loop(cons(name, acc))
+    FetchCrashed(reply) -> {
+      let _ = send(reply, CrashedList(list.reverse(acc)))
+      0
+    }
+    _ -> cb_loop(acc)
+  }
 }
