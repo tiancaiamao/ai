@@ -272,16 +272,16 @@
      "version": 1,
      "topN": 10,
      "decayStep": 0,
-     "entries": [
-      {
+     "entries": {
+      "cap-six": {
        "name": "cap-six",
        "count": 2,
        "score": 2.0,
        "lastDecay": 0,
-       "lastUsed": 3,
-       "lastShown": 0
+       "lastUsed": "1970-01-01T00:00:03Z",
+       "lastShown": "1970-01-01T00:00:00Z"
       }
-     ]
+     }
     },
     "expect": {
      "ok": true,

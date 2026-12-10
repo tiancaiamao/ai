@@ -1,5 +1,7 @@
 // modules/tools/skill_stats.ta — skill 使用统计的纯规则：按 session 衰减、单调合并落盘、候选集选择。
-// 时间由调用方注入整数逻辑时钟；文件读写只经注入的 StatsIo，本模块不碰真实文件系统。
+// lastUsed/lastShown 是调用方注入的墙钟 unix 秒；文件格式与 Go 原版完全对齐
+//（entries 为 object、时间戳为 RFC3339 字符串），两个实现共用同一份 ~/.ai/skill-stats.json。
+// 文件读写只经注入的 StatsIo，本模块不碰真实文件系统。
 
 import "ai6:modules/config" as config
 import "tinyactor:lib/dict" as dict
@@ -7,18 +9,83 @@ import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/math" as math
 import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
-
-// arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
-// on non-Json input, and a missing key hands back bare nil.
-fn arr_of(v, key) {
-  let x = json.object_get(v, key)
-  if json.is_array(x) { json.array_items(x) } else { nil }
-}
 
 pub type Entry {
   Entry(name : String, count : Int, score : Float, lastDecay : Int,
     lastUsed : Int, lastShown : Int)
+}
+
+// ---------- RFC3339（UTC）编解码：持久化格式与 Go time.Time 对齐 ----------
+// Go 侧 json.Marshal(time.Time) 产出 RFC3339；这里把时间戳统一为 unix 秒，
+// 编码时输出 UTC（"Z" 后缀）。Go 解析时按绝对时刻比较，时区无关。
+// 零时刻/负值截断为 0，保留「0 = 从未展示/使用」的语义。
+
+fn pad2(n) { str.pad_start(str.from_int(n), 2, 48) }
+
+fn days_from_civil(y, m, d) {
+  let yy = y - if m <= 2 { 1 } else { 0 }
+  let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+  let yoe = yy - era * 400
+  let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era * 146097 + doe - 719468
+}
+
+fn unix_to_rfc3339(t) {
+  let sec = if t < 0 { 0 } else { t }
+  let days = sec / 86400
+  let sod = sec - days * 86400
+  // Howard Hinnant 的 civil_from_days；sec 截断为非负后全部为正整数除法。
+  let z = days + 719468
+  let era = z / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = mp + if mp < 10 { 3 } else { -9 }
+  let year = y + if m <= 2 { 1 } else { 0 }
+  str.concat(str.concat(
+    str.pad_start(str.from_int(year), 4, 48),
+    str.concat("-", str.concat(pad2(m), str.concat("-", pad2(d))))),
+    str.concat("T", str.concat(pad2(sod / 3600), str.concat(":",
+      str.concat(pad2(sod / 60 % 60), str.concat(":",
+        str.concat(pad2(sod % 60), "Z")))))))
+}
+
+// 解析 Go 写出的 RFC3339（可带小数秒，时区为 Z 或 ±HH:MM），换算为 unix 秒。
+// 形状不对或时刻早于 epoch 一律折回 0。
+// substr(s, st, n) 的第三参是长度；这里统一用 (from, to-excl) 语义包裹。
+fn sub_int(s, from, to) {
+  match str.parse_int(str.substr(s, from, to - from)) {
+    result.Ok(n) -> n
+    result.Err(_) -> 0
+  }
+}
+
+fn zone_offset_secs(s) {
+  let n = str.length(s)
+  let sign_c = str.char_at(s, n - 6)
+  if n >= 25 && (sign_c == 43 || sign_c == 45) && str.char_at(s, n - 3) == 58 {
+    let secs = sub_int(s, n - 5, n - 3) * 3600 + sub_int(s, n - 2, n) * 60
+    if sign_c == 43 { secs } else { 0 - secs }
+  } else {
+    0
+  }
+}
+
+fn rfc3339_to_unix(s) {
+  if str.length(s) < 19 {
+    0
+  } else {
+    let days = days_from_civil(sub_int(s, 0, 4), sub_int(s, 5, 7), sub_int(s, 8, 10))
+    let sod = sub_int(s, 11, 13) * 3600 + sub_int(s, 14, 16) * 60 + sub_int(s, 17, 19)
+    let unix = days * 86400 + sod - zone_offset_secs(s)
+    if unix < 0 { 0 } else { unix }
+  }
 }
 
 pub type Stats {
@@ -30,7 +97,7 @@ pub type StatsIo { StatsIo(read, write, rename) }
 
 pub type Selection { Selection(names : List(String), omitted : List(String)) }
 
-// 每 4 个 session 分数减半；用整数 step 表达，与 wall-clock 无关。
+// 每 4 个 session 分数减半；decayStep 是 session 计数，与墙钟无关。
 fn session_factor() { math.pow(0.5, 0.25) }
 
 fn max_int(a, b) { if a > b { a } else { b } }
@@ -145,6 +212,18 @@ pub fn last_shown_of(st, name) {
 
 // ---------- JSON 编解码 ----------
 
+// lastUsed/lastShown：Go 写 RFC3339 字符串，老 ai6 文件写 int；两者都收。
+fn jtime(v, key) {
+  let x = json.object_get(v, key)
+  if json.is_string(x) {
+    rfc3339_to_unix(json.string_value(x))
+  } else if json.is_int(x) {
+    json.int_value(x)
+  } else {
+    0
+  }
+}
+
 fn decode_entry(v) {
   let score_v = json.object_get(v, "score")
   let score = if json.is_float(score_v) {
@@ -153,15 +232,22 @@ fn decode_entry(v) {
     int.to_float(json.int_value(score_v))
   }
   Entry(name: jstr(v, "name", ""), count: jint(v, "count", 0), score: score,
-    lastDecay: jint(v, "lastDecay", 0), lastUsed: jint(v, "lastUsed", 0),
-    lastShown: jint(v, "lastShown", 0))
+    lastDecay: jint(v, "lastDecay", 0), lastUsed: jtime(v, "lastUsed"),
+    lastShown: jtime(v, "lastShown"))
 }
 
+// entries 兼容两种容器：Go 版为 object（name → entry），老 ai6 版为 array；读时统一。
 pub fn decode(v) {
+  let entries_v = json.object_get(v, "entries")
+  let entries = if json.is_object(entries_v) {
+    list.map(fn(f) { decode_entry(json.field_value(f)) }, json.object_fields(entries_v))
+  } else if json.is_array(entries_v) {
+    list.map(decode_entry, json.array_items(entries_v))
+  } else {
+    nil
+  }
   Stats(version: jint(v, "version", 1), topN: jint(v, "topN", 10),
-    decayStep: jint(v, "decayStep", 0),
-    entries: list.map(decode_entry, arr_of(v, "entries")),
-    path: "")
+    decayStep: jint(v, "decayStep", 0), entries: entries, path: "")
 }
 
 fn encode_entry(e) {
@@ -172,8 +258,8 @@ fn encode_entry(e) {
         dict.Entry("count", json.JInt(count)),
         dict.Entry("score", json.JFloat(score)),
         dict.Entry("lastDecay", json.JInt(last_decay)),
-        dict.Entry("lastUsed", json.JInt(last_used)),
-        dict.Entry("lastShown", json.JInt(last_shown))
+        dict.Entry("lastUsed", json.JStr(unix_to_rfc3339(last_used))),
+        dict.Entry("lastShown", json.JStr(unix_to_rfc3339(last_shown)))
       ]))
   }
 }
@@ -185,7 +271,10 @@ pub fn encode(st) {
         dict.Entry("version", json.JInt(version)),
         dict.Entry("topN", json.JInt(top)),
         dict.Entry("decayStep", json.JInt(step)),
-        dict.Entry("entries", json.JArr(list.map(encode_entry, entries)))
+        dict.Entry("entries", json.JObj(
+          dict.str_from_list(list.map(fn(e) {
+            dict.Entry(entry_name(e), encode_entry(e))
+          }, entries))))
       ])))
   }
 }
@@ -285,7 +374,9 @@ pub fn record_usage(st, name, now) {
   }
 }
 
-// 只更新内存状态；持久化由调用方随后 Save，与原版 RecordShown/Save 分工一致。
+// now 是调用方注入的墙钟 unix 秒（time.now_ms() / 1000），与 Go 的 time.Now 语义一致；
+// 0 表示从未展示，探索位据此优先选中。只更新内存状态；持久化由调用方随后 Save，
+// 与原版 RecordShown/Save 分工一致。
 pub fn record_shown(st, names, now) {
   list.foldl(fn(cur, name) {
     match cur {
