@@ -108,9 +108,9 @@
    "message_end|I|id-4|id-3|",
    "turn_start|I|id-1||",
    "llm_request_json|I|id-1|id-1|",
-   "thinking_delta|C|id-1|id-1|chars=4",
-   "text_delta|C|id-1|id-1|chars=2",
-   "tool_call_delta|C|id-1|id-1|",
+   "thinking_delta|I|id-1|id-1|chars=4",
+   "text_delta|I|id-1|id-1|chars=2",
+   "tool_call_delta|I|id-1|id-1|",
    "tool_start|I|t1|id-1|",
    "tool_execution|B|t1|id-1|",
    "tool_execution_start|I|t1|id-1|",
@@ -118,7 +118,7 @@
    "tool_end|I|t1|id-1|",
    "tool_execution|E|t1|id-1|",
    "llm_request_json|I|id-1|id-1|",
-   "tool_call_delta|C|id-1|id-1|",
+   "tool_call_delta|I|id-1|id-1|",
    "tool_start|I|t2|id-1|",
    "tool_execution|B|t2|id-1|",
    "tool_execution_start|I|t2|id-1|",
@@ -128,7 +128,7 @@
    "tool_end|I|t2|id-1|",
    "tool_execution|E|t2|id-1|",
    "llm_request_json|I|id-1|id-1|",
-   "tool_call_delta|C|id-1|id-1|",
+   "tool_call_delta|I|id-1|id-1|",
    "tool_start|I|t3|id-1|",
    "tool_execution|B|t3|id-1|",
    "tool_execution_start|I|t3|id-1|",
@@ -137,7 +137,7 @@
    "tool_end|I|t3|id-1|",
    "tool_execution|E|t3|id-1|",
    "llm_request_json|I|id-1|id-1|",
-   "text_delta|C|id-1|id-1|chars=2",
+   "text_delta|I|id-1|id-1|chars=2",
    "message_start|I|id-4|id-3|",
    "message_end|I|id-4|id-3|",
    "turn_end|I|id-1||",
@@ -157,9 +157,9 @@
    "llm_call|B|llm",
    "llm_request_json|I|llm",
    "llm_prefix_cache_check|I|llm",
-   "thinking_delta|C|llm",
-   "text_delta|C|llm",
-   "tool_call_delta|C|llm",
+   "thinking_delta|I|llm",
+   "text_delta|I|llm",
+   "tool_call_delta|I|llm",
    "llm_call|E|llm",
    "tool_start|I|tool",
    "tool_execution|B|tool",
@@ -169,7 +169,7 @@
    "tool_execution|E|tool",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
-   "tool_call_delta|C|llm",
+   "tool_call_delta|I|llm",
    "llm_call|E|llm",
    "tool_start|I|tool",
    "tool_execution|B|tool",
@@ -181,7 +181,7 @@
    "tool_execution|E|tool",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
-   "tool_call_delta|C|llm",
+   "tool_call_delta|I|llm",
    "llm_call|E|llm",
    "tool_start|I|tool",
    "tool_execution|B|tool",
@@ -192,7 +192,7 @@
    "tool_execution|E|tool",
    "llm_call|B|llm",
    "llm_request_json|I|llm",
-   "text_delta|C|llm",
+   "text_delta|I|llm",
    "llm_call|E|llm",
    "message_start|I|event",
    "message_end|I|event",
@@ -203,16 +203,16 @@
    "prompt|E|event"
   ],
   "thinking_delta_fields": [
-   "thinking_delta|C|{\"chars\":4,\"delta\":\"plan\"}"
+   "thinking_delta|I|{\"chars\":4,\"delta\":\"plan\"}"
   ],
   "text_delta_fields": [
-   "text_delta|C|{\"chars\":2,\"delta\":\"hi\"}",
-   "text_delta|C|{\"chars\":2,\"delta\":\"ok\"}"
+   "text_delta|I|{\"chars\":2,\"delta\":\"hi\"}",
+   "text_delta|I|{\"chars\":2,\"delta\":\"ok\"}"
   ],
   "tool_call_delta_fields": [
-   "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}",
-   "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t2\",\"tool_name\":\"write\"}",
-   "tool_call_delta|C|{\"content_index\":0,\"tool_call_id\":\"t3\",\"tool_name\":\"nope\"}"
+   "tool_call_delta|I|{\"content_index\":0,\"tool_call_id\":\"t1\",\"tool_name\":\"read\"}",
+   "tool_call_delta|I|{\"content_index\":0,\"tool_call_id\":\"t2\",\"tool_name\":\"write\"}",
+   "tool_call_delta|I|{\"content_index\":0,\"tool_call_id\":\"t3\",\"tool_name\":\"nope\"}"
   ],
   "tool_exec_fields": [
    "tool_execution|B|{\"raw_name\":\"read\",\"tool\":\"read\",\"tool_call_id\":\"t1\"}",

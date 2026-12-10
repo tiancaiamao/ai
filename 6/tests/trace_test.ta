@@ -210,8 +210,14 @@ fn run_counter(v, path) {
     vec_list(v, path, "jsonl phases", list.map(types.phase, events), want_strings(e, "phases"))
 }
 
+// repeat_text: 倍增拼接（fold 逐字符拼是 O(n²)，1MB 输入会跑不完）。
+fn grow_text(acc, remaining) {
+  if str.length(acc) >= remaining { acc } else { grow_text(str.concat(acc, acc), remaining) }
+}
+
 fn repeat_text(unit, n) {
-  list.foldl(fn(acc, i) { str.concat(acc, unit) }, "", list.range(0, n))
+  // 倍增到 >= n 的最近 2 的幂，再裁到恰好 n。
+  str.substr(grow_text(unit, n), 0, n)
 }
 
 fn run_oversize(v, path) {
@@ -604,7 +610,8 @@ fn main() {
     run_vector("tests/vectors/trace/round-trip.json", run_round_trip) +
     run_vector("tests/vectors/trace/perfetto-shape.json", run_perfetto_shape) +
     run_vector("tests/vectors/trace/counter.json", run_counter) +
-        run_vector("tests/vectors/trace/oversize-field.json", run_oversize) +
+                run_vector("tests/vectors/trace/oversize-field.json", run_oversize) +
+    run_vector("tests/vectors/trace/field-verbatim.json", run_oversize) +
     run_vector("tests/vectors/trace/deterministic.json", run_deterministic) +
         run_vector("tests/vectors/trace/span-parent.json", run_span_parent) +
     run_vector("tests/vectors/trace/span-prune.json", run_span_prune) +

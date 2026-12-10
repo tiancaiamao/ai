@@ -313,12 +313,14 @@ fn emit_tool_cancel_end_trace(st, call, start) {
 }
 
 // W11-3b E3/A5：原版 delta 三兄弟（pkg/agent/llm_stream.go:149/167/186）。
-// category=llm、C 相位；text/thinking 沿用 ai6 chars 契约并补 delta 原文，
+// category=llm、I 相位（原版经 traceevent.Log → PhaseInstant，pkg/traceevent/trace.go:27；
+// 曾经 C 的偏离导致 Perfetto 对带字符串 args 的 counter 全量 json_parser_failure，
+// 实证 run a1796829333808）；text/thinking 沿用 ai6 chars 契约并补 delta 原文，
 // tool_call_delta 照原版 content_index/tool_call_id/tool_name。
 fn emit_delta_trace(st, name, fields) {
   let deps = st_deps(st)
   let now = deps_now(deps)
-  deps_trace_emit(deps)(trace.event(now(), name, "C", session_id(st),
+  deps_trace_emit(deps)(trace.event(now(), name, "I", session_id(st),
     st_turn_span(st), st_turn_span(st), "llm", fields))
 }
 

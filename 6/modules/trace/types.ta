@@ -14,6 +14,8 @@ pub type TraceEvent {
 }
 
 const max_field_chars = 10000
+// §6：单条事件 >1MB（1048576 字节）才触发截断；触发后字符串统一剪到 max_field_chars。
+const max_event_bytes = 1048576
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
   TraceEvent(ts: ts, name: name, phase: phase, traceId: traceId, spanId: spanId,
@@ -87,10 +89,10 @@ pub fn from_json(v) {
     str_field(v, "category"), fields_of(json.object_get(v, "fields")))
 }
 
-// delta: R8.4 的 C 事件，fields.chars 是片段长度。
+// delta: R8.4 的 I 事件（原版 traceevent.Log → PhaseInstant），fields.chars 是片段长度。
 pub fn delta(name, text, ts, traceId, spanId, parentSpanId, category) {
   let f = dict.str_from_list([dict.Entry("chars", json.JInt(str.length(text)))])
-  event(ts, name, "C", traceId, spanId, parentSpanId, category, f)
+  event(ts, name, "I", traceId, spanId, parentSpanId, category, f)
 }
 
 pub fn text_delta(text, ts, traceId, spanId, parentSpanId, category) {
@@ -101,15 +103,8 @@ pub fn thinking_delta(text, ts, traceId, spanId, parentSpanId, category) {
   delta("ThinkingDelta", text, ts, traceId, spanId, parentSpanId, category)
 }
 
-// is_oversize 与 clip 都在 field_value 之后判定，避免普通 String 静默截断却无标记。
+// clip 在 field_value 之后判定，避免普通 String 静默截断却无标记。
 // 口径为字节：TinyActor str.length/str.substr 是字节操作，与现有 10000 上限一致。
-fn is_oversize(v) {
-  match v {
-    json.JStr(s) -> str.length(s) > max_field_chars
-    _ -> false
-  }
-}
-
 fn clip(v) {
   match v {
     json.JStr(s) -> if str.length(s) > max_field_chars {
@@ -121,12 +116,20 @@ fn clip(v) {
   }
 }
 
-// normalize_fields: §6 的边界。任一字符串字段超长则全部超长值截断并加 truncated:true。
+// normalize_fields: §6 的边界——单条事件（fields 序列化字节）超过 1MB 时才把
+// 超长字符串截断到 10000 并加 truncated:true；否则逐字保存。旧口径（任一
+// 字符串 >10000 即截断）会把 22KB 的 llm_request_json 请求体截掉，与 §6 和
+// 原版逐字全存（pkg/llm/client.go:157-163）都不符，实证 run a1796829333808。
 pub fn normalize_fields(f) {
-  let clipped = dict.fold(f,
-    fn(acc, k, v) { dict.insert(acc, k, clip(field_value(v))) }, dict.str_new())
-    let any = dict.fold(f, fn(flag, k, v) { flag || is_oversize(field_value(v)) }, false)
-  if any { dict.insert(clipped, "truncated", json.JBool(true)) } else { clipped }
+  let norm = dict.fold(f,
+    fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())
+  if str.length(json.write(json.JObj(norm))) > max_event_bytes {
+    let clipped = dict.fold(f,
+      fn(acc, k, v) { dict.insert(acc, k, clip(field_value(v))) }, dict.str_new())
+    dict.insert(clipped, "truncated", json.JBool(true))
+  } else {
+    norm
+  }
 }
 
 fn pair(key, value) {

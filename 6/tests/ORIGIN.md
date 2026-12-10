@@ -460,6 +460,7 @@ idle ")` →`compactNow(trigger, true)` →`CompactionInfo.Trigger=" idle "`、`
 traceEvents ":[...]," displayTimeUnit ":" ms "}`，每个事件字段顺序name,ph,ts,pid,tid,args，pid/tid 固定1，ts 为注入ISO 时间的Unix 微秒整数文本。|
 | `trace/counter` | 原源码+ 规格推导| `/Users/genius/project/ai/pkg/traceevent/types.go:29-34`（PhaseCounter）；`/Users/genius/project/ai/pkg/llm/types.go:GetEventType()`（TextDelta/ThinkingDelta）；`docs/modules/08-trace.md` §5 R8.4、§7 | `replace:ts=quote`（同上）| `tests/vectors/trace/counter.json` | 3 个增量片段经`text_delta`/`thinking_delta` 生成`C` 事件；断言name、ph、`args.chars` = 片段长度（3/2/4）与jsonl phases。向量全为ASCII，`str.length` 的字节长度与字符长度一致。|
 | `trace/oversize-field` | 规格推导| `docs/modules/08-trace.md` §6（字段字符串截断到10000 + `truncated:true`；不可序列化值转字符串）；任务约束把触发边界明确为单字段字符串>10000 | `[]`（以字段长度/marker/整行sha256 断言，不保存20000 字符golden）| `tests/vectors/trace/oversize-field.json` | 输入20000 字符`blob` + 含`"
+| `trace/field-verbatim` | 原源码+ 用户验收| `/Users/genius/project/ai/pkg/llm/client.go:157-163`（jsonBody 逐字全存，无截断）；`docs/modules/08-trace.md` §6（事件 <=1MB 不截断）；用户验收：run a1796829333808 的 22KB `llm_request_json` 不得截断 | `[]`（以字段长度/marker/整行sha256 断言）| `tests/vectors/trace/field-verbatim.json` | 22000 字符`blob` 的单事件（约 22KB < 1MB）：jsonl 与 perfetto 的字段逐字保留、无 `truncated` 标记、仍为 1 条。|
 
 ` / ` < & > ` 的raw 字段；断言截断为恰好10000 、marker 出现在jsonl 与perfetto 的` fields/args ` 、事件仍为1 条、原始raw 字符串被转义后仍可解析。|
 | ` trace/deterministic ` | 原源码+ 规格推导| ` / Users/genius/project/ai/pkg/traceevent/perfetto.go : 36 -47 ` （JSON 编码结构）；` docs/modules/08-trace.md ` §3 （纯函数）、§6 （乱序按接收顺序，不排序）；任务约束「100 次哈希相同」| ` replace : ts=quote ` （同上）| ` tests/vectors/trace/deterministic.json ` | 同一列表调用` to_perfetto ` 100 次，逐次sha256 与golden 哈希相同；输入ts 故意倒序，断言输出顺序保持接收顺序（顺序即因果）。|
@@ -2385,7 +2386,7 @@ sink / 并发多连接，该结构性竞态会被踩。
 
 | 向量ID | 来源类型 | 来源锚点 | 归一化 | 向量文件 | 备注 |
 |---|---|---|---|---|---|
-| `agent/llm-request-trace-oversize` | 原源码 + 用户 issue | `/Users/genius/project/ai/pkg/llm/client.go:157-163`（原版字段 `json`/`bytes`）；issue #469 问题 1（普通 String 静默截断且无 marker）；TinyActor `lib/str.c` 字节口径 | `drop:ts`, `sort:fields` | `tests/vectors/agent/llm-request-trace-oversize.json` | 生产 emit 传 String 时 `normalize_fields` 必须加 `truncated:true`，裁剪到 10000 字节；`llm_request_json` 字段与原版对齐为 `json`/`bytes`，`actor_pid` 保留为 ai6 扩展。 |
+| `agent/llm-request-trace-oversize` | 原源码 + 用户 issue | `/Users/genius/project/ai/pkg/llm/client.go:157-163`（原版字段 `json`/`bytes`，逐字全存、无截断）；issue #469 问题 1 的回退决定（见 08-trace.md R8.13 修订）；TinyActor `lib/str.c` 字节口径 | `drop:ts`, `sort:fields` | `tests/vectors/agent/llm-request-trace-oversize.json` | 截断口径为 §6 事件级：单事件 fields 序列化 >1MB 才截断到 10000 + `truncated:true`；本向量 fields 总量 <1MB，故 22KB 级 `json` 逐字保留（实测 json-bytes=24199、`truncated=false`），`actor_pid` 保留为 ai6 扩展。 |
 
 ### 问题 2 — 工具事件形状对齐
 
@@ -2508,3 +2509,32 @@ sink / 并发多连接，该结构性竞态会被踩。
   （净简化）。代价：写放大 O(n)/flush（jsonl 由事件逐条 append 保持 append-only）。
   向量：`trace/perfetto-shape`（字节级钉死包装格式）、`trace/flush-order`
   （重建写序：write + append×2 每次 flush）。
+
+## R8.25 — delta trace 相位 C→I + 截断口径回退到 §6 事件级 1MB（修复 Perfetto 2240 个 json_parser_failure 与 llm_request_json 被截断）
+
+- 来源：用户验收 bug 报告，run `a1796829333808-58064-1`（`ai run6` → ai6 后端）：
+  ① `trace.perfetto.json` 导入 ui.perfetto.dev 报 2240 个 trace errors，全部
+  `json_parser_failure`；② `llm_request_json` 的 `json` 字段被截断（bytes=22078，
+  json 仅 9934 字符，六条全部如此）。
+- **归因 ①**：2274 条 delta 事件（thinking_delta 1303 + text_delta 971）全部是
+  `C`（counter）相位且 args 带字符串 `delta`。Chrome Trace Event 的 counter 事件
+  要求 args 全为数字，Perfetto importer 对带字符串 args 的 C 事件逐条计
+  `json_parser_failure`。相位锚点核对原版：`pkg/agent/llm_stream.go:149/167/186`
+  的 delta trace 经 `traceevent.Log` 发出，恒为 `PhaseInstant`（`pkg/traceevent/
+  trace.go:27`）——`C` 是 ai6 自有偏离（W11-3b E3 引入）。**修正：delta 三兄弟
+  相位 C→I**，fields 不变（chars+delta / content_index+tool_call_id+tool_name）。
+- **归因 ②**：`normalize_fields` 旧口径「任一字符串字段 >10000 字节即截断到
+  10000 + truncated:true」（#469），把 22KB 的 `llm_request_json` 请求体截掉了。
+  设计 §6 的边界一直是「单条事件 >1MB 才截断」，且原版 `pkg/llm/client.go:
+  157-163` 对 jsonBody 逐字全存、无任何截断——#469 口径既违背 §6 又违背原版。
+  **修正：截断触发改为事件级**——fields 序列化字节 >1048576 才把超长字符串剪到
+  10000 并加 `truncated:true`，否则逐字保存（types.ta `max_event_bytes`）。
+- 向量：`trace/counter`（phases C→I 重钉，期望字节补 `"s":"t"`）、
+  `trace/oversize-field`（输入 20000→1100000 字符，触发事件级口径；截后输出
+  与旧期望逐字节相同，jsonl_hash 不变）、`trace/field-verbatim`（新增：22000
+  字符事件 <1MB，字段逐字保留、无 truncated）、`agent/llm-request-trace-
+  oversize`（原为孤儿向量，未接测试调度；本次接入 run_vector 并把期望重钉为
+  `bytes>10000|json-bytes=24199|truncated=false`——12000 字节 system 的请求体
+  全量 24199 字节逐字保存）。
+- 测试基建：`tests/trace_test.ta` 的 `repeat_text` 由 fold 逐字符拼接（O(n²)，
+  1MB 输入跑不完）改为倍增拼接。
