@@ -1,2019 +1,2019 @@
 {
-  "id": "tools/skill-stats-selection",
-  "module": "tools",
-  "source": "原源码 /Users/genius/project/ai/pkg/skill/stats.go:21-28,42,53-56,105-145,180-274 与 /Users/genius/project/ai/pkg/skill/formatter.go:14-17,39-45,48-123,145-173（衰减/topN/8+2/必列/footer/单调合并）；docs/design/prompt-injection.md:105-128 §4.1-4.2、P11/P12/A7/A8；.pge/w5-decisions.md W5-D5；.pge/tasks/task-W5-2.md。ai6 用整数逻辑时钟代替 time.Time，LastShown=0 表示从未展示，这是设计推导，不是原版等价。",
-  "normalize": [],
-  "input": {
-    "home": "/home/w5",
-    "clock": 77,
-    "env": {
-      "HOME": "/home/w5",
-      "AI_CWD": "/home/w5",
-      "AI_SKILL_PATHS": "/home/w5/extra"
-    },
-    "files": {
-      "/home/w5/.ai/skills/f01/SKILL.md": "---\nname: f01\ndescription: desc-f01\n---\nbody\n",
-      "/home/w5/.ai/skills/f02/SKILL.md": "---\nname: f02\ndescription: desc-f02\n---\nbody\n",
-      "/home/w5/.ai/skills/f03/SKILL.md": "---\nname: f03\ndescription: desc-f03\n---\nbody\n",
-      "/home/w5/.ai/skills/f04/SKILL.md": "---\nname: f04\ndescription: desc-f04\n---\nbody\n",
-      "/home/w5/.ai/skills/f05/SKILL.md": "---\nname: f05\ndescription: desc-f05\n---\nbody\n",
-      "/home/w5/.ai/skills/f06/SKILL.md": "---\nname: f06\ndescription: desc-f06\n---\nbody\n",
-      "/home/w5/.ai/skills/f07/SKILL.md": "---\nname: f07\ndescription: desc-f07\n---\nbody\n",
-      "/home/w5/.ai/skills/f08/SKILL.md": "---\nname: f08\ndescription: desc-f08\n---\nbody\n",
-      "/home/w5/.ai/skills/f09/SKILL.md": "---\nname: f09\ndescription: desc-f09\n---\nbody\n",
-      "/home/w5/.ai/skills/f10/SKILL.md": "---\nname: f10\ndescription: desc-f10\n---\nbody\n",
-      "/home/w5/.ai/skills/f11/SKILL.md": "---\nname: f11\ndescription: desc-f11\n---\nbody\n",
-      "/home/w5/.ai/skills/f12/SKILL.md": "---\nname: f12\ndescription: desc-f12\n---\nbody\n",
-      "/home/w5/.ai/skills/pinnedLow/SKILL.md": "---\nname: pinnedLow\ndescription: desc-pinnedLow\npinned: true\n---\nbody\n",
-      "/home/w5/.agents/skills/projectLow/SKILL.md": "---\nname: projectLow\ndescription: desc-projectLow\n---\nbody\n",
-      "/home/w5/.agents/skills/hiddenHigh/SKILL.md": "---\nname: hiddenHigh\ndescription: desc-hiddenHigh\ndisable-model-invocation: true\n---\nbody\n",
-      "/home/w5/extra/pathLow/SKILL.md": "---\nname: pathLow\ndescription: desc-pathLow\n---\nbody\n"
-    },
-    "cases": [
-      {
-        "name": "cold-start-cap",
-        "skills": [
-          {
-            "name": "s01",
-            "description": "d-s01",
-            "path": "/skills/s01/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s02",
-            "description": "d-s02",
-            "path": "/skills/s02/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s03",
-            "description": "d-s03",
-            "path": "/skills/s03/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s04",
-            "description": "d-s04",
-            "path": "/skills/s04/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s05",
-            "description": "d-s05",
-            "path": "/skills/s05/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s06",
-            "description": "d-s06",
-            "path": "/skills/s06/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s07",
-            "description": "d-s07",
-            "path": "/skills/s07/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s08",
-            "description": "d-s08",
-            "path": "/skills/s08/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s09",
-            "description": "d-s09",
-            "path": "/skills/s09/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s10",
-            "description": "d-s10",
-            "path": "/skills/s10/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s11",
-            "description": "d-s11",
-            "path": "/skills/s11/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "s12",
-            "description": "d-s12",
-            "path": "/skills/s12/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": null,
-        "ops": [
-          {
-            "op": "decay",
-            "times": 1
-          }
-        ],
-        "expect": {
-          "selected": [
-            "s01",
-            "s02",
-            "s03",
-            "s04",
-            "s05",
-            "s06",
-            "s07",
-            "s08",
-            "s09",
-            "s10"
-          ],
-          "omitted": [
-            "s11",
-            "s12"
-          ],
-          "decay_step": 1,
-          "writes": 0,
-          "reads": 0,
-          "renames": 0
-        }
+ "id": "tools/skill-stats-selection",
+ "module": "tools",
+ "source": "原源码 /Users/genius/project/ai/pkg/skill/stats.go:21-28,42,53-56,105-145,180-274 与 /Users/genius/project/ai/pkg/skill/formatter.go:14-17,39-45,48-123,145-173（衰减/topN/8+2/必列/footer/单调合并）；docs/design/prompt-injection.md:105-128 §4.1-4.2、P11/P12/A7/A8；.pge/w5-decisions.md W5-D5；.pge/tasks/task-W5-2.md。ai6 侧 lastUsed/lastShown 为调用方注入的墙钟 unix 秒（编码为 RFC3339 UTC 字符串），LastShown=0 表示从未展示；stats/disk fixture 大部分保留 int 时间戳以覆盖老文件兼容路径，exploit-explore-tie 与 disk-merge-monotonic 两个 case 用 Go 原版格式（entries 为 object、时间戳为 RFC3339 字符串）验证跨实现文件互通。",
+ "normalize": [],
+ "input": {
+  "home": "/home/w5",
+  "clock": 77,
+  "env": {
+   "HOME": "/home/w5",
+   "AI_CWD": "/home/w5",
+   "AI_SKILL_PATHS": "/home/w5/extra"
+  },
+  "files": {
+   "/home/w5/.ai/skills/f01/SKILL.md": "---\nname: f01\ndescription: desc-f01\n---\nbody\n",
+   "/home/w5/.ai/skills/f02/SKILL.md": "---\nname: f02\ndescription: desc-f02\n---\nbody\n",
+   "/home/w5/.ai/skills/f03/SKILL.md": "---\nname: f03\ndescription: desc-f03\n---\nbody\n",
+   "/home/w5/.ai/skills/f04/SKILL.md": "---\nname: f04\ndescription: desc-f04\n---\nbody\n",
+   "/home/w5/.ai/skills/f05/SKILL.md": "---\nname: f05\ndescription: desc-f05\n---\nbody\n",
+   "/home/w5/.ai/skills/f06/SKILL.md": "---\nname: f06\ndescription: desc-f06\n---\nbody\n",
+   "/home/w5/.ai/skills/f07/SKILL.md": "---\nname: f07\ndescription: desc-f07\n---\nbody\n",
+   "/home/w5/.ai/skills/f08/SKILL.md": "---\nname: f08\ndescription: desc-f08\n---\nbody\n",
+   "/home/w5/.ai/skills/f09/SKILL.md": "---\nname: f09\ndescription: desc-f09\n---\nbody\n",
+   "/home/w5/.ai/skills/f10/SKILL.md": "---\nname: f10\ndescription: desc-f10\n---\nbody\n",
+   "/home/w5/.ai/skills/f11/SKILL.md": "---\nname: f11\ndescription: desc-f11\n---\nbody\n",
+   "/home/w5/.ai/skills/f12/SKILL.md": "---\nname: f12\ndescription: desc-f12\n---\nbody\n",
+   "/home/w5/.ai/skills/pinnedLow/SKILL.md": "---\nname: pinnedLow\ndescription: desc-pinnedLow\npinned: true\n---\nbody\n",
+   "/home/w5/.agents/skills/projectLow/SKILL.md": "---\nname: projectLow\ndescription: desc-projectLow\n---\nbody\n",
+   "/home/w5/.agents/skills/hiddenHigh/SKILL.md": "---\nname: hiddenHigh\ndescription: desc-hiddenHigh\ndisable-model-invocation: true\n---\nbody\n",
+   "/home/w5/extra/pathLow/SKILL.md": "---\nname: pathLow\ndescription: desc-pathLow\n---\nbody\n"
+  },
+  "cases": [
+   {
+    "name": "cold-start-cap",
+    "skills": [
+     {
+      "name": "s01",
+      "description": "d-s01",
+      "path": "/skills/s01/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s02",
+      "description": "d-s02",
+      "path": "/skills/s02/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s03",
+      "description": "d-s03",
+      "path": "/skills/s03/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s04",
+      "description": "d-s04",
+      "path": "/skills/s04/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s05",
+      "description": "d-s05",
+      "path": "/skills/s05/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s06",
+      "description": "d-s06",
+      "path": "/skills/s06/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s07",
+      "description": "d-s07",
+      "path": "/skills/s07/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s08",
+      "description": "d-s08",
+      "path": "/skills/s08/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s09",
+      "description": "d-s09",
+      "path": "/skills/s09/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s10",
+      "description": "d-s10",
+      "path": "/skills/s10/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s11",
+      "description": "d-s11",
+      "path": "/skills/s11/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "s12",
+      "description": "d-s12",
+      "path": "/skills/s12/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": null,
+    "ops": [
+     {
+      "op": "decay",
+      "times": 1
+     }
+    ],
+    "expect": {
+     "selected": [
+      "s01",
+      "s02",
+      "s03",
+      "s04",
+      "s05",
+      "s06",
+      "s07",
+      "s08",
+      "s09",
+      "s10"
+     ],
+     "omitted": [
+      "s11",
+      "s12"
+     ],
+     "decay_step": 1,
+     "writes": 0,
+     "reads": 0,
+     "renames": 0
+    }
+   },
+   {
+    "name": "exploit-explore-tie",
+    "skills": [
+     {
+      "name": "hot01",
+      "description": "d-hot01",
+      "path": "/skills/hot01/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot02",
+      "description": "d-hot02",
+      "path": "/skills/hot02/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot03",
+      "description": "d-hot03",
+      "path": "/skills/hot03/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot04",
+      "description": "d-hot04",
+      "path": "/skills/hot04/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot05",
+      "description": "d-hot05",
+      "path": "/skills/hot05/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot06",
+      "description": "d-hot06",
+      "path": "/skills/hot06/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot07",
+      "description": "d-hot07",
+      "path": "/skills/hot07/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot08",
+      "description": "d-hot08",
+      "path": "/skills/hot08/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "hot09",
+      "description": "d-hot09",
+      "path": "/skills/hot09/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "alpha",
+      "description": "d-alpha",
+      "path": "/skills/alpha/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "omega",
+      "description": "d-omega",
+      "path": "/skills/omega/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "beta",
+      "description": "d-beta",
+      "path": "/skills/beta/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "gamma",
+      "description": "d-gamma",
+      "path": "/skills/gamma/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 3,
+     "entries": {
+      "hot01": {
+       "name": "hot01",
+       "count": 1,
+       "score": 100,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:20Z"
       },
-      {
-        "name": "exploit-explore-tie",
-        "skills": [
-          {
-            "name": "hot01",
-            "description": "d-hot01",
-            "path": "/skills/hot01/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot02",
-            "description": "d-hot02",
-            "path": "/skills/hot02/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot03",
-            "description": "d-hot03",
-            "path": "/skills/hot03/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot04",
-            "description": "d-hot04",
-            "path": "/skills/hot04/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot05",
-            "description": "d-hot05",
-            "path": "/skills/hot05/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot06",
-            "description": "d-hot06",
-            "path": "/skills/hot06/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot07",
-            "description": "d-hot07",
-            "path": "/skills/hot07/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot08",
-            "description": "d-hot08",
-            "path": "/skills/hot08/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "hot09",
-            "description": "d-hot09",
-            "path": "/skills/hot09/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "alpha",
-            "description": "d-alpha",
-            "path": "/skills/alpha/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "omega",
-            "description": "d-omega",
-            "path": "/skills/omega/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "beta",
-            "description": "d-beta",
-            "path": "/skills/beta/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "gamma",
-            "description": "d-gamma",
-            "path": "/skills/gamma/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 3,
-          "entries": [
-            {
-              "name": "hot01",
-              "count": 1,
-              "score": 100,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 20
-            },
-            {
-              "name": "hot02",
-              "count": 1,
-              "score": 99,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 21
-            },
-            {
-              "name": "hot03",
-              "count": 1,
-              "score": 98,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 22
-            },
-            {
-              "name": "hot04",
-              "count": 1,
-              "score": 97,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 23
-            },
-            {
-              "name": "hot05",
-              "count": 1,
-              "score": 96,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 24
-            },
-            {
-              "name": "hot06",
-              "count": 1,
-              "score": 95,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 25
-            },
-            {
-              "name": "hot07",
-              "count": 1,
-              "score": 94,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 26
-            },
-            {
-              "name": "hot08",
-              "count": 1,
-              "score": 93,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 27
-            },
-            {
-              "name": "hot09",
-              "count": 1,
-              "score": 92,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 28
-            },
-            {
-              "name": "alpha",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "omega",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "beta",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 5
-            },
-            {
-              "name": "gamma",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 7
-            }
-          ]
-        },
-        "expect": {
-          "selected": [
-            "hot01",
-            "hot02",
-            "hot03",
-            "hot04",
-            "hot05",
-            "hot06",
-            "hot07",
-            "hot08",
-            "alpha",
-            "omega"
-          ],
-          "omitted": [
-            "hot09",
-            "beta",
-            "gamma"
-          ]
-        }
+      "hot02": {
+       "name": "hot02",
+       "count": 1,
+       "score": 99,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:21Z"
       },
-      {
-        "name": "always-listed-and-disabled",
-        "skills": [
-          {
-            "name": "hiddenHigh",
-            "description": "d-hiddenHigh",
-            "path": "/skills/hiddenHigh/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": true
-          },
-          {
-            "name": "pinnedLow",
-            "description": "d-pinnedLow",
-            "path": "/skills/pinnedLow/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": true,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "projectLow",
-            "description": "d-projectLow",
-            "path": "/skills/projectLow/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "project",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "pathLow",
-            "description": "d-pathLow",
-            "path": "/skills/pathLow/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "path",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank01",
-            "description": "d-rank01",
-            "path": "/skills/rank01/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank02",
-            "description": "d-rank02",
-            "path": "/skills/rank02/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank03",
-            "description": "d-rank03",
-            "path": "/skills/rank03/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank04",
-            "description": "d-rank04",
-            "path": "/skills/rank04/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank05",
-            "description": "d-rank05",
-            "path": "/skills/rank05/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank06",
-            "description": "d-rank06",
-            "path": "/skills/rank06/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank07",
-            "description": "d-rank07",
-            "path": "/skills/rank07/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank08",
-            "description": "d-rank08",
-            "path": "/skills/rank08/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank09",
-            "description": "d-rank09",
-            "path": "/skills/rank09/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank10",
-            "description": "d-rank10",
-            "path": "/skills/rank10/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank11",
-            "description": "d-rank11",
-            "path": "/skills/rank11/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "rank12",
-            "description": "d-rank12",
-            "path": "/skills/rank12/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 3,
-          "entries": [
-            {
-              "name": "rank01",
-              "count": 1,
-              "score": 100,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 20
-            },
-            {
-              "name": "rank02",
-              "count": 1,
-              "score": 99,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 21
-            },
-            {
-              "name": "rank03",
-              "count": 1,
-              "score": 98,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 22
-            },
-            {
-              "name": "rank04",
-              "count": 1,
-              "score": 97,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 23
-            },
-            {
-              "name": "rank05",
-              "count": 1,
-              "score": 96,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 24
-            },
-            {
-              "name": "rank06",
-              "count": 1,
-              "score": 95,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 25
-            },
-            {
-              "name": "rank07",
-              "count": 1,
-              "score": 94,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 26
-            },
-            {
-              "name": "rank08",
-              "count": 1,
-              "score": 93,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 27
-            },
-            {
-              "name": "rank09",
-              "count": 1,
-              "score": 92,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "rank10",
-              "count": 1,
-              "score": 91,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "rank11",
-              "count": 1,
-              "score": 90,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 30
-            },
-            {
-              "name": "rank12",
-              "count": 1,
-              "score": 89,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 31
-            },
-            {
-              "name": "pinnedLow",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 60
-            },
-            {
-              "name": "projectLow",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 61
-            },
-            {
-              "name": "pathLow",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 62
-            },
-            {
-              "name": "hiddenHigh",
-              "count": 1,
-              "score": 1000,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            }
-          ]
-        },
-        "expect": {
-          "selected": [
-            "rank01",
-            "rank02",
-            "rank03",
-            "rank04",
-            "rank05",
-            "rank06",
-            "rank07",
-            "rank08",
-            "rank09",
-            "rank10",
-            "pinnedLow",
-            "projectLow",
-            "pathLow"
-          ],
-          "omitted": [
-            "rank11",
-            "rank12"
-          ]
-        }
+      "hot03": {
+       "name": "hot03",
+       "count": 1,
+       "score": 98,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:22Z"
       },
-      {
-        "name": "four-session-half-life",
-        "skills": [
-          {
-            "name": "a",
-            "description": "d-a",
-            "path": "/skills/a/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "b",
-            "description": "d-b",
-            "path": "/skills/b/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 0,
-          "entries": [
-            {
-              "name": "a",
-              "count": 1,
-              "score": 8,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 1
-            },
-            {
-              "name": "b",
-              "count": 1,
-              "score": 3,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 2
-            }
-          ]
-        },
-        "ops": [
-          {
-            "op": "decay",
-            "times": 4
-          }
-        ],
-        "expect": {
-          "scores": {
-            "a": 4,
-            "b": 1.5
-          },
-          "selected": [
-            "a",
-            "b"
-          ],
-          "decay_step": 4,
-          "writes": 4,
-          "reads": 4,
-          "renames": 4
-        }
+      "hot04": {
+       "name": "hot04",
+       "count": 1,
+       "score": 97,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:23Z"
       },
-      {
-        "name": "usage-resets-decay-clock",
-        "skills": [
-          {
-            "name": "a",
-            "description": "d-a",
-            "path": "/skills/a/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "b",
-            "description": "d-b",
-            "path": "/skills/b/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 0,
-          "entries": [
-            {
-              "name": "a",
-              "count": 1,
-              "score": 8,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 1
-            },
-            {
-              "name": "b",
-              "count": 1,
-              "score": 3,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 2
-            }
-          ]
-        },
-        "ops": [
-          {
-            "op": "decay",
-            "times": 4
-          },
-          {
-            "op": "usage",
-            "name": "a"
-          },
-          {
-            "op": "decay",
-            "times": 4
-          }
-        ],
-        "expect": {
-          "scores": {
-            "a": 2.5,
-            "b": 0.75
-          },
-          "counts": {
-            "a": 2,
-            "b": 1
-          },
-          "last_used": {
-            "a": 77
-          },
-          "selected": [
-            "a",
-            "b"
-          ],
-          "decay_step": 8,
-          "writes": 8,
-          "reads": 8,
-          "renames": 8
-        }
+      "hot05": {
+       "name": "hot05",
+       "count": 1,
+       "score": 96,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:24Z"
       },
-      {
-        "name": "disk-merge-monotonic",
-        "skills": [
-          {
-            "name": "x",
-            "description": "d-x",
-            "path": "/skills/x/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "y",
-            "description": "d-y",
-            "path": "/skills/y/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "z",
-            "description": "d-z",
-            "path": "/skills/z/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 3,
-          "entries": [
-            {
-              "name": "x",
-              "count": 2,
-              "score": 4,
-              "lastDecay": 3,
-              "lastUsed": 10,
-              "lastShown": 9
-            },
-            {
-              "name": "y",
-              "count": 1,
-              "score": 5,
-              "lastDecay": 5,
-              "lastUsed": 8,
-              "lastShown": 8
-            }
-          ]
-        },
-        "disk": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 5,
-          "entries": [
-            {
-              "name": "x",
-              "count": 9,
-              "score": 20,
-              "lastDecay": 5,
-              "lastUsed": 20,
-              "lastShown": 12
-            },
-            {
-              "name": "z",
-              "count": 7,
-              "score": 12,
-              "lastDecay": 1,
-              "lastUsed": 15,
-              "lastShown": 14
-            }
-          ]
-        },
-        "ops": [
-          {
-            "op": "save"
-          }
-        ],
-        "expect": {
-          "calls": [
-            "read:<stats>",
-            "write:<stats>.tmp",
-            "rename:<stats>.tmp:<stats>"
-          ],
-          "reads": 1,
-          "writes": 1,
-          "renames": 1,
-          "file": {
-            "decay_step": 5,
-            "entries": {
-              "x": {
-                "count": 9,
-                "score": 20,
-                "lastDecay": 5,
-                "lastUsed": 20,
-                "lastShown": 12
-              },
-              "y": {
-                "count": 1,
-                "score": 5,
-                "lastDecay": 5,
-                "lastUsed": 8,
-                "lastShown": 8
-              },
-              "z": {
-                "count": 7,
-                "score": 6,
-                "lastDecay": 5,
-                "lastUsed": 15,
-                "lastShown": 14
-              }
-            }
-          }
-        }
+      "hot06": {
+       "name": "hot06",
+       "count": 1,
+       "score": 95,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:25Z"
       },
-      {
-        "name": "stale-fallback",
-        "skills": [
-          {
-            "name": "a",
-            "description": "d-a",
-            "path": "/skills/a/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "b",
-            "description": "d-b",
-            "path": "/skills/b/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "c",
-            "description": "d-c",
-            "path": "/skills/c/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 2,
-          "entries": [
-            {
-              "name": "ghost1",
-              "count": 1,
-              "score": 100,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "ghost2",
-              "count": 1,
-              "score": 90,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            }
-          ]
-        },
-        "expect": {
-          "selected": [
-            "a",
-            "b",
-            "c"
-          ],
-          "omitted": []
-        }
+      "hot07": {
+       "name": "hot07",
+       "count": 1,
+       "score": 94,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:26Z"
       },
-      {
-        "name": "footer-omitted-order",
-        "skills": [
-          {
-            "name": "n01",
-            "description": "d-n01",
-            "path": "/skills/n01/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n02",
-            "description": "d-n02",
-            "path": "/skills/n02/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n03",
-            "description": "d-n03",
-            "path": "/skills/n03/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n04",
-            "description": "d-n04",
-            "path": "/skills/n04/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n05",
-            "description": "d-n05",
-            "path": "/skills/n05/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n06",
-            "description": "d-n06",
-            "path": "/skills/n06/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n07",
-            "description": "d-n07",
-            "path": "/skills/n07/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n08",
-            "description": "d-n08",
-            "path": "/skills/n08/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n09",
-            "description": "d-n09",
-            "path": "/skills/n09/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n10",
-            "description": "d-n10",
-            "path": "/skills/n10/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n11",
-            "description": "d-n11",
-            "path": "/skills/n11/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n12",
-            "description": "d-n12",
-            "path": "/skills/n12/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n13",
-            "description": "d-n13",
-            "path": "/skills/n13/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n14",
-            "description": "d-n14",
-            "path": "/skills/n14/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n15",
-            "description": "d-n15",
-            "path": "/skills/n15/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n16",
-            "description": "d-n16",
-            "path": "/skills/n16/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n17",
-            "description": "d-n17",
-            "path": "/skills/n17/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n18",
-            "description": "d-n18",
-            "path": "/skills/n18/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n19",
-            "description": "d-n19",
-            "path": "/skills/n19/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n20",
-            "description": "d-n20",
-            "path": "/skills/n20/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n21",
-            "description": "d-n21",
-            "path": "/skills/n21/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n22",
-            "description": "d-n22",
-            "path": "/skills/n22/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n23",
-            "description": "d-n23",
-            "path": "/skills/n23/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n24",
-            "description": "d-n24",
-            "path": "/skills/n24/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "n25",
-            "description": "d-n25",
-            "path": "/skills/n25/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 3,
-          "entries": [
-            {
-              "name": "n01",
-              "count": 1,
-              "score": 100,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n02",
-              "count": 1,
-              "score": 99,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n03",
-              "count": 1,
-              "score": 98,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n04",
-              "count": 1,
-              "score": 97,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n05",
-              "count": 1,
-              "score": 96,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n06",
-              "count": 1,
-              "score": 95,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n07",
-              "count": 1,
-              "score": 94,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n08",
-              "count": 1,
-              "score": 93,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n09",
-              "count": 1,
-              "score": 92,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n10",
-              "count": 1,
-              "score": 91,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "n11",
-              "count": 1,
-              "score": 19,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 111
-            },
-            {
-              "name": "n12",
-              "count": 1,
-              "score": 18,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 112
-            },
-            {
-              "name": "n13",
-              "count": 1,
-              "score": 17,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 113
-            },
-            {
-              "name": "n14",
-              "count": 1,
-              "score": 16,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 114
-            },
-            {
-              "name": "n15",
-              "count": 1,
-              "score": 15,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 115
-            },
-            {
-              "name": "n16",
-              "count": 1,
-              "score": 14,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 116
-            },
-            {
-              "name": "n17",
-              "count": 1,
-              "score": 13,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 117
-            },
-            {
-              "name": "n18",
-              "count": 1,
-              "score": 12,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 118
-            },
-            {
-              "name": "n19",
-              "count": 1,
-              "score": 11,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 119
-            },
-            {
-              "name": "n20",
-              "count": 1,
-              "score": 10,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 120
-            },
-            {
-              "name": "n21",
-              "count": 1,
-              "score": 9,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 121
-            },
-            {
-              "name": "n22",
-              "count": 1,
-              "score": 8,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 122
-            },
-            {
-              "name": "n23",
-              "count": 1,
-              "score": 7,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 123
-            },
-            {
-              "name": "n24",
-              "count": 1,
-              "score": 6,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 124
-            },
-            {
-              "name": "n25",
-              "count": 1,
-              "score": 5,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 125
-            }
-          ]
-        },
-        "expect": {
-          "selected": [
-            "n01",
-            "n02",
-            "n03",
-            "n04",
-            "n05",
-            "n06",
-            "n07",
-            "n08",
-            "n09",
-            "n10"
-          ],
-          "omitted": [
-            "n11",
-            "n12",
-            "n13",
-            "n14",
-            "n15",
-            "n16",
-            "n17",
-            "n18",
-            "n19",
-            "n20"
-          ]
-        }
+      "hot08": {
+       "name": "hot08",
+       "count": 1,
+       "score": 93,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:27Z"
       },
-      {
-        "name": "config-source-and-flags",
-        "config": true,
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 3,
-          "entries": [
-            {
-              "name": "f01",
-              "count": 1,
-              "score": 100,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f02",
-              "count": 1,
-              "score": 99,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f03",
-              "count": 1,
-              "score": 98,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f04",
-              "count": 1,
-              "score": 97,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f05",
-              "count": 1,
-              "score": 96,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f06",
-              "count": 1,
-              "score": 95,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f07",
-              "count": 1,
-              "score": 94,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f08",
-              "count": 1,
-              "score": 93,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f09",
-              "count": 1,
-              "score": 92,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f10",
-              "count": 1,
-              "score": 91,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            },
-            {
-              "name": "f11",
-              "count": 1,
-              "score": 90,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 50
-            },
-            {
-              "name": "f12",
-              "count": 1,
-              "score": 89,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 50
-            },
-            {
-              "name": "pinnedLow",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 60
-            },
-            {
-              "name": "projectLow",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 61
-            },
-            {
-              "name": "pathLow",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 62
-            },
-            {
-              "name": "hiddenHigh",
-              "count": 1,
-              "score": 1000,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 0
-            }
-          ]
-        },
-        "expect": {
-          "selected": [
-            "f01",
-            "f02",
-            "f03",
-            "f04",
-            "f05",
-            "f06",
-            "f07",
-            "f08",
-            "f09",
-            "f10",
-            "pinnedLow",
-                        "projectLow"
-          ],
-          "omitted": [
-            "f11",
-            "f12"
-          ]
-        }
+      "hot09": {
+       "name": "hot09",
+       "count": 1,
+       "score": 92,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:28Z"
       },
-      {
-        "name": "shown-reanchors-score-and-clock",
-        "skills": [
-          {
-            "name": "a",
-            "description": "d-a",
-            "path": "/skills/a/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "b",
-            "description": "d-b",
-            "path": "/skills/b/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          },
-          {
-            "name": "c",
-            "description": "d-c",
-            "path": "/skills/c/SKILL.md",
-            "aliases": [],
-            "keywords": [],
-            "useWhen": [],
-            "categories": [],
-            "source": "user",
-            "pinned": false,
-            "disableModelInvocation": false
-          }
-        ],
-        "stats": {
-          "version": 1,
-          "topN": 10,
-          "decayStep": 0,
-          "entries": [
-            {
-              "name": "a",
-              "count": 1,
-              "score": 5,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 1
-            },
-            {
-              "name": "b",
-              "count": 1,
-              "score": 4,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 2
-            },
-            {
-              "name": "c",
-              "count": 1,
-              "score": 1,
-              "lastDecay": 0,
-              "lastUsed": 1,
-              "lastShown": 3
-            }
-          ]
-        },
-        "ops": [
-          {
-            "op": "shown",
-            "names": [
-              "c"
-            ]
-          },
-          {
-            "op": "decay",
-            "times": 4
-          },
-          {
-            "op": "save"
-          }
-        ],
-        "expect": {
-          "scores": {
-            "a": 2.5,
-            "b": 2.0,
-            "c": 0.5
-          },
-          "last_shown": {
-            "c": 77
-          },
-          "selected": [
-            "a",
-            "b",
-            "c"
-          ],
-          "decay_step": 4,
-          "reads": 5,
-          "writes": 5,
-          "renames": 5
-        }
+      "alpha": {
+       "name": "alpha",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:00Z"
+      },
+      "omega": {
+       "name": "omega",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:00Z"
+      },
+      "beta": {
+       "name": "beta",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:05Z"
+      },
+      "gamma": {
+       "name": "gamma",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": "1970-01-01T00:00:01Z",
+       "lastShown": "1970-01-01T00:00:07Z"
       }
-    ]
-  }
+     }
+    },
+    "expect": {
+     "selected": [
+      "hot01",
+      "hot02",
+      "hot03",
+      "hot04",
+      "hot05",
+      "hot06",
+      "hot07",
+      "hot08",
+      "alpha",
+      "omega"
+     ],
+     "omitted": [
+      "hot09",
+      "beta",
+      "gamma"
+     ]
+    }
+   },
+   {
+    "name": "always-listed-and-disabled",
+    "skills": [
+     {
+      "name": "hiddenHigh",
+      "description": "d-hiddenHigh",
+      "path": "/skills/hiddenHigh/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": true
+     },
+     {
+      "name": "pinnedLow",
+      "description": "d-pinnedLow",
+      "path": "/skills/pinnedLow/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": true,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "projectLow",
+      "description": "d-projectLow",
+      "path": "/skills/projectLow/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "project",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "pathLow",
+      "description": "d-pathLow",
+      "path": "/skills/pathLow/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "path",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank01",
+      "description": "d-rank01",
+      "path": "/skills/rank01/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank02",
+      "description": "d-rank02",
+      "path": "/skills/rank02/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank03",
+      "description": "d-rank03",
+      "path": "/skills/rank03/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank04",
+      "description": "d-rank04",
+      "path": "/skills/rank04/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank05",
+      "description": "d-rank05",
+      "path": "/skills/rank05/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank06",
+      "description": "d-rank06",
+      "path": "/skills/rank06/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank07",
+      "description": "d-rank07",
+      "path": "/skills/rank07/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank08",
+      "description": "d-rank08",
+      "path": "/skills/rank08/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank09",
+      "description": "d-rank09",
+      "path": "/skills/rank09/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank10",
+      "description": "d-rank10",
+      "path": "/skills/rank10/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank11",
+      "description": "d-rank11",
+      "path": "/skills/rank11/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "rank12",
+      "description": "d-rank12",
+      "path": "/skills/rank12/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 3,
+     "entries": {
+      "rank01": {
+       "name": "rank01",
+       "count": 1,
+       "score": 100,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 20
+      },
+      "rank02": {
+       "name": "rank02",
+       "count": 1,
+       "score": 99,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 21
+      },
+      "rank03": {
+       "name": "rank03",
+       "count": 1,
+       "score": 98,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 22
+      },
+      "rank04": {
+       "name": "rank04",
+       "count": 1,
+       "score": 97,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 23
+      },
+      "rank05": {
+       "name": "rank05",
+       "count": 1,
+       "score": 96,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 24
+      },
+      "rank06": {
+       "name": "rank06",
+       "count": 1,
+       "score": 95,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 25
+      },
+      "rank07": {
+       "name": "rank07",
+       "count": 1,
+       "score": 94,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 26
+      },
+      "rank08": {
+       "name": "rank08",
+       "count": 1,
+       "score": 93,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 27
+      },
+      "rank09": {
+       "name": "rank09",
+       "count": 1,
+       "score": 92,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "rank10": {
+       "name": "rank10",
+       "count": 1,
+       "score": 91,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "rank11": {
+       "name": "rank11",
+       "count": 1,
+       "score": 90,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 30
+      },
+      "rank12": {
+       "name": "rank12",
+       "count": 1,
+       "score": 89,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 31
+      },
+      "pinnedLow": {
+       "name": "pinnedLow",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 60
+      },
+      "projectLow": {
+       "name": "projectLow",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 61
+      },
+      "pathLow": {
+       "name": "pathLow",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 62
+      },
+      "hiddenHigh": {
+       "name": "hiddenHigh",
+       "count": 1,
+       "score": 1000,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      }
+     }
+    },
+    "expect": {
+     "selected": [
+      "rank01",
+      "rank02",
+      "rank03",
+      "rank04",
+      "rank05",
+      "rank06",
+      "rank07",
+      "rank08",
+      "rank09",
+      "rank10",
+      "pinnedLow",
+      "projectLow",
+      "pathLow"
+     ],
+     "omitted": [
+      "rank11",
+      "rank12"
+     ]
+    }
+   },
+   {
+    "name": "four-session-half-life",
+    "skills": [
+     {
+      "name": "a",
+      "description": "d-a",
+      "path": "/skills/a/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "b",
+      "description": "d-b",
+      "path": "/skills/b/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 0,
+     "entries": {
+      "a": {
+       "name": "a",
+       "count": 1,
+       "score": 8,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 1
+      },
+      "b": {
+       "name": "b",
+       "count": 1,
+       "score": 3,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 2
+      }
+     }
+    },
+    "ops": [
+     {
+      "op": "decay",
+      "times": 4
+     }
+    ],
+    "expect": {
+     "scores": {
+      "a": 4,
+      "b": 1.5
+     },
+     "selected": [
+      "a",
+      "b"
+     ],
+     "decay_step": 4,
+     "writes": 4,
+     "reads": 4,
+     "renames": 4
+    }
+   },
+   {
+    "name": "usage-resets-decay-clock",
+    "skills": [
+     {
+      "name": "a",
+      "description": "d-a",
+      "path": "/skills/a/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "b",
+      "description": "d-b",
+      "path": "/skills/b/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 0,
+     "entries": {
+      "a": {
+       "name": "a",
+       "count": 1,
+       "score": 8,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 1
+      },
+      "b": {
+       "name": "b",
+       "count": 1,
+       "score": 3,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 2
+      }
+     }
+    },
+    "ops": [
+     {
+      "op": "decay",
+      "times": 4
+     },
+     {
+      "op": "usage",
+      "name": "a"
+     },
+     {
+      "op": "decay",
+      "times": 4
+     }
+    ],
+    "expect": {
+     "scores": {
+      "a": 2.5,
+      "b": 0.75
+     },
+     "counts": {
+      "a": 2,
+      "b": 1
+     },
+     "last_used": {
+      "a": 77
+     },
+     "selected": [
+      "a",
+      "b"
+     ],
+     "decay_step": 8,
+     "writes": 8,
+     "reads": 8,
+     "renames": 8
+    }
+   },
+   {
+    "name": "disk-merge-monotonic",
+    "skills": [
+     {
+      "name": "x",
+      "description": "d-x",
+      "path": "/skills/x/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "y",
+      "description": "d-y",
+      "path": "/skills/y/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "z",
+      "description": "d-z",
+      "path": "/skills/z/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 3,
+     "entries": {
+      "x": {
+       "name": "x",
+       "count": 2,
+       "score": 4,
+       "lastDecay": 3,
+       "lastUsed": "1970-01-01T00:00:10Z",
+       "lastShown": "1970-01-01T00:00:09Z"
+      },
+      "y": {
+       "name": "y",
+       "count": 1,
+       "score": 5,
+       "lastDecay": 5,
+       "lastUsed": "1970-01-01T00:00:08Z",
+       "lastShown": "1970-01-01T00:00:08Z"
+      }
+     }
+    },
+    "disk": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 5,
+     "entries": {
+      "x": {
+       "name": "x",
+       "count": 9,
+       "score": 20,
+       "lastDecay": 5,
+       "lastUsed": "1970-01-01T00:00:20Z",
+       "lastShown": "1970-01-01T00:00:12Z"
+      },
+      "z": {
+       "name": "z",
+       "count": 7,
+       "score": 12,
+       "lastDecay": 1,
+       "lastUsed": "1970-01-01T00:00:15Z",
+       "lastShown": "1970-01-01T00:00:14Z"
+      }
+     }
+    },
+    "ops": [
+     {
+      "op": "save"
+     }
+    ],
+    "expect": {
+     "calls": [
+      "read:<stats>",
+      "write:<stats>.tmp",
+      "rename:<stats>.tmp:<stats>"
+     ],
+     "reads": 1,
+     "writes": 1,
+     "renames": 1,
+     "file": {
+      "decay_step": 5,
+      "entries": {
+       "x": {
+        "count": 9,
+        "score": 20,
+        "lastDecay": 5,
+        "lastUsed": 20,
+        "lastShown": 12
+       },
+       "y": {
+        "count": 1,
+        "score": 5,
+        "lastDecay": 5,
+        "lastUsed": 8,
+        "lastShown": 8
+       },
+       "z": {
+        "count": 7,
+        "score": 6,
+        "lastDecay": 5,
+        "lastUsed": 15,
+        "lastShown": 14
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "stale-fallback",
+    "skills": [
+     {
+      "name": "a",
+      "description": "d-a",
+      "path": "/skills/a/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "b",
+      "description": "d-b",
+      "path": "/skills/b/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "c",
+      "description": "d-c",
+      "path": "/skills/c/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 2,
+     "entries": {
+      "ghost1": {
+       "name": "ghost1",
+       "count": 1,
+       "score": 100,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "ghost2": {
+       "name": "ghost2",
+       "count": 1,
+       "score": 90,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      }
+     }
+    },
+    "expect": {
+     "selected": [
+      "a",
+      "b",
+      "c"
+     ],
+     "omitted": []
+    }
+   },
+   {
+    "name": "footer-omitted-order",
+    "skills": [
+     {
+      "name": "n01",
+      "description": "d-n01",
+      "path": "/skills/n01/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n02",
+      "description": "d-n02",
+      "path": "/skills/n02/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n03",
+      "description": "d-n03",
+      "path": "/skills/n03/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n04",
+      "description": "d-n04",
+      "path": "/skills/n04/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n05",
+      "description": "d-n05",
+      "path": "/skills/n05/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n06",
+      "description": "d-n06",
+      "path": "/skills/n06/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n07",
+      "description": "d-n07",
+      "path": "/skills/n07/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n08",
+      "description": "d-n08",
+      "path": "/skills/n08/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n09",
+      "description": "d-n09",
+      "path": "/skills/n09/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n10",
+      "description": "d-n10",
+      "path": "/skills/n10/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n11",
+      "description": "d-n11",
+      "path": "/skills/n11/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n12",
+      "description": "d-n12",
+      "path": "/skills/n12/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n13",
+      "description": "d-n13",
+      "path": "/skills/n13/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n14",
+      "description": "d-n14",
+      "path": "/skills/n14/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n15",
+      "description": "d-n15",
+      "path": "/skills/n15/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n16",
+      "description": "d-n16",
+      "path": "/skills/n16/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n17",
+      "description": "d-n17",
+      "path": "/skills/n17/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n18",
+      "description": "d-n18",
+      "path": "/skills/n18/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n19",
+      "description": "d-n19",
+      "path": "/skills/n19/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n20",
+      "description": "d-n20",
+      "path": "/skills/n20/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n21",
+      "description": "d-n21",
+      "path": "/skills/n21/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n22",
+      "description": "d-n22",
+      "path": "/skills/n22/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n23",
+      "description": "d-n23",
+      "path": "/skills/n23/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n24",
+      "description": "d-n24",
+      "path": "/skills/n24/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "n25",
+      "description": "d-n25",
+      "path": "/skills/n25/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 3,
+     "entries": {
+      "n01": {
+       "name": "n01",
+       "count": 1,
+       "score": 100,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n02": {
+       "name": "n02",
+       "count": 1,
+       "score": 99,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n03": {
+       "name": "n03",
+       "count": 1,
+       "score": 98,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n04": {
+       "name": "n04",
+       "count": 1,
+       "score": 97,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n05": {
+       "name": "n05",
+       "count": 1,
+       "score": 96,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n06": {
+       "name": "n06",
+       "count": 1,
+       "score": 95,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n07": {
+       "name": "n07",
+       "count": 1,
+       "score": 94,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n08": {
+       "name": "n08",
+       "count": 1,
+       "score": 93,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n09": {
+       "name": "n09",
+       "count": 1,
+       "score": 92,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n10": {
+       "name": "n10",
+       "count": 1,
+       "score": 91,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "n11": {
+       "name": "n11",
+       "count": 1,
+       "score": 19,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 111
+      },
+      "n12": {
+       "name": "n12",
+       "count": 1,
+       "score": 18,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 112
+      },
+      "n13": {
+       "name": "n13",
+       "count": 1,
+       "score": 17,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 113
+      },
+      "n14": {
+       "name": "n14",
+       "count": 1,
+       "score": 16,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 114
+      },
+      "n15": {
+       "name": "n15",
+       "count": 1,
+       "score": 15,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 115
+      },
+      "n16": {
+       "name": "n16",
+       "count": 1,
+       "score": 14,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 116
+      },
+      "n17": {
+       "name": "n17",
+       "count": 1,
+       "score": 13,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 117
+      },
+      "n18": {
+       "name": "n18",
+       "count": 1,
+       "score": 12,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 118
+      },
+      "n19": {
+       "name": "n19",
+       "count": 1,
+       "score": 11,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 119
+      },
+      "n20": {
+       "name": "n20",
+       "count": 1,
+       "score": 10,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 120
+      },
+      "n21": {
+       "name": "n21",
+       "count": 1,
+       "score": 9,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 121
+      },
+      "n22": {
+       "name": "n22",
+       "count": 1,
+       "score": 8,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 122
+      },
+      "n23": {
+       "name": "n23",
+       "count": 1,
+       "score": 7,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 123
+      },
+      "n24": {
+       "name": "n24",
+       "count": 1,
+       "score": 6,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 124
+      },
+      "n25": {
+       "name": "n25",
+       "count": 1,
+       "score": 5,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 125
+      }
+     }
+    },
+    "expect": {
+     "selected": [
+      "n01",
+      "n02",
+      "n03",
+      "n04",
+      "n05",
+      "n06",
+      "n07",
+      "n08",
+      "n09",
+      "n10"
+     ],
+     "omitted": [
+      "n11",
+      "n12",
+      "n13",
+      "n14",
+      "n15",
+      "n16",
+      "n17",
+      "n18",
+      "n19",
+      "n20"
+     ]
+    }
+   },
+   {
+    "name": "config-source-and-flags",
+    "config": true,
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 3,
+     "entries": {
+      "f01": {
+       "name": "f01",
+       "count": 1,
+       "score": 100,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f02": {
+       "name": "f02",
+       "count": 1,
+       "score": 99,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f03": {
+       "name": "f03",
+       "count": 1,
+       "score": 98,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f04": {
+       "name": "f04",
+       "count": 1,
+       "score": 97,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f05": {
+       "name": "f05",
+       "count": 1,
+       "score": 96,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f06": {
+       "name": "f06",
+       "count": 1,
+       "score": 95,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f07": {
+       "name": "f07",
+       "count": 1,
+       "score": 94,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f08": {
+       "name": "f08",
+       "count": 1,
+       "score": 93,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f09": {
+       "name": "f09",
+       "count": 1,
+       "score": 92,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f10": {
+       "name": "f10",
+       "count": 1,
+       "score": 91,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      },
+      "f11": {
+       "name": "f11",
+       "count": 1,
+       "score": 90,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 50
+      },
+      "f12": {
+       "name": "f12",
+       "count": 1,
+       "score": 89,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 50
+      },
+      "pinnedLow": {
+       "name": "pinnedLow",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 60
+      },
+      "projectLow": {
+       "name": "projectLow",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 61
+      },
+      "pathLow": {
+       "name": "pathLow",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 62
+      },
+      "hiddenHigh": {
+       "name": "hiddenHigh",
+       "count": 1,
+       "score": 1000,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 0
+      }
+     }
+    },
+    "expect": {
+     "selected": [
+      "f01",
+      "f02",
+      "f03",
+      "f04",
+      "f05",
+      "f06",
+      "f07",
+      "f08",
+      "f09",
+      "f10",
+      "pinnedLow",
+      "projectLow"
+     ],
+     "omitted": [
+      "f11",
+      "f12"
+     ]
+    }
+   },
+   {
+    "name": "shown-reanchors-score-and-clock",
+    "skills": [
+     {
+      "name": "a",
+      "description": "d-a",
+      "path": "/skills/a/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "b",
+      "description": "d-b",
+      "path": "/skills/b/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     },
+     {
+      "name": "c",
+      "description": "d-c",
+      "path": "/skills/c/SKILL.md",
+      "aliases": [],
+      "keywords": [],
+      "useWhen": [],
+      "categories": [],
+      "source": "user",
+      "pinned": false,
+      "disableModelInvocation": false
+     }
+    ],
+    "stats": {
+     "version": 1,
+     "topN": 10,
+     "decayStep": 0,
+     "entries": {
+      "a": {
+       "name": "a",
+       "count": 1,
+       "score": 5,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 1
+      },
+      "b": {
+       "name": "b",
+       "count": 1,
+       "score": 4,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 2
+      },
+      "c": {
+       "name": "c",
+       "count": 1,
+       "score": 1,
+       "lastDecay": 0,
+       "lastUsed": 1,
+       "lastShown": 3
+      }
+     }
+    },
+    "ops": [
+     {
+      "op": "shown",
+      "names": [
+       "c"
+      ]
+     },
+     {
+      "op": "decay",
+      "times": 4
+     },
+     {
+      "op": "save"
+     }
+    ],
+    "expect": {
+     "scores": {
+      "a": 2.5,
+      "b": 2.0,
+      "c": 0.5
+     },
+     "last_shown": {
+      "c": 77
+     },
+     "selected": [
+      "a",
+      "b",
+      "c"
+     ],
+     "decay_step": 4,
+     "reads": 5,
+     "writes": 5,
+     "renames": 5
+    }
+   }
+  ]
+ }
 }
