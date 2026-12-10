@@ -20,16 +20,19 @@ type Target {
 }
 
 // Body：HTTP body 的增量解码状态。chunked framing 先剥离，payload 再喂 SSE。
+// emitted：累计是否向 caller 发射过事件（sse_loop 零发射重试的判据）。
 type Body {
-  Body(sse : types.SseState, chunks : chunked.ChunkState, isChunked : Bool)
+  Body(sse : types.SseState, chunks : chunked.ChunkState, isChunked : Bool, emitted : Bool)
 }
 
 type BodyStep {
   BodyStep(body : Body, stop : Bool)
 }
 
+// emitted：本次解码是否向 caller 发射过事件——只要发射过任何 delta，
+// 整流重试就可能造成事件重复（R2.11）；零发射时重试安全。
 type Step {
-  Step(st : types.SseState, stop : Bool)
+  Step(st : types.SseState, stop : Bool, emitted : Bool)
 }
 
 type ErrorBody {
@@ -226,8 +229,9 @@ fn poll_cancel(caller, conn, deps) {
 fn decode_sse(caller, st, chunk) {
   match sse.sse_decode(chunk, st) {
     types.Decoded(frames, st2) -> {
-      let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
-      Step(st2, stop)
+      let events = list.flat_map(sse.frame_to_events, frames)
+      let stop = emit(caller, events)
+      Step(st2, stop, !null?(events))
     }
   }
 }
@@ -235,12 +239,20 @@ fn decode_sse(caller, st, chunk) {
 // feed_sse：chunked 解码得到的 payload 片段逐个喂给 SSE 解码器。
 fn feed_sse(caller, st, parts) {
   if null?(parts) {
-    Step(st, false)
+    Step(st, false, false)
   } else {
     match sse.sse_decode(car(parts), st) {
       types.Decoded(frames, st2) -> {
-        let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
-        if stop { Step(st2, true) } else { feed_sse(caller, st2, cdr(parts)) }
+        let events = list.flat_map(sse.frame_to_events, frames)
+        let stop = emit(caller, events)
+        if stop {
+          Step(st2, true, !null?(events))
+        } else {
+          match feed_sse(caller, st2, cdr(parts)) {
+            Step(st3, stop2, emitted) ->
+              Step(st3, stop2, !null?(events) || emitted)
+          }
+        }
       }
     }
   }
@@ -249,15 +261,17 @@ fn feed_sse(caller, st, parts) {
 // feed_bytes：200 响应的增量 body 解码。framing 与 SSE 分片独立，跨 TCP 分片由各自状态机累积。
 fn feed_bytes(caller, body, bytes) {
   match body {
-    Body(sst, cst, is_chunked) -> if is_chunked {
+    Body(sst, cst, is_chunked, emitted) -> if is_chunked {
       match chunked.decode(bytes, cst) {
         chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts) {
-          Step(sst2, stop) -> BodyStep(Body(sst2, cst2, true), stop)
+          Step(sst2, stop, emitted2) ->
+            BodyStep(Body(sst2, cst2, true, emitted || emitted2), stop)
         }
       }
     } else {
       match decode_sse(caller, sst, bytes) {
-        Step(sst2, stop) -> BodyStep(Body(sst2, cst, false), stop)
+        Step(sst2, stop, emitted2) ->
+          BodyStep(Body(sst2, cst, false, emitted || emitted2), stop)
       }
     }
   }
@@ -265,7 +279,13 @@ fn feed_bytes(caller, body, bytes) {
 
 fn chunk_done(body) {
   match body {
-    Body(_, cst, is_chunked) -> is_chunked && chunked.done(cst)
+    Body(_, cst, is_chunked, _) -> is_chunked && chunked.done(cst)
+  }
+}
+
+fn body_emitted(body) {
+  match body {
+    Body(_, _, _, emitted) -> emitted
   }
 }
 
@@ -278,10 +298,10 @@ fn finish_sse(caller, st) {
 // finish_body：EOF 或 chunked 终止块到达时 flush 尾部；chunked 错误也是 transport。
 fn finish_body(caller, body) {
   match body {
-    Body(sst, cst, is_chunked) -> if is_chunked {
+    Body(sst, cst, is_chunked, _) -> if is_chunked {
       match chunked.finish(cst) {
         chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts) {
-          Step(sst2, stop) -> if stop {
+          Step(sst2, stop, _) -> if stop {
             true
           } else if str.length(chunked.error(cst2)) > 0 {
             send(caller, types.Error("transport", chunked.error(cst2)))
@@ -334,18 +354,26 @@ fn read_head(caller, conn, deps, acc, start) {
 }
 
 // sse_loop：终止帧到达后立即停止读，不等待 EOF。
-fn sse_loop(caller, conn, deps, body, start) {
+// req/attempt：零发射 transport 失败整流重试所需（R2.11 补充：只要尚未向
+// caller 发射任何事件，整流重试不会造成事件重复，与 connect 阶段同待遇）。
+fn sse_loop(caller, conn, deps, body, start, req, attempt) {
   match socket_read(deps, conn, 4096, start) {
     result.Err(msg) -> {
       let _ = socket_close(deps, conn)
-      // R2.11：流中（终端帧之前）超时不重试——部分 delta 已发给 caller，
+      // R2.11：流中（终端帧之前）超时不重试——部分 delta 可能已发给 caller，
       // 整流重试会造成事件重复发射；直接以 Error("timeout") 终止。
       if msg == "timeout" || msg == "total timeout" {
         send(caller, types.Error("timeout", msg))
+        true
+      } else if body_emitted(body) {
+        // 已有事件发射：不可整流重试；msg 现携带底层原因（errno 等，
+        // 见 deps.ta io_reason），不再压扁成 "transport read failed"。
+        send(caller, types.Error("transport", msg))
+        true
       } else {
-        send(caller, types.Error("transport", "transport read failed"))
+        // 零发射：连接在首个 body 字节前后即断开，整流重试安全。
+        retry("transport", 0, msg, deps, req, caller, attempt, start)
       }
-      true
     }
     result.Ok(option.None) -> end_body(caller, deps, conn, body)
     result.Ok(option.Some(bytes)) -> {
@@ -359,7 +387,7 @@ fn sse_loop(caller, conn, deps, body, start) {
           } else if chunk_done(body2) {
             end_body(caller, deps, conn, body2)
           } else {
-            sse_loop(caller, conn, deps, body2, start)
+            sse_loop(caller, conn, deps, body2, start, req, attempt)
           }
         }
       }
@@ -372,14 +400,18 @@ fn sse_loop(caller, conn, deps, body, start) {
   }
 }
 
-fn error_loop(caller, conn, deps, acc, start) {
+// error_loop：非 2xx 响应的 body 读取；status/req/attempt 供零发射重试用
+// （错误 body 从未向 caller 发射过事件，读取失败整流重试安全；
+// 401/403 由 is_retryable 挡住，不会盲目重试）。
+fn error_loop(caller, conn, deps, acc, start, status, req, attempt) {
   match socket_read(deps, conn, 4096, start) {
     result.Err(msg) -> {
       let _ = socket_close(deps, conn)
-      if msg == "timeout" || msg == "total timeout" {
+            if msg == "timeout" || msg == "total timeout" {
         send(caller, types.Error("timeout", msg))
+        true
       } else {
-        send(caller, types.Error("transport", "transport read failed"))
+        retry("transport", status, msg, deps, req, caller, attempt, start)
       }
       ErrorBody(true, "")
     }
@@ -391,10 +423,10 @@ fn error_loop(caller, conn, deps, acc, start) {
       if poll_cancel(caller, conn, deps) {
         ErrorBody(true, "")
       } else {
-        error_loop(caller, conn, deps, str.concat(acc, chunk), start)
+        error_loop(caller, conn, deps, str.concat(acc, chunk), start, status, req, attempt)
       }
     }
-    _ -> error_loop(caller, conn, deps, acc, start)
+    _ -> error_loop(caller, conn, deps, acc, start, status, req, attempt)
   }
 }
 
@@ -415,19 +447,19 @@ fn retry(kind, status, body, deps, req, caller, attempt, start) {
 
 fn handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start) {
   if status >= 200 && status < 300 {
-    match feed_bytes(caller, Body(sse.state_new(), chunked.state_new(), is_chunked), tail) {
+    match feed_bytes(caller, Body(sse.state_new(), chunked.state_new(), is_chunked, false), tail) {
       BodyStep(body, stop) -> if stop {
         let _ = socket_close(deps, conn)
         true
       } else if chunk_done(body) {
         end_body(caller, deps, conn, body)
       } else {
-        sse_loop(caller, conn, deps, body, start)
+        sse_loop(caller, conn, deps, body, start, req, attempt)
       }
     }
   } else {
     // TA 的 match 臂里 `true`/`false` 是变量而非字面量，必须用 guard 分支。
-    match error_loop(caller, conn, deps, tail, start) {
+    match error_loop(caller, conn, deps, tail, start, status, req, attempt) {
       ErrorBody(cancelled, body) -> {
         if cancelled {
           // 取消或传输错误（含超时）已经在 error_loop 中发出终端事件。

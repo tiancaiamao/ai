@@ -450,6 +450,17 @@ fn emit_llm_call_end(st, usage) {
   }
 }
 
+// 错误/取消终端的 E span：usage/verdict 不可得，只写 duration 与错误信息。
+// 与 emit_llm_call_end 同 spanId（llm_span_id），保证 B/E 成对闭合。
+fn emit_llm_call_error_end(st, kind, message) {
+  let now = deps_now(st_deps(st))()
+  let dur = str.to_int(now) - str.to_int(st_llm_start(st))
+  emit_llm_call(st, "E", dict.str_from_list([
+    dict.Entry("duration_ms", json.JInt(dur)),
+    dict.Entry("error_kind", json.JStr(kind)),
+    dict.Entry("error_message", json.JStr(message))]))
+}
+
 // 命中是常态，只有 miss 才发一张即时事件；九个字段逐字照原版。
 fn emit_cache_check(st) {
   match st_verdict(st) {
@@ -1198,7 +1209,13 @@ fn recover_context(st, owner, kind, message, synthetic) {
 
 fn consume(st, streamer, owner, synthetic) {
   receive {
-    InnerCancel(_, _) -> cancelled_result(st, false, "")
+    // llm_call span 的 B 在 send_request 发出；cancel 同样是流未走完的终端，
+    // 这里闭合（cancelled_result 还会被工具阶段的 cancel 复用，那几处
+    // llm_call 已由 finish 闭合，不能在 cancelled_result 里统一发 E）。
+    InnerCancel(_, _) -> {
+      emit_llm_call_error_end(st, "cancelled", "")
+      cancelled_result(st, false, "")
+    }
     llm.Start -> consume(st, streamer, owner, synthetic)
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))
@@ -1220,8 +1237,12 @@ fn consume(st, streamer, owner, synthetic) {
     llm.Error(kind, message) -> {
       emit_response_json_trace(st, kind, message)
       if kind == "context_length" {
+        // 可恢复：span 保持开（恢复后同一请求继续），由 finish 闭合。
         recover_context(st, owner, kind, message, synthetic)
       } else {
+        // 不可恢复：流中错误终止，闭合 llm_call span（此前 B 无 E，
+        // perfetto 中 span 永不闭合）。
+        emit_llm_call_error_end(st, kind, message)
         emit(st, types.Error(message, kind))
         error_result(st)
       }
