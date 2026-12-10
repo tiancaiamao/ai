@@ -1189,6 +1189,7 @@ B2 附属断言调整（同一撤销）：
 | `ctl/ls-scan-six-w31` | 原源码 + 验收场景 | `/Users/genius/project/ai/subcommand/ls/ls.go:15-80,122-178`；任务书验收 1/6 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/ls-scan-six-w31.json`；`tests/ctl_test.ta#run_ls_scan_w31` | `ls` 只扫 `runs/*/run.json`，六 run 全列出；无 `registry.json` 也能工作；保留 ` acp`/` legacy`。 |
 | `ctl/ls-pid-failed-w31` | 原源码 | `/Users/genius/project/ai/subcommand/ls/ls.go:52-58`、`meta.go:138-173`；D21 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/ls-pid-failed-w31.json`；`tests/ctl_test.ta#run_ls_reconcile_w31` | `running` 且 PID 死 → 写穿 `failed` + `finished_at=now`，不再写 `stale`。 |
 | `ctl/ls-pid-reuse-w31` | 原源码 | `/Users/genius/project/ai/subcommand/ls/ls.go:52-58`、`meta.go:138-173,207-220`；D20 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/ls-pid-reuse-w31.json`；`tests/ctl_test.ta#run_ls_reconcile_w31` | PID 存活但 `pid_start_time` 偏差 >1s → 写穿 `failed`；取不到 start time 也不静默判活。 |
+| `ctl/ls-output-parity` | 实测（2026-12-10） | `/Users/genius/project/ai/bin/ai ls` 在隔离 HOME 的 5-run fixture 上逐字采集（`subcommand/ls/ls.go:15-178` emitTable/emitJSON + `tui/meta.go:141-173` + `tui/agent_end.go:129-167` FindLastAgentEndFast + `pkg/truncate` truncateStr）；黄金文件 `/tmp/ls-golden-default.{table,json}`、`/tmp/ls-golden-all.{table,json}` | `drop:age`, `trim:trailing` | `tests/vectors/ctl/ls-output-parity.json`；`tests/ls_output_test.ta#main` | F-GS7-1 输出面：表头/列宽（ID 6 截断、STATUS 12、NAME 30）/ANSI 色/truncateStr/formatAge 与 `--json` 的 RunMeta+age+status+end 字段序逐字对齐原版。run 状态派生：running+末条 agent_end(success)→idle；--json 里 success=false→error（表格仍 running）。fixture 全存活 → 无写穿（断言 write 调用数=0）。W8-2 的 session 末列在此输出面按实测移除，本条为权威（见 W8-2 偏离登记的时效注记）。 |
 | `ctl/kill-terminal-killed` | 已定裁定 | `.pge/w3-decisions.md` D21/D23；`docs/design/agent-control.md:43` | 无 | `tests/vectors/ctl/kill-*.json`、`tests/daily_smoke.sh`、`tests/real_smoke.sh` | `stopped` / `stale` 不再是落盘状态；kill 终态写 `killed`。 |
 
 改前 → 改后断言（均因对齐原版行为而改）：
@@ -1600,7 +1601,7 @@ B2 附属断言调整（同一撤销）：
 
 ### 有意偏离 / 非等价登记
 
-- **`ai ls` 新增 session 末列**：原版 `/Users/genius/project/ai/subcommand/ls/ls.go:122-178` 只输出 `<id> <status>`（含传输标记），无 session 列。ai6 为 G8.3/H3 增加末列，无 session 时显示 `-`。这是**有意偏离，不等价**；原版消费者若按两列解析需自行适配。
+- **`ai ls` 新增 session 末列**（已被 `ctl/ls-output-parity` 取代）：原版 `/Users/genius/project/ai/subcommand/ls/ls.go:122-178` 只输出 `<id> <status>`（含传输标记），无 session 列。ai6 曾为 G8.3/H3 在 `listctl.run` 输出末列加 session（无值显示 `-`）。2026-12-10 F-GS7-1 复核实测原版 `ai ls` 表格/JSON 后，该增列在 `ai ls` 输出面移除、改回原版形态（表头 ID/STATUS/NAME/AGE + `--all`/`--json`）；session 仍由 `/session` 与 run.json 承载。本条保留作历史记录，现行为以 `ctl/ls-output-parity` 向量为权威。
 - **`/resume` 无参列表格式与原版 UI 不同**：原版会话列表由 TUI 自行渲染 meta.json 字段；ai6 `/resume` 输出 `Sessions:` 加每行 `id / workspace= / role= / updatedAt=` 的可观察文本快照。字段语义取自原版 `ListSessions`，但**文案与列布局非逐字等价**。
 - **列表快照同时间按 id 排序**：原版 `ListSessions` 只保证 `updatedAt` 升序；ai6 追加 id 打破平局以获得确定性向量。平局顺序属**有意偏离**，不影响不同时间的排序。
 - **`/resume` 成功后刷新 run.json `session`**：原版没有 ai6 的斜杠命令路径，此行为按 H3 与 D3/D4 设计推导；失败（busy / sid 不存在 / 非 serve run）不改元数据，属**非等价设计扩展**，不冒称原版行为。

@@ -15,6 +15,7 @@ import "ai6:modules/ctl/events" as eventsctl
 import "ai6:modules/ctl/flags" as flags
 import "ai6:modules/ctl/kill" as killctl
 import "ai6:modules/ctl/list" as listctl
+import "ai6:modules/ctl/ls" as lsctl
 import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/resolve" as resolve
 import "ai6:modules/ctl/server" as ctl_server
@@ -68,7 +69,7 @@ fn usage() {
   "  watch --id <id> [--follow] [--timeout 2m] [--pretty]",
   "  send  --id <id> [--wait] <text>",
   "  kill  <id>",
-  "  ls",
+  "  ls [--all] [--json]",
   "  acp                   ACP JSON-RPC 2.0 over stdio (NDJSON)"], "\n")
 }
 
@@ -1752,9 +1753,12 @@ fn real_kill(args) {
 }
 
 fn real_ls(args) {
-  match deps.build() {
+  match lsctl.parse_flags(args) {
     result.Err(msg) -> fail(msg)
-    result.Ok(rd) -> listctl.run(deps.deps_of(rd))
+    result.Ok(opts) -> match deps.build() {
+      result.Err(msg) -> fail(msg)
+      result.Ok(rd) -> lsctl.run_view(deps.deps_of(rd), opts)
+    }
   }
 }
 
