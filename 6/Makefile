@@ -28,6 +28,8 @@ endif
 # tinyactor sha；运行期只信 `tinyactor --version`（不信目录名/stamp）。挂成
 # order-only prerequisite：漂移时在真正编译/测试前 fail-closed，又不让 phony
 # 依赖把产物判成永远过期。临时对照别的工具链：TA_LOOSE=1 显式降级。
+# 漂移报错不改 fail-closed 语义，但按 TA 来源分支给出可照做的修法：
+# vendor 树 → 重新解析到 lock 的 sha；安装根/PATH → 按 sha 重装。
 TA_LOCK_SHA := $(shell awk '$$1 == "tinyactor" {print $$4; exit}' $(ROOT)tinyactor.lock 2>/dev/null)
 TA_SHA7 := $(word 1,$(shell echo $(TA_LOCK_SHA) | cut -c1-7))
 TA_ROOT := $(if $(wildcard $(TA)/tavm),$(TA),$(patsubst %/,%,$(dir $(TA))))
@@ -43,7 +45,13 @@ ta-gate: | toolchain
 	  exit 0; \
 	fi; \
 	echo "make: ERROR 工具链版本漂移 @ $(TA)（lock 要求 $(TA_SHA7)，实际: $${got:-MISSING}）" >&2; \
-	echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链；临时对照别的版本: TA_LOOSE=1 make ..." >&2; \
+	if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ]; then \
+	  echo "make:   原因: vendor/ 是生成物不入 git，pull 到新的 tinyactor.lock 后本地旧树不会自动跟进" >&2; \
+	  echo "make:   修法: ./vendor/tinyactor/tinyactor vendor && make build（重解析 vendor 树并自举重建 tavm；再跑一次 make 会因 ta-gate 挡在 vendor 前面而卡住）" >&2; \
+	else \
+	  echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链（git clone https://github.com/tiancaiamao/tinyactor && git -C tinyactor checkout --detach $(TA_LOCK_SHA) && make -C tinyactor && make -C tinyactor install PREFIX=...，或 export TINYACTOR_HOME=<tinyactor 源码根>）" >&2; \
+	fi; \
+	echo "make:   临时对照别的版本: TA_LOOSE=1 make ...（绿不构成可复现性证据）" >&2; \
 	exit 1
 
 BUILD := build/ai6.tabc

@@ -228,6 +228,14 @@ case 前复制 `trace.before.jsonl`、结束后复制 `trace.after.jsonl`，再�
 `tinyactor.lock` 钉死 commit sha 保证两机与 CI 一致（CI checkout `main` 后按
 lock sha `git checkout --detach` 精确落位）；`vendor/` 不入 git，lock 入 git。
 
+`ta-gate` 只信 `tinyactor --version`（烙印在 `tavm` 里的 commit），漂移即
+fail-closed。常见触发：pull 到新的 lock 但本地 vendor 树还是旧 clone —
+报错会按 TA 来源给出修法（不自动修，避免掩盖门禁）：vendor 树执行
+`./vendor/tinyactor/tinyactor vendor` 重新解析到 lock 的 sha，再 `make build`
+让 `toolchain` 自举重建 `tavm`；注意直接重跑 `make` 仍会被 `ta-gate` 卡在
+`vendor` 前面，必须先手动跑一次 vendor 脚本；安装根/PATH 则按 lock 的 sha
+重装工具链。`TA_LOOSE=1` 只用于临时对照，不算可复现性证据。
+
 ### 12.2 门禁脚本的 python3 迁移
 
 - `make origin-check` / `make rule-vector-check`：`tests/origin_check.ta` 取代
