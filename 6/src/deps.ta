@@ -1762,7 +1762,7 @@ pub fn decay_at_session_start(stats_path, stats_io) {
 }
 
 // #470：生产 find_skill runner 用真实 stats 记账（原版 Register(NewFindSkillTool(..., stats))）。
-// clock 由调用方注入，测试可用固定值；本函数不碰文件系统。
+// clock 注入墙钟 unix 秒，测试可用固定值；本函数不碰文件系统。
 pub fn find_skill_runner(stats_path, stats_io, clock) {
   fn(args, ctx, _proc) {
     let st = skill_stats.load(stats_path, stats_io)
@@ -1775,11 +1775,12 @@ pub fn find_skill_runner(stats_path, stats_io, clock) {
 // W5-D16：冻结 key 变化时，展示记账必须 save（原版 formatter 的 RecordShown + Save）。
 // 只在 build_prefix 的 miss 分支调用，命中同 key 不读也不写 stats。
 // #470：Selection.omitted 不再丢弃，按原版 formatter.go:148-176 追加 find_skill 提示。
-pub fn skill_stats_prefix(skills, warnings, stats_path, stats_io, step) {
+// now 是墙钟 unix 秒，与 Go 的 RecordShown(time.Now) 对齐；不再用 rotation 计数。
+pub fn skill_stats_prefix(skills, warnings, stats_path, stats_io, now) {
   let stats = skill_stats.load(stats_path, stats_io)
   match skill_stats.select(skills, stats) {
     skill_stats.Selection(names, omitted) -> {
-      let shown = skill_stats.record_shown(stats, names, step)
+      let shown = skill_stats.record_shown(stats, names, now)
       let _ = skill_stats.save(shown, stats_io)
       skills_content(skills, warnings, names, omitted)
     }
@@ -1877,22 +1878,7 @@ pub fn frozen_prefix(cache, sid, cwd, model, build) {
   }
 }
 
-// key 变化时推进 skills 探索 rotation；stats 的落盘在 skill_stats_prefix 内完成。
-type RotationAsk { RotationAsk(reply : Pid) }
-
-fn rotation_loop(step) {
-  receive {
-    RotationAsk(reply) -> {
-      let _ = send(reply, step)
-      rotation_loop(step + 1)
-    }
-  }
-}
-
-fn rotation_next(cell) {
-  let _ = send(cell, RotationAsk(self()))
-  receive { step -> step }
-}
+// skills 探索位直接用墙钟（LastShown 取大者），不再需要单独的 rotation 计数 actor。
 
 // W5-5：serve 的 --session 在装配期只当会话 ID 用（session 目录按 git 根分桶）。
 // 只扫 argv，不改 flags/CLI 层；watch 的 --session 回放语义不经过本路径。
@@ -3263,7 +3249,6 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
             fn(p, text) { file.write(p, text) == 1 })
           let _ = ensure_skill_stats_file(stats_path, role, setup_io, warn_sink)
           let _ = decay_at_session_start(stats_path, stats_io)
-          let rotation = spawn(fn { rotation_loop(1) })
           let resolved = match config.find_model(cfg, match model {
             config.Model(id, _, _, _, _, _, _, _, _) -> id
           }) {
@@ -3297,7 +3282,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           }
           let build_prefix = fn(_sid, key_cwd) {
             let skills_prefix = skill_stats_prefix(skills, warnings, stats_path,
-              stats_io, rotation_next(rotation))
+              stats_io, time.now_ms() / 1000)
             let instructions_prefix = instructions_content(key_cwd)
             prompt.prefix_text(skills_prefix, instructions_prefix)
           }
@@ -3389,7 +3374,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let registry = match tools_registry.lookup(registry0, "find_skill") {
             tools.ToolEntry(find_skill_spec, _) -> tools_registry.register(registry0,
               "find_skill", find_skill_spec,
-              find_skill_runner(stats_path, stats_io, fn() { time.now_ms() }))
+              find_skill_runner(stats_path, stats_io, fn() { time.now_ms() / 1000 }))
             _ -> registry0
           }
           let tool_specs = tools_registry.specs(registry, exec_ctx)
