@@ -56,7 +56,7 @@ RUN_ID=<your run_id from runtime_state>
 └─────────────────┘     └───────────────────┘     └──────────┘
 ```
 
-spawn 时通过 `--input-file` 传入任务。子 agent 收到后自动开始处理，用 `watch --follow --pretty` 观察直到完成。**不需要 `send`。**
+spawn 时通过 `--input-file` 传入任务。子 agent 收到后自动开始处理，用多轮有界 watch 循环观察（见阶段 2）。**不需要 `send`。**
 
 ### 路径 B：spawn 空壳 → send 发任务 → watch 等待
 
@@ -105,9 +105,10 @@ tmux new-session -d -s "$TMUX_SESSION" \
    --name 'fix-auth' \
    --id-file $ID_FILE"
 
-# 等待 id 文件生成（serve 启动后写入）
+# 等待 id 文件生成（serve 启动后写入；慢启动兜底重试一次）
 sleep 2
-CHILD_ID=$(cat "$ID_FILE")
+CHILD_ID=$(cat "$ID_FILE" 2>/dev/null || true)
+if [ -z "$CHILD_ID" ]; then sleep 5; CHILD_ID=$(cat "$ID_FILE"); fi
 
 # ⚠️ 重要：记录子 agent ID 到自己的 subagent 文件（用于隔离和 cleanup）
 echo "$CHILD_ID" >> ~/.ai/runs/$RUN_ID/subagent
@@ -126,7 +127,8 @@ tmux new-session -d -s "$TMUX_SESSION" \
    --name 'long-task' \
    --id-file $ID_FILE"
 sleep 2
-CHILD_ID=$(cat "$ID_FILE")
+CHILD_ID=$(cat "$ID_FILE" 2>/dev/null || true)
+if [ -z "$CHILD_ID" ]; then sleep 5; CHILD_ID=$(cat "$ID_FILE"); fi
 echo "$CHILD_ID" >> ~/.ai/runs/$RUN_ID/subagent
 ```
 
@@ -143,7 +145,8 @@ tmux new-session -d -s "$TMUX_SESSION" \
    --name 'proposer' \
    --id-file $ID_FILE"
 sleep 2
-CHILD_ID=$(cat "$ID_FILE")
+CHILD_ID=$(cat "$ID_FILE" 2>/dev/null || true)
+if [ -z "$CHILD_ID" ]; then sleep 5; CHILD_ID=$(cat "$ID_FILE"); fi
 echo "$CHILD_ID" >> ~/.ai/runs/$RUN_ID/subagent
 ```
 
@@ -161,21 +164,36 @@ echo "$CHILD_ID" >> ~/.ai/runs/$RUN_ID/subagent
 
 `watch --follow --pretty` 是等待子 agent 的标准方式。它纯观察，不注入 prompt，不打断子 agent。
 
-**不需要预估任务时长。** 默认行为（不加 `--timeout`）是**等待 turn 完成后自动退出**——这是最推荐的用法：
+**默认行为（对齐实现，2026-12 核实）：** `watch --follow` 不加 `--timeout` 时默认 **10m 上限**（源码 `defaultFollowWatchTimeout = 10 * time.Minute`）。到点**优雅退出**（exit 2），stderr 打印两行：
+
+```
+--- watch timeout after 10m; agent may still be running ---
+--- retry: ai watch --id <id> --follow --pretty --timeout 10m ---
+```
+
+**子 agent 没有死，turn 仍在跑**。这两行就是多轮 watch 的设计信号：照 retry 提示重新 watch 即可。`--timeout 0` 才是无上限（不推荐：丧失决策点）。
+
+**标准等待循环 = 有界 watch 轮 + 轮间决策。** 每轮结束时主 agent 获得一次判断机会（子 agent 崩了？在干活只是慢？该 kill 了吗？），判断完再决定下一轮。等待本身事件驱动、零 token 消耗，token 只花在决策点上：
 
 ```bash
-# ✅ 推荐：输出重定向到文件，保留完整日志 + 正确的 exit code
-ai watch --id "$CHILD_ID" --follow --pretty > /tmp/watch-$CHILD_ID.log 2>&1
+# ✅ 标准一轮。组合不变式：bash timeout > watch --timeout（留 60~120s margin）
+#    watch --timeout 是决策周期（到点优雅退出）；bash timeout 是保险丝，正常永不触发
+ai watch --id "$CHILD_ID" --follow --pretty --timeout 10m > /tmp/watch-$CHILD_ID.log 2>&1
+#    ↑ 本次 bash 调用传 timeout: 700（秒）
 WATCH_EXIT=$?
 tail -10 /tmp/watch-$CHILD_ID.log
 echo "watch_exit=$WATCH_EXIT"
-
-# 如果确实需要硬上限（如 CI 场景），可以用 --timeout：
-# ai watch --id "$CHILD_ID" --follow --pretty --timeout 15m > /tmp/watch-$CHILD_ID.log 2>&1
-
-# ⛔ 禁止：2>&1 | tail -5 或 2>&1 | tail -60
-# 三个问题：(1) 丢失大量上下文 (2) $? 取的是 tail 的 exit code 不是 ai watch 的 (3) bash tool 超时时 pipe 里的 partial output 全部丢失
+# 轮间决策：exit code + 输出结尾 + git diff → 继续下一轮 / kill / 收结果
 ```
+
+**两层 timeout 的分工：**
+- `watch --timeout`：决策周期。到点优雅退出（exit 2 + retry 提示）——这是**正常路径**。
+- bash tool `timeout` 参数：保险丝。正常永不触发；若触发（`Command timed out after Ns and was terminated`），记住：**被杀的只是 watch 客户端整个进程组，被观察的子 agent 不受影响**（它在独立 tmux/serve 里继续跑），重新 watch 即可。
+- ⚠️ 默认组合是坏的：bash 默认 120s < watch 默认 600s → bash 先硬杀，吞掉 watch 的优雅退出消息和 exit code。所以每次 watch 调用必须显式传 bash `timeout`，且大于 `--timeout`。
+
+**⛔ 禁止 sleep 轮询。** `sleep N` + 检查文件/状态的循环（尤其 sleep < 30s）是在用整轮 LLM 调用模拟 wait——实测一次长等待烧掉上千个 turn（2026-12 ai6 session：~1030 次 sleep 轮询）。等待一律走上面的 watch 轮。sleep 只允许出现在单条命令内部的固定延时（如重启后 `sleep 2` 再探测）。
+
+**watch --id 适用于任意 run**，不限于自己 spawn 的子 agent。等待非自己启动的 agent（如编排中兄弟 agent 的产出）时，拿到其 run ID 直接 watch 它的 turn_end 事件即可（`--id` 接 run ID 或前缀，不是 session uuid），不要轮询它的输出文件。
 
 **watch 返回后，判断子 agent 状态：**
 
@@ -189,19 +207,20 @@ echo "watch_exit=$WATCH_EXIT"
 
 > exit code 对照：0 = 成功完成，1 = 流断开/进程退出，2 = watch 超时（子 agent 可能还在跑），3 = turn 以 error 结束。
 
-**`--timeout` 两种模式：**
+**`--timeout` 用法：**
 
-| 模式 | 行为 | 适用场景 |
+| 用法 | 行为 | 适用场景 |
 |------|------|---------|
-| 不加 `--timeout`（默认） | 等待 `_turn_end` 后自动退出 | **绝大多数场景** |
-| `--timeout 15m` | 硬上限，到时间强制退出 | CI 卡死兜底、调试 |
+| `--timeout 10m`（默认即是 10m） | 到点优雅退出（exit 2）+ watch timeout/retry 消息 | **标准等待循环的一轮（推荐显式写出）** |
+| `--timeout 0` | 无上限，等到 turn 结束才退出 | ⚠️ 不推荐——丧失轮间决策点，且 bash timeout 必须远超任务时长，否则 bash 先硬杀 |
 
-> 注：`--timeout 0` 与默认行为相同（无时间上限，turn 结束即退出）。`ai serve` 是长驻进程，不存在"等到进程退出"的用法。
+> `ai serve` 是长驻进程，不存在"等到进程退出"的用法。watch 等的是 turn_end 事件。
 
 **关键认知：**
-- 默认模式不需要循环重试——一次 watch 就能等到 turn 完成
-- watch 超时（仅 `--timeout` 模式下）≠ 子 agent 失败。子 agent 在 tmux 中继续运行。
+- 每轮 watch 结束 = 一次决策点。判断依据：exit code + 输出结尾 + `git diff`。多轮有界 watch 优于一次无限等待：崩溃（exit 1）两种模式下都会立即返回，但 turn 仍在跑时只有有界轮提供周期性检查点——无限等待中途没有任何判断机会。
+- watch 超时 ≠ 子 agent 失败。子 agent 在 tmux 中继续运行：有产出 → 下一轮 watch；无产出且进程已不在 → kill。
 - 子 agent 等 LLM 响应时（如 rate limit retry）可能几分钟没输出但不是卡死。结合 `git diff` 判断。
+- ⛔ 禁止 pipe：`2>&1 | tail -5` 会 (1) 丢失大量上下文 (2) 让 `$?` 取到 tail 的 exit code (3) bash tool 超时时 partial output 全部丢失。重定向到文件 + `tail` 分开做。
 
 #### send --wait 的正确用途
 
@@ -230,8 +249,8 @@ ai serve --role coder \
   --input '...Write your complete output to /tmp/result.md...Output DONE when complete.' \
   ...
 
-# watch 观察（默认模式，等待 turn 完成自动退出）
-ai watch --id "$CHILD_ID" --follow --pretty
+# watch 观察（多轮有界 watch，bash timeout > --timeout）
+ai watch --id "$CHILD_ID" --follow --pretty --timeout 10m   # bash timeout: 700
 
 # 完成后读文件（完整内容，无截断）
 cat /tmp/result.md
@@ -330,7 +349,7 @@ done
 
 ## Timeout & Watch Loop 策略
 
-**核心原则：用默认 watch 模式等待 turn 完成，不预估任务时长。**
+**核心原则：多轮有界 watch + 轮间决策。** watch 默认 10m 上限；每轮显式传 `--timeout`，且 bash timeout 大于它（留 margin）。不预估总时长——总时长由轮次决定，每轮结束都有一次判断机会。
 
 ### `ai serve --timeout`
 
@@ -338,45 +357,30 @@ done
 
 ### `ai watch --timeout`
 
-**默认不加 `--timeout`**（等待 `_turn_end` 自动退出）。只在需要硬上限兜底时才设值：
-
-```bash
-# ✅ 推荐：默认模式（输出重定向到文件）
-ai watch --id "$CHILD_ID" --follow --pretty > /tmp/watch-$CHILD_ID.log 2>&1
-WATCH_EXIT=$?; tail -5 /tmp/watch-$CHILD_ID.log; echo "watch_exit=$WATCH_EXIT"
-
-# ✅ 需要硬上限时（如 CI 卡死兜底）
-ai watch --id "$CHILD_ID" --follow --pretty --timeout 15m > /tmp/watch-$CHILD_ID.log 2>&1
-WATCH_EXIT=$?; tail -5 /tmp/watch-$CHILD_ID.log; echo "watch_exit=$WATCH_EXIT"
-
-# ❌ 避免：5m 硬超时导致频繁重试循环
-ai watch --id "$CHILD_ID" --follow --pretty --timeout 5m
-
-# ⛔ 禁止：2>&1 | tail -5（丢失上下文 + exit code 被 pipe 吞 + bash 超时时输出全丢）
-```
+标准一轮、exit code 分类与轮间决策见阶段 2 的 Watch Loop（每轮显式传 `--timeout`，bash timeout > 它 + 60~120s margin）。此处只补两条禁令：
 
 **⚠️ 禁止短轮询（<40s）。** 短轮询会让上下文被大量"无进展"输出填满——每次 watch 的 toolResult 都进 context，是 compaction 次数暴涨和 token 浪费的主因。
 
-不要用 `sleep 25` 短循环钻 bash 的 `sleep≥30s` 禁令空子——那是次优策略；用默认 watch 模式等待即可。
+**⛔ 禁止 sleep 轮询。** 不要用 `sleep 25`/`sleep 28` + 检查文件的循环模拟等待——那是在用整轮 LLM 调用买 25 秒。等待一律走有界 watch 轮；轮的长度按任务选（5–15m 是常见区间），崩溃检测最坏延迟 = 一个 watch 周期，这是显式 trade-off。
 
 ### 卡死判断
 
-默认模式下 watch 会等到 turn 结束，所以卡死判断主要用于 `--timeout` 模式或 watch 返回后的情况：
+有界 watch 每轮结束后都判断；`--timeout 0`（无限等待）模式下只能在 watch 返回后判断：
 
 `git diff` 无变化 **且** `ai ls` 显示进程已消失 → 确认卡死/崩溃，kill 并报告。注意 rate limit retry 期间也会无输出，但不是卡死——watch 中会显示 `llm_retry` 事件。
 
-### 超时恢复（仅 `--timeout` 模式适用）
+### 超时恢复（watch 轮超时后）
 
 watch 超时后：
 1. ❌ 不要立即 kill
 2. ✅ `git diff --stat` 检查子 agent 是否已产出文件
-3. ✅ 有产出 → 子 agent 在推进 → 再 watch 一轮（默认模式）
+3. ✅ 有产出 → 子 agent 在推进 → 再 watch 一轮
 4. ✅ 无产出且无输出 → 可能卡死 → kill
 5. ✅ kill 后如果发现有产出 → 在此基础上继续，**不要从零重做**
 
 ### agent 崩溃检测
 
-默认模式下，如果 watch 输出显示 `agent process <id> exited without completing turn (crash or kill)`，说明 **agent 进程已退出但未正常完成 turn**：
+watch 轮结束后，如果输出显示 `agent process <id> exited without completing turn (crash or kill)`，说明 **agent 进程已退出但未正常完成 turn**：
 1. 检查是否为自己管理的 agent；结合 `ai ls` 状态确认进程已退出
 2. 检查 `git diff` 看有无部分产出
 3. 有产出 → 在此基础上继续；无产出 → 报告给用户
@@ -423,10 +427,12 @@ cat ~/.ai/runs/$RUN_ID/subagent
 |------|-------------|
 | `--wait` | 发送消息后阻塞等待 agent 处理完成，实时流式输出回复 |
 | `--summary` | 只输出最终文本，不显示 tool calls/thinking |
-| `--timeout <duration>` | 最多等待时间（`0` = 无限等待；`5m` = 最多 5 分钟） |
+| `--timeout <duration>` | 最多等待时间（默认 4m；`0` = 无限等待） |
 | `--id <string>` | 目标 agent 的 run ID |
 
 **`send --wait` vs `send` + `watch`：** `send --wait` 内部先订阅事件流再发送消息，消除了 send→watch 之间的 race condition。一步到位。
+
+**两个超时消息不同，勿混淆：** `send --wait` 超时（exit 2）打印 `--- timeout after ...: agent's turn is STILL IN FLIGHT, the response above is INCOMPLETE ---`；`watch --follow` 超时打印 `--- watch timeout ...; agent may still be running ---` + retry 提示。
 
 ## Edge Cases
 
@@ -512,7 +518,7 @@ ai: turn ended with error
 | 用 `ai send` 查询正在干活的子 agent 进度 | ⛔ `send` 会注入新 prompt **打断**子 agent；用 `watch --follow --pretty` 观察 |
 | `ai watch` 不加 `--pretty` | ⛔ 非 TUI 环境（tmux/脚本）不加 `--pretty` 会无输出 |
 | watch 超时后立即 kill | ⛔ 超时 ≠ 失败；先 `git diff` 检查产出，有变化就再 watch 一轮 |
-| `ai watch --timeout 5m` 反复重试 | ⚠️ 用**默认模式**（不加 `--timeout`）等待 turn 完成，一次 watch 即可。`--timeout` 仅用于 CI 卡死兜底 |
+| `ai watch` 不传 bash `timeout` 或 bash timeout < `--timeout` | ⛔ bash 会先硬杀 watch，吞掉优雅退出消息和 exit code；bash timeout 必须 > `--timeout` + 60~120s margin（如 `--timeout 10m` 配 bash timeout: 700） |
 | `--input` 内联多行长文本 | ⚠️ tmux quoting 会导致 serve 立即退出。长文本（>100 chars）必须用 `--input-file /tmp/task.md` |
 | kill 前不确认子 agent 是否在推进 | 连续两轮 watch 无输出且 `git diff` 无变化才考虑 kill |
 | kill 后发现有产出却从零重做 | ⛔ 先 `git diff` 检查子 agent 产出，在此基础上继续 |
@@ -546,7 +552,9 @@ ai: turn ended with error
 # 1. 在与原 agent 相同的工作目录起一个新 serve 空壳
 tmux new-session -d -s "agent-$RUN_ID-issue-XXr" \
   "cd <原agent工作目录> && ai serve --name issue-XXr --id-file /tmp/agent-$RUN_ID-issue-XXr.id"
-sleep 3; NEW_ID=$(cat /tmp/agent-$RUN_ID-issue-XXr.id)
+sleep 3
+NEW_ID=$(cat /tmp/agent-$RUN_ID-issue-XXr.id 2>/dev/null || true)
+if [ -z "$NEW_ID" ]; then sleep 5; NEW_ID=$(cat /tmp/agent-$RUN_ID-issue-XXr.id); fi
 echo "$NEW_ID" >> ~/.ai/runs/$RUN_ID/subagent   # 新 id 也要登记
 
 # 2. run id ≠ session id：run.json 的 session 字段才是真正的 session uuid
