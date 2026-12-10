@@ -180,6 +180,19 @@ fn connect_reason(kind, host, port, ms, e) {
   }
 }
 
+// read/write 失败原因映射（与 connect_reason 同思路）：timeout 之外的
+// 硬错误保留 errno（ECONNRESET=54/EPIPE=32 等可对照 errno 表诊断），
+// 不再把具体原因压扁成 "socket read failed"——否则 client 层只能报
+// "transport read failed"，无法区分对端 RST 与本地错误。
+fn io_reason(op, e) {
+  match e {
+    tcp.ConnErr('timeout) -> "timeout"
+    tcp.IoErr(n) ->
+      str.concat(op, str.concat(" failed (errno ", str.concat(str.from_int(n), ")")))
+    _ -> str.concat(op, " failed")
+  }
+}
+
 fn llm_connect(scheme, host, port, timeout_ms) {
   let ms = if timeout_ms > 0 { timeout_ms } else { 3000 }
   if scheme == "https" {
@@ -203,12 +216,12 @@ fn llm_read(sock, n, ms) {
         match tcp.read_timeout(c, n, ms) {
           result.Ok(v) -> result.Ok(v)
           result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(io_reason("socket read", e))
         }
       } else {
         match tcp.read(c, n) {
           result.Ok(v) -> result.Ok(v)
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(io_reason("socket read", e))
         }
       }
     llm.Secure(c) ->
@@ -216,12 +229,12 @@ fn llm_read(sock, n, ms) {
         match tls.read_timeout(c, n, ms) {
           result.Ok(v) -> result.Ok(v)
           result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(io_reason("socket read", e))
         }
       } else {
         match tls.read(c, n) {
           result.Ok(v) -> result.Ok(v)
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(io_reason("socket read", e))
         }
       }
   }
@@ -234,12 +247,12 @@ fn llm_write(sock, text, timeout_ms) {
         match tcp.write_timeout(c, text, timeout_ms) {
           result.Ok(n) -> result.Ok(n)
           result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
-          result.Err(_) -> result.Err("socket write failed")
+          result.Err(e) -> result.Err(io_reason("socket write", e))
         }
       } else {
         match tcp.write(c, text) {
           result.Ok(n) -> result.Ok(n)
-          result.Err(_) -> result.Err("socket write failed")
+          result.Err(e) -> result.Err(io_reason("socket write", e))
         }
       }
     llm.Secure(c) ->
@@ -247,12 +260,12 @@ fn llm_write(sock, text, timeout_ms) {
         match tls.write_timeout(c, text, timeout_ms) {
           result.Ok(n) -> result.Ok(n)
           result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
-          result.Err(_) -> result.Err("socket write failed")
+          result.Err(e) -> result.Err(io_reason("socket write", e))
         }
       } else {
         match tls.write(c, text) {
           result.Ok(n) -> result.Ok(n)
-          result.Err(_) -> result.Err("socket write failed")
+          result.Err(e) -> result.Err(io_reason("socket write", e))
         }
       }
   }
