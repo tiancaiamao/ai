@@ -1,0 +1,21 @@
+{
+  "id": "acp/model-slash-switch-live-deps",
+  "module": "acp",
+  "source": "实测缺陷：~/.ai/runs/a1796882564277-1487-1 用户报告 /model 切换后下一条 prompt 报 transport read failed；src/main.ta acp_runtime 的 depref 只由 set_config_option 路径的 SetModelDeps 更新，/model 斜杠命令走 commands.run → SetAgentModel，depref 仍持旧 deps，reuse broker 下一 turn 把旧 deps 投回常驻 actor（旧 base_url + 新 provider key 错配）；原版逐请求 GetModel 语义 pkg/agent/loop.go:32",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "session_id": "sid-model-slash",
+    "model_a_id": "fake-model",
+        "model_b_id": "m2",
+    "llm_script": [
+      ["text_delta:W13-SLASH-REPLY", "done:9:1"],
+      ["text_delta:W13-SLASH-REPLY2", "done:9:1"]
+    ]
+  },
+  "expect": {
+    "llm_requests": 2,
+    "pid_count": 1,
+    "first_body_model": "fake-model",
+    "second_body_model": "m2"
+  }
+}

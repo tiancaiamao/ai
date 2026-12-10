@@ -2007,8 +2007,6 @@ pub fn acp_prompt_text(cmd_deps, text) {
 
 type SetSid { SetSid(sid : String) }
 type GetSid { GetSid(reply : Pid) }
-type GetModelDeps { GetModelDeps(reply : Pid) }
-type SetModelDeps { SetModelDeps(d : agent_types.Deps) }
 type Closed { Closed }
 
 fn acp_sid_loop(current) {
@@ -2024,22 +2022,6 @@ fn acp_sid_loop(current) {
 fn acp_current_sid(sids) {
   let _ = send(sids, GetSid(self()))
   match recv() { sid -> sid }
-}
-
-// set_config_option 切换模型后，后续 turn 必须用新 deps 起 loop。
-fn acp_model_deps_loop(d) {
-  receive {
-    GetModelDeps(reply) -> {
-      let _ = send(reply, d)
-      acp_model_deps_loop(d)
-    }
-    SetModelDeps(next) -> acp_model_deps_loop(next)
-  }
-}
-
-fn acp_current_model_deps(ref) {
-  let _ = send(ref, GetModelDeps(self()))
-  match recv() { d -> d }
 }
 
 fn acp_models(cfg) {
@@ -2294,9 +2276,7 @@ pub fn acp_runtime(rd, owner) {
   let cfg = deps.config_of(rd)
   let home = deps.home_of(rd)
   let session_root = deps.session_root(home)
-  let agent_deps = deps.agent_deps_current(rd)
   let sids = spawn(fn { acp_sid_loop("") })
-  let depref = spawn(fn { acp_model_deps_loop(agent_deps) })
   let acp_registry = acp_agent_registry_new()
   let acp_broker = acp_reuse_broker_new(acp_registry)
   let models = acp_models(cfg)
@@ -2335,7 +2315,7 @@ pub fn acp_runtime(rd, owner) {
     let _ = send(sids, SetSid(load_sid))
     let _ = deps.set_session_id(rd, load_sid)
     let state = session_actor.replay(deps.session_store_of(rd))
-    acp_load_hydrate(acp_current_model_deps(depref), acp_registry, load_sid, sink, state)
+    acp_load_hydrate(deps.agent_deps_current(rd), acp_registry, load_sid, sink, state)
   }
   let cmd_deps = deps.command_deps_of(rd)
   let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
@@ -2344,7 +2324,7 @@ pub fn acp_runtime(rd, owner) {
     // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
     // acp_event_mirror_loop。
     let _ = send(acp_mirror, MirrorSink(sink))
-    acp_real_start_turn_reuse_broker(acp_broker, acp_current_model_deps(depref),
+    acp_real_start_turn_reuse_broker(acp_broker, deps.agent_deps_current(rd),
       prompt_sid, expanded, acp_mirror)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
@@ -2356,9 +2336,6 @@ pub fn acp_runtime(rd, owner) {
       option.Some(m) -> {
         let _ = deps.set_agent_model(rd, m, acp_io.log)
         let _ = deps.command_set_model(rd, m)
-        // W13-M：with_model 基座必须是 wrapper 当前 deps（agent_deps_current），
-        // 否则 recompute 后的派生字段（system/tool_specs/budget）仍停在装配期静态 deps。
-        let _ = send(depref, SetModelDeps(deps.with_model(deps.agent_deps_current(rd), m)))
         value
       }
       option.None -> value
