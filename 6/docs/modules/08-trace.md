@@ -1,5 +1,11 @@
 # 08 — traceevent（观测日志）
 
+> ⚠️ **本文件描述现实现。目标设计已定：ai6 业务事件改用 tinyactor 统一
+> trace 事件流（文件环 sink），本模块收缩为无状态纯函数封装，落盘/导出/
+> 解码全部移交 runtime 与 `tools/trace_decode`。目标设计见
+> [design/observability.md](../design/observability.md)，随实现落地时本
+> 文件按其 §7 重写（R8.24/R8.26/R8.27 相关规则与向量届时删除）。**
+
 ## 1. 职责 / 非职责
 
 **职责**：接收其他模块发来的 `TraceEvent`，按时间顺序落成 `trace.jsonl`，并导出 Perfetto 兼容的分段文件（`trace.perfetto.json` 为第 0 段，后续为 `trace.perfetto.part-<n>.json`，游标在 `trace.perfetto.state`）；维护 span 父子关系与字段归一化。
