@@ -10,10 +10,10 @@ tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 
 
 - **一个进程一条事件流**：runtime 事件（sched/gc）与业务事件（llm/tool/
   event/log）共用同一 sink、同一文件环、同一解码器。不存在融合工具——
-  旧设计中的 `trace.fuse`、pid join、tid 分段全部作废（同一流天然有序、
-  天然对齐）。
+  早先设计稿（未落地）中的 `trace.fuse`、pid join、tid 分段全部作废
+  （同一流天然有序、天然对齐）。
 - **ai6 自己的 trace 管线删除**：jsonl 写入器、perfetto 分段重建
-  （R8.24/8.26）、exporter actor、tid 分配表——落盘与转换全部归 runtime
+  （R8.24/8.26）、exporter actor（R8.27）——落盘与转换全部归 runtime
   与 `tools/trace_decode`。现 `modules/trace` 993 行预计缩到 <200 行。
 - 热路径红线不变：runtime 六类事件零分配；业务事件（每 turn 几十条）在
   调用方现场序列化 JSON 一次，成本可忽略。
@@ -26,14 +26,15 @@ tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 
   fields}` 为 JSON → 调 TA→C external fn 进 sink 队列）——纯函数。
 - `spans` dict 的 parent 校验取消：perfetto 格式本就容忍孤儿事件
   （R8.23 的降级挂根即为此设），为 tolerated 行为保状态不值。
-- 附带收益：R8.26 事故引入的 owner/exporter 分离与「trace actor 饿死」
-  整类事故从结构上消失。
+- 附带收益：R8.27 修复引入的 owner/exporter 分离从结构上消失（其动因——
+  flush 导出阻塞 sink 的事故——因导出移交写者线程而不复存在）。
 - 业务侧注入边界不变：`deps_trace_emit(deps)` 仍是业务模块的唯一出口
   （agent 不决定落盘格式）。
 
 ## 3. `/set trace-events` 双层分发
 
-selector 语法一套（现 `config.ta apply` 的解析原样保留），出口分两层：
+selector 语法一套：组名、裸事件名与 `log:*` 动态名（与 tinyactor #613
+同语法，无事件级微调），现 `config.ta apply` 的解析原样保留，出口分两层：
 
 | selector | 门的位置 | 通路 |
 |---|---|---|
@@ -45,15 +46,16 @@ selector 语法一套（现 `config.ta apply` 的解析原样保留），出口�
 开启——`/set trace-events enable sched` 随时可开，事件从 enable 时刻起
 记录。
 
-实现注意：`expand` 的已知集需并入 `sched`/`gc`（否则业务侧 expand_check
-会把 runtime 组判 unknown），展开后按层路由；`on`/`default`/`all` 维持
-现有业务语义，不含 runtime 组（出厂关，只有显式点名才开）。
+实现注意：runtime 组走**独立目录**供 expand 单名展开与路由（`sched`/`gc`），
+**不并入 `known_events()`**——否则 `all`/`default` 会把 runtime 组打开，
+违背出厂关；`on`/`default`/`all` 维持现有业务语义，只有显式点名才开。
 
 ## 4. `trace.flush()`
 
 写者线程有有界延迟，测试确定性需要 external fn `trace.flush()`：阻塞到
 队列排空 + fsync。只在测试断言前与 ctl shutdown 时调用；业务 turn 路径
-不再 flush（R8.5/8.26 的 flush 重建与写放大连同解法一起消失）。
+不再 flush（jsonl→perfetto 的 flush 重建链——R8.5/R8.24 全量重建与
+R8.26 分段重建——连同其写放大问题一起消失）。
 
 ## 5. 断言与产物契约
 
@@ -80,4 +82,4 @@ selector 语法一套（现 `config.ta apply` 的解析原样保留），出口�
 2. ai6：external fn 绑定 + `modules/trace` 收缩 + `config.ta` 双层分发 +
    启动 `set_sink(run_dir)`。
 3. 测试向量与 e2e 断言改走解码器；`08-trace.md` 重写为本设计（删除
-   R8.24/8.26 相关规则与向量）。
+   R8.24/8.26/8.27 相关规则与向量）。
