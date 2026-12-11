@@ -626,7 +626,7 @@ fn is_retryable(err) {
   // providers.is_retryable 只认裸 kind；先截到第一个冒号再判。
   let colon = str.index_of(e, ":")
   let kind = if colon < 0 { e } else { str.substr(e, 0, colon) }
-  str.index_of(e, "retryable") >= 0 || providers.is_retryable(kind, 0)
+  str.index_of(kind, "retryable") >= 0 || providers.is_retryable(kind, 0)
 }
 
 
