@@ -65,8 +65,8 @@
       "append:/run/trace/segment-rotation/trace.jsonl",
       "append:/run/trace/segment-rotation/trace.jsonl",
       "write:/run/trace/segment-rotation/trace.perfetto.json",
-      "write:/run/trace/segment-rotation/trace.perfetto.part-1.json",
-      "write:/run/trace/segment-rotation/trace.perfetto.state"
+      "write:/run/trace/segment-rotation/trace.perfetto.state",
+      "write:/run/trace/segment-rotation/trace.perfetto.part-1.json"
     ],
     "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a\",\"phase\":\"I\",\"traceId\":\"tr-seg\",\"spanId\":\"s-a\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":0}}\n{\"ts\":\"2026-11-21T00:00:00.001Z\",\"name\":\"b\",\"phase\":\"I\",\"traceId\":\"tr-seg\",\"spanId\":\"s-b\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.002Z\",\"name\":\"c\",\"phase\":\"I\",\"traceId\":\"tr-seg\",\"spanId\":\"s-c\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
     "state": "290 1",

@@ -2527,12 +2527,34 @@ pub fn trace_filter_box_set(box, state) {
   0
 }
 
-pub fn prod_emit_step(filter, trace, event) {
+// 主体抽出的公共部分：过滤 + 落盘 + 是否该 flush 的判定。
+// await_flush=false 时不等导出完成（fire-and-forget）——生产事件路径必须用
+// 这个：perfetto 导出在大积压下单次可持续数分钟（实测 170MB），同步等待会把
+// turn E 所在的业务 actor 饿死（run a1796967564624-30506-1 / a1796899266887-69686-1
+// 两次 100% CPU 卡死的直接根因）。测试用同步变体保证确定性。
+fn prod_emit(filter, trace, event, await_flush) {
   let allowed = trace_filter_enabled(filter, trace_types.name(event))
   let _ = if allowed { trace_actor.emit(trace, event) } else { 0 }
   let flushed = trace_types.name(event) == "turn" && trace_types.phase(event) == "E"
-  let _ = if flushed { trace_actor.flush(trace) } else { 0 }
+    let _ = if flushed {
+    if await_flush {
+      trace_actor.flush(trace)
+    } else {
+      let _ = trace_actor.flush_fire(trace)
+      0
+    }
+  } else { 0 }
   ProdEmitOutcome(allowed, flushed)
+}
+
+// 同步变体：仅供测试（flush 返回时导出已确定完成，断言无竞态）。
+pub fn prod_emit_step(filter, trace, event) {
+  prod_emit(filter, trace, event, true)
+}
+
+// 生产变体：turn E 只请求导出，不等待完成。
+pub fn prod_emit_step_async(filter, trace, event) {
+  prod_emit(filter, trace, event, false)
 }
 
 fn cmd_model_loop(model) {
@@ -3341,10 +3363,11 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           // W11-3a T1：开关 box 初始为默认启用集；/set 更新后由 command_deps 同步。
           let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })
           // 生产 emit 闭包：先按事件名过滤，再落 trace actor；turn E 仍触发 flush
-          // （R8.9/R8.5 的 flush 时机不因事件被过滤而改变）。
-          // W11-3b 补充(2)：主体抽到 pub prod_emit_step，L1 可测；行为不变。
+          // （R8.9/R8.5 的 flush 时机不因事件被过滤而改变）。fire-and-forget：
+          // 导出由 exporter actor 后台完成，业务不等它。
+          // W11-3b 补充(2)：同步主体保留为 pub prod_emit_step，L1 可测。
           let trace_emit_prod = fn(event) {
-            let _ = prod_emit_step(trace_filter, trace, event)
+            let _ = prod_emit_step_async(trace_filter, trace, event)
             0
           }
           // W11-3a T2：warn sink 同步镜像 log:warn 进 trace（原版 slog_bridge.go:36-38；
@@ -3608,8 +3631,13 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                   }
                 }
               }
-              let close_line = fn(id) {
+                            let close_line = fn(id) {
                 let _ = transport.close_line(t, id)
+                // 关停前同步 flush perfetto：turn E 的导出是 fire-and-forget
+                // （见 prod_emit_step_async），最后一轮的导出可能还在 exporter
+                // 队列里；不等它，stop 杀掉导出后末 turn 的 perfetto 段就永远
+                // 缺失（L3 smoke 的 check-trace 依赖关停后产物完整可读）。
+                let _ = trace_actor.flush(trace)
                 let _ = send(stop, 'stop)
                 0
               }
