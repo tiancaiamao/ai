@@ -49,7 +49,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 ## 4. 状态归属与并发
 
 - 一个 trace actor 独占文件句柄与事件列表；所有 emit 都是异步消息，**不阻塞业务模块**。
-- `flush` 由 agent 在 TurnEnd 后、ctl 在 shutdown 时调用；flush 后文件立即可读（L2/L3 依赖此保证）。
+- `flush` 由 agent 在 TurnEnd 后（R8.27 起为 fire-and-forget，不等待导出）、ctl 在 shutdown 时同步调用；shutdown 返回后文件确定完整可读（L2/L3 依赖此保证；R8.27 前者不保证——见 R8.27 事故记录）。
 - 多 run 各自写自己的 `~/.ai/runs/<id>/trace.jsonl`；无共享文件。
 
 ## 5. 行为规则
@@ -77,6 +77,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 - **R8.21**（#469 问题 4，只核对不改 emit）原版 `llm_call E` 另有 `stop_reason`/`prompt_processed_tokens`/`prompt_ms`/`prompt_tokens_per_second`/`input_tokens_per_sec`/`output_tokens_per_sec`/`total_tokens_per_sec`/`first_token_ms` 与重试 `attempt`；ai6 当前未发这些字段，登记为独立字段缺口。`llm_prefix_cache_check` 仅 miss 发、命中留在 `llm_call` fields，与原版 `pkg/agent/llm_prefix_cache.go:27-33` 一致。
 - **R8.23**（#472 根治，trace actor 有界化）jsonl 是唯一事实来源（SSOT）：事件落盘后不进任何内存列表，actor 状态只剩 `spans`（未闭合集合，End 即 `dict.remove` prune），内存占用 = 未闭合 span 数，与 session 事件总量无关。`flush` 由 jsonl 全量重建 perfetto 产物（流式分块转换，格式见 R8.6/R8.24）；double-end 重复 End 走丢弃分支；prune 后晚到子 span 的 parent 校验降级挂根（`parentSpanId` 空）。语义向量 `trace/span-prune`。
 - **R8.24**（perfetto 产物格式修正）`trace.perfetto.json` 必须是 `{"traceEvents":[...]}` 包装的合法 Chrome trace JSON：trace_processor 不认 NDJSON（一行一事件），会静默吞成 0 事件。每次 `flush` 由 jsonl 全量重建（write 截断写头 → 分块流式转换 append → 补 `]}`），任意 flush 点产物均合法、可直接拖入 ui.perfetto.dev；空 jsonl 得到空数组。向量 `trace/perfetto-shape`（字节级钉死包装格式）、`trace/flush-order`（重建写序）。
+- **R8.27**（导出与 sink 分离 + 封段即 checkpoint；两次真机 100% CPU 卡死事故的根治）R8.26 的导出仍在 trace sink 内同步执行，且 `trace.perfetto.state` 只在 flush 收尾落盘。实测后果（run a1796899266887-69686-1：旧构建无轮转，每次 turn E 从 0 重导 31MB；run a1796967564624-30506-1：新构建单次 flush 跨 170MB 积压、中途零 checkpoint）：导出耗时分钟级时 sink 被占死，所有对 sink 的同步调用（`span_begin`、flush 等待、事件镜像）全部饿死，业务表现为整体无响应、CPU 单核烧满（栈指纹 `str_index_of_ctrl`+`str_concat`）。修复：(1) 导出迁入独立 exporter actor，独占游标状态，sink 只转发 Flush 消息（保持 EmitMsg→flush 顺序），慢导出只排队不阻塞 sink；(2) 生产事件路径 `prod_emit_step_async` 对 turn E 只请求导出不等完成（`flush_fire`），同步 `flush` 保留给测试与关停——ctl `close_line` 关停前同步 flush 一次，保证末 turn 产物不随 SIGTERM 丢失（L3 check-trace 依赖）；(3) 每次**封段立即 checkpoint state**（先落 part 再写 state，崩溃后游标指向的范围一定已完整导出），巨积压导出中途被杀也不再从头重放；flush 收尾不再重复写 state。语义向量 `trace/segment-rotation`（写序含封段 checkpoint）、`trace/segment-restart`。
 - **R8.26**（perfetto 分段导出，取代 R8.24 的全量重建写放大）`trace.jsonl` 仍是唯一事实来源；perfetto 改为按字节阈值切段：第 0 段沿用 `trace.perfetto.json`，第 n 段为 `trace.perfetto.part-<n>.json`，每段都是独立合法的 `{"traceEvents":[...]}`。`trace.perfetto.state` 记录 `<段起点字节> <段号>`，仅在切段时落盘；flush 只从段起点流式读到 EOF、整体重写当前段，单次读/写量 ≤ 段阈值 + 一行，不随 run 历史增长。崩溃后按 state 重放当前段即幂等恢复，历史段不再改动。段大小由 `TraceDeps` 注入（生产 4MB，L1 用小阈值），非 serve 启动截断 jsonl 时同步清空 state。向量 `trace/segment-rotation`、`trace/segment-restart`。
 
 ## 6. 错误与边界
@@ -132,6 +133,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 | R8.23 | `trace/span-prune`, `trace/write-fail`, `trace/flush-order`, `trace/per-run-isolation` |
 | R8.24 | `trace/perfetto-shape`, `trace/flush-order` |
 | R8.26 | `trace/segment-rotation`, `trace/segment-restart` |
+| R8.27 | `trace/segment-rotation`（写序含封段 checkpoint）, `trace/segment-restart` |
 
 ## 8. 与原版的锚点
 
