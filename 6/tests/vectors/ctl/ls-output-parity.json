@@ -1,0 +1,117 @@
+{
+  "id": "ctl/ls-output-parity",
+  "module": "ctl",
+  "source": "实测（2026-12-10）：/Users/genius/project/ai/bin/ai ls（原版 subcommand/ls/ls.go:15-178 + subcommand/run/tui/meta.go:141-173, agent_end.go:129-167, event_parser.go:14-20）在隔离 HOME 的 5 个 run 上分别记录 --json / --all / 表格输出；原版 JSON 字段 RunMeta+age+status+end 的顺序与 2 空格缩进逐字记录，表格列头/列宽/ANSI 颜色/truncateStr/formatAge 逐字记录；ai6 既有 G8.3 的 session 末列在此输出面按实测移除（tests/ORIGIN.md 的 ls 增列条目改列为本向量为权威）。",
+  "normalize": [
+    "drop:age",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-ls-parity",
+    "now": "1796901750",
+    "note": "run.json / events.jsonl 用真实临时 HOME 生成，PID 49101 在采集时存活；RUN_META 中 status=running、name 缺省回退 cwd、session 字段存在但原版 ls 不输出。 now 校正（2026-12-10 复核）：原记 1796901740 早于 golden 采集窗口（5 个期望 age 的公共交集为 [1796901744,1796901764)，run-idle 在旧 now 下推得 9m 与 golden 10m 矛盾），改取 1796901750 使五条 age 全部复现。 json_statuses 第 3 位按 /tmp/ls-golden-default.json 实测校正为 error（表格无 error 词，JSON 有）。",
+    "runs": {
+      "run-idle": {
+        "pid": 49101,
+        "cwd": "/tmp/ai6-cwd",
+        "status": "running",
+        "started_at": 1796901144,
+        "name": "idle-run",
+        "pid_start_time": 1796925768,
+        "session": "sess-idle",
+        "events": "{\"error\":\"\",\"success\":true,\"timestamp\":1,\"type\":\"agent_end\"}\n"
+      },
+      "run-busy": {
+        "pid": 49101,
+        "cwd": "/tmp/ai6-cwd",
+        "status": "running",
+        "started_at": 1796901044,
+        "name": "busy-run",
+        "pid_start_time": 1796925768,
+        "session": "sess-busy",
+        "events": ""
+      },
+      "run-error": {
+        "pid": 49101,
+        "cwd": "/tmp/ai6-cwd",
+        "status": "running",
+        "started_at": 1796900944,
+        "name": "error-run",
+        "pid_start_time": 1796925768,
+        "session": "sess-error",
+        "events": "{\"error\":\"boom\",\"success\":false,\"timestamp\":2,\"type\":\"agent_end\"}\n"
+      },
+      "dead-run": {
+        "pid": 49101,
+        "cwd": "/tmp/ai6-cwd",
+        "status": "running",
+        "started_at": 1796900744,
+        "name": "dead-run",
+        "pid_start_time": 1796925768,
+        "session": "sess-dead",
+        "events": "{\"error\":\"\",\"success\":true,\"timestamp\":0,\"type\":\"agent_end\"}\n"
+      },
+      "old-done": {
+        "pid": 49101,
+        "cwd": "/tmp/ai6-cwd",
+        "status": "running",
+        "started_at": 1796900044,
+        "name": "done-run",
+        "pid_start_time": 1796925768,
+        "session": "sess-done",
+        "events": ""
+      }
+    }
+  },
+  "expect": {
+    "default_table": [
+      "ID          STATUS        NAME                            AGE",
+      "run-id      \u001b[36midle\u001b[0m  idle-run                        10m",
+      "run-bu      \u001b[32mrunning\u001b[0m  busy-run                        11m",
+      "run-er      \u001b[32mrunning\u001b[0m  error-run                       13m",
+      "dead-r      \u001b[36midle\u001b[0m  dead-run                        16m",
+      "old-do      \u001b[32mrunning\u001b[0m  done-run                        28m"
+    ],
+    "all_table": [
+      "ID          STATUS        NAME                            AGE",
+      "run-id      \u001b[36midle\u001b[0m  idle-run                        10m",
+      "run-bu      \u001b[32mrunning\u001b[0m  busy-run                        11m",
+      "run-er      \u001b[32mrunning\u001b[0m  error-run                       13m",
+      "dead-r      \u001b[36midle\u001b[0m  dead-run                        16m",
+      "old-do      \u001b[32mrunning\u001b[0m  done-run                        28m"
+    ],
+    "json_file": "tests/vectors/ctl/ls-output-parity.json",
+    "all_json_file": "tests/vectors/ctl/ls-output-parity.json",
+    "json_ids": [
+      "run-idle",
+      "run-busy",
+      "run-error",
+      "dead-run",
+      "old-done"
+    ],
+    "json_statuses": [
+      "idle",
+      "running",
+      "error",
+      "idle",
+      "running"
+    ],
+    "json_end": [
+      {
+        "found": true,
+        "success": true
+      },
+      null,
+      {
+        "found": true,
+        "success": false,
+        "error": "boom"
+      },
+      {
+        "found": true,
+        "success": true
+      },
+      null
+    ]
+  }
+}

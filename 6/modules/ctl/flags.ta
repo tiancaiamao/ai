@@ -110,6 +110,8 @@ pub fn usage(cmd) {
       "  --help, -h           print this help"], "\n")
   } else if cmd == "ls" {
     str.join(["usage: ai ls [options]",
+      "  --all                show all runs, not just running ones",
+      "  --json               output as JSON array",
       "  --help, -h           print this help"], "\n")
   } else if cmd == "acp" {
     str.join(["usage: ai acp [options]",
