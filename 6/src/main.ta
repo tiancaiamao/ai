@@ -1435,6 +1435,8 @@ fn serve_acp_socket(rd, dir, cdep, run_id) {
       deps.wait_stop(rd)
     }
     result.Ok(s) -> {
+      // R8.27：UDS 绑定成功才登记 acpSocket；失败时保持空串，路由落回 legacy。
+      let _ = servectl.record_acp_socket(cdep, run_id, sock)
       let rt = acp_runtime(rd, self())
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
       let _ = watchdog.start_with(core_on_crash(rd, cdep, run_id),
@@ -1516,10 +1518,11 @@ fn real_serve_started(f, rd, args, run_id) {
               if str.length(stderr) > 0 { acp_io.log(stderr) }
               code
             } else {
-                                                        let _ = deps.set_server_session(rd, session_id)
+                                                        // R8.27：acpSocket 移到 serve_acp_socket 内 listen Ok 后补记；
+              // session 字段与 listen 成败无关，照旧登记。
+              let _ = deps.set_server_session(rd, session_id)
               // ACP server 的 sid 取自 deps 的 sid_box；必须与 run.json / legacy ctl 同一 sid。
               let _ = deps.set_session_id(rd, session_id)
-              let _ = servectl.record_acp_socket(cdep, run_id, paths.control_socket(dir))
               let _ = servectl.record_session(cdep, run_id, session_id)
               acp_io.log(str.concat("serving ", str.concat(run_id, str.concat(" ", socket))))
               serve_acp_socket(rd, dir, cdep, run_id)
@@ -2455,7 +2458,7 @@ fn acp_register_and_listen(rd) {
   let dir = paths.run_dir(deps.home_of(rd), id)
   let created_at = ctl.deps_now(cdep)
   let sock = paths.control_socket(dir)
-  let _ = servectl.register_acp_run(cdep, id, sock, "acp", id, created_at)
+  let _ = servectl.register_acp_run(cdep, id, "acp", id, created_at)
   let _ = servectl.record_session(cdep, id, deps.session_id(rd))
   let h = hub.new()
   match unix.listen(sock, h) {
@@ -2464,6 +2467,8 @@ fn acp_register_and_listen(rd) {
       option.None
     }
     result.Ok(s) -> {
+      // R8.27：listen 成功才补记 acpSocket，失败时 run.json 保持空串。
+      let _ = servectl.record_acp_socket(cdep, id, sock)
       let rt = acp_runtime(rd, self())
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
       let _ = watchdog.start_with(core_on_crash(rd, cdep, id),

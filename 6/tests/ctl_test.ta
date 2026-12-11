@@ -2568,6 +2568,31 @@ fn run_context_usage(path) {
   }
 }
 
+// ---------- R8.27：acpSocket 只在 UDS listen 成功后登记 ----------
+
+fn run_acp_socket_gated(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  vector_header(v, path)
+  let rec = spawn(fn { recorder(files_from(json.object_get(input, "files")), nil,
+    nil, nil, ji(input, "pid", 0), js(input, "now", ""), 0, 0, nil) })
+  let deps = new_deps(rec, js(input, "home", ""))
+  // 1) register_acp_run（listen 前）：run.json 不得带 acpSocket，路由只能落 legacy。
+  let _ = serve.register_acp_run(deps, js(input, "id", ""),
+    js(input, "role", ""), js(input, "name", ""), js(input, "created_at", ""))
+  let meta_before = parse_result(snap_file(snap(rec), js(expect, "meta_file", "")))
+  let before = js(meta_before, "acpSocket", "")
+  // 2) 真实装配只在 unix.listen Ok 后补记：登记后路由探针才有 UDS 可探。
+  let _ = serve.record_acp_socket(deps, js(input, "id", ""), js(input, "acp_socket", ""))
+  let meta_after = parse_result(snap_file(snap(rec), js(expect, "meta_file", "")))
+  let after = js(meta_after, "acpSocket", "")
+  vec_str(v, path, "acpSocket before listen", before,
+    js(expect, "acp_socket_before_listen", "")) +
+    vec_str(v, path, "acpSocket after listen", after,
+      js(expect, "acp_socket_after_listen", ""))
+}
+
 fn main() {
   let failures =
 
@@ -2594,6 +2619,7 @@ fn main() {
     run_protocol_unknown("tests/vectors/ctl/protocol-unknown.json") +
         run_protocol_cancel("tests/vectors/ctl/protocol-cancel.json") +
     run_context_usage("tests/vectors/ctl/context-usage.json") +
+    run_acp_socket_gated("tests/vectors/ctl/acp-socket-gated.json") +
     run_watch_replay("tests/vectors/ctl/watch-replay.json") +
     run_watch_cold_start("tests/vectors/ctl/watch-cold-start.json") +
     run_watch_follow_exit("tests/vectors/ctl/watch-follow-exit.json") +
