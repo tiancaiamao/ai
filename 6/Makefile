@@ -76,7 +76,7 @@ TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
 export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS
 
 
-.PHONY: all vendor toolchain build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress
+.PHONY: all vendor toolchain trace-decode build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress
 
 
 all: vendor build
@@ -87,6 +87,14 @@ toolchain:
 	@if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ] && [ ! -x vendor/tinyactor/tavm ]; then \
 	  echo "toolchain: building pinned toolchain in vendor/tinyactor"; \
 	  $(MAKE) --no-print-directory -C vendor/tinyactor || { echo "FAIL - toolchain: vendor 树内构建失败" >&2; exit 1; }; \
+	fi
+
+# trace_decode lives in the pinned vendor tree as source and is not part of
+# tinyactor's default `all`. Build it explicitly for gates that decode rings;
+# this also works when TA comes from an external TINYACTOR_HOME.
+trace-decode: | vendor toolchain ta-gate
+	@if [ ! -x vendor/tinyactor/tools/trace_decode ]; then \
+	  $(MAKE) --no-print-directory -C vendor/tinyactor tools/trace_decode; \
 	fi
 
 vendor: | toolchain ta-gate
@@ -168,7 +176,7 @@ test-scenarios: vendor origin-check | toolchain ta-gate
 	fi
 
 # L3-offline：fake LLM 的日常机械回归（网络不可用 / CI 用）；交付门禁以 real 为准。
-smoke: build
+smoke: build trace-decode
 	@./tests/daily_smoke.sh
 
 # L3-real：真实模型 + 真实 HOME 的机械流程门禁（需要网络与 ~/.ai/auth.json）。
@@ -195,7 +203,7 @@ test-acp: build
 # L3：真模型端到端 case（答案级 oracle + 通用不变量），详见 tests/e2e/README.md。
 # 用法：make test-e2e [CASES="tests/e2e/cases/x.json ..."] [E2E_MODEL=<m>]
 E2E_MODEL ?= ollama/qwen
-test-e2e: build
+test-e2e: build trace-decode
 	@if [ -n "$(CASES)" ]; then \
 		python3 tests/e2e/run_cases.py --model $(E2E_MODEL) $(CASES); \
 	else \
