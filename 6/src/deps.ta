@@ -3307,6 +3307,26 @@ pub fn build_serve_with_prompt(role_override, requested_id, prompt_override) {
   build_common(role_override, warn, print, 1, requested_id, prompt_override)
 }
 
+// F-GS7-5：ls 专用轻量装配——不读 config、不起 actor、不跑 git/env 子进程。
+// ls 只消费 CtlDeps 的 home/fs/now_sec/pid_start_time/output/ops.alive（后者仅
+// 旧 run.json 无 pid_start_time 的退化分支）。全量 build_common 对 ls 是
+// ~150-200ms 纯开销（git rev-parse x2 / /usr/bin/env / 20 个 actor / skill-stats），
+// 且非 git cwd 下 git 的「致命错误」两行 stderr 噪声同根（git_root 子进程
+// stderr 继承直落终端）。
+pub fn build_ls() {
+  let home = getenv("HOME", "")
+  let fs = ctl.Fs(file_read, file_write, file_mkdir, file_rename, file_list_dir)
+  let ops = ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, alive, wait_exit_loop,
+    kill_pid, fn(_) { commands.Fail("unused") }, fn(_) { "" }, fn(_) { 0 })
+  let _ = file_mkdir(paths.runs_root(home))
+  ctl.CtlDeps(home, fs, ctl.Proc(ctl_proc_run),
+    fn() { str.from_int(time.now_ms()) },
+    fn() { time.now_ms() / 1000 }, fn() { "" }, ctl_pid_start_time,
+    fn() { "" }, fn() { 0 }, fn() { 0 }, fn(_) { 0 },
+    fn(_, _) { 0 }, fn(_) { 0 }, print, fn(_, _) { 0 }, fn(_) { 0 },
+    fn(_, _) { ctl.Socket("") }, fn(_, _) { 0 }, fn(_) { 0 }, ops)
+}
+
 fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id, prompt_override) {
     let home = getenv("HOME", "")
   let legacy_hint = legacy_base_hint(home)
