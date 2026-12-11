@@ -4,7 +4,7 @@
 > trace 事件流（文件环 sink），本模块收缩为无状态纯函数封装，落盘/导出/
 > 解码全部移交 runtime 与 `tools/trace_decode`。目标设计见
 > [design/observability.md](../design/observability.md)，随实现落地时本
-> 文件按其 §7 重写（R8.24/R8.26 相关规则与向量届时删除）。**
+> 文件按其 §7 重写（R8.24/R8.26/R8.27 相关规则与向量届时删除）。**
 
 ## 1. 职责 / 非职责
 

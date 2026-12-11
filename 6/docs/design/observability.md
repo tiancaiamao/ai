@@ -40,9 +40,14 @@ selector 语法一套（现 `config.ta apply` 的解析原样保留），出口�
 | `sched` / `gc`（runtime 组） | C sink | external fn `trace.enable/disable` |
 | `llm/tool/event/log`（业务组） | TA 侧 emit 封装（序列化前过滤） | 业务 enabled 集（C 层对业务 payload 无知，门只能在调用侧） |
 
-**默认集**：业务组沿用现默认（`text_delta`/`thinking_delta` 默认关）；
-runtime 组**保持出厂关闭**，不默认开启——`/set trace-events enable sched`
-随时可开，事件从 enable 时刻起记录。
+**默认集**：业务组沿用现默认（仅 `tool_call_delta` 默认关，其余业务事件
+默认开，`default_state` 行为不变）；runtime 组**保持出厂关闭**，不默认
+开启——`/set trace-events enable sched` 随时可开，事件从 enable 时刻起
+记录。
+
+实现注意：`expand` 的已知集需并入 `sched`/`gc`（否则业务侧 expand_check
+会把 runtime 组判 unknown），展开后按层路由；`on`/`default`/`all` 维持
+现有业务语义，不含 runtime 组（出厂关，只有显式点名才开）。
 
 ## 4. `trace.flush()`
 
