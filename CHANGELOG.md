@@ -14,8 +14,11 @@ and one decoder. `/set trace-events` is now a two-layer gate: business selectors
 are filtered in the TA emit closure, runtime groups in the C sink, and runtime
 groups stay factory-off so `all`/`default` cannot enable them implicitly. Span
 handles carry their own name/category/parent, so no lookup state is needed for
-end events. `flush()` is only called before test assertions and at ctl shutdown;
-turn boundaries no longer flush. Assertions now decode `trace-*.bin` with
+end events. `flush()` is only called before test assertions, at ctl shutdown, and on
+`ai acp` stdio EOF; turn boundaries no longer flush. Fields over 60 KiB are
+clipped before the sink's ~64 KiB payload cap so large request bodies are
+recorded as truncated instead of silently dropped, and non-zero `dropped()`
+counts are reported at shutdown. Assertions now decode `trace-*.bin` with
 `tools/trace_decode`, which also produces the Perfetto wrapper offline.
 
 **Why**: The old flush path rebuilt Perfetto from the jsonl on every turn, and

@@ -99,7 +99,7 @@
    "tool_start|I|c1|id-1|{\"args\":\"{\\\"command\\\":\\\"sleep 25\\\"}\",\"tool\":\"bash\",\"tool_call_id\":\"c1\"}",
    "tool_execution|B|c1|id-1|{\"raw_name\":\"bash\",\"tool\":\"bash\",\"tool_call_id\":\"c1\"}",
    "tool_execution_start|I|c1|id-1|{\"tool_call_id\":\"c1\",\"tool_name\":\"bash\"}",
-   "actor_spawn|I|||{\"pid\":83,\"role\":\"tool-worker\"}",
+   "actor_spawn|I|||{\"role\":\"tool-worker\"}",
    "tool.cancel|X|c1|id-1|{\"name\":\"bash\",\"tool_call_id\":\"c1\"}",
    "tool_execution|E|c1|id-1|{\"duration_ms\":0,\"error\":true,\"error_message\":\"cancelled\",\"raw_name\":\"bash\",\"tool\":\"bash\",\"tool_call_id\":\"c1\"}",
    "message_start|I|id-4|id-3|{\"role\":\"assistant\",\"stop_reason\":\"cancelled\"}",

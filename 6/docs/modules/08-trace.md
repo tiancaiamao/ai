@@ -61,10 +61,11 @@ pub fn flush() -> Int                                         // 仅测试/关�
   （默认 4 × 1 MiB）；第二个调用失败。runtime 组出厂关闭，`enable/set` 后
   从 enable 时刻开始记录。
 - `emit` 是业务侧同步序列化 + 入队，不阻塞等落盘；`flush()` 阻塞排空 + fsync，
-  只在测试断言前和 ctl shutdown 调用，业务 turn 路径不 flush。
+  只在测试断言前、ctl shutdown 和 `ai acp` stdio EOF 退出前调用，业务 turn
+  路径不 flush。关停时 `dropped()` 非 0 会写 warn/STDERR。
 - serve 每次 run 独立目录：`~/.ai/runs/<id>/trace-000000.bin …`；非 serve
-  装配（如 `ai acp`）用 `~/.ai/traces/trace-*.bin`，多进程由读侧按新行/时间窗
-  区分，不再有「启动截断全局 jsonl」的写者。
+  装配（如 `ai acp`）用 `~/.ai/traces/trace-*.bin`，绑定 sink 前清掉该目录旧
+  `trace-*.bin`，避免解码器 glob 混入上个进程的相对时间戳记录。
 
 ## 5. 行为规则
 
@@ -108,8 +109,9 @@ pub fn flush() -> Int                                         // 仅测试/关�
   动态名可单独开关。
 - **R8.13** `llm_request_json` 为 `I`、category=llm，fields 逐字保存请求体
   `json` 与 `bytes`（`actor_pid` 为 ai6 扩展）；仅当单条事件 fields 序列化
-  >1MB 才把字符串剪到 10000 字节并加 `truncated:true`，22KB 级请求体逐字
-  保留（run a1796829333808 的旧截断口径已回退）。
+  >60 KiB 才把字符串剪到 10000 字节并加 `truncated:true`（tinyactor sink 的
+  payload 上限约 64 KiB，阈值必须低于它），22KB 级请求体逐字保留
+  （run a1796829333808 的旧截断口径已回退）。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 第三路即时事件（idle
   skip、compact 错误/ask、manual no-op）用 `I`。
 - **R8.16** ai6 业务目录 32 名（含 `actor_spawn`，`tool_call_delta` 默认关），
@@ -144,12 +146,13 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - 不可 JSON 序列化的 field 值转字符串写进 payload，不丢事件。
 - 事件到达序 ≠ 因果序（runtime RUN 的 ts 在 run 结束时刻）；读侧按 ts 归并，
   允许局部乱序；不做全局因果序断言。
-- 单条事件 >1MB 才剪字符串（10000 字节）+ `truncated:true`；否则逐字保留。
+- 单条事件 fields 序列化 >60 KiB 才剪字符串（10000 字节）+ `truncated:true`；
+  否则逐字保留。超过 sink payload 上限而不截断会被整条丢弃。
 - sink 有界队列满/超大 payload 计 `dropped()`，不回压业务路径。
 
 ## 7. 验证
 
-L1（`make test-module M=trace`，19 个向量）：payload 键/相位/字段齐全、
+L1（`make test-module M=trace`，20 个向量）：payload 键/相位/字段齐全、
 span 句柄 B/E 元数据、parent 容忍、动态 selector、log 桥、截断边界。
 
 L2/L3：

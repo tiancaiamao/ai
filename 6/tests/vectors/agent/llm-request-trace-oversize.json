@@ -1,7 +1,7 @@
 {
   "id": "agent/llm-request-trace-oversize",
   "module": "agent",
-  "source": "#469 问题 1 的修订：原版（pkg/llm/client.go:157-163）逐字全存 jsonBody，无截断；§6 只有单条事件 fields 序列化 >1MB 才截断到 10000 + truncated:true。12000 字节 system 的请求体全量 24199 字节 < 1MB，必须逐字保存（用户验收 run a1796829333808）。",
+  "source": "#469 问题 1 的修订：原版（pkg/llm/client.go:157-163）逐字全存 jsonBody，无截断；§6 只有单条事件 fields 序列化 >60 KiB 才截断到 10000 + truncated:true。12000 字节 system 的请求体全量 24199 字节 < 60 KiB，必须逐字保存（用户验收 run a1796829333808）。",
   "normalize": [
     "drop:ts",
     "sort:fields"

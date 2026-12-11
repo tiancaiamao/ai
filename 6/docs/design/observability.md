@@ -60,7 +60,7 @@ runtime 组）；`events:` 回显与 settings 持久化含 runtime 组状态。
 ## 4. `trace.flush()`
 
 写者线程有有界延迟，测试确定性需要 external fn `trace.flush()`：阻塞到
-队列排空 + fsync。只在测试断言前与 ctl shutdown 时调用；业务 turn 路径
+队列排空 + fsync。只在测试断言前、ctl shutdown 和 `ai acp` stdio EOF 退出时调用；业务 turn 路径
 不再 flush（jsonl→perfetto 的 flush 重建链——R8.5/R8.24 全量重建与
 R8.26 分段重建——连同其写放大问题一起消失）。
 
@@ -88,6 +88,8 @@ R8.26 分段重建——连同其写放大问题一起消失）。
   （需要时带开关重放 run）。
 - 事件到达序 ≠ 因果序（RUN 的 ts 记在 run 结束时刻），读侧按 ts 归并，
   诊断允许局部乱序。
+- tinyactor sink 的 payload 上限约 64 KiB；`types.ta` 在 60 KiB 处先剪字段，
+  让大请求体以 `truncated:true` 留痕而不是被整条丢弃；关停报告 `dropped()`。
 
 ## 7. 迁移（已落地）
 

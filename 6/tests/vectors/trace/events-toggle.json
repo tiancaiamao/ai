@@ -1,7 +1,7 @@
 {
   "id": "trace/events-toggle",
   "module": "trace",
-  "source": "原版锚点 /Users/genius/project/ai/pkg/traceevent/config.go:33-117（EnableEvent/DisableEvent/IsEventEnabled/ResetToDefaultEvents）、:121-178（ExpandEventSelectors）、:272-312（selector 组 llm/tool/event/log）；pkg/app/rpc_config_handlers.go:304-370（on/off/all/default/enable/disable，unknown selector 报错，enable/disable 需至少一个 selector）；R8.11；ai6 事件集按生产 emit 裁剪（R8.16，tests/ORIGIN.md W11-3a/W11-3b：W11-3b 起目录含事件镜像 turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end 与 llm_response_json、tool_call_* 诊断事件，tool.exec 改名 tool_execution）",
+  "source": "原版锚点 /Users/genius/project/ai/pkg/traceevent/config.go:33-117（EnableEvent/DisableEvent/IsEventEnabled/ResetToDefaultEvents）、:121-178（ExpandEventSelectors）、:272-312（selector 组 llm/tool/event/log）；pkg/app/rpc_config_handlers.go:304-370（on/off/all/default/enable/disable，unknown selector 报错，enable/disable 需至少一个 selector）；R8.11；ai6 事件集按生产 emit 裁剪（R8.16，tests/ORIGIN.md W11-3a/W11-3b：W11-3b 起目录含事件镜像 turn_start/turn_end/tool_execution_start/tool_execution_end/error/compaction_start/compaction_end 与 llm_response_json、tool_call_* 诊断事件，tool.exec 改名 tool_execution）；双层开关覆盖：runtime 组默认关，all/on 不隐式开启，显式 enable sched 才进 runtime_enabled，disable/off 再关；runtime op 断言 runtime_enabled() CSV。",
   "normalize": [],
   "input": {
     "ops": [
@@ -124,6 +124,53 @@
       {
         "op": "check",
         "name": "compaction"
+      },
+      {
+        "op": "runtime"
+      },
+      {
+        "op": "check",
+        "name": "sched"
+      },
+      {
+        "op": "apply",
+        "args": "all"
+      },
+      {
+        "op": "runtime"
+      },
+      {
+        "op": "check",
+        "name": "sched"
+      },
+      {
+        "op": "apply",
+        "args": "enable sched"
+      },
+      {
+        "op": "runtime"
+      },
+      {
+        "op": "check",
+        "name": "sched"
+      },
+      {
+        "op": "apply",
+        "args": "disable sched"
+      },
+      {
+        "op": "runtime"
+      },
+      {
+        "op": "check",
+        "name": "sched"
+      },
+      {
+        "op": "apply",
+        "args": "off"
+      },
+      {
+        "op": "runtime"
       }
     ]
   },
@@ -158,7 +205,20 @@
       "off",
       "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,actor_spawn,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
       "on",
-      "on"
+      "on",
+      "",
+      "off",
+      "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,actor_spawn,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
+      "",
+      "off",
+      "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,actor_spawn,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error,sched",
+      "sched",
+      "on",
+      "ok:events: prompt,agent_start,agent_end,message_start,message_end,event_loop,actor_spawn,turn,turn_start,turn_end,tool_execution,tool_start,tool_end,tool_execution_start,tool_execution_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved,error,compaction,compaction_start,compaction_end,llm_call,llm_prefix_cache_check,text_delta,thinking_delta,tool_call_delta,llm_request_json,llm_response_json,log:info,log:warn,log:error",
+      "",
+      "off",
+      "ok:events: ",
+      ""
     ]
   }
 }

@@ -16,8 +16,10 @@ pub type TraceEvent {
 }
 
 const max_field_chars = 10000
-// §6：单条事件 >1MB（1048576 字节）才触发截断；触发后字符串统一剪到 max_field_chars。
-const max_event_bytes = 1048576
+// The tinyactor sink caps each payload at ~64 KiB and drops oversized records
+// wholesale. Clip fields above 60 KiB so large request bodies are truncated
+// rather than silently lost; 22 KiB bodies still round-trip verbatim.
+const max_event_bytes = 60000
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
   TraceEvent(ts: ts, name: name, phase: phase, traceId: traceId, spanId: spanId,
@@ -118,10 +120,10 @@ fn clip(v) {
   }
 }
 
-// normalize_fields: §6 的边界——单条事件（fields 序列化字节）超过 1MB 时才把
-// 超长字符串截断到 10000 并加 truncated:true；否则逐字保存。旧口径（任一
-// 字符串 >10000 即截断）会把 22KB 的 llm_request_json 请求体截掉，与 §6 和
-// 原版逐字全存（pkg/llm/client.go:157-163）都不符，实证 run a1796829333808。
+// normalize_fields: clip fields above max_event_bytes to max_field_chars and
+// mark truncated:true; smaller events are stored verbatim. The old per-field
+// 10000-byte rule cut 22 KiB llm_request_json bodies, and a 1 MiB threshold is
+// unreachable behind the sink's ~64 KiB payload cap.
 pub fn normalize_fields(f) {
   let norm = dict.fold(f,
     fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())

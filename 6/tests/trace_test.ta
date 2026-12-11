@@ -324,11 +324,16 @@ fn run_toggle(v, path) {
           let r = if trace_config.is_enabled(state, js(op, "name", "")) { "on" } else { "off" }
           ToggleWalk(state, list.append(results, cons(r, nil)))
         } else {
-          match trace_config.apply(state, js(op, "args", "")) {
-            trace_config.Applied(next, msg) -> ToggleWalk(next,
-              list.append(results, cons(str.concat("ok:", msg), nil)))
-            trace_config.Bad(msg) -> ToggleWalk(state,
-              list.append(results, cons(str.concat("err:", msg), nil)))
+          if js(op, "op", "") == "runtime" {
+            let r = str.join(trace_config.runtime_enabled(state), ",")
+            ToggleWalk(state, list.append(results, cons(r, nil)))
+                    } else {
+            match trace_config.apply(state, js(op, "args", "")) {
+              trace_config.Applied(next, msg) -> ToggleWalk(next,
+                list.append(results, cons(str.concat("ok:", msg), nil)))
+              trace_config.Bad(msg) -> ToggleWalk(state,
+                list.append(results, cons(str.concat("err:", msg), nil)))
+            }
           }
         }
       }
@@ -357,6 +362,7 @@ fn main() {
     run_vector("tests/vectors/trace/counter.json", run_counter) +
     run_vector("tests/vectors/trace/oversize-field.json", run_field) +
     run_vector("tests/vectors/trace/field-verbatim.json", run_field) +
+    run_vector("tests/vectors/trace/near-limit-field.json", run_field) +
     run_vector("tests/vectors/trace/deterministic.json", run_deterministic) +
     run_vector("tests/vectors/trace/span-parent.json", run_ops) +
     run_vector("tests/vectors/trace/span-prune.json", run_ops) +
@@ -372,7 +378,7 @@ fn main() {
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events)
   if failures == 0 {
-    print("trace: PASS (19 vectors)")
+    print("trace: PASS (20 vectors)")
     0
   } else {
     print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))

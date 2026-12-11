@@ -475,6 +475,19 @@ fn file_list_dir(path) {
   }
 }
 
+// Non-serve runs share ~/.ai/traces. Clear stale trace-*.bin before binding
+// the sink so a decoder glob only sees the current process's ring.
+fn clear_stale_trace_files(dir) {
+  let stale = list.filter(fn(n) {
+    common.starts_with(n, "trace-") && common.ends_with(n, ".bin")
+  }, file_list_dir(dir))
+  list.each(fn(n) {
+    let _ = fs_lib.remove(path.join(dir, n))
+    0
+  }, stale)
+  0
+}
+
 // G8.2：列表快照只读 meta.json 与 WAL header 窗口；复用 session Fs seam。
 fn session_catalog_fs() {
   session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,
@@ -3418,6 +3431,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
             paths.events_path(paths.run_dir(home, run_id))
           } else { "" }
           let _ = file_mkdir(trace_dir)
+          let _ = if str.length(run_id) == 0 { clear_stale_trace_files(trace_dir) } else { 0 }
           // 进程级 sink 一次绑定：runtime 与业务事件共用同一文件环；默认 runtime 组关。
           let _ = trace_sink.set_sink(trace_dir)
           // 开关 box 初始为默认业务集；/set 与 /trace-events 由 command_deps 同步到两层。
@@ -3696,6 +3710,11 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               }
                             let close_line = fn(id) {
                 let _ = transport.close_line(t, id)
+                let dropped = trace_sink.dropped()
+                let _ = if dropped > 0 {
+                  traced_warn(str.concat("trace: dropped ", str.concat(
+                    str.from_int(dropped), " event(s)")))
+                } else { 0 }
                 // 关停前 flush：写者线程有有界延迟，退出时排空队列并 fsync。
                 let _ = trace_sink.flush()
                 let _ = send(stop, 'stop)
