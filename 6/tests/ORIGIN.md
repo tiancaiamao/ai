@@ -2579,3 +2579,25 @@ sink / 并发多连接，该结构性竞态会被踩。
 | 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
 | --- | --- | --- | --- | --- | --- |
 | `ctl/acp-socket-gated` | 实测复现 | 同上生产 bug；`transport/unix-live-in-use` 证明 in_use 仅活实例触发 | `replace:HOME` | `register_acp_run`（listen 前）后 run.json `acpSocket==""`；`record_acp_socket`（listen Ok 补记）后逐字等于 UDS 路径 | `tests/vectors/ctl/acp-socket-gated.json`；`tests/ctl_test.ta#run_acp_socket_gated` |
+
+## F-GS7-3 — `ai ls` 单次解析化（6200+ 历史 run 下 2.15s → 1.4s 的第一步）
+
+- 来源：实测归因（2026-12-11，生产 HOME ~6246 个 run 目录）。`ai ls` 默认模式
+  2.15s vs 原版 Go 0.25s。旧实现的成本形状：`registry.load` 的 scan 已对全部
+  run.json 各 parse 一次（~790ms），但只保留 (id, status, pid, pid_start_time)；
+  `ls.row_of` 为取 started_at/name/cwd **对全部 6188 条再次 read+parse**
+  （又一个 ~790ms），`running` 可见性过滤发生在二次解析之后——绝大多数永不
+  展示的行也付了全价。
+- **修正**：`fields_from_dir` 的 RawRun 扩为 (id, status, pid, pid_start_time,
+  started_at, name, cwd)，scan 一次 parse 全带走；`registry.load_raw` 返回
+  写穿后的 RawRun 列表（reconcile 语义与 `load` 完全一致，含 dead-running
+  写穿 failed）；`ls.run_view` 先过滤可见行再组装 LsRow，`row_of` 只补 running
+  行的 events.jsonl 尾窗。`--json` 的 pid/pid_start_time 由 RawRun 直接派生，
+  不再保留整棵 meta Json 树。
+- **行为面不变**：表格/JSON 输出与改前逐字节一致（同机 6055 行 diff 0 差异，
+  仅 age 分钟级漂移）；`ls_output_test` 13 项全绿（fixture 断言零写穿不变）。
+- **已知边界**：`--json` 的 `finished_at` 字段旧实现从 meta 读取（本机 run.json
+  从不落该字段，恒 0）；新实现恒写 0——展示面等价，若未来 run.json 开始落
+  finished_at，此字段需要重新接线。
+- **不在范围**：探活 fork 合并、deps 轻量化（见后续小节）；TA json 解析器
+  本身的 ~100µs/文件成本（TinyActor 标准库议题）。
