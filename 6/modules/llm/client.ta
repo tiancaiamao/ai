@@ -333,6 +333,16 @@ fn read_head(caller, conn, deps, acc, start) {
   }
 }
 
+// read_err：把 socket 层携带的原因透进 terminal Error message，
+// 不再把 EOF/refused/errno 全压成同一句 "transport read failed"。
+fn read_err(msg) {
+  if str.length(msg) == 0 || msg == "socket read failed" {
+    "transport read failed"
+  } else {
+    msg
+  }
+}
+
 // sse_loop：终止帧到达后立即停止读，不等待 EOF。
 fn sse_loop(caller, conn, deps, body, start) {
   match socket_read(deps, conn, 4096, start) {
@@ -343,7 +353,7 @@ fn sse_loop(caller, conn, deps, body, start) {
       if msg == "timeout" || msg == "total timeout" {
         send(caller, types.Error("timeout", msg))
       } else {
-        send(caller, types.Error("transport", "transport read failed"))
+        send(caller, types.Error("transport", read_err(msg)))
       }
       true
     }
@@ -379,7 +389,7 @@ fn error_loop(caller, conn, deps, acc, start) {
       if msg == "timeout" || msg == "total timeout" {
         send(caller, types.Error("timeout", msg))
       } else {
-        send(caller, types.Error("transport", "transport read failed"))
+        send(caller, types.Error("transport", read_err(msg)))
       }
       ErrorBody(true, "")
     }

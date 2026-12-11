@@ -622,7 +622,11 @@ fn pair_recent(recent, old) {
 // providers.is_retryable（401/403/context_length 仍不重试），假错误串继续兼容。
 fn is_retryable(err) {
   let e = str.lower(err)
-  str.index_of(e, "retryable") >= 0 || providers.is_retryable(e, 0)
+  // 生产 Err 可能形如 "transport: tls connect failed: dns lookup failed: host"，
+  // providers.is_retryable 只认裸 kind；先截到第一个冒号再判。
+  let colon = str.index_of(e, ":")
+  let kind = if colon < 0 { e } else { str.substr(e, 0, colon) }
+  str.index_of(e, "retryable") >= 0 || providers.is_retryable(kind, 0)
 }
 
 
