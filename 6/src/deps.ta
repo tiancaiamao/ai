@@ -1342,6 +1342,13 @@ fn idle_trace_fields(source, error, before, after) {
     "trigger", json.JStr("idle")), "auto", json.JBool(true))
 }
 
+// A1（run a1796906 修复）：压缩摘要输入的 tool result 截断上限取 execCtx.maxChars。
+fn exec_ctx_max_chars(ctx) {
+  match ctx {
+    tools.ExecCtx(_, _, maxChars, _, _, _, _, _, _, _) -> maxChars
+  }
+}
+
 fn idle_trace_event(d, event) {
   let nowFn = deps_now_fn(d)
   let sid = compact.shape_session_id(compact.deps_shape(deps_compact_ctx(d)))
@@ -2186,7 +2193,9 @@ pub fn recompute_deps(d, model, spec) {
                 0
               },
               // 自动路径的成功 WAL 由 agent loop 的 append_compact_wal 写，这里不重复。
-              fn(_) { 0 }, 0), shape)
+              // A1（run a1796906 修复）：toolResultChars 传真实 maxChars（原为 0 →
+              // truncate_text 原样返回，摘要输入无界）。
+              fn(_) { 0 }, exec_ctx_max_chars(execCtx)), shape)
           let tokens_fn = fn(messages) {
             let count = budget.estimate_tokens(system, toolDefs,
               list.map(llm_message_to_ctx, messages))
@@ -3425,7 +3434,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let initial_compact_ctx = compact.ContextDeps(system, tool_defs, budget_cfg,
                 fn(_) { result.Err("deps not assembled") },
                 fn(_) { result.Err("deps not assembled") },
-                fn(_) { 0 }, fn(_) { 0 }, 0)
+                // A1：同源取真实 maxChars；此占位 ctx 的 ask/summary 恒 Err，压缩不可达。
+                fn(_) { 0 }, fn(_) { 0 }, exec_ctx_max_chars(exec_ctx))
 
               let wal_append = fn(semantic) {
                 if semantic_str(semantic, "op", "") == "compaction" {

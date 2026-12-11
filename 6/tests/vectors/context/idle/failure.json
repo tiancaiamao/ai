@@ -81,7 +81,7 @@
         ],
         "events": [
           "CompactionStart|idle",
-          "CompactionEnd|idle|err:compact-llm-failed|"
+          "CompactionEnd|idle|err:compact-llm-failed:model-down|"
         ],
         "entries": [],
         "prompts": [],
