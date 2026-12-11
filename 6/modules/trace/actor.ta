@@ -41,7 +41,12 @@ pub type TraceDeps {
 }
 
 pub type TraceActor {
-  TraceActor(owner : Pid)
+  // owner：事件落盘 + span 记账 + flush 转发（轻量，永不做重活）；
+  // exporter：独占游标状态，串行执行 perfetto 导出（可能耗时数分钟）。
+  // 分离的原因（run a1796967564624-30506-1 实测事故）：导出在 sink 内同步
+  // 执行时，170MB 积压会把 sink 占死数分钟，所有同步 span_begin/emit
+  // 全部饿死，业务表现为整体卡死。
+  TraceActor(owner : Pid, exporter : Pid)
 }
 
 type SpanInfo {
@@ -52,6 +57,11 @@ type EmitMsg { EmitMsg(event : types.TraceEvent) }
 type BeginMsg { BeginMsg(name : String, category : String, parent : String, reply : Pid) }
 type EndMsg { EndMsg(spanId : String, fields : dict.Dict) }
 type FlushMsg { FlushMsg(reply : Pid) }
+// 生产路径 fire-and-forget：只请求导出，不等完成（业务不阻塞在导出上）。
+type FlushFire { FlushFire }
+// owner → exporter 的转发载荷；经 owner 转发以保证 EmitMsg → flush 的顺序。
+type ExportMsg { ExportMsg(reply : Pid) }
+type ExportFire { ExportFire }
 type BeginReply { BeginReply(spanId : String) }
 
 // flush 每次从 jsonl 读入的块大小；单条 jsonl 行由字段截断（max_field_chars）
@@ -229,9 +239,13 @@ fn seg_absorb(deps, dir, limit, line_nl, acc) {
         cons(converted, events)
       }
       let next_pos = pos + str.length(line_nl)
-      if next_pos - sealed >= limit {
+            if next_pos - sealed >= limit {
         // 达到阈值：封口当前段，游标推进到整行边界，下一段从新行开始。
+        // 先落 part 再写 state：崩溃后游标指向的范围一定已完整导出。
+        // state 跟手写（而非攒到 flush 结束）——巨积压导出可持续数分钟
+        // （实测 170MB/30min+），中途被杀也不丢进度、重启不必从头重放。
         let _ = write_part(deps, dir, seq, next_events)
+        let _ = write_seg_state(deps, dir, SegState(next_pos, seq + 1))
         SegAcc(next_pos, seq + 1, nil, next_pos)
       } else {
         SegAcc(sealed, seq, next_events, next_pos)
@@ -304,16 +318,15 @@ fn seg_loop(deps, dir, limit, jpath, off, tail, initial, acc) {
   }
 }
 
-// 收尾：写当前段；仅当游标变化时落盘 state（小 run 全程不产生 state 写）。
+// 收尾：把未满段的尾部事件写成本段 part。state 不在这里写——sealed/seq
+// 只在 seg_absorb 封段处推进，且每次封段已即时 checkpoint（B2）；这里再写
+// 只会重复同一内容。
 fn finish_seg(deps, dir, initial, acc) {
   match initial {
     SegState(start_sealed, start_seq) -> match acc {
       SegAcc(sealed, seq, events, _) -> {
         let _ = if list.length(events) > 0 || seq == start_seq {
           write_part(deps, dir, seq, events)
-        } else { 0 }
-        let _ = if sealed != start_sealed || seq != start_seq {
-          write_seg_state(deps, dir, SegState(sealed, seq))
         } else { 0 }
         SegState(sealed, seq)
       }
@@ -330,12 +343,12 @@ fn flush_perfetto(deps, dir, initial) {
   }
 }
 
-fn owner(deps, dir, traceId, spans, state) {
+fn owner(deps, dir, traceId, spans, exporter) {
   receive {
     EmitMsg(e) -> {
       let next = normalize_event(deps, traceId, e)
       let _ = append_jsonl(deps, dir, next)
-      owner(deps, dir, traceId, spans, state)
+      owner(deps, dir, traceId, spans, exporter)
     }
     BeginMsg(name, category, parent, reply) -> {
       let sid = deps_new_id(deps)
@@ -346,7 +359,7 @@ fn owner(deps, dir, traceId, spans, state) {
         types.event("", name, "B", traceId, sid, real_parent, category, dict.str_new()))
       let _ = append_jsonl(deps, dir, e)
       let _ = send(reply, BeginReply(sid))
-      owner(deps, dir, traceId, next_spans, state)
+      owner(deps, dir, traceId, next_spans, exporter)
     }
     EndMsg(sid, fields) -> {
       match dict.get(spans, sid) {
@@ -354,15 +367,36 @@ fn owner(deps, dir, traceId, spans, state) {
           let e = stamp(deps, traceId,
             types.event("", name, "E", traceId, sid, parent, category, fields))
           let _ = append_jsonl(deps, dir, e)
-          owner(deps, dir, traceId, dict.remove(spans, sid), state)
+          owner(deps, dir, traceId, dict.remove(spans, sid), exporter)
         }
-        option.None -> owner(deps, dir, traceId, spans, state)
+        option.None -> owner(deps, dir, traceId, spans, exporter)
       }
     }
     FlushMsg(reply) -> {
-      let next_state = flush_perfetto(deps, dir, state)
+      // 转发给 exporter：sink 立即回到消息循环，导出耗时与本 actor 无关。
+      // 顺序保证：FlushMsg 排在先前的 EmitMsg 之后处理，导出看到的事件
+      // 集合不含未落盘的并发追加。
+      let _ = send(exporter, ExportMsg(reply))
+      owner(deps, dir, traceId, spans, exporter)
+    }
+    FlushFire -> {
+      let _ = send(exporter, ExportFire)
+      owner(deps, dir, traceId, spans, exporter)
+    }
+  }
+}
+
+// 导出 actor：独占游标状态，串行执行导出。慢只影响自身队列，不阻塞 sink。
+fn export_loop(deps, dir, state) {
+  receive {
+    ExportMsg(reply) -> {
+      let next = flush_perfetto(deps, dir, state)
       let _ = send(reply, 'flushed)
-      owner(deps, dir, traceId, spans, next_state)
+      export_loop(deps, dir, next)
+    }
+    ExportFire -> {
+      let next = flush_perfetto(deps, dir, state)
+      export_loop(deps, dir, next)
     }
   }
 }
@@ -372,22 +406,23 @@ pub fn start(dir, deps) {
   let trace_id = deps_new_id(deps)
   // 游标从 state 文件恢复：崩溃重放同一段，不需要 stat/write_at。
   let state = read_seg_state(deps, dir)
-  let pid = spawn(fn { owner(deps, dir, trace_id, dict.str_new(), state) })
-  TraceActor(pid)
+  let exporter = spawn(fn { export_loop(deps, dir, state) })
+  let pid = spawn(fn { owner(deps, dir, trace_id, dict.str_new(), exporter) })
+  TraceActor(pid, exporter)
 }
 
 pub fn emit(actor, e) {
   match actor {
-    TraceActor(pid) -> {
-      let _ = send(pid, EmitMsg(e))
+    TraceActor(owner, _) -> {
+      let _ = send(owner, EmitMsg(e))
     }
   }
 }
 
 pub fn span_begin(actor, name, category, parent) {
   match actor {
-    TraceActor(pid) -> {
-      let _ = send(pid, BeginMsg(name, category, parent, self()))
+    TraceActor(owner, _) -> {
+      let _ = send(owner, BeginMsg(name, category, parent, self()))
       receive {
         BeginReply(sid) -> sid
       }
@@ -397,19 +432,28 @@ pub fn span_begin(actor, name, category, parent) {
 
 pub fn span_end(actor, sid, fields) {
   match actor {
-    TraceActor(pid) -> {
-      let _ = send(pid, EndMsg(sid, fields))
+    TraceActor(owner, _) -> {
+      let _ = send(owner, EndMsg(sid, fields))
     }
   }
 }
 
+// 同步 flush：测试与优雅关停用（需要确定导出已完成）。生产事件路径请用
+// flush_fire —— 大积压导出可能耗时数分钟，业务不该等它。
 pub fn flush(actor) {
   match actor {
-    TraceActor(pid) -> {
-      let _ = send(pid, FlushMsg(self()))
+    TraceActor(owner, _) -> {
+      let _ = send(owner, FlushMsg(self()))
       receive {
         'flushed -> 0
       }
     }
+  }
+}
+
+// fire-and-forget：只请求导出，不等待完成。生产事件路径（turn E）用这个。
+pub fn flush_fire(actor) {
+  match actor {
+    TraceActor(owner, _) -> send(owner, FlushFire)
   }
 }
