@@ -203,12 +203,12 @@ fn llm_read(sock, n, ms) {
         match tcp.read_timeout(c, n, ms) {
           result.Ok(v) -> result.Ok(v)
           result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
-          result.Err(_) -> result.Err("socket read failed")
+                    result.Err(e) -> result.Err(read_reason("socket read failed", e))
         }
       } else {
         match tcp.read(c, n) {
           result.Ok(v) -> result.Ok(v)
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(read_reason("socket read failed", e))
         }
       }
     llm.Secure(c) ->
@@ -216,12 +216,12 @@ fn llm_read(sock, n, ms) {
         match tls.read_timeout(c, n, ms) {
           result.Ok(v) -> result.Ok(v)
           result.Err(tcp.ConnErr('timeout)) -> result.Err("timeout")
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(read_reason("socket read failed", e))
         }
       } else {
         match tls.read(c, n) {
           result.Ok(v) -> result.Ok(v)
-          result.Err(_) -> result.Err("socket read failed")
+          result.Err(e) -> result.Err(read_reason("socket read failed", e))
         }
       }
   }
@@ -1985,27 +1985,85 @@ fn ask_ctx_get(actor) {
 fn llm_cancel(pid) { let _ = send(pid, llm.Cancel); 0 }
 fn llm_wait(ms) { if ms < 0 { 0 } else { ms } }
 
+// read_reason：把 vendor socket 层的失败符翻译成可读原因，避免所有读失败
+// 都被压成 "socket read failed"（与 connect_reason 同源思路）。
+fn read_reason(kind, e) {
+  match e {
+    tcp.ConnErr('refused) -> str.concat(kind, ": connection refused")
+    tcp.ConnErr('dns_error) -> str.concat(kind, ": dns lookup failed")
+    tcp.ConnErr('error) -> str.concat(kind, ": connection error")
+    tcp.IoErr(n) -> str.concat(str.concat(kind, " (errno "),
+      str.concat(str.from_int(n), ")"))
+    _ -> kind
+  }
+}
+
 type F3aCollectReply { F3aCollectReply(value : result.Result(String, String)) }
 
 // 一次性收集到 Done：Done 缺失一律 error，空文本才回退 thinking；
 // 两档超时在每次收信后按注入时钟重算（ask 10min/2min，summary 5min/2min）。
 // 收集放在独立 actor：LLM 事件只进该 actor 邮箱，不吞调用方排队消息。
 pub fn llm_text_once(stream, req, now, chunk_timeout, total_timeout) {
+  llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, false)
+}
+
+// ask/summary 专用：Error 的 message（connect dns/refused/eof/sse 等具体原因）
+// 拼进 Err 字符串，让 compact 的 retry/failure 事件能携带真实原因。
+pub fn llm_text_once_reason(stream, req, now, chunk_timeout, total_timeout) {
+  llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, true)
+}
+
+// ask/summary 也是真实的 LLM 调用，之前在主 turn 的 llm_call span 之外完全不可见。
+// 复用 llm_call 事件名（trace config 已登记），用压缩 span 区分来源。
+fn compact_llm_fields(model, source, outcome) {
+  match model {
+    config.Model(id, provider, _, api, _, _, _, _, _) ->
+      dict.str_from_list([
+        dict.Entry("api", json.JStr(api)),
+        dict.Entry("model", json.JStr(id)),
+        dict.Entry("outcome", json.JStr(outcome)),
+        dict.Entry("provider", json.JStr(provider)),
+        dict.Entry("source", json.JStr(source))])
+  }
+}
+
+fn compact_llm_call(emit, now, shape, source, phase, fields) {
+  let sid = compact.shape_session_id(shape)
+  let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
+  let _ = emit(trace_types.event(now(), "llm_call", phase, sid, span, "", "llm", fields))
+  0
+}
+
+fn llm_text_once_traced(emit, now, shape, source, model, stream, req, chunk, total) {
+  let _ = compact_llm_call(emit, now, shape, source, "B",
+    compact_llm_fields(model, source, ""))
+  let value = llm_text_once_reason(stream, req, now, chunk, total)
+  let outcome = match value {
+    result.Ok(_) -> "ok"
+    result.Err(e) -> e
+  }
+  let _ = compact_llm_call(emit, now, shape, source, "E",
+    compact_llm_fields(model, source, outcome))
+  value
+}
+
+
+fn llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, with_reason) {
   let caller = self()
   let _ = spawn(fn {
-    let value = llm_collect_stream(stream, req, now, chunk_timeout, total_timeout)
+    let value = llm_collect_stream(stream, req, now, chunk_timeout, total_timeout, with_reason)
     let _ = send(caller, F3aCollectReply(value))
   })
   receive { F3aCollectReply(value) -> value }
 }
 
-fn llm_collect_stream(stream, req, now, chunk_timeout, total_timeout) {
+fn llm_collect_stream(stream, req, now, chunk_timeout, total_timeout, with_reason) {
   let pid = stream(req, self())
   let started = now()
-  llm_collect(pid, "", "", now, started, started, chunk_timeout, total_timeout)
+  llm_collect(pid, "", "", now, started, started, chunk_timeout, total_timeout, with_reason)
 }
 
-fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_timeout) {
+fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_timeout, with_reason) {
   let current = now()
   let elapsed = current - started
   if total_timeout > 0 && elapsed >= total_timeout {
@@ -2024,13 +2082,13 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
         result.Err("timeout")
       }
       llm.Start -> llm_collect(pid, text, thinking, now, started, now(),
-        chunk_timeout, total_timeout)
+        chunk_timeout, total_timeout, with_reason)
       llm.TextDelta(s) -> llm_collect(pid, str.concat(text, s), thinking, now,
-        started, now(), chunk_timeout, total_timeout)
+        started, now(), chunk_timeout, total_timeout, with_reason)
       llm.ThinkingDelta(s) -> llm_collect(pid, text, str.concat(thinking, s), now,
-        started, now(), chunk_timeout, total_timeout)
+        started, now(), chunk_timeout, total_timeout, with_reason)
       llm.ToolCallDelta(_, _, _, _) -> llm_collect(pid, text, thinking, now,
-        started, now(), chunk_timeout, total_timeout)
+        started, now(), chunk_timeout, total_timeout, with_reason)
       llm.Done(_) -> {
         let _ = llm_cancel(pid)
         if str.length(str.trim(text)) > 0 {
@@ -2039,9 +2097,13 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
           result.Ok(thinking)
         } else { result.Err("empty") }
       }
-      llm.Error(kind, _) -> {
+      llm.Error(kind, message) -> {
         let _ = llm_cancel(pid)
-        result.Err(kind)
+        if with_reason && str.length(message) > 0 {
+          result.Err(str.concat(kind, str.concat(": ", message)))
+        } else {
+          result.Err(kind)
+        }
       }
       _ -> {
         let _ = llm_cancel(pid)
@@ -2102,7 +2164,7 @@ fn ask_accept(answer, expected) {
   }
 }
 
-fn ask_answer(spec, shape, model, ctx_build, system, hard_limit) {
+fn ask_answer(spec, shape, model, ctx_build, system, hard_limit, emit) {
   match spec {
     RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, ask_ctx, stream, clock) ->
       match ask_ctx_get(ask_ctx) {
@@ -2110,10 +2172,11 @@ fn ask_answer(spec, shape, model, ctx_build, system, hard_limit) {
           let expected = ask_expected(messages)
           match compact.ask_request_for(shape, tokens, hard_limit, expected) {
             compact.AskRequest(prompt, _, _) -> {
-                            let req = llm_request_for_ask(shape, model, specs,
+              let req = llm_request_for_ask(shape, model, specs,
                 ctx_build(system, agent_loop.visible_llm_messages(messages)), prompt)
 
-              llm_text_once(stream, req, clock, F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
+              llm_text_once_traced(emit, clock, shape, "ask", model, stream, req,
+                F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
             }
           }
         }
@@ -2121,11 +2184,12 @@ fn ask_answer(spec, shape, model, ctx_build, system, hard_limit) {
   }
 }
 
-fn summary_answer(spec, shape, model, req) {
+fn summary_answer(spec, shape, model, req, emit) {
   match spec {
     RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, _, stream, clock) -> {
       let llm_req = llm_request_for_summary(req, shape, model, specs)
-      llm_text_once(stream, llm_req, clock, F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
+      llm_text_once_traced(emit, clock, shape, "summary", model, stream, llm_req,
+        F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
     }
   }
 }
@@ -2181,8 +2245,10 @@ pub fn recompute_deps(d, model, spec) {
           } else { path.join(sessionRoot, sid) }
           let shape = compact.make_shape(system, toolDefs, thinking, prefix, sid,
             runId, session_dir, canary_seed, model_token_limit(model))
-          let ask_fn = fn(_req) { ask_answer(spec, shape, model, ctxBuild, system, hard_limit) }
-          let summary_fn = fn(req) { summary_answer(spec, shape, model, req) }
+          let ask_fn = fn(_req) {
+            ask_answer(spec, shape, model, ctxBuild, system, hard_limit, traceEmit)
+          }
+          let summary_fn = fn(req) { summary_answer(spec, shape, model, req, traceEmit) }
           let compact_ctx = compact.with_shape(
             compact.ContextDeps(system, toolDefs, budget_cfg, ask_fn, summary_fn,
               fn(event) {
@@ -2207,7 +2273,7 @@ pub fn recompute_deps(d, model, spec) {
             match ask_ctx_get(askCtx) {
               AskCtxSnapshot(messages, _) -> {
                 let expected = ask_expected(messages)
-                match ask_answer(spec, shape, model, ctxBuild, system, hard_limit) {
+                match ask_answer(spec, shape, model, ctxBuild, system, hard_limit, traceEmit) {
                   result.Ok(answer) -> ask_accept(answer, expected)
                   result.Err(_) -> true
                 }

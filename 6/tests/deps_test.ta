@@ -1207,8 +1207,21 @@ fn f3a_collector_vector() {
     deps.llm_text_once(no_done, f3a_req(), clock, 100, 400)), "timeout") +
   harness.expect_str("F3a collector: total deadline is error", f3a_err_kind(
     deps.llm_text_once(tick, f3a_req(), clock, 60, 45)), "timeout")
-  let _ = f3a_drain()
+    let _ = f3a_drain()
   n
+}
+
+// 原因透传：ask/summary 的 collector 保留 llm.Error message；普通收集仍只留 kind。
+fn f3a_reason_collector_vector() {
+  let reason = "tls connect failed: dns lookup failed: api.example.com"
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", reason), nil)))
+  let clock = fn() { time.now_ms() }
+  let plain = f3a_err_kind(deps.llm_text_once(err, f3a_req(), clock, 100, 400))
+  let detailed = f3a_err_kind(deps.llm_text_once_reason(err, f3a_req(), clock, 100, 400))
+  let _ = f3a_drain()
+  harness.expect_str("F3a reason: plain collector keeps bare kind", plain, "transport") +
+  harness.expect_str("F3a reason: summary collector keeps detail", detailed,
+    str.concat("transport: ", reason))
 }
 
 fn f3a_ask_verdict_vector() {
@@ -2499,6 +2512,32 @@ fn w6g_production_retry_vector() {
 }
 
 // W6-FINAL/F3：noop 也有 Start+End 与闭合 span，但不写 WAL / 不换上下文。
+// 生产 transport 原因必须进入 compact 事件；带 ":" 的原因不能破坏重试分类。
+fn w6g_transport_reason_vector() {
+  let detail = "tls connect failed: dns lookup failed: api.example.com"
+  let probe = f3a_probe_new(cons(llm.Error("transport", detail), nil))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+  let collector = w6g_trace_new()
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(collector, W6gTraceMsg(event)); 0 }), m1, spec)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, w6g_messages(60))
+  let _ = deps.deps_ctx_compact(d)(ctxMsgs, deps.deps_compact_ctx(d))
+  let text = w6g_trace_json(w6g_trace_events(collector))
+  harness.expect_int("compact reason: transport still retried to max 3",
+    list.length(f3a_probe_reqs(probe)), 3) +
+  harness.check("compact reason: dns detail in retry events",
+    str.index_of(text, "dns lookup failed") >= 0) +
+  harness.check("compact reason: dns detail in failure event",
+    str.index_of(text, "compact-llm-failed:transport:") >= 0) +
+  harness.check("compact reason: summary llm_call span visible",
+    str.index_of(text, "\"source\":\"summary\"") >= 0) +
+  harness.check("compact reason: llm_call outcome carries reason",
+    str.index_of(text, "\"outcome\":\"transport: tls connect failed") >= 0)
+}
+
 fn w6g_noop_event_vector() {
   let input = json.parse("{\"known_tools\":[],\"tools\":[],\"expected_concurrency\":0,\"tokens_by_call\":[100,100],\"decide_script\":[\"force\",\"none\"],\"ask_answer\":false,\"llm_script\":[[\"start\",\"text_delta:done\",\"done:1:2\"]]}")
     let ff = fake_agent.new(input)
@@ -2767,6 +2806,7 @@ pub fn main() {
     progressive_wiring_vector("tests/vectors/deps/skill-progressive-wiring.json") +
     session_clock_vector("tests/vectors/deps/session-clock-rfc3339.json") +
     f3a_collector_vector() +
+    f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
     f3a_request_shape_vector() +
     f3a_recompute_vector() +
@@ -2793,6 +2833,7 @@ pub fn main() {
     w6g_reset_vector() +
     w6g_auto_hidden_visibility_vector() +
     w6g_production_retry_vector() +
+    w6g_transport_reason_vector() +
     w6g_noop_event_vector() +
     w6g_idle_archive_cap_vector() +
     w81_resume_happy_vector() +
