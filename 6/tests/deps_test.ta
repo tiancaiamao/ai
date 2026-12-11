@@ -17,9 +17,7 @@ import "ai6:modules/context/messages" as ctx_messages
 import "ai6:modules/context/types" as ctx_types
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/llm/types" as llm
-import "ai6:modules/trace/actor" as trace_actor
 import "ai6:modules/trace/config" as trace_config
-import "ai6:tests/fake_trace" as fake_trace
 
 import "ai6:modules/commands" as commands
 import "ai6:modules/session/actor" as session_actor
@@ -1719,7 +1717,7 @@ fn w6g_trace_events(actor) {
 }
 
 fn w6g_trace_json(events) {
-  str.join(list.map(trace_types.to_jsonl, events), "\n")
+  str.join(list.map(trace_types.to_payload, events), "\n")
 }
 
 fn w6g_semantic_loop(items) {
@@ -2091,14 +2089,10 @@ fn w11_compaction_phase_vector() {
 }
 
 // ---------- W11-3b 补充(2)：生产过滤点 prod_emit_step 的 L1 覆盖 ----------
-// prod_emit_step 与 serve 装配的 trace_emit_prod 闭包逐行同源：allowed 事件落
-// trace actor、被过滤事件不落、turn E 触发 flush（R8.9/R8.5）。
+// prod_emit_step 与 serve 装配的 trace_emit_prod 闭包逐行同源：TA 侧按业务
+// selector 过滤后交 tinyactor sink；allowed/emitted 是唯一 L1 可观察结果
+// （落盘产物由 L3 的 tools/trace_decode 断言），turn 边界不 flush。
 fn w11_prod_filter_vector() {
-  let ff = fake_trace.new(nil, nil, nil)
-  let traceDeps = trace_actor.TraceDeps(fn() { fake_trace.next_time(ff) },
-    fn() { fake_trace.next_id(ff) }, fake_trace.fs(ff),
-    fn(text) { fake_trace.warn(ff, text) }, trace_actor.default_segment_bytes())
-  let trace = trace_actor.start("tests/tmp/w11-prod-filter", traceDeps)
   let filter = deps.trace_filter_box_new()
 
   let eTurnB = trace_types.event("1", "turn", "B", "t1", "sp-1", "", "event",
@@ -2110,36 +2104,27 @@ fn w11_prod_filter_vector() {
   let eDelta = trace_types.event("4", "tool_call_delta", "C", "t1", "sp-1", "sp-1", "llm",
     dict.str_new())
 
-  let oDelta = match deps.prod_emit_step(filter, trace, eDelta) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B tool_call_delta default off",
-      allowed == false && flushed == false)
+    let oDelta = match deps.prod_emit_step(filter, eDelta) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B tool_call_delta default off",
+      allowed == false && emitted == false)
   }
-  let o1 = match deps.prod_emit_step(filter, trace, eTurnB) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn B allowed and not flushed",
-      allowed == true && flushed == false)
+  let o1 = match deps.prod_emit_step(filter, eTurnB) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B turn B allowed and emitted",
+      allowed == true && emitted == true)
   }
   let _ = match trace_config.apply(trace_config.default_state(), "disable tool.cancel") {
     trace_config.Applied(next, _) -> deps.trace_filter_box_set(filter, next)
     trace_config.Bad(_) -> 0
   }
-  let o2 = match deps.prod_emit_step(filter, trace, eCancel) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B tool.cancel filtered and not flushed",
-      allowed == false && flushed == false)
+    let o2 = match deps.prod_emit_step(filter, eCancel) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B tool.cancel filtered",
+      allowed == false && emitted == false)
   }
-  let o3 = match deps.prod_emit_step(filter, trace, eTurnE) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn E allowed and flushes",
-      allowed == true && flushed == true)
+  let o3 = match deps.prod_emit_step(filter, eTurnE) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B turn E allowed and emitted",
+      allowed == true && emitted == true)
   }
-  let text = fake_trace.content(ff, "tests/tmp/w11-prod-filter/trace.jsonl")
-  oDelta + o1 + o2 + o3 +
-    harness.check("W11T3B flushed jsonl has turn B",
-      str.index_of(text, "\"name\":\"turn\",\"phase\":\"B\"") >= 0) +
-    harness.check("W11T3B flushed jsonl has turn E",
-      str.index_of(text, "\"phase\":\"E\"") >= 0) +
-    harness.check("W11T3B filtered tool.cancel absent from jsonl",
-      str.index_of(text, "tool.cancel") < 0) +
-    harness.check("W11T3B default-off tool_call_delta absent from jsonl",
-      str.index_of(text, "tool_call_delta") < 0)
+  oDelta + o1 + o2 + o3
 }
 
 // 失败/no-op 后 sinceCheck 必须按原版 lastAskCount=当前计数语义归零：

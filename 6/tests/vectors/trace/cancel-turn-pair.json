@@ -46,7 +46,7 @@
     ]
   },
   "expect": {
-        "calls": [
+    "calls": [
       "append:/run/trace/cancel-turn-pair/trace.jsonl",
       "append:/run/trace/cancel-turn-pair/trace.jsonl",
       "append:/run/trace/cancel-turn-pair/trace.jsonl",
@@ -66,6 +66,9 @@
       "cancelled"
     ],
     "paired": true,
-    "jsonl": "{\"ts\":\"2026-11-27T00:00:00.000Z\",\"name\":\"turn\",\"phase\":\"B\",\"traceId\":\"tr-r5c\",\"spanId\":\"span-cancel-turn\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{}}\n{\"ts\":\"2026-11-27T00:00:00.010Z\",\"name\":\"tool.cancel\",\"phase\":\"X\",\"traceId\":\"tr-r5c\",\"spanId\":\"c1\",\"parentSpanId\":\"span-cancel-turn\",\"category\":\"tool\",\"fields\":{\"name\":\"bash\",\"tool_call_id\":\"c1\"}}\n{\"ts\":\"2026-11-27T00:00:00.020Z\",\"name\":\"turn\",\"phase\":\"E\",\"traceId\":\"tr-r5c\",\"spanId\":\"span-cancel-turn\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"reason\":\"cancelled\"}}\n"
+    "jsonl": "{\"ts\":\"2026-11-27T00:00:00.000Z\",\"name\":\"turn\",\"phase\":\"B\",\"traceId\":\"tr-r5c\",\"spanId\":\"span-cancel-turn\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{}}\n{\"ts\":\"2026-11-27T00:00:00.010Z\",\"name\":\"tool.cancel\",\"phase\":\"X\",\"traceId\":\"tr-r5c\",\"spanId\":\"c1\",\"parentSpanId\":\"span-cancel-turn\",\"category\":\"tool\",\"fields\":{\"name\":\"bash\",\"tool_call_id\":\"c1\"}}\n{\"ts\":\"2026-11-27T00:00:00.020Z\",\"name\":\"turn\",\"phase\":\"E\",\"traceId\":\"tr-r5c\",\"spanId\":\"span-cancel-turn\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"reason\":\"cancelled\"}}\n",
+    "span_ids": [
+      "span-cancel-turn"
+    ]
   }
 }

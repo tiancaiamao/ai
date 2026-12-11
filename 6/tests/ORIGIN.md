@@ -7,6 +7,17 @@
 ` 规格推导` （用户/ 设计约束，备注中写明依据）。归一化只能消除与被测行为无关的差异，
 不得掩盖事件顺序、载荷内容或副作用次数。
 
+## 统一 trace 事件流迁移（2026-12，规则状态）
+
+来源：`docs/design/observability.md` + tinyactor #614（`lib/trace.ta` /
+`src/trace.c` / `tools/trace_decode`）+ 本仓库实现 `modules/trace/{types,sink,config}.ta`。
+本表保留历史向量来源，不改写已执行过的取证记录；R8.1/R8.5/R8.6/R8.7/R8.22/
+R8.23/R8.24/R8.26/R8.27 的**落盘/导出/flush 语义已退役**，现行为以
+`docs/modules/08-trace.md` 为准：业务事件经 `trace.emit` 进进程级文件环，
+断言在 `tools/trace_decode` 的解码产物上做；R8.2/R8.3/R8.4/R8.9/R8.10/
+R8.11/R8.12/R8.13/R8.14/R8.16/R8.17/R8.18/R8.19/R8.20 的事件语义继续有效。
+退役规则的向量 ID 与来源字符串保留作历史追溯，字节契约不再适用。
+
 ## W9-2：L3 E2E env 读取点契约（G9.2）
 
 来源：`.pge/tasks/task-W9-2.md`（基线 `fca884f`）+ `.pge/w9-decisions.md`（G9.2 做，

@@ -51,7 +51,7 @@
   "expect": {
     "warn_count": 1,
     "warn_text": "WARN trace append failed: /run/trace/write-fail/trace.jsonl",
-        "calls": [
+    "calls": [
       "append:/run/trace/write-fail/trace.jsonl",
       "write:/run/trace/write-fail/trace.perfetto.json",
       "append:/run/trace/write-fail/trace.jsonl",
@@ -59,10 +59,19 @@
     ],
     "jsonl": "{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"second\",\"phase\":\"I\",\"traceId\":\"tr-4\",\"spanId\":\"s2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
     "names": [
+      "first",
       "second"
     ],
     "ts": [
       "1795219200010000"
+    ],
+    "phases": [
+      "I",
+      "I"
+    ],
+    "parent_span_ids": [
+      "",
+      ""
     ]
   }
 }

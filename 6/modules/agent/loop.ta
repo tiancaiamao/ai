@@ -14,6 +14,7 @@ import "ai6:modules/llm/types" as llm
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/prompt" as prompt
 import "ai6:modules/tools/types" as tools
+import "ai6:modules/trace/sink" as trace_sink
 import "ai6:modules/trace/types" as trace
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
@@ -1065,6 +1066,7 @@ fn dispatch_tool(st, i, call, owner) {
     let parent = self()
     let deps = st_deps(st)
     let child = spawn(fn { tool_worker(deps, i, call, parent) })
+    let _ = deps_trace_emit(deps)(trace_sink.actor_spawn_event(child, "tool-worker"))
     let _ = send(owner, ToolReadyPid(child))
     0
   }

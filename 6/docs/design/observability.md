@@ -1,10 +1,10 @@
 # 可观测性：ai6 使用统一 trace 事件流（设计）
 
 tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 + 解码器，
-见 tinyactor `docs/trace-design.md` feat/trace-sink-v2）。本设计定义 ai6
+见 tinyactor `docs/trace-design.md` / `src/trace.c`）。本设计定义 ai6
 作为应用**怎么用它**：业务事件进同一流、`/set trace-events` 双层分发、
-模块形态收缩、测试断言改走解码器。实现落地前，`modules/08-trace.md`
-（现实现）保持有效，本文件是目标设计。
+模块形态收缩、测试断言改走解码器。本设计已落地，当前实现契约见
+`modules/08-trace.md`。
 
 ## 1. 总原则
 
@@ -66,12 +66,16 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 
 ## 5. 断言与产物契约
 
-- run 目录产物：`trace.0 … trace.N`（二进制文件环，每文件自描述头），
+- run 目录产物：`trace-000000.bin … trace-NNNNNN.bin`（二进制文件环，
+  每文件自描述头，默认 4 × 1 MiB；非 serve 装配落 `~/.ai/traces/`），
   取代 `trace.jsonl + trace.perfetto.json + state` 三件套。
-- 断言流程：`tools/trace_decode` → jsonl/perfetto → 在解码产物上跑
-  现有断言（B/E 配对、字段齐全、`turn E`/`_turn_end` 收尾等价
-  `agent_end`、perfetto 包装合法）。ts 顺序不做断言（§6 的乱序容忍，
-  读侧按 ts 归并）。
+- 断言流程：`tools/trace_decode [--perfetto] <trace-*.bin>` → jsonl/perfetto
+  → 在解码产物上跑现有断言（B/E 配对、字段齐全、`turn E`/`_turn_end`
+  收尾等价 `agent_end`、perfetto 包装合法）。jsonl 行含
+  `ts_ns`（sink 相对时间）、`file`（文件序号）、`kind`
+  （runtime 名或 `business`）、`payload`（业务原对象）；business 事件
+  的 `name/phase/cat` 由 payload 提供。跨 runtime/业务不做全局 ts 顺序
+  断言（§6 的乱序容忍，读侧按 ts 归并）。
 - 逐字节测试向量改为「emit 序列 → 解码产物」钉死；格式版本字节变了解码
   器拒读，不静默。
 - `actor_spawn {pid, role}` 登记事件在各模块 spawn 处发出（spawn 返回值
@@ -85,10 +89,12 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 - 事件到达序 ≠ 因果序（RUN 的 ts 记在 run 结束时刻），读侧按 ts 归并，
   诊断允许局部乱序。
 
-## 7. 迁移（实现期）
+## 7. 迁移（已落地）
 
-1. tinyactor 落地 sink API + `tools/trace_decode`（其 PR #613 的实现 PR）。
-2. ai6：external fn 绑定 + `modules/trace` 收缩 + `config.ta` 双层分发 +
-   启动 `set_sink(run_dir)`。
-3. 测试向量与 e2e 断言改走解码器；`08-trace.md` 重写为本设计（删除
-   R8.24/8.26/8.27 相关规则与向量）。
+1. tinyactor #614 落地 `lib/trace.ta` external fn + `tools/trace_decode`。
+2. ai6：`modules/trace/{types,sink,config}.ta` 无状态化，删除
+   `actor.ta`/`perfetto.ta`；`src/deps.ta` 启动时一次 `set_sink(run_dir)`，
+   `/set trace-events` 同步业务过滤与 runtime 组。
+3. L1 向量断言改为 payload 语义；`daily_smoke.sh`/`sudo_env_smoke.sh`/
+   `e2e/run_cases.py` 改走解码器；`08-trace.md` 按本设计重写，
+   R8.24/8.26/8.27 标记退役（规则号仅作历史追溯）。

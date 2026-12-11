@@ -281,7 +281,7 @@ UI 不能展示一份「已加载」却没进 agent 的历史（D7）。
 
 - **入口**：`python3 tests/e2e/run_cases.py tests/e2e/cases/w4-g4-{2,3,5,6}-*-real.json`（可一次传四个 case）；case 的 `kind` 决定 oracle：`double_loop` / `max_turns` / `cancel` / `ordering`。
 - **判定口径**：协议与事件/WAL/trace 是硬断言（`_turn_end` 恰好 1、`llm_request_json` 次数、`stopReason`、`tool.cancel`、WAL 文本、帧时序）；模型是否正好报出每个文件的内容只作 `WARN`（`soft_answer_contains`），不放宽硬断言。
-- **多进程 trace**：每个 `ai acp` 进程会整体截断 `~/.ai/traces/trace.jsonl`。跑器在每个 case 前复制 `trace.before.jsonl`、结束后复制 `trace.after.jsonl`，再按 prompt 哨兵 + 时间窗提取 `trace.case.jsonl`；严禁把多个进程的 trace 混算。
+- **多进程 trace**：每个 `ai acp` 进程写 `~/.ai/traces/trace-*.bin` 文件环。跑器在每个 case 前后用 `tools/trace_decode` 解码出 `trace.before.jsonl` / `trace.after.jsonl`，按新行 + prompt 哨兵 + 业务 payload `ts` 时间窗提取 `trace.case.jsonl`；严禁把多个进程的 trace 混算。
 - **交付门禁**：四条 case 分别 exit 0；`make build / test / test-scenarios / smoke / origin-check`、`HOME=/Users/genius make test-corpus`、`HOME=/Users/genius make smoke-real`。
 
 ## 14. W3-4c：`session/load` replay 的终态判定（D24）

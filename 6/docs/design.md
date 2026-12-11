@@ -228,7 +228,7 @@ ai6/
 │   │   ├── registry.ta             # 注册表 + schema
 │   │   ├── exec.ta                 # 并发上限 + 输出截断 + toolout 全文落盘
 │   │   └── builtin.ta              # bash/read/write/edit/multi_edit/grep/change_workspace
-│   ├── trace/event.ta              # 事件构造 + trace.jsonl 写出（Perfetto 兼容）
+│   ├── trace/{types,sink,config}.ta # 无状态 payload + sink 绑定 + 双层开关
 │   ├── agent/
 │   │   ├── events.ta               # TurnEvent ADT（text_delta/toolcall/.../turn_end）
 │   │   ├── loop.ta                 # 核心状态机
@@ -451,7 +451,7 @@ bin/ai send --id X --wait "fix the bug"
 ### P0 Feature 8：traceevent
 
 **Acceptance Scenarios**：
-1. 一轮对话产生 `trace.jsonl`，包含 LLM span（B/E）、工具 span（X）、关键事件（I），字段可被解析为合法 JSON。
+1. 一轮对话的事件进入进程级 `trace-*.bin` 文件环，经 `tools/trace_decode` 解码后得到 LLM span（B/E）、工具 span（B/E）、关键事件（I），字段可被解析为合法 JSON。
 2. 时间戳归一化后，事件序列与向量一致；span 的父子关系正确。
 3. 导出的 Perfetto JSON 能被现有查看器打开（结构校验即可，不做视觉对照）。
 
@@ -520,7 +520,7 @@ bin/ai send --id X --wait "fix the bug"
 # 3. ai watch --id $id --follow  → 断言出现预期工具名和 TurnEnd
 # 4. ai send --id $id --wait "..." → 断言第二轮完成
 # 5. ai kill --id $id → 断言进程退出
-# 6. 断言：临时文件被改、WAL 可重放、trace.jsonl 合法
+# 6. 断言：临时文件被改、WAL 可重放、trace-*.bin 解码产物合法
 ```
 
 运行命令：`make smoke`，退出码 0 才算通过；输出保留在 `tests/tmp/smoke.log`。

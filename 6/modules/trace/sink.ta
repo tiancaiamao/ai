@@ -1,0 +1,46 @@
+// modules/trace/sink.ta — 无状态业务事件出口。
+//
+// ai6 不持有写者、导出器或 spans 表：落盘与格式转换归 tinyactor 的进程级
+// trace sink 与 tools/trace_decode。span 句柄自带元数据，E 事件不需要查表。
+// 这里只做 payload 序列化 + 调 external fn；业务开关由装配层的 emit 闭包负责。
+
+import "ai6:modules/trace/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/trace" as ta_trace
+
+pub type Span { Span(id : String, name : String, cat : String, parent : String) }
+
+pub fn span_begin(new_id, name, cat, parent) {
+  Span(new_id(), name, cat, parent)
+}
+
+pub fn span_end(span, fields) {
+  match span {
+    Span(id, name, cat, parent) ->
+      emit(types.event("", name, "E", "", id, parent, cat, fields))
+  }
+}
+
+pub fn emit(event) { ta_trace.emit(types.to_payload(event)) }
+
+// actor_spawn：把 runtime pid 对应到业务角色。在各模块 spawn 处拿到 pid 后发出，
+// 走业务 emit 闭包（受 /set trace-events 的业务开关控制）。
+pub fn actor_spawn_event(pid, role) {
+  types.event("", "actor_spawn", "I", "", "", "", "event",
+    dict.str_from_list([
+      dict.Entry("pid", json.JInt(pid)),
+      dict.Entry("role", json.JStr(role))
+    ]))
+}
+
+// 进程级 sink 一进程只能设置一次，由 build_common 在 run 目录确定后调用。
+pub fn set_sink(dir) { ta_trace.set_sink(dir, 0, 0) }
+
+// runtime 组（sched/gc）由 C sink 自己过滤；业务组不进这里。
+pub fn set_runtime(names) { ta_trace.set(names) }
+pub fn is_runtime_enabled(name) { ta_trace.is_enabled(name) }
+pub fn dropped() { ta_trace.dropped() }
+
+// 仅测试断言前与 shutdown 调用；业务 turn 路径不 flush。
+pub fn flush() { ta_trace.flush() }
