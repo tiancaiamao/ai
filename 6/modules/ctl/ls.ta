@@ -1,0 +1,260 @@
+// modules/ctl/ls.ta — `ai ls` 的可观察输出层（对齐原版 subcommand/ls/ls.go）。
+// 所有 fs / stdout / 时钟 / PID 探测都走 CtlDeps 注入，模块内不直接碰文件或 stdout。
+// list.ta 的 <id> <status> <mark> <session> 是 W3-1 的内部扫描视图，不是 CLI 输出。
+
+import "tinyactor:lib/cmp" as cmp
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/registry" as registry
+import "ai6:modules/ctl/types" as ctl
+
+pub type LsOpts {
+  LsOpts(all : Bool, json : Bool)
+}
+
+// --help/-h 由 CLI route 前置截获（F-GS1-1）；这里只认原版 ls 的两个 flag。
+pub fn parse_flags(args) {
+  list.foldl(fn(r, a) {
+    match r {
+      result.Err(_) -> r
+      result.Ok(o) -> match o {
+        LsOpts(all, js) -> if a == "--all" { result.Ok(LsOpts(true, js)) }
+          else if a == "--json" { result.Ok(LsOpts(all, true)) }
+          else { result.Err(str.concat("flag provided but not defined: -", a)) }
+      }
+    }
+  }, result.Ok(LsOpts(false, false)), args)
+}
+
+fn jstr(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
+}
+
+fn jint(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
+}
+
+fn jbool(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
+}
+
+fn meta_of(text) {
+  if null?(text) { json.JObj(dict.str_new()) } else {
+    match json.try_parse(text) {
+      result.Err(_) -> json.JObj(dict.str_new())
+      result.Ok(v) -> v
+    }
+  }
+}
+
+type EndInfo {
+  EndInfo(success : Bool, error : String)
+}
+
+type LsRow {
+  LsRow(id : String, status : String, started : Int, name : String, cwd : String,
+    meta : json.Json, events : String)
+}
+
+type LsShown {
+  LsShown(row : LsRow, status : String, end : option.Option(EndInfo))
+}
+
+fn row_of(deps, id, status) {
+  let dir = paths.run_dir(ctl.deps_home(deps), id)
+  let fs = ctl.deps_fs(deps)
+  let meta = meta_of(ctl.fs_read(fs, str.concat(dir, "/run.json")))
+  // 原版 FindLastAgentEndFast 只在 running 上读 events.jsonl 的末尾 1MB。
+  let events = if status == "running" {
+    ctl.fs_read(fs, paths.events_path(dir))
+  } else { nil }
+  LsRow(id: id, status: status, started: jint(meta, "started_at", 0),
+    name: jstr(meta, "name", ""), cwd: jstr(meta, "cwd", ""), meta: meta,
+    events: events)
+}
+
+fn end_from(line) {
+  let v = match json.try_parse(line) {
+    result.Err(_) -> json.JObj(dict.str_new())
+    result.Ok(x) -> x
+  }
+  EndInfo(jbool(v, "success", true), jstr(v, "error", ""))
+}
+
+fn is_agent_end(line) {
+  match json.try_parse(line) {
+    result.Ok(v) -> if json.is_object(v) { jstr(v, "type", "") == "agent_end" } else { false }
+    result.Err(_) -> false
+  }
+}
+
+fn scan_ends(lines, last) {
+  match lines {
+    nil -> last
+    cons(l, xs) -> scan_ends(xs, if is_agent_end(l) { option.Some(end_from(l)) } else { last })
+  }
+}
+
+fn last_end(events) {
+  if null?(events) { option.None } else {
+    let text = if str.length(events) > 1048576 {
+      str.substr(events, str.length(events) - 1048576, 1048576)
+    } else { events }
+    scan_ends(str.split(text, "\n"), option.None)
+  }
+}
+
+fn display_status(row, end, json_mode) {
+  match row {
+    LsRow(_, status, _, _, _, _, _) -> if status != "running" { status } else {
+      match end {
+        option.None -> "running"
+        option.Some(e) -> match e {
+          EndInfo(ok, err) -> if ok { "idle" }
+            else if json_mode && str.length(err) > 0 { "error" }
+            else { "running" }
+        }
+      }
+    }
+  }
+}
+
+fn format_age(started, now) {
+  let d = now - started
+  let s = if d < 0 { 0 } else { d }
+  if s < 5 { "just now" }
+  else if s < 60 { str.concat(str.from_int(s), "s") }
+  else if s < 3600 { str.concat(str.from_int(s / 60), "m") }
+  else if s < 86400 { str.concat(str.from_int(s / 3600), "h") }
+  else { str.concat(str.from_int(s / 86400), "d") }
+}
+
+// 原版 truncateStr：保留尾部，超长时前面加 …（按字节口径）。
+fn truncate_str(s, max_len) {
+  let n = str.length(s)
+  if n <= max_len { s }
+  else if max_len <= 1 { "…" }
+  else { str.concat("…", str.substr(s, n - max_len + 1, max_len - 1)) }
+}
+
+fn colorize(status) {
+  if status == "running" { str.concat("\x1b[32m", str.concat(status, "\x1b[0m")) }
+  else if status == "idle" { str.concat("\x1b[36m", str.concat(status, "\x1b[0m")) }
+  else if status == "done" { str.concat("\x1b[90m", str.concat(status, "\x1b[0m")) }
+  else if status == "failed" { str.concat("\x1b[31m", str.concat(status, "\x1b[0m")) }
+  else if status == "killed" { str.concat("\x1b[33m", str.concat(status, "\x1b[0m")) }
+  else if status == "dead" { str.concat("\x1b[31m", str.concat(status, "\x1b[0m")) }
+  else { status }
+}
+
+fn table_header() {
+  str.join([str.pad_end("ID", 10, 32), str.pad_end("STATUS", 12, 32),
+    str.pad_end("NAME", 30, 32), "AGE"], "  ")
+}
+
+fn table_line(row, status, now) {
+  match row {
+    LsRow(id, _, started, name, cwd, _, _) -> {
+      let short = if str.length(id) > 6 { str.substr(id, 0, 6) } else { id }
+      let display_name = if str.length(name) > 0 { name } else { truncate_str(cwd, 30) }
+      str.join([str.pad_end(short, 10, 32), str.pad_end(colorize(status), 12, 32),
+        str.pad_end(display_name, 30, 32), format_age(started, now)], "  ")
+    }
+  }
+}
+
+fn q(s) { json.write(json.JStr(s)) }
+
+// 原版 emitJSON：MarshalIndent(entries, "", "  ")，字段序为 RunMeta → age → status → end。
+fn json_entry(row, status, end, now) {
+  match row {
+    LsRow(id, _, started, name, cwd, meta, _) -> {
+      let end_json = match end {
+        option.None -> ""
+        option.Some(e) -> match e {
+          EndInfo(ok, err) -> str.concat(str.concat(",\n    \"end\": {\n      \"found\": true,\n      \"success\": ",
+            if ok { "true" } else { "false" }),
+            if str.length(err) == 0 { "\n    }" } else {
+              str.concat(",\n      \"error\": ", str.concat(q(err), "\n    }"))
+            })
+        }
+      }
+      str.join([
+        "  {",
+        str.concat("    \"id\": ", str.concat(q(id), ",")),
+        str.concat("    \"pid\": ", str.concat(str.from_int(jint(meta, "pid", 0)), ",")),
+        str.concat("    \"cwd\": ", str.concat(q(cwd), ",")),
+        str.concat("    \"started_at\": ", str.concat(str.from_int(started), ",")),
+        str.concat("    \"finished_at\": ", str.concat(str.from_int(jint(meta, "finished_at", 0)), ",")),
+        str.concat("    \"name\": ", str.concat(q(name), ",")),
+        str.concat("    \"parent_run\": ", str.concat(q(""), ",")),
+        str.concat("    \"pid_start_time\": ", str.concat(str.from_int(jint(meta, "pid_start_time", 0)), ",")),
+        str.concat("    \"age\": ", str.concat(q(format_age(started, now)), ",")),
+        str.concat("    \"status\": ", str.concat(q(status), end_json)),
+        "  }"
+      ], "\n")
+    }
+  }
+}
+
+fn emit_lines(shown, output, now) {
+  if null?(shown) { 0 } else {
+    let _ = output(table_header())
+    list.each(fn(s) {
+      match s {
+        LsShown(row, status, _) -> output(table_line(row, status, now))
+      }
+    }, shown)
+    0
+  }
+}
+
+fn emit_json(shown, output, now) {
+  if null?(shown) { output("[]") } else {
+    let entries = str.join(list.map(fn(s) {
+      match s {
+        LsShown(row, status, end) -> json_entry(row, status, end, now)
+      }
+    }, shown), ",\n")
+    output(str.concat("[\n", str.concat(entries, "\n]")))
+  }
+}
+
+// 默认只列存活 run（原版 !IsRunning → skip）；--all 列全部。registry.load 已把
+// PID 死/复用的 running 写穿为 failed，因此 status=="running" 即等价于 IsRunning。
+pub fn run_view(deps, opts) {
+  let reg = registry.load(deps)
+  let rows = list.map(fn(f) {
+    row_of(deps, json.string_value(json.field_key(f)),
+      json.string_value(json.field_value(f)))
+  }, json.object_fields(reg))
+  let all = match opts { LsOpts(a, _) -> a }
+  let json_mode = match opts { LsOpts(_, j) -> j }
+  let visible = list.filter(fn(r) {
+    match r { LsRow(_, status, _, _, _, _, _) -> all || status == "running" }
+  }, rows)
+  let sorted = list.keysort(fn(a, b) { cmp.int_cmp(b, a) },
+    fn(r) { match r { LsRow(_, _, started, _, _, _, _) -> started } }, visible)
+  let now = ctl.deps_now_sec(deps)
+  let shown = list.map(fn(r) {
+    let end = last_end(match r { LsRow(_, _, _, _, _, _, events) -> events })
+    LsShown(r, display_status(r, end, json_mode), end)
+  }, sorted)
+  let output = ctl.deps_output(deps)
+  if json_mode { emit_json(shown, output, now) } else { emit_lines(shown, output, now) }
+  0
+}
