@@ -104,14 +104,10 @@ fn pid_alive(deps, pid) {
   }
 }
 
-// 旧 run.json 没有 pid_start_time 时退化为只看 PID 存活；新 run 必须带该字段。
-// F-GS7-2：值版（recorded=-1 = 无字段）供 reconcile_one_raw 用，避免重读文件。
-fn pid_reused_vals(deps, recorded, pid) {
-  if recorded < 0 { false } else {
-    let current = ctl.deps_pid_start_time(deps, pid)
-    current <= 0 || recorded - current > 1 || current - recorded > 1
-  }
-}
+// F-GS7-4：pid 复用/存活裁决内联进 reconcile_one_raw——recorded >= 0 时只调
+// deps_pid_start_time 一次（ps 对死 PID 必然失败，返回 0），一次 fork 同时完成
+// 探活 + 取启动时间，不再先 fork kill -0。recorded < 0（旧 run.json 无该字段）
+// 沿用 CtlOps.alive 退化分支，与原版 kill-0-only 等价。
 
 // D21：落盘状态只用 running/done/failed/killed；写穿 run.json 并同步缓存。
 fn write_meta_status(deps, id, status, finished_at) {
@@ -161,19 +157,33 @@ fn reconcile_one_raw(deps, raw) {
   match raw {
     RawRun(id, status, pid, start, _, _, _) -> if status != "running" {
       dict.Entry(id, json.JStr(status))
+    } else if pid <= 0 {
+      mark_failed(deps, id)
+    } else if start < 0 {
+      // 旧 run.json 无 pid_start_time：退化只看 PID 存活（原版 kill-0-only 口径）。
+      if pid_alive(deps, pid) == false { mark_failed(deps, id) } else {
+        dict.Entry(id, json.JStr(status))
+      }
     } else {
-      let dead = pid <= 0 || pid_alive(deps, pid) == false ||
-        pid_reused_vals(deps, start, pid)
-      if dead {
-        let now_sec = ctl.deps_now_sec(deps)
-        let _ = write_meta_status(deps, id, "failed", now_sec)
-        let _ = write_status(deps, id, "failed")
-        dict.Entry(id, json.JStr("failed"))
+      // F-GS7-4：新 run.json 一次 ps 同时探活+取启动时间；ps 失败（current<=0）
+      // 或时间漂移超 1s => dead/reused。等价于旧 (kill-0 ok) && (|Δt|<=1)，
+      // 少一次 kill -0 fork（7 个存活 run：14 次 fork -> 7 次，~225ms）。
+      let current = ctl.deps_pid_start_time(deps, pid)
+      if current <= 0 || start - current > 1 || current - start > 1 {
+        mark_failed(deps, id)
       } else {
         dict.Entry(id, json.JStr(status))
       }
     }
   }
+}
+
+// 写穿 failed（run.json + status.json）并返回收敛条目。
+fn mark_failed(deps, id) {
+  let now_sec = ctl.deps_now_sec(deps)
+  let _ = write_meta_status(deps, id, "failed", now_sec)
+  let _ = write_status(deps, id, "failed")
+  dict.Entry(id, json.JStr("failed"))
 }
 
 // W3-2：全部 run id（任何状态）——`--since` 机器模式解析用；只读扫描，不做 PID 对账、不写穿。
