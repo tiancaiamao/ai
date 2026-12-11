@@ -24,10 +24,15 @@ tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 
 
 - `span_begin`（生成 id）/ `span_end` / `emit`（序列化 `{name, phase, cat,
   fields}` 为 JSON → 调 TA→C external fn 进 sink 队列）——纯函数。
+  span 句柄自带元数据：`span_begin` 返回 `{id, name, cat, parent}`，
+  `span_end(句柄, fields)` 无需查表——这是删 `spans` dict 后 E 事件仍有
+  name/parentSpanId/category 的前提（调用方 API 相应变化：入参从裸
+  spanId 变为句柄）。
 - `spans` dict 的 parent 校验取消：perfetto 格式本就容忍孤儿事件
   （R8.23 的降级挂根即为此设），为 tolerated 行为保状态不值。
 - 附带收益：R8.27 修复引入的 owner/exporter 分离从结构上消失（其动因——
-  flush 导出阻塞 sink 的事故——因导出移交写者线程而不复存在）。
+  flush 导出阻塞 sink 的事故——因落盘移交写者线程、perfetto 导出离线
+  到解码器而不复存在）。
 - 业务侧注入边界不变：`deps_trace_emit(deps)` 仍是业务模块的唯一出口
   （agent 不决定落盘格式）。
 
@@ -49,6 +54,8 @@ selector 语法一套：组名、裸事件名与 `log:*` 动态名（与 tinyact
 实现注意：runtime 组走**独立目录**供 expand 单名展开与路由（`sched`/`gc`），
 **不并入 `known_events()`**——否则 `all`/`default` 会把 runtime 组打开，
 违背出厂关；`on`/`default`/`all` 维持现有业务语义，只有显式点名才开。
+`off`/`none` 与裸 selector replace 同样作用于两层（显式关掉已开的
+runtime 组）；`events:` 回显与 settings 持久化含 runtime 组状态。
 
 ## 4. `trace.flush()`
 
@@ -61,8 +68,10 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 
 - run 目录产物：`trace.0 … trace.N`（二进制文件环，每文件自描述头），
   取代 `trace.jsonl + trace.perfetto.json + state` 三件套。
-- 断言流程：`tools/trace_decode` → jsonl/perfetto → 在解码产物上跑现有
-  断言（ts 单调、B/E 配对、`agent_end` 收尾、字段枚举）。
+- 断言流程：`tools/trace_decode` → jsonl/perfetto → 在解码产物上跑
+  现有断言（B/E 配对、字段齐全、`turn E`/`_turn_end` 收尾等价
+  `agent_end`、perfetto 包装合法）。ts 顺序不做断言（§6 的乱序容忍，
+  读侧按 ts 归并）。
 - 逐字节测试向量改为「emit 序列 → 解码产物」钉死；格式版本字节变了解码
   器拒读，不静默。
 - `actor_spawn {pid, role}` 登记事件在各模块 spawn 处发出（spawn 返回值
