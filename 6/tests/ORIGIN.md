@@ -2590,3 +2590,65 @@ sink / 并发多连接，该结构性竞态会被踩。
 | 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
 | --- | --- | --- | --- | --- | --- |
 | `ctl/acp-socket-gated` | 实测复现 | 同上生产 bug；`transport/unix-live-in-use` 证明 in_use 仅活实例触发 | `replace:HOME` | `register_acp_run`（listen 前）后 run.json `acpSocket==""`；`record_acp_socket`（listen Ok 补记）后逐字等于 UDS 路径 | `tests/vectors/ctl/acp-socket-gated.json`；`tests/ctl_test.ta#run_acp_socket_gated` |
+
+## F-GS7-3 — `ai ls` 单次解析化（6200+ 历史 run 下 2.15s → 1.4s 的第一步）
+
+- 来源：实测归因（2026-12-11，生产 HOME ~6246 个 run 目录）。`ai ls` 默认模式
+  2.15s vs 原版 Go 0.25s。旧实现的成本形状：`registry.load` 的 scan 已对全部
+  run.json 各 parse 一次（~790ms），但只保留 (id, status, pid, pid_start_time)；
+  `ls.row_of` 为取 started_at/name/cwd **对全部 6188 条再次 read+parse**
+  （又一个 ~790ms），`running` 可见性过滤发生在二次解析之后——绝大多数永不
+  展示的行也付了全价。
+- **修正**：`fields_from_dir` 的 RawRun 扩为 (id, status, pid, pid_start_time,
+  started_at, name, cwd)，scan 一次 parse 全带走；`registry.load_raw` 返回
+  写穿后的 RawRun 列表（reconcile 语义与 `load` 完全一致，含 dead-running
+  写穿 failed）；`ls.run_view` 先过滤可见行再组装 LsRow，`row_of` 只补 running
+  行的 events.jsonl 尾窗。`--json` 的 pid/pid_start_time 由 RawRun 直接派生，
+  不再保留整棵 meta Json 树。
+- **行为面不变**：表格/JSON 输出与改前逐字节一致（同机 6055 行 diff 0 差异，
+  仅 age 分钟级漂移）；`ls_output_test` 13 项全绿（fixture 断言零写穿不变）。
+- **已知边界**：`--json` 的 `finished_at` 字段旧实现从 meta 读取（本机 run.json
+  从不落该字段，恒 0）；新实现恒写 0——展示面等价，若未来 run.json 开始落
+  finished_at，此字段需要重新接线。
+- **不在范围**：探活 fork 合并、deps 轻量化（见后续小节）；TA json 解析器
+  本身的 ~100µs/文件成本（TinyActor 标准库议题）。
+
+## F-GS7-4/5 — `ai ls` 探活合并 + 轻量 deps（1.4s → 0.98s）
+
+### F-GS7-4 探活合并（registry.ta）
+
+- 来源：实测归因（2026-12-11）。TA 无进程内 signal 原语，旧路径对每个
+  running 条目 fork 2 次：`/bin/sh -c 'kill -0'`（探活）+ `/usr/bin/env
+  LC_TIME=C ps -o lstart=`（取 pid_start_time）。同机 7 个存活 run = 14 次
+  fork ~450ms；原版 Go 用进程内 `proc.Signal(syscall.Signal(0))`（0 fork）
+  + 仅在 kill-0 通过后 fork 一次 ps，~200ms。
+- **修正**：`ps -o lstart=` 对死 PID 必然失败（非零退出 → `ps_line_epoch`
+  回 0）——一次 ps 同时完成探活 + 取启动时间。裁决：`current <= 0` 或
+  `|recorded - current| > 1` ⇒ dead/reused，等价旧 `(kill-0 ok) && (|Δt|<=1)`。
+  旧 run.json 无 `pid_start_time`（recorded = -1）保持 `CtlOps.alive` 退化
+  分支（原版 kill-0-only 口径）。`pid_reused_vals` 内联删除。
+- **行为面不变**：真机三分支验证——死 PID 写穿 failed、PID 复用（recorded
+  漂移 >1s）写穿 failed、存活且时间匹配保持 running；`ls-pid-failed-w31` /
+  `ls-pid-reuse-w31` / `ls-scan-six-w31` 向量全绿。
+
+### F-GS7-5 ls 轻量装配（src/deps.ta `build_ls`）
+
+- 来源：实测归因（同日）。`real_ls` 走全量 `deps.build()`，ls 只消费
+  `CtlDeps` 的 home/fs/now_sec/pid_start_time/output/ops.alive，却付出
+  `git rev-parse` ×2（build_common A2 + RecomputeSpec 的 `session_root`）、
+  `/usr/bin/env`、~20 个 actor spawn、tool registry、skill-stats decay
+  ~150–200ms。
+- **修正**：`build_ls()` 只装配 ls 消费的字段，不读 config、不起 actor、
+  不跑 git/env 子进程。
+- **stderr 噪声同根修复**：非 git cwd 下 `git rev-parse` 的「致命错误：
+  不是 git 仓库」两行经 TA `process.run` 的 inherited stderr（vendor
+  `process.c:50`）直落终端；ls 不再跑 git 后消失（`/tmp/nogit` 实测
+  stderr 0 行）。全量装配路径（serve/send/watch/acp/history）仍会跑 git，
+  噪声根治需要 `process.run` 提供 stderr 捕获/丢弃——TinyActor 标准库
+  议题，不在本条范围。
+- **不在范围**：TA json 解析 ~100µs/文件的解析器成本；`process.run`
+  stderr 原语。二者均属 tinyactor 标准库。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `ctl/ls-output-parity` | 实测（回归确认） | 改后同机实测：默认/`--all` 表格行数与逐字段（id/status/name/age 除外）与改前 diff 0；`--json` 与现行 Go 二进制（`/Users/genius/go/bin/ai`，12-08 构建）9 个存活 run 逐字段 0 差异 | `drop:age`, `trim:trailing` | `tests/vectors/ctl/ls-output-parity.json`；`tests/ls_output_test.ta#main` | 13 项全绿；真机 dead/reused/alive 三分支写穿行为与改前一致 |

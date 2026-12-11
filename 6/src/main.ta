@@ -1773,10 +1773,8 @@ fn real_kill(args) {
 fn real_ls(args) {
   match lsctl.parse_flags(args) {
     result.Err(msg) -> fail(msg)
-    result.Ok(opts) -> match deps.build() {
-      result.Err(msg) -> fail(msg)
-      result.Ok(rd) -> lsctl.run_view(deps.deps_of(rd), opts)
-    }
+    // F-GS7-5：轻量装配——ls 不需要 config/actor/LLM 面，也不该为对账跑 git。
+    result.Ok(opts) -> lsctl.run_view(deps.build_ls(), opts)
   }
 }
 

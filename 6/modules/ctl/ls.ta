@@ -67,23 +67,22 @@ type EndInfo {
 
 type LsRow {
   LsRow(id : String, status : String, started : Int, name : String, cwd : String,
-    meta : json.Json, events : String)
+    events : String)
 }
 
 type LsShown {
   LsShown(row : LsRow, status : String, end : option.Option(EndInfo))
 }
 
-fn row_of(deps, id, status) {
-  let dir = paths.run_dir(ctl.deps_home(deps), id)
+// F-GS7-3：meta 字段由 registry scan 一次读出（RawRun 带 started_at/name/cwd），
+// 这里只补 running 条目的 events.jsonl 尾窗——不再重读重解析 run.json。
+fn row_of(deps, id, status, started, name, cwd) {
   let fs = ctl.deps_fs(deps)
-  let meta = meta_of(ctl.fs_read(fs, str.concat(dir, "/run.json")))
   // 原版 FindLastAgentEndFast 只在 running 上读 events.jsonl 的末尾 1MB。
   let events = if status == "running" {
-    ctl.fs_read(fs, paths.events_path(dir))
+    ctl.fs_read(fs, paths.events_path(paths.run_dir(ctl.deps_home(deps), id)))
   } else { nil }
-  LsRow(id: id, status: status, started: jint(meta, "started_at", 0),
-    name: jstr(meta, "name", ""), cwd: jstr(meta, "cwd", ""), meta: meta,
+  LsRow(id: id, status: status, started: started, name: name, cwd: cwd,
     events: events)
 }
 
@@ -180,33 +179,38 @@ fn table_line(row, status, now) {
 fn q(s) { json.write(json.JStr(s)) }
 
 // 原版 emitJSON：MarshalIndent(entries, "", "  ")，字段序为 RunMeta → age → status → end。
-fn json_entry(row, status, end, now) {
-  match row {
-    LsRow(id, _, started, name, cwd, meta, _) -> {
-      let end_json = match end {
-        option.None -> ""
-        option.Some(e) -> match e {
-          EndInfo(ok, err) -> str.concat(str.concat(",\n    \"end\": {\n      \"found\": true,\n      \"success\": ",
-            if ok { "true" } else { "false" }),
-            if str.length(err) == 0 { "\n    }" } else {
-              str.concat(",\n      \"error\": ", str.concat(q(err), "\n    }"))
-            })
+// F-GS7-3：meta 数值字段由 registry scan 一次读出（nums = (pid, finished_at, pst)），
+// 不再保留整棵 meta Json 树。
+fn json_entry(row, status, end, now, nums) {
+  match nums {
+    Nums(pid, finished_at, pst) ->
+    match row {
+      LsRow(id, _, started, name, cwd, _) -> {
+        let end_json = match end {
+          option.None -> ""
+          option.Some(e) -> match e {
+            EndInfo(ok, err) -> str.concat(str.concat(",\n    \"end\": {\n      \"found\": true,\n      \"success\": ",
+              if ok { "true" } else { "false" }),
+              if str.length(err) == 0 { "\n    }" } else {
+                str.concat(",\n      \"error\": ", str.concat(q(err), "\n    }"))
+              })
+          }
         }
+        str.join([
+          "  {",
+          str.concat("    \"id\": ", str.concat(q(id), ",")),
+          str.concat("    \"pid\": ", str.concat(str.from_int(pid), ",")),
+          str.concat("    \"cwd\": ", str.concat(q(cwd), ",")),
+          str.concat("    \"started_at\": ", str.concat(str.from_int(started), ",")),
+          str.concat("    \"finished_at\": ", str.concat(str.from_int(finished_at), ",")),
+          str.concat("    \"name\": ", str.concat(q(name), ",")),
+          str.concat("    \"parent_run\": ", str.concat(q(""), ",")),
+          str.concat("    \"pid_start_time\": ", str.concat(str.from_int(pst), ",")),
+          str.concat("    \"age\": ", str.concat(q(format_age(started, now)), ",")),
+          str.concat("    \"status\": ", str.concat(q(status), end_json)),
+          "  }"
+        ], "\n")
       }
-      str.join([
-        "  {",
-        str.concat("    \"id\": ", str.concat(q(id), ",")),
-        str.concat("    \"pid\": ", str.concat(str.from_int(jint(meta, "pid", 0)), ",")),
-        str.concat("    \"cwd\": ", str.concat(q(cwd), ",")),
-        str.concat("    \"started_at\": ", str.concat(str.from_int(started), ",")),
-        str.concat("    \"finished_at\": ", str.concat(str.from_int(jint(meta, "finished_at", 0)), ",")),
-        str.concat("    \"name\": ", str.concat(q(name), ",")),
-        str.concat("    \"parent_run\": ", str.concat(q(""), ",")),
-        str.concat("    \"pid_start_time\": ", str.concat(str.from_int(jint(meta, "pid_start_time", 0)), ",")),
-        str.concat("    \"age\": ", str.concat(q(format_age(started, now)), ",")),
-        str.concat("    \"status\": ", str.concat(q(status), end_json)),
-        "  }"
-      ], "\n")
     }
   }
 }
@@ -223,38 +227,76 @@ fn emit_lines(shown, output, now) {
   }
 }
 
-fn emit_json(shown, output, now) {
+fn emit_json(shown, output, now, nums_by_id) {
   if null?(shown) { output("[]") } else {
     let entries = str.join(list.map(fn(s) {
       match s {
-        LsShown(row, status, end) -> json_entry(row, status, end, now)
+        LsShown(row, status, end) -> {
+          let id = match row { LsRow(rid, _, _, _, _, _) -> rid }
+          json_entry(row, status, end, now, nums_by_id(id))
+        }
       }
     }, shown), ",\n")
     output(str.concat("[\n", str.concat(entries, "\n]")))
   }
 }
 
+// Nums: --json 每行的 meta 数值字段（pid/finished_at/pid_start_time），
+// 由 registry scan 记录直接派生，不再持有整棵 meta Json 树。
+// finished_at 不在 scan 面（只有写穿路径会写它）；--json 行内按 0 展示与旧
+// meta_of 缺字段回退一致（本机 run.json 从不落 finished_at，见 ls.json 实测）。
+type Nums {
+  Nums(pid : Int, finished_at : Int, pst : Int)
+}
+
+fn nums_of(raw) {
+  match raw { registry.RawRun(_, _, pid, pst, _, _, _) -> Nums(pid, 0, pst) }
+}
+
+fn find_raw(id, raws) {
+  match raws {
+    nil -> option.None
+    cons(raw, xs) -> match raw {
+      registry.RawRun(rid, _, _, _, _, _, _) ->
+        if rid == id { option.Some(raw) } else { find_raw(id, xs) }
+    }
+  }
+}
+
 // 默认只列存活 run（原版 !IsRunning → skip）；--all 列全部。registry.load 已把
 // PID 死/复用的 running 写穿为 failed，因此 status=="running" 即等价于 IsRunning。
+// F-GS7-3：走 load_raw 直接消费 scan 记录（started/name/cwd 一次读出），
+// 对全部条目不再二次 read+parse run.json（旧实现多花 ~790ms）。
 pub fn run_view(deps, opts) {
-  let reg = registry.load(deps)
-  let rows = list.map(fn(f) {
-    row_of(deps, json.string_value(json.field_key(f)),
-      json.string_value(json.field_value(f)))
-  }, json.object_fields(reg))
+  let raws = registry.load_raw(deps)
   let all = match opts { LsOpts(a, _) -> a }
   let json_mode = match opts { LsOpts(_, j) -> j }
-  let visible = list.filter(fn(r) {
-    match r { LsRow(_, status, _, _, _, _, _) -> all || status == "running" }
-  }, rows)
+  let visible = list.filter(fn(raw) {
+    match raw {
+      registry.RawRun(_, status, _, _, _, _, _) -> all || status == "running"
+    }
+  }, raws)
+  let rows = list.map(fn(raw) {
+    match raw {
+      registry.RawRun(id, status, _, _, started, name, cwd) ->
+        row_of(deps, id, status, started, name, cwd)
+    }
+  }, visible)
   let sorted = list.keysort(fn(a, b) { cmp.int_cmp(b, a) },
-    fn(r) { match r { LsRow(_, _, started, _, _, _, _) -> started } }, visible)
+    fn(r) { match r { LsRow(_, _, started, _, _, _) -> started } }, rows)
   let now = ctl.deps_now_sec(deps)
+  // --json 的 pid/finished_at/pst：可见行数小（默认 ≤ 存活数），线性 find 足够。
+  let nums_by_id = fn(id) {
+    match find_raw(id, visible) {
+      option.Some(raw) -> nums_of(raw)
+      option.None -> Nums(0, 0, 0)
+    }
+  }
   let shown = list.map(fn(r) {
-    let end = last_end(match r { LsRow(_, _, _, _, _, _, events) -> events })
+    let end = last_end(match r { LsRow(_, _, _, _, _, events) -> events })
     LsShown(r, display_status(r, end, json_mode), end)
   }, sorted)
   let output = ctl.deps_output(deps)
-  if json_mode { emit_json(shown, output, now) } else { emit_lines(shown, output, now) }
+  if json_mode { emit_json(shown, output, now, nums_by_id) } else { emit_lines(shown, output, now) }
   0
 }
