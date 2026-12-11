@@ -1,0 +1,78 @@
+# 可观测性：ai6 使用统一 trace 事件流（设计）
+
+tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 + 解码器，
+见 tinyactor `docs/trace-design.md` feat/trace-sink-v2）。本设计定义 ai6
+作为应用**怎么用它**：业务事件进同一流、`/set trace-events` 双层分发、
+模块形态收缩、测试断言改走解码器。实现落地前，`modules/08-trace.md`
+（现实现）保持有效，本文件是目标设计。
+
+## 1. 总原则
+
+- **一个进程一条事件流**：runtime 事件（sched/gc）与业务事件（llm/tool/
+  event/log）共用同一 sink、同一文件环、同一解码器。不存在融合工具——
+  旧设计中的 `trace.fuse`、pid join、tid 分段全部作废（同一流天然有序、
+  天然对齐）。
+- **ai6 自己的 trace 管线删除**：jsonl 写入器、perfetto 分段重建
+  （R8.24/8.26）、exporter actor、tid 分配表——落盘与转换全部归 runtime
+  与 `tools/trace_decode`。现 `modules/trace` 993 行预计缩到 <200 行。
+- 热路径红线不变：runtime 六类事件零分配；业务事件（每 turn 几十条）在
+  调用方现场序列化 JSON 一次，成本可忽略。
+
+## 2. 模块形态：无状态纯函数库
+
+`modules/trace` 的 actor（owner + exporter 双 actor、`spans` dict）删除：
+
+- `span_begin`（生成 id）/ `span_end` / `emit`（序列化 `{name, phase, cat,
+  fields}` 为 JSON → 调 TA→C external fn 进 sink 队列）——纯函数。
+- `spans` dict 的 parent 校验取消：perfetto 格式本就容忍孤儿事件
+  （R8.23 的降级挂根即为此设），为 tolerated 行为保状态不值。
+- 附带收益：R8.26 事故引入的 owner/exporter 分离与「trace actor 饿死」
+  整类事故从结构上消失。
+- 业务侧注入边界不变：`deps_trace_emit(deps)` 仍是业务模块的唯一出口
+  （agent 不决定落盘格式）。
+
+## 3. `/set trace-events` 双层分发
+
+selector 语法一套（现 `config.ta apply` 的解析原样保留），出口分两层：
+
+| selector | 门的位置 | 通路 |
+|---|---|---|
+| `sched` / `gc`（runtime 组） | C sink | external fn `trace.enable/disable` |
+| `llm/tool/event/log`（业务组） | TA 侧 emit 封装（序列化前过滤） | 业务 enabled 集（C 层对业务 payload 无知，门只能在调用侧） |
+
+**默认集**：业务组沿用现默认（`text_delta`/`thinking_delta` 默认关）；
+runtime 组**保持出厂关闭**，不默认开启——`/set trace-events enable sched`
+随时可开，事件从 enable 时刻起记录。
+
+## 4. `trace.flush()`
+
+写者线程有有界延迟，测试确定性需要 external fn `trace.flush()`：阻塞到
+队列排空 + fsync。只在测试断言前与 ctl shutdown 时调用；业务 turn 路径
+不再 flush（R8.5/8.26 的 flush 重建与写放大连同解法一起消失）。
+
+## 5. 断言与产物契约
+
+- run 目录产物：`trace.0 … trace.N`（二进制文件环，每文件自描述头），
+  取代 `trace.jsonl + trace.perfetto.json + state` 三件套。
+- 断言流程：`tools/trace_decode` → jsonl/perfetto → 在解码产物上跑现有
+  断言（ts 单调、B/E 配对、`agent_end` 收尾、字段枚举）。
+- 逐字节测试向量改为「emit 序列 → 解码产物」钉死；格式版本字节变了解码
+  器拒读，不静默。
+- `actor_spawn {pid, role}` 登记事件在各模块 spawn 处发出（spawn 返回值
+  即 pid），供人工在解码产物中把 runtime pid 对应到业务角色；runtime 零
+  业务感知。
+
+## 6. 已知取舍
+
+- runtime 组默认关：事故后复盘时，enable 之前的 runtime 行为无留底
+  （需要时带开关重放 run）。
+- 事件到达序 ≠ 因果序（RUN 的 ts 记在 run 结束时刻），读侧按 ts 归并，
+  诊断允许局部乱序。
+
+## 7. 迁移（实现期）
+
+1. tinyactor 落地 sink API + `tools/trace_decode`（其 PR #613 的实现 PR）。
+2. ai6：external fn 绑定 + `modules/trace` 收缩 + `config.ta` 双层分发 +
+   启动 `set_sink(run_dir)`。
+3. 测试向量与 e2e 断言改走解码器；`08-trace.md` 重写为本设计（删除
+   R8.24/8.26 相关规则与向量）。
