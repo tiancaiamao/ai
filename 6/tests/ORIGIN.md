@@ -2556,3 +2556,25 @@ sink / 并发多连接，该结构性竞态会被踩。
 | --- | --- | --- | --- | --- | --- |
 | `trace/segment-rotation` | 规格推导 | `docs/modules/08-trace.md` R8.5（flush 立即可读）、R8.26（阈值切段、state 游标、part 命名） | 无 | 3 条事件、阈值 200 字节 → 第 2 条触发切段；写序 append×3 + part0 + part1 + state；两段 perfetto 字节与 state `290 1` 逐字节钉死 | `tests/vectors/trace/segment-rotation.json` |
 | `trace/segment-restart` | 设计推导 | R8.26 的 state 重放语义（jsonl 为 SSOT，当前段可重写，历史段不可变） | 无 | 同一 fake 上连续启动 3 个 actor 模拟重启：第 1 个切段，第 2/3 个按 state 重写 part-1；写序、jsonl、part0/part1 与 state 全字节钉死 | `tests/vectors/trace/segment-restart.json` |
+
+## R8.27 — acpSocket 只在 UDS listen 成功后登记（修 send --wait unknown sessionId）
+
+- 来源：实测复现（生产 bug，2026-02-19）：同 id 起两个 serve 时，后启动者 UDS
+  `unix.listen` 报 `in_use`（活实例占用；kill -9 残留的 stale 文件已由
+  `transport/unix-stale-rebind` 自愈，不在本条范围），但 serve 装配在 listen 之前
+  就无条件把 `acpSocket` 写进 run.json。`send --wait` 的路由探针因此命中
+  **前一个实例**的 ACP server，prompt 携带本实例的 session id →
+  `error: session/prompt failed: unknown sessionId`（exit 1）。
+- **修正**：登记时序从「listen 前无条件写」改为「listen Ok 后补记」——
+  `serve`：`real_serve_started` 的 `record_acp_socket` 移入 `serve_acp_socket`
+  的 Ok 分支；`ai acp`：`register_acp_run` 不再带 socket 参数登记，
+  由 `acp_register_and_listen` 在 listen Ok 后补记。listen 失败（in_use /
+  sun_path 超限）时 run.json 保持 `acpSocket:""`，路由探针失败自动落回
+  legacy TCP，与既有语义「只放弃 UDS 入口；legacy loopback 与 agent loop
+  照常跑」（serve.ta 头注释）一致；`ai ls` 的 ` acp`/` legacy` 标记随之正确。
+- **不在范围**：不改 `unix.listen` 的 stale rebind / in_use 语义；不处理
+  同 id 双 serve 互踩 registry 的更广问题（历史行为，另行裁定）。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `ctl/acp-socket-gated` | 实测复现 | 同上生产 bug；`transport/unix-live-in-use` 证明 in_use 仅活实例触发 | `replace:HOME` | `register_acp_run`（listen 前）后 run.json `acpSocket==""`；`record_acp_socket`（listen Ok 补记）后逐字等于 UDS 路径 | `tests/vectors/ctl/acp-socket-gated.json`；`tests/ctl_test.ta#run_acp_socket_gated` |

@@ -146,9 +146,12 @@ fn start_after_input(f, deps, id_file, id, name, role, input_text) {
 
 
 // `ai acp` 的注册副本：与 serve 共用 run.json 形制，但没有 legacy loopback 监听，
-// 所以 `socket` 留空，`acpSocket` 指向真实 UDS；status.json 仍由 registry 写
+// 所以 `socket` 留空；`acpSocket` 由调用方在 UDS listen 成功后才补记
+//（R8.27：in_use / sun_path 超限时 run.json 不得登记 acpSocket，否则 send/watch
+// 的路由探针会误入半死或异实例入口，报 unknown sessionId）。
+// status.json 仍由 registry 写
 //（W13-R：registry.json 已退役，不再有中央索引写入）。
-pub fn register_acp_run(deps, id, acp_socket, role, name, created_at) {
+pub fn register_acp_run(deps, id, role, name, created_at) {
   let fs = ctl.deps_fs(deps)
   let dir = paths.run_dir(ctl.deps_home(deps), id)
   let _ = ctl.fs_mkdir_p(fs, dir)
@@ -157,7 +160,6 @@ pub fn register_acp_run(deps, id, acp_socket, role, name, created_at) {
     let meta = json.write(idfile_json(deps, id, pid, "",
     role, name, session_id))
   let _ = ctl.fs_write(fs, str.concat(dir, "/run.json"), meta)
-  let _ = record_acp_socket(deps, id, acp_socket)
   registry.register_run(deps, id)
 }
 
