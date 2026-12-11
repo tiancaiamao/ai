@@ -2097,7 +2097,7 @@ fn w11_prod_filter_vector() {
   let ff = fake_trace.new(nil, nil, nil)
   let traceDeps = trace_actor.TraceDeps(fn() { fake_trace.next_time(ff) },
     fn() { fake_trace.next_id(ff) }, fake_trace.fs(ff),
-    fn(text) { fake_trace.warn(ff, text) })
+    fn(text) { fake_trace.warn(ff, text) }, trace_actor.default_segment_bytes())
   let trace = trace_actor.start("tests/tmp/w11-prod-filter", traceDeps)
   let filter = deps.trace_filter_box_new()
 

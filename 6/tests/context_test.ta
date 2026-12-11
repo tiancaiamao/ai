@@ -658,6 +658,25 @@ fn w6_full_flow() {
     w6_str("full events", str.join(fake.events(fc), "|"), "CompactionStart|CompactionEnd")
 }
 
+// A1 回归（run a1796906 修复）：shape 路径的 summary 请求也必须过 truncate_summary_input。
+// 故障模式：shape 路径完全绕过截断 + 生产 wiring 的 toolResultChars=0 → 摘要输入无界。
+fn w6_shape_truncate() {
+  let fc = fake.new(nil, cons(result.Ok("SUMMARY-TRUNC"), nil))
+  let deps = compact.with_shape(fake.deps(fc, w6_big_cfg(), "SYS", nil, 32), w6_shape())
+    // 100000 chars ≈ 25000 tokens > keep-recent cap（w6_shape limit=100000 → cap 20000），
+  // 保证 big toolResult 落在 old（摘要输入）一侧而非 recent。
+  let big = str.pad_start("A", 100000, 65)
+  let toolMsg = types.Message("toolResult:call_x", cons(types.Text(big), nil), true)
+  // toolResult 放最老端，确保它落在 old（摘要输入）一侧。
+  let msgs = cons(toolMsg, w6_messages(60, "ABCD"))
+  let r = compact.compact(msgs, deps)
+  let req = str.join(fake.summary_requests(fc), "\n")
+  w6_str("shape truncate kind", w6_kind(r), "success") +
+    w6_contains("shape truncate cuts tool result", req,
+      ["…[truncated, 100000 chars total]"]) +
+    w6_bool("shape truncate drops full text", str.index_of(req, big) < 0, true)
+}
+
 fn w6_noop_flow() {
   let fc = fake.new(nil, nil)
   let deps = compact.with_shape(fake.deps(fc, w6_big_cfg(), "SYS", nil, 10000), w6_shape())
@@ -689,7 +708,7 @@ fn w6_forced_flow() {
 fn run_w6() {
   w6_template() + w6_canary() + w6_split() + w6_split_tail_small20() +
     w6_split_tail_cap100() + w6_thresholds() + w6_request_shape() +
-    w6_hint() + w6_full_flow() + w6_noop_flow() + w6_forced_flow()
+        w6_hint() + w6_full_flow() + w6_shape_truncate() + w6_noop_flow() + w6_forced_flow()
 }
 
 fn main() {

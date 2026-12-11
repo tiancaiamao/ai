@@ -95,9 +95,9 @@
     ],
     "events": [
       "CompactionStart",
-      "Error:summary-retry:1:2000",
-      "Error:summary-retry:2:4000",
-      "Error:compact-llm-failed"
+      "Error:summary-retry:1:2000:retryable:model-down",
+      "Error:summary-retry:2:4000:retryable:model-down",
+      "Error:compact-llm-failed:retryable:model-down"
     ],
     "entries": [],
     "compactKinds": [

@@ -119,7 +119,7 @@
           "trace|compaction|B|manual_command",
           "trace|compaction|E|manual_command"
         ],
-        "failure_trace": "trace|compaction|E|manual_command|compact-llm-failed",
+        "failure_trace": "trace|compaction|E|manual_command|compact-llm-failed:llm-error",
         "wal_compaction": "wal|compaction",
         "error_reply": "compact failed: failed"
       }

@@ -14,9 +14,12 @@
 //
 // R8.24：perfetto 产物必须是合法 Chrome trace JSON（{"traceEvents":[...]}）。
 // trace_processor 不认 NDJSON——一行一事件会被静默吞成 0 事件（perfetto UI
-// 显示 Empty workspace，实证见 ORIGIN R8.24）。每次 flush 由 jsonl 全量重建：
-// write 截断写头，分块流式转换 append，末尾补 ]}；内存峰值 ≤ 块大小 + 最长行，
-// 任意 flush 点产物均合法，代价是写放大 O(n)/flush。
+// 显示 Empty workspace，实证见 ORIGIN R8.24）。
+//
+// R8.26（分段导出）：flush 不再从 jsonl 第 0 字节全量重建，只处理「已封口
+// 字节数」之后的新增行；每个 part 是独立合法的 Chrome trace JSON，按段号命名
+// （第 0 段沿用 trace.perfetto.json）。游标 state 在 part 写完后落盘，崩溃后
+// 从 state 重放同一段，天然幂等；单次 flush 的读/写量 ≤ 段大小 + 一行。
 
 import "ai6:modules/trace/perfetto" as perfetto
 import "ai6:modules/trace/types" as types
@@ -32,8 +35,9 @@ import "tinyactor:lib/str" as str
 // read_range(path, offset, length) -> String（失败或越界为 nil/空串）。
 pub type Fs { Fs(write, append, read_range) }
 
+// segmentBytes：单个 perfetto part 的 jsonl 字节上限（注入以便 L1 用小阈值验证切段）。
 pub type TraceDeps {
-  TraceDeps(now, newId, fs : Fs, warn)
+  TraceDeps(now, newId, fs : Fs, warn, segmentBytes)
 }
 
 pub type TraceActor {
@@ -56,42 +60,92 @@ const read_chunk = 65536
 
 fn deps_now(deps) {
   match deps {
-    TraceDeps(now, _, _, _) -> now()
+    TraceDeps(now, _, _, _, _) -> now()
   }
 }
 
 fn deps_new_id(deps) {
   match deps {
-    TraceDeps(_, new_id, _, _) -> new_id()
+    TraceDeps(_, new_id, _, _, _) -> new_id()
   }
 }
 
 fn deps_write(deps, file, text) {
   match deps {
-    TraceDeps(_, _, Fs(write, _, _), _) -> write(file, text)
+    TraceDeps(_, _, Fs(write, _, _), _, _) -> write(file, text)
   }
 }
 
 fn deps_append(deps, file, text) {
   match deps {
-    TraceDeps(_, _, Fs(_, append, _), _) -> append(file, text)
+    TraceDeps(_, _, Fs(_, append, _), _, _) -> append(file, text)
   }
 }
 
 fn deps_read_range(deps, file, off, len) {
   match deps {
-    TraceDeps(_, _, Fs(_, _, read_range), _) -> read_range(file, off, len)
+    TraceDeps(_, _, Fs(_, _, read_range), _, _) -> read_range(file, off, len)
   }
 }
 
 fn deps_warn(deps, text) {
   match deps {
-    TraceDeps(_, _, _, warn) -> warn(text)
+    TraceDeps(_, _, _, warn, _) -> warn(text)
   }
 }
 
+fn deps_segment_bytes(deps) {
+  match deps {
+    TraceDeps(_, _, _, _, n) -> n
+  }
+}
+
+pub fn default_segment_bytes() { 4 * 1024 * 1024 }
+
 pub fn jsonl_path(dir) { path.join(dir, "trace.jsonl") }
+// 第 0 段沿用旧文件名，保证已有消费者与非 serve 启动截断逻辑不变。
 pub fn perfetto_path(dir) { path.join(dir, "trace.perfetto.json") }
+pub fn perfetto_state_path(dir) { path.join(dir, "trace.perfetto.state") }
+pub fn perfetto_part_path(dir, seq) {
+  if seq == 0 {
+    perfetto_path(dir)
+  } else {
+    path.join(dir, str.concat("trace.perfetto.part-",
+      str.concat(str.from_int(seq), ".json")))
+  }
+}
+
+// sealed：已被完整封口段的 jsonl 结束字节；seq：当前（可重写）段号。
+type SegState { SegState(sealed : Int, seq : Int) }
+
+fn read_seg_state(deps, dir) {
+  match deps_read_range(deps, perfetto_state_path(dir), 0, 64) {
+    nil -> SegState(0, 0)
+    text -> {
+      let xs = str.split(text, " ")
+      if list.length(xs) == 2 {
+        SegState(str.to_int(list.nth(xs, 0)), str.to_int(list.nth(xs, 1)))
+      } else {
+        SegState(0, 0)
+      }
+    }
+  }
+}
+
+fn write_seg_state(deps, dir, state) {
+  match state {
+    SegState(sealed, seq) -> {
+      let text = str.concat(str.from_int(sealed),
+        str.concat(" ", str.from_int(seq)))
+      let code = deps_write(deps, perfetto_state_path(dir), text)
+      let _ = if code == 0 { 0 } else {
+        deps_warn(deps, str.concat("WARN trace state write failed: ",
+          perfetto_state_path(dir)))
+      }
+      0
+    }
+  }
+}
 
 fn stamp(deps, traceId, e) {
   types.event(deps_now(deps), types.name(e), types.phase(e), traceId,
@@ -130,41 +184,89 @@ fn append_jsonl(deps, dir, e) {
   }
 }
 
-// 把若干完整 jsonl 行转成 Chrome trace events 并 append 到 perfetto 产物。
-// 解析失败的行跳过（WARN）；空批不产生 append 调用。数组元素以逗号分隔：
-// 批内事件以 ",\n" 连接，非首批在批前补一个逗号（跨批分隔）。
-// 返回本批是否产出过事件，供下一批判断是否首批。
-fn emit_batch(deps, ppath, complete, first) {
-  if str.length(complete) == 0 {
-    first
+// 把一行 jsonl（可带尾部 \n）转成 Chrome trace event；解析失败跳过并 WARN。
+fn event_of_line(deps, line_nl) {
+  let line = if str.length(line_nl) > 0 &&
+      str.char_at(line_nl, str.length(line_nl) - 1) == '\n' {
+    str.substr(line_nl, 0, str.length(line_nl) - 1)
   } else {
-    let body = if str.char_at(complete, str.length(complete) - 1) == '\n' {
-      str.substr(complete, 0, str.length(complete) - 1)
-    } else {
-      complete
+    line_nl
+  }
+  match json.try_parse(line) {
+    result.Ok(v) -> perfetto.event_json(types.from_json(v))
+    result.Err(_) -> {
+      let _ = deps_warn(deps, str.concat("WARN trace perfetto convert failed: ",
+        str.substr(line, 0, 20)))
+      ""
     }
-    let converted = list.filter(fn(s) { str.length(s) > 0 },
-      list.map(fn(line) {
-        match json.try_parse(line) {
-          result.Ok(v) -> perfetto.event_json(types.from_json(v))
-          result.Err(_) -> {
-            let _ = deps_warn(deps, str.concat("WARN trace perfetto convert failed: ",
-              str.substr(line, 0, 20)))
-            ""
-          }
-        }
-      }, str.split(body, "\n")))
-    if list.length(converted) == 0 {
-      first
-    } else {
-      let text = str.concat(if first { "" } else { "," },
-        str.join(converted, ",\n"))
-      let pcode = deps_append(deps, ppath, text)
-      let _ = if pcode == 0 { 0 } else {
-        deps_warn(deps, str.concat("WARN trace flush failed: ", ppath))
+  }
+}
+
+// 当前段的累积态：events 为逆序 event JSON（末尾 cons、最后一次性 reverse+join）；
+// pos 是本段已消费的 jsonl 字节偏移，sealed 是本段起点。
+type SegAcc {
+  SegAcc(sealed : Int, seq : Int, events : List(String), pos : Int)
+}
+
+fn write_part(deps, dir, seq, events) {
+  let ppath = perfetto_part_path(dir, seq)
+  let body = str.join(list.reverse(events), ",\n")
+  let text = str.concat("{\"traceEvents\":[", str.concat(body, "\n]}"))
+  let code = deps_write(deps, ppath, text)
+  let _ = if code == 0 { 0 } else {
+    deps_warn(deps, str.concat("WARN trace flush failed: ", ppath))
+  }
+  0
+}
+
+fn seg_absorb(deps, dir, limit, line_nl, acc) {
+  match acc {
+    SegAcc(sealed, seq, events, pos) -> {
+      let converted = event_of_line(deps, line_nl)
+      let next_events = if str.length(converted) == 0 {
+        events
+      } else {
+        cons(converted, events)
       }
-      false
+      let next_pos = pos + str.length(line_nl)
+      if next_pos - sealed >= limit {
+        // 达到阈值：封口当前段，游标推进到整行边界，下一段从新行开始。
+        let _ = write_part(deps, dir, seq, next_events)
+        SegAcc(next_pos, seq + 1, nil, next_pos)
+      } else {
+        SegAcc(sealed, seq, next_events, next_pos)
+      }
     }
+  }
+}
+
+fn absorb_lines(deps, dir, limit, lines, trailing_nl, acc) {
+  match lines {
+    nil -> acc
+    cons(line, rest) -> {
+      let next = if str.length(line) == 0 {
+        acc
+      } else {
+        let nl = if rest == nil && trailing_nl == 0 { "" } else { "\n" }
+        seg_absorb(deps, dir, limit, str.concat(line, nl), acc)
+      }
+      absorb_lines(deps, dir, limit, rest, trailing_nl, next)
+    }
+  }
+}
+
+fn absorb_text(deps, dir, limit, text, acc) {
+  if str.length(text) == 0 {
+    acc
+  } else {
+    let has_nl = str.char_at(text, str.length(text) - 1) == '\n'
+    let body = if has_nl {
+      str.substr(text, 0, str.length(text) - 1)
+    } else {
+      text
+    }
+            absorb_lines(deps, dir, limit, str.split(body, "\n"),
+      if has_nl { 1 } else { 0 }, acc)
   }
 }
 
@@ -177,51 +279,63 @@ fn last_newline(s, i) {
   }
 }
 
-// R8.24 全量重建：从 off 起按块读 jsonl（tail 携带跨块残行，内存峰值
-// ≤ 块大小 + 最长行），完整行逐块转换 append。调用前 ppath 已被 write
-// 截断为 {"traceEvents":[。
-fn regen_loop(deps, jpath, ppath, off, tail, first) {
+// 从 off 起按块读新增 jsonl（tail 携带跨块残行），逐行吸收到分段累积态。
+fn seg_loop(deps, dir, limit, jpath, off, tail, initial, acc) {
   match deps_read_range(deps, jpath, off, read_chunk) {
     // EOF 或读失败：tail 即剩余全部，消费完收尾。
-    nil -> emit_batch(deps, ppath, tail, first)
+    nil -> finish_seg(deps, dir, initial, absorb_text(deps, dir, limit, tail, acc))
     t -> {
       let all = str.concat(tail, t)
       if str.length(t) < read_chunk {
-        emit_batch(deps, ppath, all, first)
+        finish_seg(deps, dir, initial, absorb_text(deps, dir, limit, all, acc))
       } else {
         let nl = last_newline(all, str.length(all) - 1)
         if nl < 0 {
           // 整块无换行（单行超过块大小）：全部留作 tail，偏移推进本块。
-          regen_loop(deps, jpath, ppath, off + str.length(t), all, first)
+          seg_loop(deps, dir, limit, jpath, off + str.length(t), all, initial, acc)
         } else {
-          let next = emit_batch(deps, ppath, str.substr(all, 0, nl + 1), first)
-          regen_loop(deps, jpath, ppath, off + str.length(t),
-            str.substr(all, nl + 1, str.length(all) - nl - 1), next)
+          let next = absorb_text(deps, dir, limit,
+            str.substr(all, 0, nl + 1), acc)
+          seg_loop(deps, dir, limit, jpath, off + str.length(t),
+            str.substr(all, nl + 1, str.length(all) - nl - 1), initial, next)
         }
       }
     }
   }
 }
 
-// flush = perfetto 产物全量重建（R8.24）：先截断写头，流式追加事件，补尾巴。
-// 空 jsonl 得到空数组 {"traceEvents":[]}。
-fn flush_perfetto(deps, dir) {
-  let ppath = perfetto_path(dir)
-  let wcode = deps_write(deps, ppath, "{\"traceEvents\":[")
-  let _ = if wcode == 0 { 0 } else {
-    deps_warn(deps, str.concat("WARN trace perfetto write failed: ", ppath))
+// 收尾：写当前段；仅当游标变化时落盘 state（小 run 全程不产生 state 写）。
+fn finish_seg(deps, dir, initial, acc) {
+  match initial {
+    SegState(start_sealed, start_seq) -> match acc {
+      SegAcc(sealed, seq, events, _) -> {
+        let _ = if list.length(events) > 0 || seq == start_seq {
+          write_part(deps, dir, seq, events)
+        } else { 0 }
+        let _ = if sealed != start_sealed || seq != start_seq {
+          write_seg_state(deps, dir, SegState(sealed, seq))
+        } else { 0 }
+        SegState(sealed, seq)
+      }
+    }
   }
-  let _ = regen_loop(deps, jsonl_path(dir), ppath, 0, "", true)
-  deps_append(deps, ppath, "\n]}")
-  0
 }
 
-fn owner(deps, dir, traceId, spans) {
+// flush = 从游标处增量导出当前段（R8.26）。只写当前段，历史段不可变。
+// 空 jsonl 得到空数组 {"traceEvents":[]}。
+fn flush_perfetto(deps, dir, initial) {
+  match initial {
+    SegState(sealed, seq) -> seg_loop(deps, dir, deps_segment_bytes(deps),
+      jsonl_path(dir), sealed, "", initial, SegAcc(sealed, seq, nil, sealed))
+  }
+}
+
+fn owner(deps, dir, traceId, spans, state) {
   receive {
     EmitMsg(e) -> {
       let next = normalize_event(deps, traceId, e)
       let _ = append_jsonl(deps, dir, next)
-      owner(deps, dir, traceId, spans)
+      owner(deps, dir, traceId, spans, state)
     }
     BeginMsg(name, category, parent, reply) -> {
       let sid = deps_new_id(deps)
@@ -232,7 +346,7 @@ fn owner(deps, dir, traceId, spans) {
         types.event("", name, "B", traceId, sid, real_parent, category, dict.str_new()))
       let _ = append_jsonl(deps, dir, e)
       let _ = send(reply, BeginReply(sid))
-      owner(deps, dir, traceId, next_spans)
+      owner(deps, dir, traceId, next_spans, state)
     }
     EndMsg(sid, fields) -> {
       match dict.get(spans, sid) {
@@ -240,15 +354,15 @@ fn owner(deps, dir, traceId, spans) {
           let e = stamp(deps, traceId,
             types.event("", name, "E", traceId, sid, parent, category, fields))
           let _ = append_jsonl(deps, dir, e)
-          owner(deps, dir, traceId, dict.remove(spans, sid))
+          owner(deps, dir, traceId, dict.remove(spans, sid), state)
         }
-        option.None -> owner(deps, dir, traceId, spans)
+        option.None -> owner(deps, dir, traceId, spans, state)
       }
     }
     FlushMsg(reply) -> {
-      let _ = flush_perfetto(deps, dir)
+      let next_state = flush_perfetto(deps, dir, state)
       let _ = send(reply, 'flushed)
-      owner(deps, dir, traceId, spans)
+      owner(deps, dir, traceId, spans, next_state)
     }
   }
 }
@@ -256,7 +370,9 @@ fn owner(deps, dir, traceId, spans) {
 pub fn start(dir, deps) {
   // traceId 在调用方生成，避免 actor 启动时与业务消息竞争 fake 的回复通道。
   let trace_id = deps_new_id(deps)
-  let pid = spawn(fn { owner(deps, dir, trace_id, dict.str_new()) })
+  // 游标从 state 文件恢复：崩溃重放同一段，不需要 stat/write_at。
+  let state = read_seg_state(deps, dir)
+  let pid = spawn(fn { owner(deps, dir, trace_id, dict.str_new(), state) })
   TraceActor(pid)
 }
 

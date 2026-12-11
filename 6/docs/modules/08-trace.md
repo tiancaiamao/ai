@@ -2,7 +2,7 @@
 
 ## 1. 职责 / 非职责
 
-**职责**：接收其他模块发来的 `TraceEvent`，按时间顺序落成 `trace.jsonl`，并导出 Perfetto 兼容的 `trace.perfetto.json`；维护 span 父子关系与字段归一化。
+**职责**：接收其他模块发来的 `TraceEvent`，按时间顺序落成 `trace.jsonl`，并导出 Perfetto 兼容的分段文件（`trace.perfetto.json` 为第 0 段，后续为 `trace.perfetto.part-<n>.json`，游标在 `trace.perfetto.state`）；维护 span 父子关系与字段归一化。
 
 **非职责**：不做指标聚合/统计面板（用户已把 metrics 划掉）；不采样；不修改事件；不被其他模块调用（只接收消息）。
 
@@ -12,12 +12,13 @@
 |---|---|---|
 | 输入 | 发给 trace actor 的 `TraceEvent` 消息 | `{Name:"tool_execution", Phase:"B", Category:"tool"}`（#469 改回 B/E span，原为 X） |
 | 输出 1 | `trace.jsonl` 的字节行 | 每行一个 JSON 对象 |
-| 输出 2 | `trace.perfetto.json` 的字节内容 | `{"traceEvents":[...]}` |
-| 输出 3 | stderr 警告（flush 失败时） | `WARN trace flush failed: ...` |
-| 副作用 | 只写本 run 目录下的两个文件 | 不写 stdout、不改事件源 |
+| 输出 2 | `trace.perfetto.json`（第 0 段）、`trace.perfetto.part-<n>.json`（后续段）的字节内容 | `{"traceEvents":[...]}` |
+| 输出 3 | `trace.perfetto.state` 的字节内容 | `<段起点字节> <段号>` |
+| 输出 4 | stderr 警告（flush 失败时） | `WARN trace flush failed: ...` |
+| 副作用 | 只写本 run 目录下的 trace 文件 | 不写 stdout、不改事件源 |
 | 不依赖 | llm / tools / agent / context / session / ctl | 纯 sinks |
 
-**关键**：测试只断言两个输出文件的内容（时间戳归一化后）和 span 关系；trace actor 不向任何业务模块回消息。
+**关键**：测试断言输出文件的内容（时间戳归一化后）和 span 关系；trace actor 不向任何业务模块回消息。
 
 ## 3. 契约
 
@@ -72,10 +73,11 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 - **R8.16** ai6 事件目录（31 名；`tool_call_delta` 保留但默认关闭，与原版 config.go:252-255 对齐）：`prompt、agent_start、agent_end、message_start、message_end、event_loop、turn、turn_start、turn_end、tool_execution、tool_start、tool_end、tool_execution_start、tool_execution_end、tool.cancel、tool_call_invalid_args、tool_call_unresolved、error、compaction、compaction_start、compaction_end、llm_call、llm_prefix_cache_check、text_delta、thinking_delta、tool_call_delta、llm_request_json、llm_response_json、log:info、log:warn、log:error`；组成员：event={prompt,agent_start,agent_end,message_start,message_end,event_loop,turn,turn_start,turn_end,tool_execution_start,tool_execution_end,error,compaction,compaction_start,compaction_end}、tool={tool_execution,tool_start,tool_end,tool.cancel,tool_call_invalid_args,tool_call_unresolved}、llm={llm_call,llm_request_json,llm_prefix_cache_check,llm_response_json,text_delta,thinking_delta,tool_call_delta}、log 不变。
 - **R8.19**（W11-3b E2，锚 pkg/llm/client.go:209-213）LLM 非 200 响应：consume Error 分支（kind ∈ {api,rate_limit,reasoning_required,context_length}）发 `llm_response_json`，phase=`I`、category=`llm`，fields `error_type`（kind）+`http_error:true`+`json`（逐字响应体）；位于 recover/错误处理之前。
 - **R8.20**（W11-3b E6，锚 pkg/agent/llm_stream.go:98-108/200-233）`llm_call` span fields：B 含 `model`/`provider`/`api`；E 含 `input_tokens`/`output_tokens`/`total_tokens`/`duration_ms`（及既有 prefix cache 字段）。
-- **R8.22**（#469 问题 3 的 flush 边界）`prompt E`/`agent_end`/`event_loop E` 在本 turn 的 `turn E` 之后发出（对齐原版 `defer span.End()`）；R8.5 的 jsonl 是逐条 append，所以尾部事件不会丢，perfetto 仍只在 `turn E` flush，末 prompt 的尾部事件要等下一次 flush。文件级切分/轮转不在本次范围。
+- **R8.22**（#469 问题 3 的 flush 边界）`prompt E`/`agent_end`/`event_loop E` 在本 turn 的 `turn E` 之后发出（对齐原版 `defer span.End()`）；R8.5 的 jsonl 是逐条 append，所以尾部事件不会丢，perfetto 仍只在 `turn E` flush，末 prompt 的尾部事件要等下一次 flush。R8.26 已把文件级切分/轮转加入范围（分段导出，见下）。
 - **R8.21**（#469 问题 4，只核对不改 emit）原版 `llm_call E` 另有 `stop_reason`/`prompt_processed_tokens`/`prompt_ms`/`prompt_tokens_per_second`/`input_tokens_per_sec`/`output_tokens_per_sec`/`total_tokens_per_sec`/`first_token_ms` 与重试 `attempt`；ai6 当前未发这些字段，登记为独立字段缺口。`llm_prefix_cache_check` 仅 miss 发、命中留在 `llm_call` fields，与原版 `pkg/agent/llm_prefix_cache.go:27-33` 一致。
 - **R8.23**（#472 根治，trace actor 有界化）jsonl 是唯一事实来源（SSOT）：事件落盘后不进任何内存列表，actor 状态只剩 `spans`（未闭合集合，End 即 `dict.remove` prune），内存占用 = 未闭合 span 数，与 session 事件总量无关。`flush` 由 jsonl 全量重建 perfetto 产物（流式分块转换，格式见 R8.6/R8.24）；double-end 重复 End 走丢弃分支；prune 后晚到子 span 的 parent 校验降级挂根（`parentSpanId` 空）。语义向量 `trace/span-prune`。
 - **R8.24**（perfetto 产物格式修正）`trace.perfetto.json` 必须是 `{"traceEvents":[...]}` 包装的合法 Chrome trace JSON：trace_processor 不认 NDJSON（一行一事件），会静默吞成 0 事件。每次 `flush` 由 jsonl 全量重建（write 截断写头 → 分块流式转换 append → 补 `]}`），任意 flush 点产物均合法、可直接拖入 ui.perfetto.dev；空 jsonl 得到空数组。向量 `trace/perfetto-shape`（字节级钉死包装格式）、`trace/flush-order`（重建写序）。
+- **R8.26**（perfetto 分段导出，取代 R8.24 的全量重建写放大）`trace.jsonl` 仍是唯一事实来源；perfetto 改为按字节阈值切段：第 0 段沿用 `trace.perfetto.json`，第 n 段为 `trace.perfetto.part-<n>.json`，每段都是独立合法的 `{"traceEvents":[...]}`。`trace.perfetto.state` 记录 `<段起点字节> <段号>`，仅在切段时落盘；flush 只从段起点流式读到 EOF、整体重写当前段，单次读/写量 ≤ 段阈值 + 一行，不随 run 历史增长。崩溃后按 state 重放当前段即幂等恢复，历史段不再改动。段大小由 `TraceDeps` 注入（生产 4MB，L1 用小阈值），非 serve 启动截断 jsonl 时同步清空 state。向量 `trace/segment-rotation`、`trace/segment-restart`。
 
 ## 6. 错误与边界
 
@@ -129,6 +131,7 @@ fn to_perfetto(events: List(TraceEvent)) -> String        // 纯函数
 | 边界条件（§6） | `trace/oversize-field`, `trace/deterministic` |
 | R8.23 | `trace/span-prune`, `trace/write-fail`, `trace/flush-order`, `trace/per-run-isolation` |
 | R8.24 | `trace/perfetto-shape`, `trace/flush-order` |
+| R8.26 | `trace/segment-rotation`, `trace/segment-restart` |
 
 ## 8. 与原版的锚点
 
