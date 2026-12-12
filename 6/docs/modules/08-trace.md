@@ -20,7 +20,7 @@ trace sink；维护 span 句柄、事件目录与双层开关（业务组在 TA 
 |---|---|---|
 | 输入 | `TraceEvent` 值 + 调用方注入的 `now()` / `new_id()` | `event(now(), "turn", "B", sid, span, "", "event", fields)` |
 | 业务输出 | 进程级文件环中的业务记录 | `~/.ai/runs/<id>/trace-000000.bin …`；非 serve 装配落到 `~/.ai/traces/` |
-| 解码输出 | `tools/trace_decode [--perfetto] <trace-*.bin>` | jsonl：`{"ts_ns", "file", "kind":"business", "payload":{…}}`；Perfetto：`{"traceEvents":[…]}` |
+| 解码输出 | `tools/trace_decode [--perfetto] <trace-*.bin>` | jsonl：`{"ts_ns", "file", "kind":"business", "payload":{…}}`；Perfetto：`{"traceEvents":[…]}`，事件含 `name/cat/ph/ts/pid/tid/args`，span 带 `dur`，instant 带 `s:"t"` |
 | 开关输出 | `/set trace-events` 回显 + settings CSV | `events: turn,llm_call,…,sched` |
 | 副作用 | 只写本进程的 sink 目录；不写 stdout | 业务 emit 入 C 队列即返回 |
 | 不依赖 | llm / tools / agent / context / session / ctl | 只 import `tinyactor:lib/trace` 与基础库 |
@@ -86,9 +86,13 @@ pub fn flush() -> Int                                         // 仅测试/关�
   规则删除：写盘交给 C 写者线程，导出交给离线解码器；turn 边界不再 flush，
   O(n²) 重建与导出阻塞 sink 的事故路径从结构上消失。
 - **R8.6**（重定义）Perfetto 产物由 `tools/trace_decode --perfetto` 离线生成，
-  形如 `{"traceEvents":[…]}`；业务事件 name/cat/ph 取自 payload（ph 非法时
-  回退 `i`），runtime 事件由 C 记录直接映射；`pid=1`，ts 为 sink 相对时间
-  换算的微秒，不输出 `displayTimeUnit`。旧「flush 时由 jsonl 重建」作废。
+  形如 `{"traceEvents":[…]}`；业务事件 `name/cat/ph` 取自 payload（`i`
+  归一化为 `I`，其它非法值回退 `I`），`pid=1`、`tid=1`，`args` 为 payload
+  的 `fields`，`X` 事件按 `fields.dur_ms`/`duration_ms` 输出微秒 `dur`，
+  `I` 事件带 `s:"t"`；B/E/X 在同一 track 上恢复 span 与父子嵌套。runtime
+  事件由 C 记录直接映射：`run` 为带 `dur` 的 `X`，`send/park/gc/spawn/die`
+  为带 `s:"t"` 的 `I`，按 actor tid 分道。ts 为 sink 相对时间换算的微秒，
+  不输出 `displayTimeUnit`。旧「flush 时由 jsonl 重建」作废。
 - **R8.7**（重定义）`set_sink` 失败（目录不可写/二次调用）返回 -1，生产路径
   尽力而为不中断业务；队列满或 payload 过大计 `dropped()`；旧「WARN trace
   append/flush failed」文本不再由 ai6 产生。
