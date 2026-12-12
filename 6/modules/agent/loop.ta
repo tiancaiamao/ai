@@ -1177,9 +1177,18 @@ fn run_tools(st, calls, usage, owner, synthetic) {
 
 
 
-fn error_result(st) {
-  types.LoopResult("error", llm.Message("assistant", "", "", nil, ""),
-    false, false, st_seq(st), st_messages(st))
+// 错误终态：assistant 消息必须携带失败说明并落 WAL。对齐原版
+// sanitizeMessageForNonSuccessStopReason：非成功终止的 assistant 消息若为空，
+// UI 与 session 持久化都只见一条静默空行，事后无法从 WAL 还原失败原因
+//（曾导致 run a1797074491309-66686-1 三次 transport 失败在 WAL 完全不可见）。
+fn error_result(st, message) {
+  let assistant = llm.Message("assistant", message, "", nil, "")
+  let withAnswer = st_with_messages(st,
+    list.append(st_messages(st), cons(assistant, nil)))
+  let next = append_wal(withAnswer, "assistant", message, "", nil,
+    message == "", "")
+  types.LoopResult("error", assistant, false, false, st_seq(next),
+    st_messages(next))
 }
 
 // context_length：向外层申请一次性恢复许可；外层拒绝则走 R6.7，不再重试。
@@ -1191,7 +1200,7 @@ fn recover_context(st, owner, kind, message, synthetic) {
         compact_history(st, owner, "context_limit_recovery", synthetic)
       } else {
         emit(st, types.Error(message, kind))
-        error_result(st)
+        error_result(st, message)
       }
     }
         InnerCancel(_, _) -> cancelled_result(st, false, "")
@@ -1225,7 +1234,7 @@ fn consume(st, streamer, owner, synthetic) {
         recover_context(st, owner, kind, message, synthetic)
       } else {
         emit(st, types.Error(message, kind))
-        error_result(st)
+        error_result(st, message)
       }
     }
   }
@@ -1596,7 +1605,7 @@ fn compact_history(st, owner, source, synthetic) {
           context.Force -> {
             emit(st, types.Error("compact-llm-failed",
               "context still over hard limit after failed compaction"))
-            error_result(st)
+            error_result(st, "context still over hard limit after failed compaction")
           }
           _ -> send_request(st_with_check(st, 0), owner, synthetic)
         }

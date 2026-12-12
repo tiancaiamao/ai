@@ -499,13 +499,15 @@ fn attempt_request(req, caller, deps, attempt, start) {
             result.Ok(_) -> match read_head(caller, conn, deps, "", start) {
               result.Err(msg) -> {
                 let _ = socket_close(deps, conn)
-                if msg == "timeout" || msg == "total timeout" {
+                                if msg == "timeout" || msg == "total timeout" {
                   // R2.11：头阶段超时尚无事件发射给 caller，可整流重试
                   //（timeout 在 providers 记为可重试，上限 1）。
                   retry("timeout", 0, msg, deps, req, caller, attempt, start)
                 } else {
-                  send(caller, types.Error("transport", msg))
-                  true
+                  // 其余头阶段读错误（含对端提前 EOF/连接重置）同样发生在任何
+                  // delta 发射之前，可整流重试——与 connect 失败路径同理；
+                  // transport 记为可重试且此路径零 delta，不产生重复输出。
+                  retry("transport", 0, msg, deps, req, caller, attempt, start)
                 }
               }
               result.Ok(option.None) -> true

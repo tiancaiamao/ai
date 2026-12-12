@@ -38,8 +38,9 @@
   "turn_end_reasons": [
    "error"
   ],
-  "wal_messages": [
-   "user"
+    "wal_messages": [
+   "user",
+   "assistant"
   ],
   "trace_events": [
    "prompt|B|id-2||",

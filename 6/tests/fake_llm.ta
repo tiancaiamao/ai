@@ -202,11 +202,15 @@ fn stream_one(conn, sc, observer) {
           // 写侧故障向量走 serve_n 专用分支，不读取请求。
           stream_no_read(conn, 500)
           true
-        } else if mode == "silent" {
+                } else if mode == "silent" {
 
           // 头阶段 chunk 超时向量：连响应头都不写。
           stream_silent(conn, 500)
           true
+        } else if mode == "reset" {
+          // 头阶段非超时读错误向量：读完请求后立即断开不写任何字节，
+          // 客户端 read_head 得到 EOF（非超时），验证整流重试。
+          false
         } else if mode == "head-then-silent" {
           // 流中总时限超时向量：写完头 + 一帧后沉默。
           write_all(conn, sse_head()) && write_all(conn, body) && stream_silent(conn, 500)
