@@ -476,25 +476,36 @@ def check_trace(run_dir, decoder):
             if key not in ev:
                 stop('trace perfetto event %d missing %s' % (i, key))
     biz_perf = [e for e in perf_events
-                if isinstance(e.get('args'), dict) and 'payload' in e['args']]
+                if e.get('name') in {p['name'] for p in payloads}
+                and e.get('cat') in {p['cat'] for p in payloads}]
     if len(biz_perf) != len(payloads):
         stop('trace perfetto business count: got=%d want=%d'
              % (len(biz_perf), len(payloads)))
     for i, (payload, ev) in enumerate(zip(payloads, biz_perf), 1):
-        want_ph = payload['phase'] if payload['phase'] in ('X', 'B', 'i', 'E') else 'i'
+        want_ph = payload['phase'] if payload['phase'] in ('X', 'B', 'I', 'E') else 'I'
         for key, want in (('name', payload['name']), ('cat', payload['cat']),
-                          ('ph', want_ph)):
+                          ('ph', want_ph), ('pid', 1), ('tid', 1)):
             if ev.get(key) != want:
                 stop('trace perfetto business %d %s: got=%r want=%r'
                      % (i, key, ev.get(key), want))
-        if ev['args']['payload'] != payload:
-            stop('trace perfetto business %d lost payload' % i)
+        if ev.get('args') != payload.get('fields', {}):
+            stop('trace perfetto business %d lost fields-as-args' % i)
+        if want_ph == 'I' and ev.get('s') != 't':
+            stop('trace perfetto business %d instant missing scope' % i)
+        if want_ph == 'X':
+            want_dur = payload.get('fields', {}).get('dur_ms',
+                       payload.get('fields', {}).get('duration_ms', 0)) * 1000
+            if want_dur and ev.get('dur') != want_dur:
+                stop('trace perfetto business %d dur: got=%r want=%r'
+                     % (i, ev.get('dur'), want_dur))
     perf_pairs = {(e['name'], e['ph']) for e in biz_perf}
     for pair in (('turn', 'B'), ('turn', 'E')):
         if pair not in perf_pairs:
             stop('trace perfetto missing %r; got=%r' % (pair, sorted(perf_pairs)))
     jsonl_parks = [r for r in rows if r.get('kind') == 'park']
-    perf_parks = [e for e in perf_events if e.get('name') == 'park']
+    perf_parks = [e for e in perf_events
+                  if e.get('name') == 'park' and e.get('ph') == 'I'
+                  and e.get('s') == 't']
     if len(perf_parks) != len(jsonl_parks):
         stop('trace perfetto park count: got=%d want=%d'
              % (len(perf_parks), len(jsonl_parks)))
