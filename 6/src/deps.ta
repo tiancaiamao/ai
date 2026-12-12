@@ -3048,12 +3048,9 @@ fn resume_meta_cwd(home, id) {
 pub fn cmd_resume(home, sid_box, store, sref, agent, busy, cwd_set, session_set, args) {
 
   let id = str.trim(args)
-  let sessions = match fs_lib.list_dir(cmd_session_root(home)) {
-    result.Ok(xs) -> xs
-    result.Err(_) -> nil
-  }
   if str.length(id) == 0 {
-    // G8.2：无参只列快照，workspace/role/时间来自 meta.json（缺 meta 降级读 header）。
+    // G8.2：无参只列快照（index/name/messages/updatedAt 来自 meta.json，
+    // 缺 meta 降级读 header；字段缺省显示 "-"，不数 WAL 行数）。
     result.Ok(session_catalog.format(
       session_catalog.snapshot(session_catalog_fs(), cmd_session_root(home))))
 
@@ -3061,32 +3058,68 @@ pub fn cmd_resume(home, sid_box, store, sref, agent, busy, cwd_set, session_set,
     // W8-D3：agent 在途 turn（含 follow-up 队列）时拒绝，不排队不覆盖——
     // 此时切 sid_box 会立刻改 WAL 写入目标与压缩 shape（原版仅 idle 水合）。
     result.Err("agent is busy; /resume rejected")
-  } else if list.member(id, sessions) {
+  } else {
+    // 选择语义对齐原版 handleResume（rpc_session_handlers.go:145-176）：
+    // 纯数字且落在列表 index 范围内 → 按序选择；否则按 id 目录名精确匹配。
+    // 与原版的差异：原版 strconv.Atoi 成功就当 index（会话 id 恰为纯数字时
+    // 被误判、越界报错）；ai6 先做范围校验，越界数字回退按 id 匹配（数字 id
+    // 如 "187" 可直选）。偏离登记 tests/ORIGIN.md。
+    match resolve_resume_id(home, id) {
+      result.Err(msg) -> result.Err(msg)
+      result.Ok(sid) -> {
         // S5 ①：切 session（sid_box + store + server 同步；W4-6 唯一切换入口）。
-    let _ = switch_session_id(sid_box, store, id)
-    // H3：只在 sid 校验通过、切换成功后刷新 run.json；busy/未命中分支不写。
-    let _ = session_set(id)
-    // S5 ②：恢复 CWD 到 meta_cwd cell（后续工具 cwd 与 prefix cwd 都读它）。
-    let cwd = resume_meta_cwd(home, id)
-    if str.length(cwd) > 0 { cwd_set(cwd) } else { 0 }
-    // S5 ③④：wrapper 内 recompute（新 sid+cwd）+ ensure_fully_loaded →
-    // decode_history → hydrate_full（复用 W4-5 ACP 链路）。
-    let state = session_actor.ensure_fully_loaded(store)
-    let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
-    let note = match hydrate.decode_history(state) {
-      result.Err(err) -> {
-        // 解码失败不回切：WAL 目标已定；wrapper 走旧消息只重算 deps（新 sid）。
-        let _ = send(agent, AgentSessionSwitch(id))
-        str.concat("; hydrate decode failed: ", hydrate.error_kind(err))
-      }
-      result.Ok(hs) -> {
-        let _ = send(agent, AgentResumeHydrated(hs, seq))
-        ""
+        let _ = switch_session_id(sid_box, store, sid)
+        // H3：只在 sid 校验通过、切换成功后刷新 run.json；busy/未命中分支不写。
+        let _ = session_set(sid)
+        // S5 ②：恢复 CWD 到 meta_cwd cell（后续工具 cwd 与 prefix cwd 都读它）。
+        let cwd = resume_meta_cwd(home, sid)
+        if str.length(cwd) > 0 { cwd_set(cwd) } else { 0 }
+        // S5 ③④：wrapper 内 recompute（新 sid+cwd）+ ensure_fully_loaded →
+        // decode_history → hydrate_full（复用 W4-5 ACP 链路）。
+        let state = session_actor.ensure_fully_loaded(store)
+        let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
+        let note = match hydrate.decode_history(state) {
+          result.Err(err) -> {
+            // 解码失败不回切：WAL 目标已定；wrapper 走旧消息只重算 deps（新 sid）。
+            let _ = send(agent, AgentSessionSwitch(sid))
+            str.concat("; hydrate decode failed: ", hydrate.error_kind(err))
+          }
+          result.Ok(hs) -> {
+            let _ = send(agent, AgentResumeHydrated(hs, seq))
+            ""
+          }
+        }
+        let _ = send(current_server(sref), ctl_server.ServerSession(sid))
+        result.Ok(str.concat(str.concat("Resumed session: ", sid), note))
       }
     }
-    let _ = send(current_server(sref), ctl_server.ServerSession(id))
-    result.Ok(str.concat(str.concat("Resumed session: ", id), note))
-  } else { result.Err(str.concat("session not found: ", id)) }
+  }
+}
+
+// /resume 选择解析：id 精确命中目录名优先（与列表无关，O(1)）；否则在
+// snapshot 排序结果（updatedAt 升序 + id 破平局，与显示序一致）上做 index
+// 寻址。不能拿 fs list_dir 序当 index——readdir 顺序不保证、与显示无关。
+fn resolve_resume_id(home, id) {
+  let ids = match fs_lib.list_dir(cmd_session_root(home)) {
+    result.Ok(xs) -> xs
+    result.Err(_) -> nil
+  }
+  if list.member(id, ids) {
+    result.Ok(id)
+  } else {
+    let sorted = list.map(session_catalog.row_id,
+      session_catalog.snapshot(session_catalog_fs(), cmd_session_root(home)))
+    let n = list.length(sorted)
+    match strconv.str_to_int(id, 10) {
+      result.Ok(i) ->
+        if i >= 0 && i < n {
+          result.Ok(list.nth(sorted, i))
+        } else {
+          result.Err(str.concat("session not found: ", id))
+        }
+      result.Err(_) -> result.Err(str.concat("session not found: ", id))
+    }
+  }
 }
 
 fn cmd_new_session(home, sid_box, store, sref, agent, ids) {

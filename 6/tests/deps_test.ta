@@ -2825,6 +2825,7 @@ pub fn main() {
     w81_resume_busy_vector() +
     w82_unknown_sid_unchanged_vector() +
     w81_resume_cwd_fallback_vector() +
+    w82_resume_index_select_vector() +
     w81_resume_tool_cwd_vector() +
     w81_wrapper_hydrate_full_chain_vector() +
     w81_wrapper_compacted_vector()
@@ -3314,6 +3315,55 @@ fn w81_resume_cwd_fallback_vector() {
     match res2 { result.Ok(_) -> true; result.Err(_) -> false }, true) +
   harness.expect_str("W8-1/cwd-fallback: missing meta keeps current cwd",
     deps.sid_box_get(cwd_box2), "")
+}
+
+// 用户验收场景（resume 可读性重排）：列表 index 与显示序一致；
+// 纯数字 id 越界时回退按 id 匹配、仍不命中报 not found（原版 strconv.Atoi
+// 会把纯数字 id 误判成 index 且越界即报错）。
+fn w82_resume_index_select_vector() {
+  let home = w81_real_meta("indexsel", w81_meta_json("/tmp/ai6-w81-cwd", ""))
+  // 再造一个 updatedAt 更晚的 w81-z，使快照序 = [w81-next, w81-z]；
+  // index 1 应选中 w81-z（显示序 = 列表序 = 选择序）。
+  let dir_z = path.join(deps.session_root(home), "w81-z")
+  let _ = fs_lib.mkdir_p(dir_z)
+  let _ = fs_lib.write_sync(path.join(dir_z, "meta.json"),
+    "{\"id\":\"w81-z\",\"name\":\"zed\",\"updatedAt\":\"2026-11-21T00:01:00Z\"}")
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let agent = w81_agent_new()
+  let sref = deps.server_ref_new(w81_server_new())
+  // index 1 = w81-z（updatedAt 更晚）。它的 meta 无 currentWorkdir/workspace
+  // → cwd 保持不变；cwd 断言改用 index 0（w81-next，meta 带 currentWorkdir）。
+  let cwd_box = deps.sid_box_new("")
+  let res0 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 },
+    fn(_) { 0 }, "0")
+  let ok0 = match res0 {
+    result.Ok(s) -> str.index_of(s, "w81-next") >= 0
+    result.Err(_) -> false
+  }
+  let res1 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "1")
+  let ok1 = match res1 {
+    result.Ok(s) -> str.index_of(s, "w81-z") >= 0
+    result.Err(_) -> false
+  }
+  // 纯数字越界（index 9 不存在）→ not found，不崩、不切换。
+  let res2 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "9")
+  let err2 = match res2 { result.Err(e) -> e; result.Ok(_) -> "<ok>" }
+  // 非数字且目录不存在 → not found。
+  let res3 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "zed-not-a-dir")
+  let err3 = match res3 { result.Err(e) -> e; result.Ok(_) -> "<ok>" }
+  harness.expect_bool("W8-2/index-select: index 1 resolves to w81-z", ok1, true) +
+  harness.expect_bool("W8-2/index-select: index 0 resolves to w81-next", ok0, true) +
+  harness.expect_str("W8-2/index-select: cwd hydrated from index-0 meta",
+    deps.sid_box_get(cwd_box), "/tmp/ai6-w81-cwd") +
+  harness.expect_bool("W8-2/index-select: out-of-range index is not found",
+    str.index_of(err2, "not found") >= 0, true) +
+  harness.expect_bool("W8-2/index-select: unknown name is not found",
+    str.index_of(err3, "not found") >= 0, true)
 }
 
 // W8-1 wrapper 侧（S5③④/O5）：AgentResumeHydrated 后 wrapper recompute（新 sid 的
