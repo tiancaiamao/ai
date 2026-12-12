@@ -475,6 +475,32 @@ def check_trace(run_dir, decoder):
         for key in ('name', 'cat', 'ph', 'ts', 'pid', 'tid'):
             if key not in ev:
                 stop('trace perfetto event %d missing %s' % (i, key))
+    biz_perf = [e for e in perf_events
+                if isinstance(e.get('args'), dict) and 'payload' in e['args']]
+    if len(biz_perf) != len(payloads):
+        stop('trace perfetto business count: got=%d want=%d'
+             % (len(biz_perf), len(payloads)))
+    for i, (payload, ev) in enumerate(zip(payloads, biz_perf), 1):
+        want_ph = payload['phase'] if payload['phase'] in ('X', 'B', 'i', 'E') else 'i'
+        for key, want in (('name', payload['name']), ('cat', payload['cat']),
+                          ('ph', want_ph)):
+            if ev.get(key) != want:
+                stop('trace perfetto business %d %s: got=%r want=%r'
+                     % (i, key, ev.get(key), want))
+        if ev['args']['payload'] != payload:
+            stop('trace perfetto business %d lost payload' % i)
+    perf_pairs = {(e['name'], e['ph']) for e in biz_perf}
+    for pair in (('turn', 'B'), ('turn', 'E')):
+        if pair not in perf_pairs:
+            stop('trace perfetto missing %r; got=%r' % (pair, sorted(perf_pairs)))
+    jsonl_parks = [r for r in rows if r.get('kind') == 'park']
+    perf_parks = [e for e in perf_events if e.get('name') == 'park']
+    if len(perf_parks) != len(jsonl_parks):
+        stop('trace perfetto park count: got=%d want=%d'
+             % (len(perf_parks), len(jsonl_parks)))
+    if any(e.get('name') == 'child' for e in perf_events):
+        stop('trace perfetto still emits misnamed child events')
+
     print('TRACE-OK files=%d decoded=%d biz=%d perfetto_events=%d'
           % (len(files), len(rows), len(payloads), len(perf_events)))
 

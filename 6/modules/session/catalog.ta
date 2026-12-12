@@ -8,23 +8,28 @@ import "tinyactor:lib/str" as str
 import "ai6:modules/session/actor" as actor
 
 pub type SessionRow {
-  SessionRow(id : String, workspace : String, role : String, updated_at : String)
+  SessionRow(id : String, name : String, role : String, updated_at : String,
+    messages : Int)
 }
 
 pub fn row_id(r) {
-  match r { SessionRow(id, _, _, _) -> id }
+  match r { SessionRow(id, _, _, _, _) -> id }
 }
 
-pub fn row_workspace(r) {
-  match r { SessionRow(_, workspace, _, _) -> workspace }
+pub fn row_name(r) {
+  match r { SessionRow(_, name, _, _, _) -> name }
 }
 
 pub fn row_role(r) {
-  match r { SessionRow(_, _, role, _) -> role }
+  match r { SessionRow(_, _, role, _, _) -> role }
 }
 
 pub fn row_updated_at(r) {
-  match r { SessionRow(_, _, _, updated_at) -> updated_at }
+  match r { SessionRow(_, _, _, updated_at, _) -> updated_at }
+}
+
+pub fn row_messages(r) {
+  match r { SessionRow(_, _, _, _, messages) -> messages }
 }
 
 fn fs_read(fs, p) {
@@ -48,7 +53,14 @@ fn join_path(root, name, leaf) {
   str.concat(root, str.concat("/", str.concat(name, str.concat("/", leaf))))
 }
 
+// name 解析对齐原版 ResolveSessionName（pkg/session/helpers.go:53）：meta.name
+// 缺失时回退 id（目录名）；header 降级行没有 name，也回退 id。
+fn pick_name(meta_name, id) {
+  if str.length(meta_name) > 0 { meta_name } else { id }
+}
+
 // 无 meta.json 时只预读 header 窗口（S12：不因列表读整个 WAL）。
+// header 路径无 messageCount（数行数 = O(n)，违反 S12）——置 -1，渲染为 "-"。
 fn header_row(fs, root, name) {
   let head = fs_read_range(fs, join_path(root, name, "messages.jsonl"), 0, 4096)
   if null?(head) {
@@ -62,8 +74,8 @@ fn header_row(fs, root, name) {
       result.Ok(v) -> if text_field(v, "type") != "session" {
         nil
       } else {
-        cons(SessionRow(name, text_field(v, "cwd"), "",
-          text_field(v, "timestamp")), nil)
+        cons(SessionRow(name, name, "",
+          text_field(v, "timestamp"), -1), nil)
       }
     }
   }
@@ -79,8 +91,10 @@ fn meta_row(fs, root, name) {
       result.Ok(v) -> if json.is_object(v) == false {
         header_row(fs, root, name)
       } else {
-        cons(SessionRow(name, text_field(v, "workspace"), text_field(v, "role"),
-          text_field(v, "updatedAt")), nil)
+        let mc = json.object_get(v, "messageCount")
+        cons(SessionRow(name, pick_name(text_field(v, "name"), name),
+          text_field(v, "role"), text_field(v, "updatedAt"),
+          if json.is_int(mc) { json.int_value(mc) } else { -1 }), nil)
       }
     }
   }
@@ -97,12 +111,36 @@ pub fn snapshot(fs, root) {
     list.flat_map(fn(name) { meta_row(fs, root, name) }, fs_list_dir(fs, root)))
 }
 
-pub fn format_row(r) {
-  str.concat("  ", str.concat(row_id(r), str.concat("  workspace=",
-    str.concat(row_workspace(r), str.concat("  role=",
-      str.concat(row_role(r), str.concat("  updatedAt=", row_updated_at(r))))))))
+// 时间显示截到分钟（前 16 个字符 = "YYYY-MM-DDTHH:MM"），秒/毫秒/时区
+// 噪音不进列表（用户验收：找会话只需要分钟精度）；输入保证 RFC3339。
+fn minute(ts) {
+  if str.length(ts) >= 16 { str.char_slice(ts, 0, 16) } else { ts }
+}
+
+// messageCount < 0 表示来源没有该字段（header 降级 / 旧 meta），显示 "-"；
+// 不现场数 WAL 行数 —— 那是 O(n)，列表要守 S12（每个目录只读 meta/header）。
+fn count_or_dash(messages) {
+  if messages < 0 { "-" } else { str.from_int(messages) }
+}
+
+fn role_or_dash(role) {
+  if str.length(role) > 0 { role } else { "-" }
+}
+
+// 行序 index 即 /resume <index> 的选择参数（对齐原版 renderSessionsTable：
+// display index = updatedAt 升序的列表下标）。
+pub fn format_row(pair) {
+  match pair { list.Zip(i, r) ->
+    str.concat(str.from_int(i), str.concat(": ", str.concat(row_name(r),
+      str.concat("\n    id: ", str.concat(row_id(r),
+        str.concat("  updated: ", str.concat(minute(row_updated_at(r)),
+          str.concat("  messages: ", str.concat(count_or_dash(row_messages(r)),
+            str.concat("  role: ", role_or_dash(row_role(r))))))))))))
+  }
 }
 
 pub fn format(rows) {
-  str.concat("Sessions:\n", str.join(list.map(format_row, rows), "\n"))
+  str.concat("Sessions:\n", str.concat(
+    str.join(list.map(format_row, list.zip(list.range(0, list.length(rows)), rows)), "\n"),
+    "\n\nUsage:\n  - /resume <index|id|name>"))
 }

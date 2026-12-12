@@ -1757,14 +1757,15 @@ fn run_resume_list(path) {
   let rows = catalog.snapshot(fake_session.fs(ff), root)
     let want = arr_of(e, "rows")
   vec_list(v, path, "ids", list.map(catalog.row_id, rows),
-
     list.map(fn(x) { js(x, "id", "") }, want)) +
-  vec_list(v, path, "workspaces", list.map(catalog.row_workspace, rows),
-    list.map(fn(x) { js(x, "workspace", "") }, want)) +
+  vec_list(v, path, "names", list.map(catalog.row_name, rows),
+    list.map(fn(x) { js(x, "name", "") }, want)) +
   vec_list(v, path, "roles", list.map(catalog.row_role, rows),
     list.map(fn(x) { js(x, "role", "") }, want)) +
   vec_list(v, path, "updatedAt", list.map(catalog.row_updated_at, rows),
     list.map(fn(x) { js(x, "updatedAt", "") }, want)) +
+  vec_list(v, path, "messages", list.map(fn(m) { str.from_int(catalog.row_messages(m)) }, rows),
+    list.map(fn(x) { str.from_int(int_field(x, "messages")) }, want)) +
   vec_str(v, path, "formatted snapshot", catalog.format(rows), js(e, "format", "")) +
   vec_bool(v, path, "no-meta path reads only bounded header window",
     list.member(4096, fake_session.fs_range_lengths(ff)), true)
