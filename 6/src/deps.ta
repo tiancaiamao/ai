@@ -3096,9 +3096,12 @@ pub fn cmd_resume(home, sid_box, store, sref, agent, busy, cwd_set, session_set,
   }
 }
 
-// /resume 选择解析：id 精确命中目录名优先（与列表无关，O(1)）；否则在
-// snapshot 排序结果（updatedAt 升序 + id 破平局，与显示序一致）上做 index
-// 寻址。不能拿 fs list_dir 序当 index——readdir 顺序不保证、与显示无关。
+// /resume 选择解析：id 精确命中目录名优先（与列表无关，O(1)）；未命中回退
+// name 匹配（meta.json.name，对齐原版 handleResume 的 s.Name == arg 二次
+// 匹配，rpc_session_handlers.go:158-163）；数字且在 snapshot 排序结果
+// （updatedAt 升序 + id 破平局，与显示序一致）范围内 → index 寻址。
+// 不能拿 fs list_dir 序当 index——readdir 顺序不保证、与显示无关。
+// 纯数字越界回退按 id 匹配（修复原版 Atoi 误判数字 id 的缺陷，ORIGIN 登记）。
 fn resolve_resume_id(home, id) {
   let ids = match fs_lib.list_dir(cmd_session_root(home)) {
     result.Ok(xs) -> xs
@@ -3107,17 +3110,24 @@ fn resolve_resume_id(home, id) {
   if list.member(id, ids) {
     result.Ok(id)
   } else {
-    let sorted = list.map(session_catalog.row_id,
-      session_catalog.snapshot(session_catalog_fs(), cmd_session_root(home)))
-    let n = list.length(sorted)
-    match strconv.str_to_int(id, 10) {
-      result.Ok(i) ->
-        if i >= 0 && i < n {
-          result.Ok(list.nth(sorted, i))
-        } else {
-          result.Err(str.concat("session not found: ", id))
-        }
-      result.Err(_) -> result.Err(str.concat("session not found: ", id))
+    let rows = session_catalog.snapshot(session_catalog_fs(), cmd_session_root(home))
+    let named = list.filter(fn(r) {
+      session_catalog.row_name(r) == id && !(session_catalog.row_id(r) == id)
+    }, rows)
+    if list.length(named) > 0 {
+      result.Ok(session_catalog.row_id(list.nth(named, 0)))
+    } else {
+      let sorted = list.map(session_catalog.row_id, rows)
+      let n = list.length(sorted)
+      match strconv.str_to_int(id, 10) {
+        result.Ok(i) ->
+          if i >= 0 && i < n {
+            result.Ok(list.nth(sorted, i))
+          } else {
+            result.Err(str.concat("session not found: ", id))
+          }
+        result.Err(_) -> result.Err(str.concat("session not found: ", id))
+      }
     }
   }
 }
