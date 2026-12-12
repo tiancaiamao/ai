@@ -1356,17 +1356,16 @@ fn main() {
   let f11 = f10 + run_connect_retry_vector("tests/vectors/llm/transport/connect-retry.json")
   let f12 = f11 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
   let f13 = f12 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
-  let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
-  let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
+    let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
   let f15 = f14 + run_head_reset_vector("tests/vectors/llm/transport/head-reset-retry.json")
   if f15 == 0 {
     print("PASS (34 llm vectors)")
   } else {
-    // f14 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // f15 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
         print(str.concat("FAILURES: ", str.from_int(f15)))
-    // P1 修复（review #458）：必须传最后一个累加器 f13→f14，否则只有 f14
-    // 那一项失败时进程仍退出 0，CI 不会变红。
-    harness.finish("llm", f14)
+    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f15），
+    // 否则只有最后一项失败时进程仍退出 0，CI 不会变红。
+    harness.finish("llm", f15)
   }
 }

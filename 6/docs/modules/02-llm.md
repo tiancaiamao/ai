@@ -72,7 +72,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 - **R2.7** 错误分类（来自 `pkg/llm/errors.go`）：429 或 body 含 rate limit 关键词 → `rate_limit`；context length → `context_length`；reasoning content required → `reasoning_required`（可重试）；500/502/503/504 → `api` 且可重试；其余 → `api` 不可重试。
 - **R2.8** 可重试错误按 `base_delay_ms * 2^n` 退避（测试注入 sleep=0，因此只观察重试次数）；上限按错误类别：通用 1 次、`rate_limit` 8 次、`reasoning_required` 2 次（对齐 `pkg/agent/llm_retry.go`）。超过上限后发 `Error(kind, message)`。
 - **R2.9** 连接中途 EOF / TLS 错误 → `Error("transport", ...)`；不向 caller 发送 `Done`。
-- **R2.9b**（connect-retry，运行事故 run a1796471943638 驱动）`connect` 失败发生在任何 delta 发射之前，按可重试错误整流重试（同 R2.8 退避与上限，默认重试 1 次），重试耗尽后发 `Error("transport", <原因>)`；对齐原版 agent 层 auto-retry（`pkg/agent/agent.go` SetAutoRetry / `pkg/agent/llm_retry.go`）对瞬态连接故障的容错 —— 单次 connect 抖动不再杀死整个 turn。读/写中途的 transport 错误不走本规则（已有 delta，不可整流，仍按 R2.9 终态）。错误文案带具体原因：`deps` 适配层（`src/deps.ta connect_reason`）把 `tcp.NetErr` 映射为 `dns lookup failed: <host>` / `connection refused: <host>:<port>` / `timeout after <ms>ms: <host>:<port>` / `errno <n>`，对齐原版 `pkg/llm/client.go:197-201` 的可诊断文案。
+- **R2.9b**（connect-retry，运行事故 run a1796471943638 驱动）`connect` 失败发生在任何 delta 发射之前，按可重试错误整流重试（同 R2.8 退避与上限，默认重试 1 次），重试耗尽后发 `Error("transport", <原因>)`；对齐原版 agent 层 auto-retry（`pkg/agent/agent.go` SetAutoRetry / `pkg/agent/llm_retry.go`）对瞬态连接故障的容错 —— 单次 connect 抖动不再杀死整个 turn。**头阶段读错误（响应头到达前的 EOF/连接重置等非超时读失败，run a1797074491309-66686-1 驱动）同样发生在任何 delta 发射之前，走同一整流重试路径**。读/写中途的 transport 错误不走本规则（已有 delta，不可整流，仍按 R2.9 终态）。错误文案带具体原因：`deps` 适配层（`src/deps.ta connect_reason`）把 `tcp.NetErr` 映射为 `dns lookup failed: <host>` / `connection refused: <host>:<port>` / `timeout after <ms>ms: <host>:<port>` / `errno <n>`，对齐原版 `pkg/llm/client.go:197-201` 的可诊断文案。
 - **R2.10** 取消：`cancel` 到达后停止写 socket、终止 actor，发 `Error("cancelled","...")`；已在途的 delta 不再发送。
 - **R2.11** 一次 LLM 请求的时限契约（锚点：原版 `pkg/agent/loop.go:24-25` ChunkTimeout=120s / TotalTimeout=600s，`pkg/llm/client.go:181-195` 的 `client.Timeout = remaining`；Go stdlib `net/http/client.go:90-94` 说明该 Timeout 覆盖连接、请求体写出与响应体读取）：
   - `LLMDeps` 注入 `now`（毫秒时钟）、`chunkTimeoutMs`（单次读 chunk 间隔上限）、`totalTimeoutMs`（整流总时限）；两者为 0 表示该层禁用。
@@ -151,7 +151,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 | R2.6 | `llm/sse/simple-delta`, `llm/sse/tool-delta`, `llm/sse/thinking` |
 | R2.7–R2.8 | `llm/error/rate-limit`, `llm/error/rate-limit-exhaust`, `llm/error/context-length`, `llm/error/reasoning-required` |
 | R2.9 | `llm/error/mid-stream-eof` |
-| R2.9b | `llm/transport/connect-retry` |
+| R2.9b | `llm/transport/connect-retry`, `llm/transport/head-reset-retry` |
 | R2.10 | `llm/cancel` |
 | R2.11 | `llm/transport/head-chunk-timeout`, `llm/transport/head-timeout-shared-budget`, `llm/transport/total-timeout`, `llm/transport/write-no-read-timeout` |
 

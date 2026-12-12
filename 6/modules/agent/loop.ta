@@ -1182,11 +1182,14 @@ fn run_tools(st, calls, usage, owner, synthetic) {
 // UI 与 session 持久化都只见一条静默空行，事后无法从 WAL 还原失败原因
 //（曾导致 run a1797074491309-66686-1 三次 transport 失败在 WAL 完全不可见）。
 fn error_result(st, message) {
-  let assistant = llm.Message("assistant", message, "", nil, "")
+  // 流中错误时 st_text 已有部分输出（用户已见）：对齐原版 sanitize
+  // 语义——保留部分文本，仅在为空时以失败说明替代。
+  let text = if st_text(st) == "" { message } else { st_text(st) }
+  let assistant = llm.Message("assistant", text, "", nil, "")
   let withAnswer = st_with_messages(st,
     list.append(st_messages(st), cons(assistant, nil)))
-  let next = append_wal(withAnswer, "assistant", message, "", nil,
-    message == "", "")
+  let next = append_wal(withAnswer, "assistant", text, "", nil,
+    text == "", "")
   types.LoopResult("error", assistant, false, false, st_seq(next),
     st_messages(next))
 }

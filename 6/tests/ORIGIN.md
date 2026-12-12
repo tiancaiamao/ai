@@ -2699,7 +2699,10 @@ TurnEnd 无论成败都 AddMessage）并经 `append_wal` 落一条 assistant 行
 **与原版的偏离（登记）**：原版 sanitize 写入的是按 stopReason 查表的通用文案
 （如 "[Error] The request failed. Please try again."）；ai6 的错误在 transport 层
 已带具体原因（EOF/errno/dns，见 `connect_reason`），故 WAL 行直接落具体错误文本
-而非通用文案——事故取证价值更高，且与 live `Error` 事件文本一致。stopReason 落
+而非通用文案——事故取证价值更高，且与 live `Error` 事件文本一致。流中错误时
+`st_text` 已有部分输出（用户已见）：对齐原版 sanitize 的「保留部分文本、仅空时
+替代」语义，WAL 行落部分文本而非错误说明（live Error 事件仍带原因，不丢失）。
+stopReason 落
 `stop`（`append_wal_payload` 的 assistant 无 calls 分支），非原版的 `error`——
 沿用外层 max_turns 分支既有的 WAL 行形状（"max turns reached" 文本行 stopReason
 同为 stop），不为此扩 WAL 格式。
