@@ -67,7 +67,7 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 ## 5. 断言与产物契约
 
 - run 目录产物：`trace-000000.bin … trace-NNNNNN.bin`（二进制文件环，
-  每文件自描述头，默认 4 × 1 MiB；非 serve 装配落 `~/.ai/traces/`），
+  每文件自描述头，ai6 配 256 × 1 MiB；非 serve 装配落 `~/.ai/traces/`），
   取代 `trace.jsonl + trace.perfetto.json + state` 三件套。
 - 断言流程：`tools/trace_decode [--perfetto] <trace-*.bin>` → jsonl/perfetto
   → 在解码产物上跑现有断言（B/E 配对、字段齐全、`turn E`/`_turn_end`

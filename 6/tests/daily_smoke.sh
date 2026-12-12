@@ -506,6 +506,11 @@ def check_trace(run_dir, decoder):
     for pair in (('turn', 'B'), ('turn', 'E')):
         if pair not in perf_pairs:
             stop('trace perfetto missing %r; got=%r' % (pair, sorted(perf_pairs)))
+    from collections import Counter
+    begun = Counter(e['name'] for e in biz_perf if e['ph'] == 'B')
+    ended = Counter(e['name'] for e in biz_perf if e['ph'] == 'E')
+    if begun != ended:
+        stop('trace perfetto unbalanced B/E: got=%r want=%r' % (dict(begun), dict(ended)))
     jsonl_parks = [r for r in rows if r.get('kind') == 'park']
     perf_parks = [e for e in perf_events
                   if e.get('name') == 'park' and e.get('ph') == 'i'

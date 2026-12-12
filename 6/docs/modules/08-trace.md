@@ -58,8 +58,8 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - 一个进程一条流：runtime（sched/gc）与业务（llm/tool/event/log）共用 C 侧
   单写者线程与同一文件环；不存在融合工具、pid join 或 tid 分段。
 - `set_sink` 由 `src/deps.ta` 的 `build_common` 在 run 目录确定后调用一次
-  （默认 4 × 1 MiB）；第二个调用失败。runtime 组出厂关闭，`enable/set` 后
-  从 enable 时刻开始记录。
+  （ai6 配 256 × 1 MiB，避免长 run 的 span 在观察窗口内被覆盖）；第二个
+  调用失败。runtime 组出厂关闭，`enable/set` 后从 enable 时刻开始记录。
 - `emit` 是业务侧同步序列化 + 入队，不阻塞等落盘；`flush()` 阻塞排空 + fsync，
   只在测试断言前、ctl shutdown 和 `ai acp` stdio EOF 退出前调用，业务 turn
   路径不 flush。关停时 `dropped()` 非 0 会写 warn/STDERR。

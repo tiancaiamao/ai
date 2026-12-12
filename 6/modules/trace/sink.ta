@@ -35,7 +35,8 @@ pub fn actor_spawn_event(pid, role) {
 }
 
 // 进程级 sink 一进程只能设置一次，由 build_common 在 run 目录确定后调用。
-pub fn set_sink(dir) { ta_trace.set_sink(dir, 0, 0) }
+// 256 × 1 MiB 的预算让一次长 run 的 span 不会在观察窗口内被覆盖。
+pub fn set_sink(dir) { ta_trace.set_sink(dir, 256, 1048576) }
 
 // runtime 组（sched/gc）由 C sink 自己过滤；业务组不进这里。
 pub fn set_runtime(names) { ta_trace.set(names) }
