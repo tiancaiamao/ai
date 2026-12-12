@@ -475,6 +475,8 @@ def check_trace(run_dir, decoder):
         for key in ('name', 'cat', 'ph', 'ts', 'pid', 'tid'):
             if key not in ev:
                 stop('trace perfetto event %d missing %s' % (i, key))
+        if not isinstance(ev['ts'], int):
+            stop('trace perfetto event %d ts not integer microseconds' % i)
     biz_perf = [e for e in perf_events
                 if e.get('name') in {p['name'] for p in payloads}
                 and e.get('cat') in {p['cat'] for p in payloads}]
@@ -482,7 +484,9 @@ def check_trace(run_dir, decoder):
         stop('trace perfetto business count: got=%d want=%d'
              % (len(biz_perf), len(payloads)))
     for i, (payload, ev) in enumerate(zip(payloads, biz_perf), 1):
-        want_ph = payload['phase'] if payload['phase'] in ('X', 'B', 'I', 'E') else 'I'
+        want_ph = payload['phase'] if payload['phase'] in ('X', 'B', 'I', 'E') else 'i'
+        if want_ph == 'I':
+            want_ph = 'i'
         for key, want in (('name', payload['name']), ('cat', payload['cat']),
                           ('ph', want_ph), ('pid', 1), ('tid', 1)):
             if ev.get(key) != want:
@@ -490,7 +494,7 @@ def check_trace(run_dir, decoder):
                      % (i, key, ev.get(key), want))
         if ev.get('args') != payload.get('fields', {}):
             stop('trace perfetto business %d lost fields-as-args' % i)
-        if want_ph == 'I' and ev.get('s') != 't':
+        if want_ph == 'i' and ev.get('s') != 't':
             stop('trace perfetto business %d instant missing scope' % i)
         if want_ph == 'X':
             want_dur = payload.get('fields', {}).get('dur_ms',
@@ -504,7 +508,7 @@ def check_trace(run_dir, decoder):
             stop('trace perfetto missing %r; got=%r' % (pair, sorted(perf_pairs)))
     jsonl_parks = [r for r in rows if r.get('kind') == 'park']
     perf_parks = [e for e in perf_events
-                  if e.get('name') == 'park' and e.get('ph') == 'I'
+                  if e.get('name') == 'park' and e.get('ph') == 'i'
                   and e.get('s') == 't']
     if len(perf_parks) != len(jsonl_parks):
         stop('trace perfetto park count: got=%d want=%d'
