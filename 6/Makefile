@@ -81,12 +81,14 @@ export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS
 
 all: vendor build
 
+# Explicit `all`: in the pinned tinyactor Makefile the first target is
+# tools/trace_decode, so a bare sub-make would skip tavm/lib entirely.
 # TA 落在 vendor 树内时，脚本旁边的 tavm / dylib 需要一次树内构建（自举）；
 # TA 来自安装根 / PATH 时这是 no-op。order-only 前置，不做无谓重建。
 toolchain:
 	@if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ] && [ ! -x vendor/tinyactor/tavm ]; then \
 	  echo "toolchain: building pinned toolchain in vendor/tinyactor"; \
-	  $(MAKE) --no-print-directory -C vendor/tinyactor || { echo "FAIL - toolchain: vendor 树内构建失败" >&2; exit 1; }; \
+	  $(MAKE) --no-print-directory -C vendor/tinyactor all || { echo "FAIL - toolchain: vendor 树内构建失败" >&2; exit 1; }; \
 	fi
 
 # trace_decode lives in the pinned vendor tree as source and is not part of
