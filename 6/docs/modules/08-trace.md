@@ -3,7 +3,7 @@
 > 本文件描述已落地实现。设计背景见 [design/observability.md](../design/observability.md)；
 > 历史来源与规则登记见 `tests/ORIGIN.md` / `tests/rule-manifest.json`。
 > 旧实现（ai6 自己的 `trace.jsonl` + Perfetto 分段导出）已删除：落盘归
-> tinyactor 进程级文件环，读侧归 `tools/trace_decode`。
+> tinyactor 进程级文件环 + append-only span ledger，读侧归 `tools/trace_decode`。
 
 ## 1. 职责 / 非职责
 
@@ -19,7 +19,7 @@ trace sink；维护 span 句柄、事件目录与双层开关（业务组在 TA 
 | 观测点 | 形式 | 例子 |
 |---|---|---|
 | 输入 | `TraceEvent` 值 + 调用方注入的 `now()` / `new_id()` | `event(now(), "turn", "B", sid, span, "", "event", fields)` |
-| 业务输出 | 进程级文件环中的业务记录 | `~/.ai/runs/<id>/trace-000000.bin …`；非 serve 装配落到 `~/.ai/traces/` |
+| 业务输出 | 进程级文件环中的业务记录 + `trace-spans.bin` span ledger | `~/.ai/runs/<id>/trace-000000.bin …`、`trace-spans.bin`；非 serve 装配落到 `~/.ai/traces/` |
 | 解码输出 | `tools/trace_decode [--perfetto] <trace-*.bin>` | jsonl：`{"ts_ns", "file", "kind":"business", "payload":{…}}`；Perfetto：`{"traceEvents":[…]}`，事件含 `name/cat/ph/ts/pid/tid/args`，span 带 `dur`，instant 带 `s:"t"` |
 | 开关输出 | `/set trace-events` 回显 + settings CSV | `events: turn,llm_call,…,sched` |
 | 副作用 | 只写本进程的 sink 目录；不写 stdout | 业务 emit 入 C 队列即返回 |
@@ -37,9 +37,9 @@ type TraceEvent { ts, name, phase, traceId, spanId, parentSpanId, category : Str
 type Span     { id, name, cat, parent : String }
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) -> TraceEvent
-pub fn span_begin(new_id, name, cat, parent) -> Span          // 生成 id 并发出 B
+pub fn span_begin(new_id, name, cat, parent) -> Span          // 生成句柄；调用方发 B
 pub fn span_end(span, fields) -> Int                          // 由句柄发 E，不查表
-pub fn emit(event) -> Int                                     // 序列化 payload → C 队列
+pub fn emit(event) -> Int                                     // B/E → trace.span；其余 → trace.emit
 pub fn actor_spawn_event(pid, role) -> TraceEvent              // {pid, role} 登记事件
 pub fn to_payload(event) -> String                            // name/phase/cat/fields + 元数据
 pub fn set_sink(dir) -> Int                                   // 进程一次，count/size 取默认
@@ -58,8 +58,9 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - 一个进程一条流：runtime（sched/gc）与业务（llm/tool/event/log）共用 C 侧
   单写者线程与同一文件环；不存在融合工具、pid join 或 tid 分段。
 - `set_sink` 由 `src/deps.ta` 的 `build_common` 在 run 目录确定后调用一次
-  （ai6 配 256 × 1 MiB，避免长 run 的 span 在观察窗口内被覆盖）；第二个
-  调用失败。runtime 组出厂关闭，`enable/set` 后从 enable 时刻开始记录。
+  （tinyactor 默认 4 × 1 MiB 环）；第二个调用失败。B/E 同时进不轮转的
+  `trace-spans.bin`，因此环环绕不丢层级。runtime 组出厂关闭，`enable/set`
+  后从 enable 时刻开始记录。
 - `emit` 是业务侧同步序列化 + 入队，不阻塞等落盘；`flush()` 阻塞排空 + fsync，
   只在测试断言前、ctl shutdown 和 `ai acp` stdio EOF 退出前调用，业务 turn
   路径不 flush。关停时 `dropped()` 非 0 会写 warn/STDERR。
@@ -69,14 +70,16 @@ pub fn flush() -> Int                                         // 仅测试/关�
 
 ## 5. 行为规则
 
-- **R8.1**（重定义）每条 `emit` 调一次 `tinyactor:lib/trace.emit(payload_json)`；
-  payload 是 `{name, phase, cat, fields, ts, traceId, spanId, parentSpanId}` 的
+- **R8.1**（重定义）每条 `emit` 序列化一次 payload，按相位分流：`B/E` 调
+  `tinyactor:lib/trace.span(payload_json)`（环 + append-only ledger），其余
+  调 `tinyactor:lib/trace.emit(payload_json)`；调用点不变。payload 是
+  `{name, phase, cat, fields, ts, traceId, spanId, parentSpanId}` 的
   JSON 对象。字节顺序由 sink 决定，ai6 不钉字节序；旧「逐字节相等的
   `trace.jsonl` 行」契约作废。
 - **R8.2** `span_begin(new_id, …)` 返回带元数据的句柄 `{id, name, cat,
-  parent}` 并发出 B；`span_end(句柄, fields)` 用句柄自身的 name/cat/parent
-  发 E，无需查 `spans` 表。JSONL 保留全部原始 B/E；Perfetto 模式按
-  `spanId` 逐轮配对，丢弃未配对或被文件环截断的 B/E，避免 import error。
+  parent}`，B 由调用方随句柄发出；`span_end(句柄, fields)` 用句柄自身的
+  name/cat/parent 发 E，无需查 `spans` 表。JSONL 保留全部原始 B/E；Perfetto
+  模式按 `spanId` 逐轮配对，丢弃未配对的 B/E，避免 import error。
 - **R8.3** span 用于 turn、compaction、prompt/agent/event_loop 与单次工具调用；
   工具 span 的 `duration_ms` 由 E 事件补（#469 由 X 改回 B/E）。
 - **R8.4**（修订）delta 为 `I`、category=`llm`：`text_delta`/`thinking_delta`
@@ -166,7 +169,7 @@ L2/L3：
 | 层 | 入口 | 断言 |
 |---|---|---|
 | L2 | `make test-module M=deps` | `prod_emit_step` 的 `ProdEmitOutcome(allowed, emitted)`；默认过滤与显式 disable |
-| L3 | `tests/daily_smoke.sh` | `tools/trace_decode` 解码 run 目录 `trace-*.bin`：业务 payload 键齐全、`turn B/E` 配平、Perfetto `traceEvents` 合法 |
+| L3 | `tests/daily_smoke.sh` | `tools/trace_decode` 解码 run 目录 `trace-*.bin`（含 `trace-spans.bin`）：业务 payload 键齐全、`turn B/E` 配平且无孤儿/交叉、`prompt/event_loop/turn/llm_call/tool_execution` 五层 span 齐全、Perfetto `traceEvents` 合法；`AI6_SMOKE_EXTRA_TURNS>0` 时强制默认 4 文件环轮转，并断言 ledger 保留全部 turn 与完整层级 |
 | L3 | `tests/sudo_env_smoke.sh` | 独立 HOME 的 `trace-*.bin` 存在且非空，secret 不进禁入信道 |
 | L3 | `tests/e2e/run_cases.py` | 解码前后快照按新行隔离；按 payload `ts` + `llm_request_json` 哨兵对账 traceId，断言 `turn E`/cancel 数 |
 
@@ -185,8 +188,8 @@ L2/L3：
 
 ## 8. 锚点
 
-- tinyactor `lib/trace.ta` / `src/trace.c`：`set_sink`/`enable`/`set`/`emit`/`flush`
-  external fn、单写者文件环、runtime 事件编码。
+- tinyactor `lib/trace.ta` / `src/trace.c`：`set_sink`/`enable`/`set`/`emit`/`span`/`flush`
+  external fn、单写者文件环、append-only span ledger、runtime 事件编码。
 - tinyactor `tools/trace_decode.c`：jsonl / Perfetto 解码与排序，格式自描述头。
 - 原版 `pkg/traceevent/*`、`pkg/agent/*`：事件名、相位与字段语义的对照来源；
   落盘形态不再对齐。
@@ -197,5 +200,5 @@ L2/L3：
 
 19 个 L1 trace 向量 + 8 个 deps 向量 PASS；`daily_smoke.sh` /
 `sudo_env_smoke.sh` PASS；`modules/trace` 不含 actor、文件句柄或 `spans` 表；
-生产 turn 路径不调 `flush()`；run 目录只含 `trace-*.bin`（无
-`trace.jsonl`/`trace.perfetto.json`/`state`）。
+生产 turn 路径不调 `flush()`；run 目录只含 `trace-*.bin`（环文件 +
+`trace-spans.bin`，无 `trace.jsonl`/`trace.perfetto.json`/`state`）。

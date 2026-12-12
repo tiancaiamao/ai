@@ -114,6 +114,14 @@ assert_not_contains() {
 AI6_SMOKE_SLOW="${AI6_SMOKE_SLOW:-1}"
 smoke_tmo() { echo $(( $1 * AI6_SMOKE_SLOW )); }
 
+# Long-run knob: extra one-response prompts after the normal two turns.
+# Default 0 keeps the daily smoke short; >0 forces the bounded ring to wrap
+# while the span ledger must still retain the whole business hierarchy.
+EXTRA_TURNS="${AI6_SMOKE_EXTRA_TURNS:-0}"
+case "$EXTRA_TURNS" in
+  ''|*[!0-9]*) die "AI6_SMOKE_EXTRA_TURNS must be a non-negative integer: got=$EXTRA_TURNS" ;;
+esac
+
 # run_cli <timeout-sec> <log-file> <exit-file> <command...>
 
 # 用 Python 子进程超时，避免快/慢 LLM 或断连时 smoke 永久卡住。
@@ -420,8 +428,10 @@ def check_original_history(wal_path):
         stop('original history list failed: code=%d stderr=%r' % (proc.returncode, proc.stderr[:400]))
     got = [obj.get('timestamp') for obj in
            (json.loads(line) for line in proc.stdout.splitlines() if line.strip())]
-    if got != want[:len(got)] or len(got) < len(want):
-        stop('original history timestamps differ from written WAL: got=%r want=%r' % (got, want))
+    # history --limit returns at most 20 rows; a long WAL legitimately has more.
+
+    if not got or got != want[:len(got)]:
+        stop('original history timestamps differ from written WAL: got=%r want=%r' % (got, want[:len(got)]))
     for stamp in want:
         written = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
         if written > before or written < before - 3600:
@@ -430,11 +440,17 @@ def check_original_history(wal_path):
     print('ORIGINAL-HISTORY-OK entries=%d timestamps=written-not-now' % len(want))
 
 
-def check_trace(run_dir, decoder):
+def check_trace(run_dir, decoder, extra_turns=0):
     import glob
     files = sorted(glob.glob(os.path.join(run_dir, 'trace-*.bin')))
     if not files:
         stop('trace ring missing: got=no-file want=trace-*.bin at ' + run_dir)
+    ring_files = [f for f in files if os.path.basename(f) != 'trace-spans.bin']
+    if extra_turns and len(ring_files) < 4:
+        stop('trace ring did not wrap: got=%d want=4 ring files' % len(ring_files))
+    ledger = os.path.join(run_dir, 'trace-spans.bin')
+    if not (os.path.isfile(ledger) and os.path.getsize(ledger) > 0):
+        stop('span ledger missing or empty: ' + ledger)
     raw = subprocess.run([decoder] + files, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
     if raw.returncode != 0:
@@ -511,6 +527,28 @@ def check_trace(run_dir, decoder):
     ended = Counter(e['name'] for e in biz_perf if e['ph'] == 'E')
     if begun != ended:
         stop('trace perfetto unbalanced B/E: got=%r want=%r' % (dict(begun), dict(ended)))
+    stack = []
+    for i, ev in enumerate(biz_perf, 1):
+        if ev['ph'] == 'B':
+            stack.append((ev['name'], i))
+        elif ev['ph'] == 'E':
+            if not stack:
+                stop('trace perfetto orphan E at event %d: %r' % (i, ev.get('name')))
+            name, opened = stack.pop()
+            if name != ev['name']:
+                stop('trace perfetto crossed B/E: event %d %r closes event %d %r'
+                     % (i, ev.get('name'), opened, name))
+    if stack:
+        stop('trace perfetto unclosed B: %r' % (stack[:5],))
+    # The full business hierarchy must survive even after the bounded ring wraps.
+    required_spans = {'prompt', 'event_loop', 'turn', 'llm_call', 'tool_execution'}
+    missing = required_spans - set(begun)
+    if missing:
+        stop('trace perfetto missing span hierarchy: %r; got=%r'
+             % (sorted(missing), sorted(begun)))
+    if extra_turns and begun.get('turn', 0) < 2 + extra_turns:
+        stop('trace ledger lost turns: got=%d want>=%d'
+             % (begun.get('turn', 0), 2 + extra_turns))
     jsonl_parks = [r for r in rows if r.get('kind') == 'park']
     perf_parks = [e for e in perf_events
                   if e.get('name') == 'park' and e.get('ph') == 'i'
@@ -521,8 +559,9 @@ def check_trace(run_dir, decoder):
     if any(e.get('name') == 'child' for e in perf_events):
         stop('trace perfetto still emits misnamed child events')
 
-    print('TRACE-OK files=%d decoded=%d biz=%d perfetto_events=%d'
-          % (len(files), len(rows), len(payloads), len(perf_events)))
+    print('TRACE-OK files=%d ring=%d decoded=%d biz=%d perfetto_events=%d ledger=%d'
+          % (len(files), len(ring_files), len(rows), len(payloads), len(perf_events),
+             os.path.getsize(ledger)))
 
 
 def check_llm_log(path, want):
@@ -699,7 +738,7 @@ elif cmd == 'check-wal':
 elif cmd == 'check-original-history':
     check_original_history(argv[1])
 elif cmd == 'check-trace':
-    check_trace(argv[1], argv[2])
+    check_trace(argv[1], argv[2], int(argv[3]) if len(argv) > 3 else 0)
 elif cmd == 'check-llm':
     check_llm_log(argv[1], int(argv[2]))
 elif cmd == 'check-usage':
@@ -714,7 +753,7 @@ PY
 
   # ---------- 1. fake LLM ----------
   echo "STEP 1/8: 起脚本化 fake LLM (port=$LLM_PORT)"
-  python3 - "$WORK/fake_llm.json" <<'PY'
+  python3 - "$WORK/fake_llm.json" "$EXTRA_TURNS" <<'PY'
 import json, sys
 cfg = {
   'delay_ms': 350,
@@ -728,6 +767,7 @@ cfg = {
     {'text': 'SECOND-TURN-DONE'}
   ]
 }
+cfg['responses'].extend([{'text': 'LONG-TURN-DONE'}] * int(sys.argv[2]))
 json.dump(cfg, open(sys.argv[1], 'w', encoding='utf-8'), ensure_ascii=False)
 PY
   python3 "$HELPER" llm "$LLM_PORT" "$WORK/fake_llm.json" "$WORK/llm_requests.jsonl" \
@@ -970,6 +1010,24 @@ PY
     python3 "$HELPER" check-usage "$WORK/send.log" send legacy "$FAKE_USAGE_VECTOR"
   echo "  second turn done: seq $FIRST_MAX -> $LAST_MAX"
 
+  if [ "$EXTRA_TURNS" -gt 0 ]; then
+    echo "STEP 4b/8: long run ($EXTRA_TURNS extra prompts) → ring wrap"
+    local i=1 long_code long_log
+    while [ "$i" -le "$EXTRA_TURNS" ]; do
+      long_log="$WORK/long-$i.log"
+      long_code=$(run_cli "$(smoke_tmo 40)" "$long_log" "$WORK/long-$i.exit" \
+        "$AI" send --id-file "$IDFILE" --wait "LONG PROMPT $i")
+      if [ "$long_code" != 0 ]; then
+        echo "LONG send output: $(cat "$long_log")" >&2
+        die "long send --wait #$i exit: got=$long_code want=0"
+      fi
+      if [ $(( i % 20 )) -eq 0 ] || [ "$i" -eq "$EXTRA_TURNS" ]; then
+        assert_contains "$long_log" 'LONG-TURN-DONE' "long turn $i text"
+      fi
+      i=$((i + 1))
+    done
+  fi
+
   # ---------- 5. kill ----------
   echo "STEP 5/8: kill 清理进程/端口/status 标记（无 tmux 噪音）"
   local kill_code
@@ -984,7 +1042,7 @@ PY
   SERVE_PID=""
 
   # ---------- 6. 产物检查 ----------
-  echo "STEP 6/8: 文件改动 / WAL 重放 / trace ring"
+  echo "STEP 6/8: 文件改动 / WAL 重放 / trace ring + span ledger"
   assert_contains "$REPO/a.txt" 'SMOKE-AFTER-P5T2B' 'edited file marker'
   local WAL TRACE_DIR DECODER
   WAL=$(python3 "$HELPER" pick-wal "$HOME_DIR/.ai/sessions")
@@ -993,8 +1051,8 @@ PY
   [ -x "$DECODER" ] || die "trace_decode missing: $DECODER"
   python3 "$HELPER" check-wal "$WAL" TASK-DONE-L3 SECOND-TURN-DONE
   python3 "$HELPER" check-original-history "$WAL"
-  python3 "$HELPER" check-trace "$TRACE_DIR" "$DECODER"
-  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" 4
+  python3 "$HELPER" check-trace "$TRACE_DIR" "$DECODER" "$EXTRA_TURNS"
+  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" "$((4 + EXTRA_TURNS))"
   echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE_DIR"
 
   # ---------- 7. 冷启动空缓存：serve 无 input-file → watch --follow → send ----------

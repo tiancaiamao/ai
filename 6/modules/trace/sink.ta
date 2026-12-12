@@ -22,7 +22,15 @@ pub fn span_end(span, fields) {
   }
 }
 
-pub fn emit(event) { ta_trace.emit(types.to_payload(event)) }
+pub fn emit(event) {
+  let payload = types.to_payload(event)
+  let phase = types.phase(event)
+  if phase == "B" || phase == "E" {
+    ta_trace.span(payload)
+  } else {
+    ta_trace.emit(payload)
+  }
+}
 
 // actor_spawn：把 runtime pid 对应到业务角色。在各模块 spawn 处拿到 pid 后发出，
 // 走业务 emit 闭包（受 /set trace-events 的业务开关控制）。
@@ -35,8 +43,9 @@ pub fn actor_spawn_event(pid, role) {
 }
 
 // 进程级 sink 一进程只能设置一次，由 build_common 在 run 目录确定后调用。
-// 256 × 1 MiB 的预算让一次长 run 的 span 不会在观察窗口内被覆盖。
-pub fn set_sink(dir) { ta_trace.set_sink(dir, 256, 1048576) }
+// ring 用 tinyactor 默认预算（4 × 1 MiB）；B/E 同时进不轮转的
+// trace-spans.bin，因此环绕不丢层级。
+pub fn set_sink(dir) { ta_trace.set_sink(dir, 0, 0) }
 
 // runtime 组（sched/gc）由 C sink 自己过滤；业务组不进这里。
 pub fn set_runtime(names) { ta_trace.set(names) }
