@@ -1,7 +1,7 @@
 # 可观测性：ai6 使用统一 trace 事件流（设计）
 
-tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 + 解码器，
-见 tinyactor `docs/trace-design.md` / `src/trace.c`）。本设计定义 ai6
+tinyactor 提供进程级 trace 事件流设施（文件环 + 不轮转的 span ledger +
+动态开关 + 解码器，见 tinyactor `docs/trace-design.md` / `src/trace.c`）。本设计定义 ai6
 作为应用**怎么用它**：业务事件进同一流、`/set trace-events` 双层分发、
 模块形态收缩、测试断言改走解码器。本设计已落地，当前实现契约见
 `modules/08-trace.md`。
@@ -23,13 +23,15 @@ tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 
 `modules/trace` 的 actor（owner + exporter 双 actor、`spans` dict）删除：
 
 - `span_begin`（生成 id）/ `span_end` / `emit`（序列化 `{name, phase, cat,
-  fields}` 为 JSON → 调 TA→C external fn 进 sink 队列）——纯函数。
+  fields}` 为 JSON → B/E 走 `trace.span`，其余走 `trace.emit`，进 sink
+  队列）——纯函数。
   span 句柄自带元数据：`span_begin` 返回 `{id, name, cat, parent}`，
   `span_end(句柄, fields)` 无需查表——这是删 `spans` dict 后 E 事件仍有
   name/parentSpanId/category 的前提（调用方 API 相应变化：入参从裸
   spanId 变为句柄）。
-- `spans` dict 的 parent 校验取消：perfetto 格式本就容忍孤儿事件
-  （R8.23 的降级挂根即为此设），为 tolerated 行为保状态不值。
+- `spans` dict 的 parent 校验取消：血缘由 payload 的 `parentSpanId` 承载；
+  解码器在 JSONL 保留全部原始事件，在 Perfetto 模式丢弃未配对 B/E。
+  B/E 另写 `trace-spans.bin`（append-only），环环绕后仍能恢复完整层级。
 - 附带收益：R8.27 修复引入的 owner/exporter 分离从结构上消失（其动因——
   flush 导出阻塞 sink 的事故——因落盘移交写者线程、perfetto 导出离线
   到解码器而不复存在）。
@@ -67,8 +69,9 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 ## 5. 断言与产物契约
 
 - run 目录产物：`trace-000000.bin … trace-NNNNNN.bin`（二进制文件环，
-  每文件自描述头，默认 4 × 1 MiB；非 serve 装配落 `~/.ai/traces/`），
-  取代 `trace.jsonl + trace.perfetto.json + state` 三件套。
+  默认 4 × 1 MiB）与 `trace-spans.bin`（B/E span ledger，不轮转）；非 serve
+  装配落 `~/.ai/traces/`，取代 `trace.jsonl + trace.perfetto.json + state`
+  三件套。
 - 断言流程：`tools/trace_decode [--perfetto] <trace-*.bin>` → jsonl/perfetto
   → 在解码产物上跑现有断言（B/E 配对、字段齐全、`turn E`/`_turn_end`
   收尾等价 `agent_end`、perfetto 包装合法）。jsonl 行含
