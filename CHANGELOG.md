@@ -3,6 +3,33 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Unified process-level trace stream (2026-12)
+
+**What changed**: ai6 no longer owns a trace pipeline. `modules/trace` is a
+stateless library (`types`, `sink`, `config`) that serializes business events into
+an opaque JSON payload and hands them to tinyactor's process-wide trace sink;
+the `actor`, `spans` table, jsonl writer, and Perfetto segment/exporter actors
+are gone. Runtime (`sched`/`gc`) and business events share one binary file ring
+and one decoder. `/set trace-events` is now a two-layer gate: business selectors
+are filtered in the TA emit closure, runtime groups in the C sink, and runtime
+groups stay factory-off so `all`/`default` cannot enable them implicitly. Span
+handles carry their own name/category/parent, so no lookup state is needed for
+end events. `flush()` is only called before test assertions, at ctl shutdown, and on
+`ai acp` stdio EOF; turn boundaries no longer flush. Fields over 60 KiB are
+clipped before the sink's ~64 KiB payload cap so large request bodies are
+recorded as truncated instead of silently dropped, and non-zero `dropped()`
+counts are reported at shutdown. Assertions now decode `trace-*.bin` with
+`tools/trace_decode`, which also produces the Perfetto wrapper offline.
+
+**Why**: The old flush path rebuilt Perfetto from the jsonl on every turn, and
+its segmented export needed a state cursor and a separate exporter actor to
+avoid blocking the sink during multi-minute exports. Moving durability to a
+single-writer runtime sink removes that write amplification and the
+owner/exporter split by construction, and gives runtime and business events one
+ordered stream instead of a post-hoc join. The decoder becomes the single
+format boundary, so format changes fail loudly instead of silently changing
+byte contracts.
+
 ## ai6 trace parity with the Go agent (2026-12)
 
 **What changed**: ai6's trace stream now matches the Go agent's observable shape

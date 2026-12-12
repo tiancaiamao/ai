@@ -430,56 +430,53 @@ def check_original_history(wal_path):
     print('ORIGINAL-HISTORY-OK entries=%d timestamps=written-not-now' % len(want))
 
 
-def check_trace(path, perfetto_path):
-    if not os.path.exists(path):
-        stop('trace.jsonl missing: got=no-file want=non-empty JSONL at ' + path)
-    raw = open(path, 'rb').read()
-    if not raw.strip():
-        stop('trace.jsonl empty: ' + path)
-    events = []
-    for i, line in enumerate(raw.decode('utf-8').splitlines(), 1):
+def check_trace(run_dir, decoder):
+    import glob
+    files = sorted(glob.glob(os.path.join(run_dir, 'trace-*.bin')))
+    if not files:
+        stop('trace ring missing: got=no-file want=trace-*.bin at ' + run_dir)
+    raw = subprocess.run([decoder] + files, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    if raw.returncode != 0:
+        stop('trace_decode failed: %s' % raw.stderr[:400])
+    rows = []
+    for line in raw.stdout.splitlines():
         if not line.strip():
-            stop('trace.jsonl blank line %d' % i)
+            continue
         try:
-            event = json.loads(line)
+            rows.append(json.loads(line))
         except ValueError as exc:
-            stop('trace.jsonl line %d invalid JSON: %s' % (i, exc))
-        for key in ('ts', 'name', 'phase', 'traceId', 'spanId', 'parentSpanId', 'category', 'fields'):
+            stop('trace_decode line invalid JSON: %s' % exc)
+    payloads = [r.get('payload') for r in rows if r.get('kind') == 'business']
+    if not payloads:
+        stop('trace decode has no business events')
+    for i, event in enumerate(payloads, 1):
+        if not isinstance(event, dict):
+            stop('trace business payload %d not an object' % i)
+        for key in ('name', 'phase', 'cat', 'fields'):
             if key not in event:
-                stop('trace.jsonl line %d missing %s' % (i, key))
-        events.append(event)
-    names = {(e['name'], e['phase']) for e in events}
+                stop('trace business payload %d missing %s' % (i, key))
+    names = {(e['name'], e['phase']) for e in payloads}
     for pair in (('turn', 'B'), ('turn', 'E')):
         if pair not in names:
-            stop('trace.jsonl missing %r; got=%r' % (pair, sorted(names)))
-        if not os.path.exists(perfetto_path):
-            stop('trace.perfetto.json missing: got=no-file want=jsonl at ' + perfetto_path)
-        # R8.24：perfetto 产物是合法 Chrome trace JSON（{"traceEvents":[...]} 包装），
-    # 可直接被 ui.perfetto.dev / trace_processor 解析（NDJSON 会被静默吞成 0 事件）。
-    # R8.22：末 turn 的尾部事件（prompt E/agent_end/event_loop E）只在下一次 flush
-    # 重建，故 traceEvents 序列是 jsonl 事件序列的前缀。
-    perf_raw = open(perfetto_path, 'rb').read()
+            stop('trace missing %r; got=%r' % (pair, sorted(names)))
+    perf = subprocess.run([decoder, '--perfetto'] + files, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
+    if perf.returncode != 0:
+        stop('trace_decode --perfetto failed: %s' % perf.stderr[:400])
     try:
-        perf_doc = json.loads(perf_raw.decode('utf-8'))
+        perf_doc = json.loads(perf.stdout)
     except ValueError as exc:
-        stop('trace.perfetto.json invalid JSON: %s' % exc)
+        stop('trace_decode --perfetto invalid JSON: %s' % exc)
     perf_events = perf_doc.get('traceEvents') if isinstance(perf_doc, dict) else None
-    if not isinstance(perf_events, list):
-        stop('trace.perfetto.json missing traceEvents array')
-    if not perf_events:
-        stop('trace.perfetto.json traceEvents empty')
-    if len(perf_events) > len(events):
-        stop('trace.perfetto.json has more events than trace.jsonl: %d > %d'
-             % (len(perf_events), len(events)))
+    if not isinstance(perf_events, list) or not perf_events:
+        stop('trace_decode --perfetto missing traceEvents array')
     for i, ev in enumerate(perf_events, 1):
         for key in ('name', 'cat', 'ph', 'ts', 'pid', 'tid'):
             if key not in ev:
-                stop('trace.perfetto.json event %d missing %s' % (i, key))
-        if (ev['name'], ev['ph']) != (events[i - 1]['name'], events[i - 1]['phase']):
-            stop('trace.perfetto.json event %d not prefix of trace.jsonl: %r vs %r'
-                 % (i, (ev['name'], ev['ph']),
-                    (events[i - 1]['name'], events[i - 1]['phase'])))
-    print('TRACE-OK lines=%d perfetto_events=%d' % (len(events), len(perf_events)))
+                stop('trace perfetto event %d missing %s' % (i, key))
+    print('TRACE-OK files=%d decoded=%d biz=%d perfetto_events=%d'
+          % (len(files), len(rows), len(payloads), len(perf_events)))
 
 
 def check_llm_log(path, want):
@@ -941,16 +938,18 @@ PY
   SERVE_PID=""
 
   # ---------- 6. 产物检查 ----------
-  echo "STEP 6/8: 文件改动 / WAL 重放 / trace.jsonl"
+  echo "STEP 6/8: 文件改动 / WAL 重放 / trace ring"
   assert_contains "$REPO/a.txt" 'SMOKE-AFTER-P5T2B' 'edited file marker'
-  local WAL TRACE
+  local WAL TRACE_DIR DECODER
   WAL=$(python3 "$HELPER" pick-wal "$HOME_DIR/.ai/sessions")
-  TRACE="$HOME_DIR/.ai/runs/$RUN_ID/trace.jsonl"
+  TRACE_DIR="$HOME_DIR/.ai/runs/$RUN_ID"
+  DECODER="$ROOT/vendor/tinyactor/tools/trace_decode"
+  [ -x "$DECODER" ] || die "trace_decode missing: $DECODER"
   python3 "$HELPER" check-wal "$WAL" TASK-DONE-L3 SECOND-TURN-DONE
   python3 "$HELPER" check-original-history "$WAL"
-  python3 "$HELPER" check-trace "$TRACE" "$HOME_DIR/.ai/runs/$RUN_ID/trace.perfetto.json"
+  python3 "$HELPER" check-trace "$TRACE_DIR" "$DECODER"
   python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" 4
-  echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE"
+  echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE_DIR"
 
   # ---------- 7. 冷启动空缓存：serve 无 input-file → watch --follow → send ----------
   echo "STEP 7/8: 冷启动 serve（无 input-file）→ watch --follow → send → 工具名/TurnEnd"

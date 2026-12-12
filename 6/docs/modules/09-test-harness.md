@@ -144,7 +144,7 @@ bash ok 语义偏离、参数错误文案自拟），详见 README 战果记录�
 3. `ai watch --id $id --follow --pretty`：断言输出包含 `ToolStart(read)`、`ToolStart(edit)`、`TextDelta(done)`、`TurnEnd(done)`，并在 TurnEnd 后退出码 0。
 4. `ai send --id $id --wait "再做一次"`：断言第二/第三轮完成后才返回。
 5. `ai kill --id $id`：断言进程退出、`ls` 显示 stopped；其他 run 不受影响。
-6. 断言临时文件内容被改、`replay(messages.jsonl)` 得到最终可见消息、`trace.jsonl` 每行可解析、`trace.perfetto.json` 可被解析。
+6. 断言临时文件内容被改、`replay(messages.jsonl)` 得到最终可见消息；用 `tools/trace_decode` 解码 run 目录的 `trace-*.bin`，业务 payload 键齐全且 Perfetto `traceEvents` 可解析。
 
 **真门两项脆弱性修复（B1 round 3）**：
 
@@ -199,9 +199,10 @@ python3 tests/e2e/run_cases.py \
 `opencode/hy4-flash-free`；`AI6_MAX_TURNS` 只由进程环境注入（D4），不进 ACP wire；
 真模型取证临时抬高 `TA_ACTOR_HEAP`，生产默认不变。
 
-**多进程 trace 约定**：`ai acp` 启动会整体截断 `~/.ai/traces/trace.jsonl`。跑器在
-case 前复制 `trace.before.jsonl`、结束后复制 `trace.after.jsonl`，再以 case 的
-`trace_sentinels` + 本进程时间窗过滤出 `trace.case.jsonl`；不同 case 的 trace 不混算，
+**多进程 trace 约定**：`ai acp` 非 serve 装配写 `~/.ai/traces/trace-*.bin`
+（进程级文件环，不再截断 jsonl）。跑器在 case 前后用 `tools/trace_decode` 解码
+`trace.before.jsonl` / `trace.after.jsonl`，按新行 + case 的 `trace_sentinels` +
+业务 payload `ts` 时间窗过滤出 `trace.case.jsonl`；不同 case 的 trace 不混算，
 也不把 sid 数字后缀当作 traceId 依据。ACP 驱动用无缓冲二进制管道读取 stdout：
 `select(fd)` 与 `readline()` 不能跨用户态缓冲使用，否则最后一对帧可能被漏读
 （W4-6 G4.5 实测：`_turn_end` 到了、`response` 丢失；改成 `bufsize=0` 后连续多跑稳定）。

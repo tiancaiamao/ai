@@ -37,8 +37,8 @@ import "ai6:modules/tools/registry" as tools_registry
 import "ai6:modules/tools/types" as tools
 import "ai6:modules/tools/skills" as skills
 import "ai6:modules/tools/skill_stats" as skill_stats
-import "ai6:modules/trace/actor" as trace_actor
 import "ai6:modules/trace/config" as trace_config
+import "ai6:modules/trace/sink" as trace_sink
 import "ai6:modules/trace/types" as trace_types
 import "ai6:src/acp_io" as acp_io
 import "ai6:src/transport" as transport
@@ -473,6 +473,19 @@ fn file_list_dir(path) {
     result.Ok(names) -> names
     result.Err(_) -> nil
   }
+}
+
+// Non-serve runs share ~/.ai/traces. Clear stale trace-*.bin before binding
+// the sink so a decoder glob only sees the current process's ring.
+fn clear_stale_trace_files(dir) {
+  let stale = list.filter(fn(n) {
+    common.starts_with(n, "trace-") && common.ends_with(n, ".bin")
+  }, file_list_dir(dir))
+  list.each(fn(n) {
+    let _ = fs_lib.remove(path.join(dir, n))
+    0
+  }, stale)
+  0
 }
 
 // G8.2：列表快照只读 meta.json 与 WAL header 窗口；复用 session Fs seam。
@@ -2579,10 +2592,8 @@ fn trace_filter_enabled(box, name) {
   }
 }
 
-// W11-3b 补充(2)：生产过滤点 L1 可测入口（3a 的生产接口不变）。
-// trace_emit_prod 闭包逐行同源：先按事件名过滤，再 turn E 触发 flush
-// （R8.9/R8.5：被过滤时 turn E 仍 flush）；结论以返回值给出，生产闭包弃用。
-pub type ProdEmitOutcome { ProdEmitOutcome(allowed : Bool, flushed : Bool) }
+// 生产过滤点：TA 侧按业务 selector 过滤后交 tinyactor sink；turn 边界不 flush。
+pub type ProdEmitOutcome { ProdEmitOutcome(allowed : Bool, emitted : Bool) }
 
 pub fn trace_filter_box_new() {
   spawn(fn { trace_filter_loop(trace_config.default_state()) })
@@ -2593,34 +2604,27 @@ pub fn trace_filter_box_set(box, state) {
   0
 }
 
-// 主体抽出的公共部分：过滤 + 落盘 + 是否该 flush 的判定。
-// await_flush=false 时不等导出完成（fire-and-forget）——生产事件路径必须用
-// 这个：perfetto 导出在大积压下单次可持续数分钟（实测 170MB），同步等待会把
-// turn E 所在的业务 actor 饿死（run a1796967564624-30506-1 / a1796899266887-69686-1
-// 两次 100% CPU 卡死的直接根因）。测试用同步变体保证确定性。
-fn prod_emit(filter, trace, event, await_flush) {
+// /set 与 /trace-events 两条命令都走这里：settings CSV → 业务过滤 box + C runtime 开关。
+fn sync_trace_settings(settings, trace_filter) {
+  let state = trace_config.state_from_csv(cmd_state_get(settings, "trace-events",
+    trace_config.enabled_csv(trace_config.default_state())))
+  let _ = send(trace_filter, TraceFilterSetMsg(state))
+  trace_sink.set_runtime(trace_config.runtime_enabled(state))
+}
+
+fn prod_emit(filter, event) {
   let allowed = trace_filter_enabled(filter, trace_types.name(event))
-  let _ = if allowed { trace_actor.emit(trace, event) } else { 0 }
-  let flushed = trace_types.name(event) == "turn" && trace_types.phase(event) == "E"
-    let _ = if flushed {
-    if await_flush {
-      trace_actor.flush(trace)
-    } else {
-      let _ = trace_actor.flush_fire(trace)
-      0
-    }
-  } else { 0 }
-  ProdEmitOutcome(allowed, flushed)
+  let emitted = if allowed { trace_sink.emit(event) == 0 } else { false }
+  ProdEmitOutcome(allowed, emitted)
 }
 
-// 同步变体：仅供测试（flush 返回时导出已确定完成，断言无竞态）。
-pub fn prod_emit_step(filter, trace, event) {
-  prod_emit(filter, trace, event, true)
+// 测试用同步入口；与生产闭包逐行同源（生产无 turn flush，故无异步变体）。
+pub fn prod_emit_step(filter, event) {
+  prod_emit(filter, event)
 }
 
-// 生产变体：turn E 只请求导出，不等待完成。
-pub fn prod_emit_step_async(filter, trace, event) {
-  prod_emit(filter, trace, event, false)
+fn trace_spawn(emit, pid, role) {
+  emit(trace_sink.actor_spawn_event(pid, role))
 }
 
 fn cmd_model_loop(model) {
@@ -3247,15 +3251,17 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
         // W11-3a T1：/set（含 /trace-events 转发）后把 settings 里的启用集 CSV
         // 同步到过滤 box；其他 key 的 set 同步是幂等的（无 trace-events 键时回默认集）。
         let r = cmd_set(settings, cfg, agent, args)
-        let _ = send(trace_filter, TraceFilterSetMsg(
-          trace_config.state_from_csv(cmd_state_get(settings, "trace-events",
-            trace_config.enabled_csv(trace_config.default_state())))))
+        let _ = sync_trace_settings(settings, trace_filter)
         r
       },
       fn(_args) { cmd_show(settings) },
       fn(args) { cmd_toggle(settings, args) },
       fn(args) { cmd_set(settings, cfg, agent, str.concat("thinking-level ", args)) },
-      fn(args) { cmd_set(settings, cfg, agent, str.concat("trace-events ", args)) },
+      fn(args) {
+        let r = cmd_set(settings, cfg, agent, str.concat("trace-events ", args))
+        let _ = sync_trace_settings(settings, trace_filter)
+        r
+      },
       fn(_args) { cmd_new_session(home, sid_box, store, sref, agent, ids) },
       fn(args) { cmd_resume(home, sid_box, store, sref, agent, busy, resume_cwd_set,
         resume_session_set, args) },
@@ -3424,45 +3430,27 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let events_mirror_path = if str.length(run_id) > 0 {
             paths.events_path(paths.run_dir(home, run_id))
           } else { "" }
-                    let _ = file_mkdir(trace_dir)
-                    // review #458：非 serve（ai acp stdio）的 trace_dir 是全局 ~/.ai/traces、
-          // 无 run id 隔离。旧 flush 语义是整体覆盖写，文件只含最近进程；改为
-          // 逐条 append 后会跨进程无界追加，故启动时截断一次，保持旧的
-          // 「只保留当前进程内容」语义（serve 路径按 run 目录隔离，不受影响）。
-          // R8.10：perfetto 产物也是 append-only jsonl 流，随 jsonl 一起截断。
-          let _ = if str.length(run_id) == 0 {
-            file_write(trace_actor.jsonl_path(trace_dir), "")
-          } else { 0 }
-          let _ = if str.length(run_id) == 0 {
-            file_write(trace_actor.perfetto_path(trace_dir), "")
-          } else { 0 }
-          // R8.26：全局 traces 目录跨进程复用，游标也要随 jsonl 一起重置。
-          let _ = if str.length(run_id) == 0 {
-            file_write(trace_actor.perfetto_state_path(trace_dir), "")
-          } else { 0 }
-          let trace_deps = trace_actor.TraceDeps(
-          fn() { str.from_int(time.now_ms()) },
-          fn() { new_id(ids) },
-          trace_actor.Fs(file_write, file_append, file_read_range), warn_sink,
-          trace_actor.default_segment_bytes())
-          let trace = trace_actor.start(trace_dir, trace_deps)
-          // W11-3a T1：开关 box 初始为默认启用集；/set 更新后由 command_deps 同步。
+          let _ = file_mkdir(trace_dir)
+          let _ = if str.length(run_id) == 0 { clear_stale_trace_files(trace_dir) } else { 0 }
+          // 进程级 sink 一次绑定：runtime 与业务事件共用同一文件环；默认 runtime 组关。
+          let _ = trace_sink.set_sink(trace_dir)
+          // 开关 box 初始为默认业务集；/set 与 /trace-events 由 command_deps 同步到两层。
           let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })
-          // 生产 emit 闭包：先按事件名过滤，再落 trace actor；turn E 仍触发 flush
-          // （R8.9/R8.5 的 flush 时机不因事件被过滤而改变）。fire-and-forget：
-          // 导出由 exporter actor 后台完成，业务不等它。
-          // W11-3b 补充(2)：同步主体保留为 pub prod_emit_step，L1 可测。
+          // 生产 emit 闭包：TA 侧业务 selector 过滤后交 sink；turn E 不再 flush。
           let trace_emit_prod = fn(event) {
-            let _ = prod_emit_step_async(trace_filter, trace, event)
+            let _ = prod_emit_step(trace_filter, event)
             0
           }
-          // W11-3a T2：warn sink 同步镜像 log:warn 进 trace（原版 slog_bridge.go:36-38；
-          // fields level/source/message）。TraceDeps 的 warn 保持原样：trace actor
-          // 内部告警不镜像也不做阻塞查询，避免 actor 内阻塞。
+          let _ = trace_spawn(trace_emit_prod, timers, "timers")
+          let _ = trace_spawn(trace_emit_prod, sm, "sockmap")
+          let _ = trace_spawn(trace_emit_prod, sref, "server-ref")
+          let _ = trace_spawn(trace_emit_prod, trace_filter, "trace-filter")
+          // warn sink 同步镜像 log:warn 进 trace（原版 slog_bridge.go:36-38；
+          // fields level/source/message），同样走业务过滤。
           let traced_warn = fn(text) {
             let _ = warn_sink(text)
             let _ = if trace_filter_enabled(trace_filter, "log:warn") {
-              trace_actor.emit(trace, trace_config.log_event("warn", "warn_sink",
+              trace_sink.emit(trace_config.log_event("warn", "warn_sink",
                 text, str.from_int(time.now_ms()), ""))
             } else { 0 }
           }
@@ -3472,6 +3460,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,
             file_write_sync, file_append, file_lock, file_unlock, file_list_dir),
           fn() { session_repo_root }, meta_ctx, traced_warn, session_stamp))
+          let _ = trace_spawn(trace_emit_prod, store, "session")
 
           let cwd = match fs_lib.cwd() {
             result.Err(_) -> home
@@ -3674,6 +3663,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 idle_cfg, idle_agent_box)
               let _ = send(wrapper, SetEventHolder(holder))
               let _ = idle_agent_box_set(idle_wrapper_box, wrapper)
+              let _ = trace_spawn(trace_emit_prod, wrapper, "agent")
+              let _ = trace_spawn(trace_emit_prod, settings, "settings")
 
               let cmd_deps = command_deps(home, cfg, model_box, store, sid_box,
                 wrapper, sref, settings, ids, system, tool_defs, fn() {
@@ -3719,11 +3710,13 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               }
                             let close_line = fn(id) {
                 let _ = transport.close_line(t, id)
-                // 关停前同步 flush perfetto：turn E 的导出是 fire-and-forget
-                // （见 prod_emit_step_async），最后一轮的导出可能还在 exporter
-                // 队列里；不等它，stop 杀掉导出后末 turn 的 perfetto 段就永远
-                // 缺失（L3 smoke 的 check-trace 依赖关停后产物完整可读）。
-                let _ = trace_actor.flush(trace)
+                let dropped = trace_sink.dropped()
+                let _ = if dropped > 0 {
+                  traced_warn(str.concat("trace: dropped ", str.concat(
+                    str.from_int(dropped), " event(s)")))
+                } else { 0 }
+                // 关停前 flush：写者线程有有界延迟，退出时排空队列并 fsync。
+                let _ = trace_sink.flush()
                 let _ = send(stop, 'stop)
                 0
               }
@@ -3763,6 +3756,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               fn(key) { cmd_state_get(settings, key, "") },
               fn(text) { warn(str.concat("ctl: ", text)) }))
               let server = ctl_server.start(wrapper, ctl_deps, nil, "")
+              let _ = trace_spawn(trace_emit_prod, server, "ctl-server")
               let _ = send(sref, SetServer(server))
               let _ = send(holder, SetServer(server))
               result.Ok(RealDeps(ctl_deps, t, wrapper, server, stop, home,

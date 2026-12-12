@@ -1,4 +1,6 @@
-// modules/trace/config.ta — trace 事件目录与开关状态（W11-3a T1/T2 纯函数层）。
+// modules/trace/config.ta — trace 业务事件目录与双层开关状态（纯函数层）。
+// 业务组在 TA 侧 emit 闭包过滤；runtime 组（sched/gc）由 C sink 过滤，
+// 默认关闭，只有显式点名才进 runtime_enabled() 交给 trace.set。
 // 语义锚点：原版 /Users/genius/project/ai/pkg/traceevent/config.go:33-117
 // （EnableEvent/DisableEvent/IsEventEnabled/ResetToDefaultEvents）、
 // config.go:121-178（ExpandEventSelectors，all/none/组选择器/动态 log:*）、
@@ -19,6 +21,7 @@ import "tinyactor:lib/str" as str
 pub fn known_events() {
   list.foldr(fn(n, acc) { cons(n, acc) }, nil, [
     "prompt", "agent_start", "agent_end", "message_start", "message_end", "event_loop",
+    "actor_spawn",
     "turn", "turn_start", "turn_end", "tool_execution", "tool_start", "tool_end",
     "tool_execution_start", "tool_execution_end", "tool.cancel",
     "tool_call_invalid_args", "tool_call_unresolved", "error", "compaction",
@@ -41,8 +44,9 @@ fn group_members(group) {
     } else {
       if group == "event" {
         ["prompt", "agent_start", "agent_end", "message_start", "message_end",
-          "event_loop", "turn", "turn_start", "turn_end", "tool_execution_start",
-          "tool_execution_end", "error", "compaction", "compaction_start", "compaction_end"]
+          "event_loop", "actor_spawn", "turn", "turn_start", "turn_end",
+          "tool_execution_start", "tool_execution_end", "error", "compaction",
+          "compaction_start", "compaction_end"]
       } else {
         if group == "log" { ["log:info", "log:warn", "log:error"] } else { [] }
       }
@@ -51,6 +55,11 @@ fn group_members(group) {
 }
 
 pub fn is_known(name) { list.member(name, known_events()) }
+
+// runtime 组单独登记：不并入 known_events()，否则 all/default 会违背出厂关。
+pub fn runtime_events() { ["sched", "gc"] }
+
+pub fn is_runtime(name) { list.member(str.trim(name), runtime_events()) }
 
 // 动态事件名：任意 log: 前缀可单独开关（config.go:338-340 isDynamicEventName）。
 pub fn is_dynamic(name) {
@@ -77,7 +86,7 @@ fn state_has(d, k) {
 // IsEventEnabled 语义：canonical 名查表；动态 log:* 名按全名查；其余恒 false。
 pub fn is_enabled(state, name) {
   let n = str.trim(name)
-  if is_known(n) {
+  if is_known(n) || is_runtime(n) {
     state_has(state, n)
   } else {
     if is_dynamic(n) { state_has(state, n) } else { false }
@@ -87,7 +96,7 @@ pub fn is_enabled(state, name) {
 // EnableEvent：未知且非动态名静默忽略（config.go:58-67 同构）。
 pub fn enable(state, name) {
   let n = str.trim(name)
-  if is_known(n) {
+  if is_known(n) || is_runtime(n) {
     dict.insert(state, n, json.JBool(true))
   } else {
     if is_dynamic(n) { dict.insert(state, n, json.JBool(true)) } else { state }
@@ -96,7 +105,7 @@ pub fn enable(state, name) {
 
 pub fn disable(state, name) {
   let n = str.trim(name)
-  if is_known(n) {
+  if is_known(n) || is_runtime(n) {
     dict.remove(state, n)
   } else {
     if is_dynamic(n) { dict.remove(state, n) } else { state }
@@ -139,7 +148,7 @@ pub fn expand(selectors) {
           if null?(members) == false {
             add_names(acc, members)
           } else {
-            if is_known(key) || is_dynamic(key) {
+            if is_known(key) || is_runtime(key) || is_dynamic(key) {
               add_name(acc, key)
             } else {
               match acc {
@@ -243,6 +252,11 @@ pub fn enabled_csv(state) {
   let extras = list.filter(fn(n) { list.member(n, known_events()) == false },
     dict.keys(state))
   str.join(list.append(known, extras), ",")
+}
+
+// runtime_enabled：settings CSV 里显式打开的 runtime 组，交给 trace.set。
+pub fn runtime_enabled(state) {
+  list.filter(fn(n) { state_has(state, n) }, runtime_events())
 }
 
 // state_from_csv：settings 里存的是 enabled_csv 的字符串，读回状态。

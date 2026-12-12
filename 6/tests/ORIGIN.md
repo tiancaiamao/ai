@@ -7,6 +7,22 @@
 ` 规格推导` （用户/ 设计约束，备注中写明依据）。归一化只能消除与被测行为无关的差异，
 不得掩盖事件顺序、载荷内容或副作用次数。
 
+## 统一 trace 事件流迁移（2026-12，规则状态）
+
+来源：`docs/design/observability.md` + tinyactor #614（`lib/trace.ta` /
+`src/trace.c` / `tools/trace_decode`）+ 本仓库实现 `modules/trace/{types,sink,config}.ta`。
+本表保留历史向量来源，不改写已执行过的取证记录；R8.1/R8.5/R8.6/R8.7/R8.22/
+R8.23/R8.24/R8.26/R8.27 的**落盘/导出/flush 语义已退役**，现行为以
+`docs/modules/08-trace.md` 为准：业务事件经 `trace.emit` 进进程级文件环，
+断言在 `tools/trace_decode` 的解码产物上做；R8.2/R8.3/R8.4/R8.9/R8.10/
+R8.11/R8.12/R8.13/R8.14/R8.16/R8.17/R8.18/R8.19/R8.20 的事件语义继续有效。
+退役规则的向量 ID 与来源字符串保留作历史追溯，字节契约不再适用。
+
+review #501 后续修正：`types.ta` 的截断阈值从 1 MiB 下调到 60 KiB（低于
+`src/trace.c` 约 64 KiB 的 payload 上限），新增 `trace/near-limit-field`
+回归；`trace/events-toggle` 增加 runtime op，覆盖 `all/on` 不隐式开 runtime、
+显式 `enable sched` 才进 `runtime_enabled()`、`disable/off` 再关的双层门。
+
 ## W9-2：L3 E2E env 读取点契约（G9.2）
 
 来源：`.pge/tasks/task-W9-2.md`（基线 `fca884f`）+ `.pge/w9-decisions.md`（G9.2 做，
@@ -461,7 +477,8 @@ idle ")` →`compactNow(trigger, true)` →`CompactionInfo.Trigger=" idle "`、`
 traceEvents ":[...]," displayTimeUnit ":" ms "}`，每个事件字段顺序name,ph,ts,pid,tid,args，pid/tid 固定1，ts 为注入ISO 时间的Unix 微秒整数文本。|
 | `trace/counter` | 原源码+ 规格推导| `/Users/genius/project/ai/pkg/traceevent/types.go:29-34`（PhaseCounter）；`/Users/genius/project/ai/pkg/llm/types.go:GetEventType()`（TextDelta/ThinkingDelta）；`docs/modules/08-trace.md` §5 R8.4、§7 | `replace:ts=quote`（同上）| `tests/vectors/trace/counter.json` | 3 个增量片段经`text_delta`/`thinking_delta` 生成`C` 事件；断言name、ph、`args.chars` = 片段长度（3/2/4）与jsonl phases。向量全为ASCII，`str.length` 的字节长度与字符长度一致。|
 | `trace/oversize-field` | 规格推导| `docs/modules/08-trace.md` §6（字段字符串截断到10000 + `truncated:true`；不可序列化值转字符串）；任务约束把触发边界明确为单字段字符串>10000 | `[]`（以字段长度/marker/整行sha256 断言，不保存20000 字符golden）| `tests/vectors/trace/oversize-field.json` | 输入20000 字符`blob` + 含`"
-| `trace/field-verbatim` | 原源码+ 用户验收| `/Users/genius/project/ai/pkg/llm/client.go:157-163`（jsonBody 逐字全存，无截断）；`docs/modules/08-trace.md` §6（事件 <=1MB 不截断）；用户验收：run a1796829333808 的 22KB `llm_request_json` 不得截断 | `[]`（以字段长度/marker/整行sha256 断言）| `tests/vectors/trace/field-verbatim.json` | 22000 字符`blob` 的单事件（约 22KB < 1MB）：jsonl 与 perfetto 的字段逐字保留、无 `truncated` 标记、仍为 1 条。|
+| `trace/field-verbatim` | 原源码+ 用户验收| `/Users/genius/project/ai/pkg/llm/client.go:157-163`（jsonBody 逐字全存，无截断）；`docs/modules/08-trace.md` §6（事件 <60 KiB 不截断）；用户验收：run a1796829333808 的 22KB `llm_request_json` 不得截断 | `[]`（以字段长度/marker/整行sha256 断言）| `tests/vectors/trace/field-verbatim.json` | 22000 字符`blob` 的单事件（约 22KB < 60 KiB）：jsonl 与 perfetto 的字段逐字保留、无 `truncated` 标记、仍为 1 条。|
+| `trace/near-limit-field` | 规格推导 | tinyactor `src/trace.c` `set_sink` 的 ~64 KiB payload 上限 + `docs/modules/08-trace.md` §6；70KB 字段必须在 `types.ta` 以 60 KiB 阈值剪到 10000 + `truncated:true`，防止 sink 整条丢弃 | `[]`（字段长度 + truncated 标记） | `tests/vectors/trace/near-limit-field.json` | review #501 回归：1 MiB 阈值在 64 KiB sink 下不可达。 |
 
 ` / ` < & > ` 的raw 字段；断言截断为恰好10000 、marker 出现在jsonl 与perfetto 的` fields/args ` 、事件仍为1 条、原始raw 字符串被转义后仍可解析。|
 | ` trace/deterministic ` | 原源码+ 规格推导| ` / Users/genius/project/ai/pkg/traceevent/perfetto.go : 36 -47 ` （JSON 编码结构）；` docs/modules/08-trace.md ` §3 （纯函数）、§6 （乱序按接收顺序，不排序）；任务约束「100 次哈希相同」| ` replace : ts=quote ` （同上）| ` tests/vectors/trace/deterministic.json ` | 同一列表调用` to_perfetto ` 100 次，逐次sha256 与golden 哈希相同；输入ts 故意倒序，断言输出顺序保持接收顺序（顺序即因果）。|

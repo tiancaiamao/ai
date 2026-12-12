@@ -97,8 +97,8 @@
       "",
       "span-outer",
       "span-outer",
-      "",
-      "",
+      "span-inner",
+      "span-inner",
       ""
     ],
     "line_count": 6,

@@ -27,6 +27,7 @@ import "ai6:modules/ctl/watchdog" as watchdog
 import "ai6:modules/session/actor" as session_actor
 import "ai6:modules/session/format" as session_format
 import "ai6:modules/session/history" as history
+import "ai6:modules/trace/sink" as trace_sink
 import "ai6:src/acp_io" as acp_io
 import "ai6:src/deps" as deps
 import "ai6:src/transport" as transport
@@ -2511,6 +2512,13 @@ fn real_acp_wait(socket_server) {
 }
 
 fn acp_finish(socket_server) {
+  // stdio EOF is also an exit path: drain the async sink before the VM exits.
+  let _ = trace_sink.flush()
+  let dropped = trace_sink.dropped()
+  let _ = if dropped > 0 {
+    file.write("/dev/stderr", str.concat("ai: trace dropped ", str.concat(
+      str.from_int(dropped), " event(s)\n")))
+  } else { 0 }
   match socket_server {
     option.Some(s) -> {
       let _ = unix.close(s)
