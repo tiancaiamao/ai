@@ -75,7 +75,8 @@ pub fn flush() -> Int                                         // 仅测试/关�
   `trace.jsonl` 行」契约作废。
 - **R8.2** `span_begin(new_id, …)` 返回带元数据的句柄 `{id, name, cat,
   parent}` 并发出 B；`span_end(句柄, fields)` 用句柄自身的 name/cat/parent
-  发 E，无需查 `spans` 表。孤儿 span 与重复 End 由读侧容忍，不保状态。
+  发 E，无需查 `spans` 表。JSONL 保留全部原始 B/E；Perfetto 模式按
+  `spanId` 逐轮配对，丢弃未配对或被文件环截断的 B/E，避免 import error。
 - **R8.3** span 用于 turn、compaction、prompt/agent/event_loop 与单次工具调用；
   工具 span 的 `duration_ms` 由 E 事件补（#469 由 X 改回 B/E）。
 - **R8.4**（修订）delta 为 `I`、category=`llm`：`text_delta`/`thinking_delta`

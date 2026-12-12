@@ -28,8 +28,8 @@ tinyactor 提供进程级 trace 事件流设施（文件环 sink + 动态开关 
   `span_end(句柄, fields)` 无需查表——这是删 `spans` dict 后 E 事件仍有
   name/parentSpanId/category 的前提（调用方 API 相应变化：入参从裸
   spanId 变为句柄）。
-- `spans` dict 的 parent 校验取消：perfetto 格式本就容忍孤儿事件
-  （R8.23 的降级挂根即为此设），为 tolerated 行为保状态不值。
+- `spans` dict 的 parent 校验取消：血缘由 payload 的 `parentSpanId` 承载；
+  解码器在 JSONL 保留全部原始事件，在 Perfetto 模式丢弃未配对 B/E。
 - 附带收益：R8.27 修复引入的 owner/exporter 分离从结构上消失（其动因——
   flush 导出阻塞 sink 的事故——因落盘移交写者线程、perfetto 导出离线
   到解码器而不复存在）。
