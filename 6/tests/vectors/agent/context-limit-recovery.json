@@ -205,11 +205,13 @@
     ],
     "wal_messages": [
      "user",
-     ""
+     "",
+     "assistant"
     ],
     "wal_types": [
      "msg",
-     "compact"
+     "compact",
+     "msg"
     ],
     "compact_summaries": [
      "SUMMARY-ONCE"
@@ -256,9 +258,11 @@
      "prompt|E|id-2||"
     ],
     "wal_messages": [
-     "user"
+     "user",
+     "assistant"
     ],
     "wal_types": [
+     "msg",
      "msg"
     ],
     "compact_summaries": [],

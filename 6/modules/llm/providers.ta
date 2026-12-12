@@ -341,8 +341,9 @@ pub fn is_retryable(kind : String, status : Int) -> Bool {
     // 注意（review #458）：流中 read/write 的 transport 错误理论上也可经本
     // 函数判 true —— compact.ta 的 summary 请求复用 is_retryable，流中
     // EOF/TLS 错误会因此最多重试 3 次（每次新 stream actor、丢弃部分文本）。
-    // 行为安全且更贴近原版 auto-retry，见 ORIGIN.md FIX-OBSERVED；client
-    // 自身的整流重试仍只发生在无 delta 的 connect 阶段。
+        // 行为安全且更贴近原版 auto-retry，见 ORIGIN.md FIX-OBSERVED；client
+    // 自身的整流重试发生在无 delta 的 connect/头阶段（响应头到达前，
+    // 见 R2.9b）。
     true
   } else {
     status == 429 || status == 500 || status == 502 || status == 503 || status == 504

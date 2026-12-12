@@ -2660,3 +2660,58 @@ sink / 并发多连接，该结构性竞态会被踩。
 | 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
 | --- | --- | --- | --- | --- | --- |
 | `ctl/ls-output-parity` | 实测（回归确认） | 改后同机实测：默认/`--all` 表格行数与逐字段（id/status/name/age 除外）与改前 diff 0；`--json` 与现行 Go 二进制（`/Users/genius/go/bin/ai`，12-08 构建）9 个存活 run 逐字段 0 差异 | `drop:age`, `trim:trailing` | `tests/vectors/ctl/ls-output-parity.json`；`tests/ls_output_test.ta#main` | 13 项全绿；真机 dead/reused/alive 三分支写穿行为与改前一致 |
+
+## fix/ai6-transport-error-handling — 头阶段传输错误整流重试 + 错误终态落 WAL
+
+背景：运行事故 run `a1797074491309-66686-1`。zai/glm-5.3-flash 网关自 19:42:10Z 起
+对 ~213KB 请求体确定性掐 TLS（头阶段非超时读错误，errno 100 EPROTO），同 turn 连续
+三次失败（213043/213107/213150 字节）后整个 turn 以 error 终态。事故暴露两处缺陷：
+
+### 修复 1：read_head 非超时读错误整流重试（R2.9b 延伸）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `llm/transport/head-reset-retry` | 运行事故 + 原源码 | 运行事故 run `a1797074491309-66686-1`（头阶段非超时读错误直接终止 turn）；对齐 connect 失败的既有整流重试路径（`llm/transport/connect-retry` 同批登记）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | fake `reset` 模式（读完请求即断开，不写任何字节）→ 客户端 `read_head` 得 EOF（非超时）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰 2 次、HTTP 请求落 2 条（首连接的请求已被对端读取） | `tests/vectors/llm/transport/head-reset-retry.json` |
+
+实现锚点：`modules/llm/client.ta` attempt_request 的 read_head 错误臂，非 timeout 分支
+由 `send(caller, Error("transport", msg))` 改为 `retry("transport", 0, msg, …)`。
+此刻尚无任何 delta 发射给 caller（连接建立后、响应头到达前），整流重试不产生重复
+输出，与 connect 失败/头阶段超时同属可整流范畴；重试上限走 `max_retries("transport")`
+默认 1。fake_llm 新增 `reset` 脚本模式（`tests/fake_llm.ta` stream_one）。
+
+**语义边界**：流中（终端帧之前）的读错误仍不重试（`sse_loop` 保持 Error 终态）——
+已有 delta 发射，整流重试会重复输出；本修复只覆盖头阶段。
+
+### 修复 2：错误终态 assistant 消息携带失败说明并落 WAL（R4.12 延伸）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `scenarios/transport-error-wal` | 运行事故 + 原源码 | 运行事故 run `a1797074491309-66686-1`（三次失败在 session WAL 完全不可见，seq 直接跳过）；对齐原版 `pkg/agent/messages.go` `sanitizeMessageForNonSuccessStopReason`（非成功终止的 assistant 消息必须携带失败说明，UI 与 session 持久化双通道）；规则 `docs/modules/04-session.md` R4.12 | `drop:ts`, `sort:fields`, `loopback-port`, `fixed:apiKey`, `inline:sse` | 两次 `reset` 耗尽 transport 重试 → `TurnEnd(error)`；WAL 恰两条：`user|trigger transport error||` + `assistant|unexpected eof before head||`（stopReason=stop）；事件 `Error:unexpected eof before head\|transport`；llm_calls=2 | `tests/vectors/scenarios/transport-error-wal.json` |
+
+实现锚点：`modules/agent/loop.ta` `error_result(st)` → `error_result(st, message)`：
+assistant 消息携带错误文本、进 `st_messages`（下一 turn LLM 上下文可见，对齐原版
+TurnEnd 无论成败都 AddMessage）并经 `append_wal` 落一条 assistant 行。三个调用点
+（consume 的 `llm.Error` 臂、`recover_context` 外层拒绝臂、压缩失败 Force 臂）同步
+传入各自 message。外层 InnerDone 对 reason="error" 的既有处理（TurnEnd 镜像、
+`os_idle(result_messages)`）不变，WAL seq 由内层 `append_wal` 递增后经
+`result_seq` 带出。
+
+**与原版的偏离（登记）**：原版 sanitize 写入的是按 stopReason 查表的通用文案
+（如 "[Error] The request failed. Please try again."）；ai6 的错误在 transport 层
+已带具体原因（EOF/errno/dns，见 `connect_reason`），故 WAL 行直接落具体错误文本
+而非通用文案——事故取证价值更高，且与 live `Error` 事件文本一致。流中错误时
+`st_text` 已有部分输出（用户已见）：对齐原版 sanitize 的「保留部分文本、仅空时
+替代」语义，WAL 行落部分文本而非错误说明（live Error 事件仍带原因，不丢失）。
+stopReason 落
+`stop`（`append_wal_payload` 的 assistant 无 calls 分支），非原版的 `error`——
+沿用外层 max_turns 分支既有的 WAL 行形状（"max turns reached" 文本行 stopReason
+同为 stop），不为此扩 WAL 格式。
+
+场景测试基建：`tests/scenarios_test.ta` `make_scripts` 增加 `sse_modes`（与
+`sse_bodies` 一一对应，缺省仍 "json"），复用 fake_llm 的 `reset` 模式。
+
+既有向量期望同步（非凑绿，行为即本修复目标）：`agent/llm-error`、
+`agent/compaction-fail-hard`、`agent/llm-response-json`、
+`agent/context-limit-recovery`（recover-fail / ordinary-error 两案）的
+`wal_messages`/`wal_details`/`wal_types` 补上 error 终态新增的 assistant 行——
+旧行为（错误在 WAL 不可见）正是本修复要消除的缺陷。

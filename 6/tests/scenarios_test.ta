@@ -285,11 +285,18 @@ fn compare_tools(v, path, records, want, index, acc) {
   }
 }
 
-fn make_scripts(bodies, acc) {
+// sse_modes 与 sse_bodies 一一对应（transport-error-wal 用 "reset" 模拟对端
+// 掐断）；缺省/留空仍用 "json"，旧行为不变。
+fn make_scripts(bodies, modes, acc) {
   match bodies {
     nil -> list.reverse(acc)
     cons(body, rest) ->
-      make_scripts(rest, cons(fake.Script(200, "json", body), acc))
+      match modes {
+        cons("reset", ms) ->
+          make_scripts(rest, ms, cons(fake.Script(200, "reset", ""), acc))
+        cons(_, ms) -> make_scripts(rest, ms, cons(fake.Script(200, "json", body), acc))
+        nil -> make_scripts(rest, nil, cons(fake.Script(200, "json", body), acc))
+      }
   }
 }
 
@@ -421,8 +428,12 @@ fn run_scenario(path) {
   let toolNames = strings(json.object_get(input, "tools"))
   let agentInput = fake_input(input, toolNames)
   let ff = fake_agent.new(agentInput)
-  let bodies = strings(json.object_get(input, "sse_bodies"))
-  let scripts = make_scripts(bodies, nil)
+    let bodies = strings(json.object_get(input, "sse_bodies"))
+  // sse_modes 可缺省（旧向量没有）：arr_of 对缺失键安全返回 nil。
+  let modes = list.map(
+    fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    arr_of(input, "sse_modes"))
+  let scripts = make_scripts(bodies, modes, nil)
   let log = str.concat(harness.tmp_dir(), "/scenarios_fake_llm_requests.jsonl")
   let observer = new_observer()
   fake.clear_log(log)
@@ -614,6 +625,7 @@ fn main() {
     "tests/vectors/scenarios/steer-cancel.json",
     "tests/vectors/scenarios/r5b-steer-wal-pair.json",
     "tests/vectors/scenarios/r5c-abort-wal.json",
+    "tests/vectors/scenarios/transport-error-wal.json",
     "tests/vectors/scenarios/steer-prefix-freeze.json",
     "tests/vectors/scenarios/followup-single-turn-end.json",
     "tests/vectors/scenarios/steer-queue-front.json"
