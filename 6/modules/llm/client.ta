@@ -507,11 +507,22 @@ fn attempt_request(req, caller, deps, attempt, start) {
                   //（timeout 在 providers 记为可重试，上限 1）。
                   retry("timeout", 0, msg, deps, req, caller, attempt, start)
                 } else {
-                  send(caller, types.Error("transport", msg))
-                  true
+                  // R2.9b 扩展（运行事故 run a17962935861/a17963759162 的
+                  // errno 100/EPROTO 连击驱动）：响应头到达前的读失败同样
+                  // 零 delta，与 connect 失败同属可整流范畴——网关 TLS 断流
+                  // 不再直接杀死整个 turn。重试耗尽后 Error("transport", msg)
+                  // 保留 deps.read_reason 给出的具体原因（errno/refused/…）。
+                  retry("transport", 0, msg, deps, req, caller, attempt, start)
                 }
               }
-              result.Ok(option.None) -> true
+              result.Ok(option.None) -> {
+                // 头阶段 EOF（对端 accept 后即关）：此前静默终止且不发任何
+                // 终端事件，违反「恰好一个终止事件」契约；同样零 delta 可整流，
+                // 与上行 Err 分支同走 R2.9b。
+                let _ = socket_close(deps, conn)
+                retry("transport", 0, "unexpected eof before head", deps, req,
+                  caller, attempt, start)
+              }
               result.Ok(option.Some(HeadInfo(status, is_chunked, tail))) ->
                 handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start)
               _ -> {

@@ -1,0 +1,34 @@
+{
+  "id": "llm/transport/head-read-reset",
+  "module": "llm",
+  "source": "运行事故 run a17962935861-51365-1（3 连击）+ run a17963759162-33132-1（1 次）：zai 网关在响应头到达前的 TLS read 阶段断流（deps read_reason 文案 socket read failed (errno 100)，macOS EPROTO，vendor tls.c 仅 SSL_ERROR_SSL 路径写此 errno），0.7~1.1s 即失败且零 delta，turn 以 error 终态；原版 agent 层 auto-retry /Users/genius/project/ai/pkg/agent/agent.go SetAutoRetry + pkg/agent/llm_retry.go 对此类瞬态故障自动重试；docs/modules/02-llm.md R2.9b（扩展：connect 失败与头阶段读失败/EOF 同属零 delta 可整流范畴）",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "script_file": "tests/vectors/llm/responses/connect-retry.sse"
+  },
+  "expect": {
+    "requests": 2,
+    "connects": 2,
+    "connect": "http|127.0.0.1|<PORT>",
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "done"
+    ]
+  }
+}

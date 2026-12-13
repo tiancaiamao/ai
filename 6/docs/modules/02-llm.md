@@ -71,8 +71,8 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 - **R2.6** 事件映射：OpenAI 兼容流 `choices[0].delta.content` → `TextDelta`；`reasoning_content` → `ThinkingDelta`；`tool_calls[].function.{name,arguments}` 片段 → `ToolCallDelta`；Anthropic 流对应 `content_block_delta` 的 `text_delta`/`thinking_delta`/`input_json_delta`。
 - **R2.7** 错误分类（来自 `pkg/llm/errors.go`）：429 或 body 含 rate limit 关键词 → `rate_limit`；context length → `context_length`；reasoning content required → `reasoning_required`（可重试）；500/502/503/504 → `api` 且可重试；其余 → `api` 不可重试。
 - **R2.8** 可重试错误按 `base_delay_ms * 2^n` 退避（测试注入 sleep=0，因此只观察重试次数）；上限按错误类别：通用 1 次、`rate_limit` 8 次、`reasoning_required` 2 次（对齐 `pkg/agent/llm_retry.go`）。每次实际重试前发一条 `Retry(attempt, maxRetries, delayMs, kind, message)` 事件（对外经 agent 的 `LlmRetry` / ACP 的 `_llm_retry` 可见，供 `watch` 显示 `ai: LLM retry ...`）；超过上限后发 `Error(kind, message)`。
-- **R2.9** 连接中途 EOF / TLS 错误 → `Error("transport", ...)`；不向 caller 发送 `Done`。
-- **R2.9b**（connect-retry，运行事故 run a1796471943638 驱动）`connect` 失败发生在任何 delta 发射之前，按可重试错误整流重试（同 R2.8 退避与上限，默认重试 1 次），重试耗尽后发 `Error("transport", <原因>)`；对齐原版 agent 层 auto-retry（`pkg/agent/agent.go` SetAutoRetry / `pkg/agent/llm_retry.go`）对瞬态连接故障的容错 —— 单次 connect 抖动不再杀死整个 turn。读/写中途的 transport 错误不走本规则（已有 delta，不可整流，仍按 R2.9 终态）。错误文案带具体原因：`deps` 适配层（`src/deps.ta connect_reason`）把 `tcp.NetErr` 映射为 `dns lookup failed: <host>` / `connection refused: <host>:<port>` / `timeout after <ms>ms: <host>:<port>` / `errno <n>`，对齐原版 `pkg/llm/client.go:197-201` 的可诊断文案。
+- **R2.9** 流中（响应头已到）连接 EOF / TLS 错误 → `Error("transport", ...)`；不向 caller 发送 `Done`。响应**头到达前**的同类错误不再按本规则终态，改走 R2.9b 整流重试。
+- **R2.9b**（connect-retry + head-read-reset，运行事故 run a1796471943638 / a17962935861 / a17963759162 驱动）`connect` 失败**与响应头到达前的读失败**（含 deps `read_reason` 的 errno/refused 文案与 `unexpected eof before head`）发生在任何 delta 发射之前，同属零 delta 可整流范畴，按可重试错误整流重试（同 R2.8 退避与上限，`transport` 默认重试 1 次），重试耗尽后发 `Error("transport", <原因>)`；对齐原版 agent 层 auto-retry（`pkg/agent/agent.go` SetAutoRetry / `pkg/agent/llm_retry.go`）对瞬态连接/握手故障的容错 —— 单次 connect 抖动或网关 TLS 断流不再杀死整个 turn。读/写**中途**（响应头已到、流已开）的 transport 错误不走本规则（已有 delta，不可整流，仍按 R2.9 终态）。错误文案带具体原因：`deps` 适配层（`src/deps.ta connect_reason`）把 `tcp.NetErr` 映射为 `dns lookup failed: <host>` / `connection refused: <host>:<port>` / `timeout after <ms>ms: <host>:<port>` / `errno <n>`，对齐原版 `pkg/llm/client.go:197-201` 的可诊断文案。
 - **R2.10** 取消：`cancel` 到达后停止写 socket、终止 actor，发 `Error("cancelled","...")`；已在途的 delta 不再发送。
 - **R2.11** 一次 LLM 请求的时限契约（锚点：原版 `pkg/agent/loop.go:24-25` ChunkTimeout=120s / TotalTimeout=600s，`pkg/llm/client.go:181-195` 的 `client.Timeout = remaining`；Go stdlib `net/http/client.go:90-94` 说明该 Timeout 覆盖连接、请求体写出与响应体读取）：
   - `LLMDeps` 注入 `now`（毫秒时钟）、`chunkTimeoutMs`（单次读 chunk 间隔上限）、`totalTimeoutMs`（整流总时限）；两者为 0 表示该层禁用。
@@ -136,6 +136,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 | `llm/request/codex-responses` | 同上，api=openai-codex-responses | 走 openai-completions 序列化器，无 WARN |
 | `llm/cancel` | 无限流 + 中途 cancel | `Start..., Error("cancelled",...)`，socket 关闭 |
 | `llm/transport/head-chunk-timeout` | silent 服务器（不写任何字节）+ chunkTimeoutMs | 头阶段超时重试 1 次（2 条请求）后 `Error("timeout",...)` |
+| `llm/transport/head-read-reset` | 第 1 次读注入 `Err("socket read failed (errno 100)")`（零 delta 的头阶段 TLS 断流）+ 第 2 条连接正常 SSE | 整流重试 1 次：`start,h,e,l,done` 无 error；connect 2 次、请求落 2 条 |
 | `llm/transport/head-timeout-shared-budget` | 两次 silent + chunk=5000ms / total=9000ms；注入确定性 fake clock 与立即超时 `read_fn`，记录 `read_fn(ms)` | 第一次 read 预算=5000，第二次=3000..4800（剩余精确 4000，非重新计满的5000）；2 条请求，事件 `start,error:timeout` |
 | `llm/transport/total-timeout` | 头+一帧后沉默 + totalTimeoutMs | `Start, TextDelta(tick), Error("timeout",...)`，恰好 1 条请求（不重试） |
 | `llm/transport/write-no-read-timeout` | 对端 accept 后永不读 + 4MiB 请求体 + totalTimeoutMs | `Start, Error("timeout",...)`，0 条请求记录（对端不读），collect 未超时（不悬挂） |
@@ -151,7 +152,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 | R2.6 | `llm/sse/simple-delta`, `llm/sse/tool-delta`, `llm/sse/thinking` |
 | R2.7–R2.8 | `llm/error/rate-limit`, `llm/error/rate-limit-exhaust`, `llm/error/context-length`, `llm/error/reasoning-required` |
 | R2.9 | `llm/error/mid-stream-eof` |
-| R2.9b | `llm/transport/connect-retry` |
+| R2.9b | `llm/transport/connect-retry`, `llm/transport/head-read-reset` |
 | R2.10 | `llm/cancel` |
 | R2.11 | `llm/transport/head-chunk-timeout`, `llm/transport/head-timeout-shared-budget`, `llm/transport/total-timeout`, `llm/transport/write-no-read-timeout` |
 

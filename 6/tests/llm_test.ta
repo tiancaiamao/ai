@@ -1191,6 +1191,81 @@ fn rep_str(x, n) {
   if n <= 0 { nil } else { cons(x, rep_str(x, n - 1)) }
 }
 
+// run_head_read_reset_vector：R2.9b 扩展向量——连接成功、请求体已写出，
+// 响应头到达前的读失败（注入 Err("socket read failed (errno 100)")，与
+// deps.read_reason 的 IoErr 分支文案同构）→ 整流重试第二次成功。
+// requests=2：两次请求体都写出且被 fake server 记录（区别于 connect-retry 的 1）。
+fn run_head_read_reset_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, "sse", payload), fake.Script(200, "sse", payload)], log, 2, self()) {
+    fake.FakeServer(port, pid) -> {
+      let owner = self()
+      let probe = spawn(fn { connect_probe(owner, nil) })
+      let cnt = spawn(fn { connect_count(0) })
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+      let connect_fn = fn(scheme, host, p, _ms) {
+        let _ = send(cnt, ConnectCount(self()))
+        let _ = receive { AttemptNo(n) -> n }
+        let _ = send(probe, ConnectCall(scheme, host, p))
+        match tcp.connect("127.0.0.1", p, 3000) {
+          result.Ok(c) -> result.Ok(types.Plain(c))
+          result.Err(_) -> result.Err("tcp connect failed")
+        }
+      }
+      // read wrapper：第 1 次读直接失败（头阶段 TLS 断流），之后走真实读。
+      let reads = spawn(fn { read_fail_count(0) })
+      let read_fn = fn(sock, n, ms) {
+        let _ = send(reads, ReadProbe(self()))
+        let k = receive {
+          ReadFailNo(k) -> k
+        }
+        if k == 0 {
+          result.Err("socket read failed (errno 100)")
+        } else {
+          plain_read(sock, n, ms)
+        }
+      }
+      let deps = types.LLMDeps(connect_fn, read_fn, plain_write, plain_close,
+        fn(_ms) { 0 }, fn() { time.now_ms() }, key, 0, 0, 0)
+      let req = request_with_base(input, base_url)
+      let _ = client.stream(req, self(), deps)
+      let run = collect(nil, nil, false, 5000)
+      send(probe, 'flush)
+      let calls = wait_calls()
+      fake.stop(pid)
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = harness.expect_int(str.concat(label, " http requests"),
+        list.length(records_from_log(log)), jint(expect, "requests"))
+      let want = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
+      let n = jint(expect, "connects")
+      let c = harness.expect_list_str(str.concat(label, " connect call"), calls,
+        rep_str(want, n))
+      a + b + c + check_invariants(label, expect, run)
+    }
+  }
+}
+
+type ReadProbe { ReadProbe(reply : Pid) }
+type ReadFailNo { ReadFailNo(n : Int) }
+
+fn read_fail_count(n) {
+  receive {
+    ReadProbe(reply) -> {
+      let _ = send(reply, ReadFailNo(n))
+      read_fail_count(n + 1)
+    }
+  }
+}
+
 fn connect_count(n) {
   receive {
     ConnectCount(reply) -> {
@@ -1309,11 +1384,12 @@ fn main() {
       let f9 = f8 + run_timeout_vector("tests/vectors/llm/transport/total-timeout.json")
       let f10 = f9 + run_write_no_read_vector("tests/vectors/llm/transport/write-no-read-timeout.json")
   let f11 = f10 + run_connect_retry_vector("tests/vectors/llm/transport/connect-retry.json")
-  let f12 = f11 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
+  let f11b = f11 + run_head_read_reset_vector("tests/vectors/llm/transport/head-read-reset.json")
+  let f12 = f11b + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
   let f13 = f12 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
   let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
   if f14 == 0 {
-    print("PASS (33 llm vectors)")
+    print("PASS (34 llm vectors)")
   } else {
     // f14 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
