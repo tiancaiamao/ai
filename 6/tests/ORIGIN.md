@@ -13,7 +13,8 @@
 `src/trace.c` / `tools/trace_decode`）+ 本仓库实现 `modules/trace/{types,sink,config}.ta`。
 本表保留历史向量来源，不改写已执行过的取证记录；R8.1/R8.5/R8.6/R8.7/R8.22/
 R8.23/R8.24/R8.26/R8.27 的**落盘/导出/flush 语义已退役**，现行为以
-`docs/modules/08-trace.md` 为准：业务事件经 `trace.emit` 进进程级文件环，
+`docs/modules/08-trace.md` 为准：业务 B/E 经 `trace.span`（环 + ledger）、其余事件经
+`trace.emit` 进进程级文件环，
 断言在 `tools/trace_decode` 的解码产物上做；R8.2/R8.3/R8.4/R8.9/R8.10/
 R8.11/R8.12/R8.13/R8.14/R8.16/R8.17/R8.18/R8.19/R8.20 的事件语义继续有效。
 退役规则的向量 ID 与来源字符串保留作历史追溯，字节契约不再适用。

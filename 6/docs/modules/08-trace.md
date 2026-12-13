@@ -172,7 +172,7 @@ L2/L3：
 | 层 | 入口 | 断言 |
 |---|---|---|
 | L2 | `make test-module M=deps` | `prod_emit_step` 的 `ProdEmitOutcome(allowed, emitted)`；默认过滤与显式 disable |
-| L3 | `tests/daily_smoke.sh` | `tools/trace_decode` 解码 run 目录 `trace-*.bin`（含 `trace-spans.bin`）：业务 payload 键齐全、`turn B/E` 配平且无孤儿/交叉、`prompt/event_loop/turn/llm_call/tool_execution` 五层 span 齐全、Perfetto `traceEvents` 合法；`AI6_SMOKE_EXTRA_TURNS>0` 时强制默认 4 文件环轮转，并断言 ledger 保留全部 turn 与完整层级 |
+| L3 | `tests/daily_smoke.sh` | `tools/trace_decode` 解码 run 目录 `trace-*.bin`（含 `trace-spans.bin`）：业务 payload 键齐全、`turn B/E` 配平且无孤儿/交叉、`prompt/event_loop/turn/llm_call/tool_execution` 五层 span 齐全、Perfetto `traceEvents` 合法；smoke 显式 `/set trace-events enable sched gc` 后断言 runtime `run` 为整数 `dur` 的 `X` 且有 `flow_ids`；`AI6_SMOKE_EXTRA_TURNS>0` 时强制默认 4 文件环轮转，并断言 ledger 保留全部 turn 与完整层级 |
 | L3 | `tests/sudo_env_smoke.sh` | 独立 HOME 的 `trace-*.bin` 存在且非空，secret 不进禁入信道 |
 | L3 | `tests/e2e/run_cases.py` | 解码前后快照按新行隔离；按 payload `ts` + `llm_request_json` 哨兵对账 traceId，断言 `turn E`/cancel 数 |
 

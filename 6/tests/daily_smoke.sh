@@ -418,9 +418,10 @@ def check_original_history(wal_path):
                 datetime.fromisoformat(stamp.replace('Z', '+00:00')).tzinfo == timezone.utc):
             stop('WAL timestamp not RFC3339Nano: %r' % stamp)
     before = time.time()
+    limit = max(20, len(want))
     proc = subprocess.run([ORIGINAL_HISTORY, 'history', 'list',
                            '--session', os.path.dirname(wal_path),
-                           '--json', '--limit', '20', '--oldest-first'],
+                           '--json', '--limit', str(limit), '--oldest-first'],
                           capture_output=True, text=True,
                           timeout=20 * int(os.environ.get('AI6_SMOKE_SLOW', '1')))
     after = time.time()
@@ -428,10 +429,9 @@ def check_original_history(wal_path):
         stop('original history list failed: code=%d stderr=%r' % (proc.returncode, proc.stderr[:400]))
     got = [obj.get('timestamp') for obj in
            (json.loads(line) for line in proc.stdout.splitlines() if line.strip())]
-    # history --limit returns at most 20 rows; a long WAL legitimately has more.
-
-    if not got or got != want[:len(got)]:
-        stop('original history timestamps differ from written WAL: got=%r want=%r' % (got, want[:len(got)]))
+    # Limit is sized to the WAL; a short WAL must match exactly, not by prefix.
+    if not got or got != want[:limit]:
+        stop('original history timestamps differ from written WAL: got=%r want=%r' % (got, want[:limit]))
     for stamp in want:
         written = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
         if written > before or written < before - 3600:
@@ -556,12 +556,26 @@ def check_trace(run_dir, decoder, extra_turns=0):
     if len(perf_parks) != len(jsonl_parks):
         stop('trace perfetto park count: got=%d want=%d'
              % (len(perf_parks), len(jsonl_parks)))
+    # The runtime group is opt-in; a vacuous park-only check would pass even
+    # when sched/gc are still off. Require real run X spans and flow arrows.
+    jsonl_runs = [r for r in rows if r.get('kind') == 'run']
+    perf_runs = [e for e in perf_events
+                 if e.get('name') == 'run' and e.get('ph') == 'X'
+                 and isinstance(e.get('dur'), int)]
+    if not jsonl_runs or len(perf_runs) != len(jsonl_runs):
+        stop('trace runtime run X count: got=%d want=%d'
+             % (len(perf_runs), len(jsonl_runs)))
+    if not any(e.get('dur', 0) > 0 for e in perf_runs):
+        stop('trace runtime run X missing positive integer dur: %r' % (perf_runs[:3],))
+    perf_flows = [e for e in perf_events if e.get('flow_ids')]
+    if not perf_flows:
+        stop('trace runtime spawn/send -> run flows missing')
     if any(e.get('name') == 'child' for e in perf_events):
         stop('trace perfetto still emits misnamed child events')
 
-    print('TRACE-OK files=%d ring=%d decoded=%d biz=%d perfetto_events=%d ledger=%d'
+    print('TRACE-OK files=%d ring=%d decoded=%d biz=%d perfetto_events=%d ledger=%d runtime_run=%d flows=%d'
           % (len(files), len(ring_files), len(rows), len(payloads), len(perf_events),
-             os.path.getsize(ledger)))
+             os.path.getsize(ledger), len(perf_runs), len(perf_flows)))
 
 
 def check_llm_log(path, want):
@@ -868,6 +882,15 @@ PY
     die "LLM request tools: read 工具缺 description/schema"
   fi
   echo "  ok LLM request tools: 真实 schema（无 parameters:null）"
+  # runtime 组默认关；显式开启后，第二段 prompt 才会产出可断言的 sched 事件。
+  echo "STEP 3b/8: 显式开启 runtime trace 组（默认关闭）"
+  local toggle_code
+  toggle_code=$(run_cli "$(smoke_tmo 20)" "$WORK/toggle.log" "$WORK/toggle.exit" \
+    "$AI" send --id-file "$IDFILE" '/set trace-events enable sched gc')
+  if [ "$toggle_code" != 0 ]; then
+    echo "TOGGLE output: $(cat "$WORK/toggle.log")" >&2
+    die "runtime trace toggle exit: got=$toggle_code want=0"
+  fi
     local FIRST_MAX
   FIRST_MAX=$(python3 "$HELPER" cache "$PORT_NUM" 1 "$WORK/cache-first.log" 2)
   echo "  first turn cached max seq=$FIRST_MAX"
