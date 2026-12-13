@@ -95,9 +95,11 @@ pub fn flush() -> Int                                         // 仅测试/关�
   `tid=1`，`args` 为 payload 的 `fields`，`X` 事件按
   `fields.dur_ms`/`duration_ms` 输出整数微秒 `dur`，`i` 事件带 `s:"t"`；
   B/E/X 在同一 track 上恢复 span 与父子嵌套。runtime 事件由 C 记录直接
-  映射：`run` 为带整数 `dur` 的 `X`，`send/park/gc/spawn/die` 为带
-  `s:"t"` 的小写 `i`，按 actor tid 分道。`ts` 为 sink 相对时间换算的整数
-  微秒，不输出 `displayTimeUnit`。旧「flush 时由 jsonl 重建」作废。
+  映射：`run` 为带整数 `dur` 的 `X`，起点按结束时刻回推 `ts - dur`；
+  `spawn/send` instant 按 emission 顺序配对同一 actor 的下一次 `run`
+  并共享 `flow_ids`（UI 调用箭头）；`park/gc/die` 为带 `s:"t"` 的小写
+  `i`，按 actor tid 分道。`ts` 为 sink 相对时间换算的整数微秒，不输出
+  `displayTimeUnit`。旧「flush 时由 jsonl 重建」作废。
 - **R8.7**（重定义）`set_sink` 失败（目录不可写/二次调用）返回 -1，生产路径
   尽力而为不中断业务；队列满或 payload 过大计 `dropped()`；旧「WARN trace
   append/flush failed」文本不再由 ai6 产生。
@@ -153,8 +155,9 @@ pub fn flush() -> Int                                         // 仅测试/关�
 
 - 目录不存在由调用方 `file_mkdir`；sink 一次绑定失败不改业务返回码。
 - 不可 JSON 序列化的 field 值转字符串写进 payload，不丢事件。
-- 事件到达序 ≠ 因果序（runtime RUN 的 ts 在 run 结束时刻）；读侧按 ts 归并，
-  允许局部乱序；不做全局因果序断言。
+- 事件到达序 ≠ 因果序（runtime RUN 的 ts 在 run 结束时刻）；decoder 输出
+  X span 时回推起点，并把 `spawn/send` 与同一 actor 后续 RUN 连成
+  `flow_ids`，读侧最终按 ts 归并，允许局部乱序；不做全局因果序断言。
 - 单条事件 fields 序列化 >60 KiB 才剪字符串（10000 字节）+ `truncated:true`；
   否则逐字保留。超过 sink payload 上限而不截断会被整条丢弃。
 - sink 有界队列满/超大 payload 计 `dropped()`，不回压业务路径。
