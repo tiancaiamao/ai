@@ -14,6 +14,7 @@ import "ai6:modules/context/types" as ctx_types
 import "ai6:modules/tools/types" as tools
 import "ai6:src/deps" as deps
 import "ai6:src/main" as main
+import "ai6:modules/commands" as commands
 import "ai6:src/deps" as deps
 import "ai6:tests/fake_agent" as fake_agent
 import "ai6:tests/harness" as harness
@@ -447,6 +448,57 @@ fn run_serve_model_l1(path) {
   f1 + f2 + f3 + f4
 }
 
+// 命令侧 set_model 参数记录器：验证 apply_model_flag 同步了 model_box（/context 显示源）。
+type CmdSideGet { CmdSideGet(reply : Pid) }
+type CmdSideSet { CmdSideSet(v : String) }
+fn cmd_side_recorder_loop(seen) {
+  receive {
+    CmdSideGet(reply) -> { let _ = send(reply, seen); cmd_side_recorder_loop(seen) }
+    CmdSideSet(v) -> cmd_side_recorder_loop(v)
+  }
+}
+
+// serve --model（apply_model_flag）必须与 ACP set_config_option 同语义：wrapper
+// SetAgentModel 之外还要同步斜杠命令侧活动模型（Effects.set_model），否则
+// /context /stats 仍显示 config 默认模型与窗口。
+fn run_serve_model_flag_sync() {
+  let id = "acp/serve-model-flag-sync"
+  let v = harness.load_vector("tests/vectors/ctl/serve-model-l1-propagation.json")
+  let input = json.object_get(v, "input")
+  let ff = fake_agent.new(input)
+  let adeps = fake_agent.deps(ff, input)
+  let wrapper = spawn(fn { fake_model_wrapper(adeps) })
+  let recorder = spawn(fn { cmd_side_recorder_loop("") })
+  let unused1 = fn(_a) { result.Err("unused") }
+  let cmds = commands.Deps(
+    commands.Read(fn() { nil }, fn() { nil }, fn() { 0 }, fn() { nil },
+      fn() { 0 }, fn() { nil }),
+    commands.Effects(fn(arg) {
+      let _ = send(recorder, CmdSideSet(arg))
+      result.Ok("Model: m2")
+    }, unused1, unused1, unused1, unused1, unused1, unused1, unused1, unused1,
+      unused1, unused1, unused1, unused1, unused1, unused1, unused1,
+      fn(_name, _args) { result.Err("unused") }, fn() { false },
+      fn(_, default) { default }, fn(_op) { result.Err("unused") }))
+  let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", adeps, fake_cfg(),
+  nil, "", cmds, nil)
+  let applied = main.apply_model_flag(rd, "p2/m2")
+  let f1 = match applied {
+    result.Ok(code) -> e_int(id, "apply exit", code, 0)
+    result.Err(msg) -> e_str(id, "apply error", msg, "")
+  }
+  // wrapper 侧：活跃 deps 的 model 已切换
+  let _ = send(wrapper, deps.AgentDepsAsk(self()))
+  let current = receive { m -> m }
+  let f2 = e_str(id, "wrapper model id", match deps.model_of(current) {
+    config.Model(mid, _, _, _, _, _, _, _, _) -> mid
+  }, "m2")
+  // 命令侧：model_box 同步（/context 显示源）
+  let _ = send(recorder, CmdSideGet(self()))
+  let seen = receive { v -> v }
+  let f3 = e_str(id, "cmd-side model id", seen, "m2")
+  f1 + f2 + f3
+}
 // HistoryMessage 的确定性标签（测试用）：窗口相等性比较输入。
 fn hm_label(m) {
   match m {
@@ -500,7 +552,8 @@ pub fn run() {
   run_completed_turn_replay("tests/vectors/acp/replay-completed-turn.json") +
   run_stop_reason_set("tests/vectors/acp/replay-stop-reason-set.json") +
   run_model_switch() + run_serve_model_vector() +
-  run_serve_model_l1("tests/vectors/ctl/serve-model-l1-propagation.json")
+    run_serve_model_l1("tests/vectors/ctl/serve-model-l1-propagation.json") +
+  run_serve_model_flag_sync()
 }
 
 pub fn main() {
