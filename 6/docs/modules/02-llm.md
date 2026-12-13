@@ -81,7 +81,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
   - **写**：整个请求体（含大 system prompt）写出必须在总剩余内完成；delegated 给注入的 `write(conn,text,timeout_ms)`，超时 → `Err("timeout")`。
   - **读**：单次读 deadline = min(chunk 剩余, 总剩余)；总限耗尽 → `Error("timeout", "total timeout")`。
   - 头阶段（响应头到达前）超时：尚无 delta 发射，按可重试错误整流重试一次（换新连接），上限耗尽后 `Error("timeout", ...)`。写出超时同理（尚未发射 delta）。
-  - 流中（终端帧前）超时：部分 delta 已发射，重试会重复发射，不重试，直接 `Error("timeout", ...)`。
+  - 流中（终端帧前）超时：**已有 delta 发射**时重试会重复发射，不重试，直接 `Error("timeout", ...)`；零 delta 的 body 阶段（响应头已写、SSE 帧未开始）读超时同 R2.9b 整流重试（向量 `llm/transport/body-silent-timeout-retry`）。
   - 可观测形态：任何一层超时都只发一个 `Error("timeout", ...)` 终止事件（agent 层把它变成 `turn/E reason:"error"`），随后进程继续服务后续 prompt；**不会静默停在 `TurnStart`**。
   - 与 CLI 的关系：`ai send --wait` 的 4min 超时只是客户端等待上限；它先于 10min 总时限触发，因此真实长请求仍可能看到 `send` exit 2，但 turn 会以 `Error("timeout")` 收尾而不是永久在飞。
 
@@ -153,7 +153,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 | R2.9 | `llm/error/mid-stream-eof` |
 | R2.9b | `llm/transport/connect-retry`, `llm/transport/head-reset-retry`, `llm/transport/body-eof-retry`, `llm/transport/body-eof-retry-exhausted` |
 | R2.10 | `llm/cancel` |
-| R2.11 | `llm/transport/head-chunk-timeout`, `llm/transport/head-timeout-shared-budget`, `llm/transport/total-timeout`, `llm/transport/write-no-read-timeout` |
+| R2.11 | `llm/transport/head-chunk-timeout`, `llm/transport/head-timeout-shared-budget`, `llm/transport/total-timeout`, `llm/transport/write-no-read-timeout`, `llm/transport/body-silent-timeout-retry` |
 
 ## 8. 与原版的锚点
 

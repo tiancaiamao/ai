@@ -88,6 +88,10 @@
     ],
     "error_mirror_fields": [
       "error|I|{\"error_message\":\"upstream boom\",\"error_stack\":\"api\"}"
+    ],
+    "llm_call_error_fields_contains": [
+      "\"error\":\"upstream boom\"",
+      "\"error_type\":\"api\""
     ]
   }
 }

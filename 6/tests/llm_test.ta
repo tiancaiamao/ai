@@ -1013,13 +1013,23 @@ fn run_timeout_vector(path) {
   let key = jstr(input, "apiKey")
   let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
   let mode = jstr(input, "mode")
-  let connects = if mode == "silent" { 2 } else { 1 }
-  let payload = if mode == "silent" { "" } else { file.read(jstr(input, "script_file")) }
-  let scripts = if mode == "silent" {
-    // 头超时重试一次，第二次也沉默：两条脚本、两个连接。
-    [fake.Script(200, "silent", ""), fake.Script(200, "silent", "")]
+  let modes_v = json.object_get(input, "modes")
+  let connects = if null?(modes_v) {
+    if mode == "silent" { 2 } else { 1 }
   } else {
-    [fake.Script(200, mode, payload)]
+    list.length(strings(modes_v))
+  }
+  let payload = if mode == "silent" && null?(modes_v) { "" } else { file.read(jstr(input, "script_file")) }
+    let scripts = if null?(modes_v) {
+    if mode == "silent" {
+      // 头超时重试一次，第二次也沉默：两条脚本、两个连接。
+      [fake.Script(200, "silent", ""), fake.Script(200, "silent", "")]
+    } else {
+      [fake.Script(200, mode, payload)]
+    }
+  } else {
+    // 向量可用 modes 指定每次连接的 fake 模式序列（body 阶段零 delta 超时重试等）。
+    scripts_of(strings(modes_v), payload)
   }
   fake.clear_log(log)
   match fake.start(scripts, log, connects, self()) {
@@ -1378,14 +1388,15 @@ fn main() {
   let f15 = f14 + run_transport_retry_vector("tests/vectors/llm/transport/head-reset-retry.json")
   let f16 = f15 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry.json")
   let f17 = f16 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
-  if f17 == 0 {
-    print("PASS (36 llm vectors)")
+  let f18 = f17 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
+  if f18 == 0 {
+    print("PASS (37 llm vectors)")
   } else {
-    // f17 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // f18 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
-        print(str.concat("FAILURES: ", str.from_int(f17)))
-    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f17），
+        print(str.concat("FAILURES: ", str.from_int(f18)))
+    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f18），
     // 否则只有最后一项失败时进程仍退出 0，CI 不会变红。
-    harness.finish("llm", f17)
+    harness.finish("llm", f18)
   }
 }

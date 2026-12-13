@@ -1,7 +1,7 @@
 {
   "id": "llm/transport/body-eof-retry",
   "module": "llm",
-  "source": "运行事故 run a1797074491309-66686-1 同族：网关掐连接也发生在响应头已写、body 未开始的窗口（errno 100 socket read failed）。该窗口尚无任何 delta 发射，整流重试不产生重复输出，与 connect/头阶段重试同理；对齐原版 auto-retry（pkg/agent/llm_retry.go）对瞬态传输故障的重试语义；docs/modules/02-llm.md R2.9b",
+    "source": "运行事故 run a1797162935861-51365-1 同族：网关掐连接发生在响应头已写、body 未开始的窗口（errno 100 socket read failed）。该窗口尚无任何 delta 发射，整流重试不产生重复输出，与 connect/头阶段重试同理；对齐原版 auto-retry（pkg/agent/llm_retry.go）对瞬态传输故障的重试语义；docs/modules/02-llm.md R2.9b",
   "normalize": [
     "trim:trailing"
   ],

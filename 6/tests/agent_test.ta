@@ -343,8 +343,17 @@ fn expect_if_trace_fields(v, path, e, ff) {
       list.append(named_trace_fields(events, "message_start"),
         named_trace_fields(events, "message_end")), want_strings(e, "message_fields"))
   } else { 0 }
+  let f19 = if has(e, "llm_call_error_fields_contains") {
+    let labels = llm_call_error_labels(events)
+    let want = want_strings(e, "llm_call_error_fields_contains")
+    let ok = list.foldl(fn(acc, needle) {
+      acc && list.foldl(fn(hit, label) { hit || str.index_of(label, needle) >= 0 },
+        false, labels)
+    }, true, want)
+    vec_bool(v, path, "llm_call_error_fields_contains", ok, true)
+  } else { 0 }
   a + b + c + d + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 +
-    f12 + f13 + f14 + f15 + f16 + f17 + f18
+    f12 + f13 + f14 + f15 + f16 + f17 + f18 + f19
 }
 
 fn turn_invariants(v, path, events, ff, reasons) {
@@ -509,6 +518,16 @@ fn trace_fields_label(e) {
 fn named_trace_fields(events, name) {
   list.flat_map(fn(e) {
     if trace.name(e) == name { cons(trace_fields_label(e), nil) } else { nil }
+  }, events)
+}
+
+// R8.28：llm_call E（错误路径）的 fields 含断言——duration_ms 随墙钟不可逐字钉，
+// 用 contains 钉 error/error_type（同 trace_request_contains 先例）。
+fn llm_call_error_labels(events) {
+  list.flat_map(fn(e) {
+    if trace.name(e) == "llm_call" && trace.phase(e) == "E" {
+      cons(trace_fields_label(e), nil)
+    } else { nil }
   }, events)
 }
 
