@@ -451,6 +451,17 @@ fn emit_llm_call_end(st, usage) {
   }
 }
 
+// 流错误路径的 llm_call E span：错误原因 / 错误类型 / 耗时入 trace（对齐原版
+// llm_stream.go ChunkError 臂的 llmSpan.AddField），避免只留 B 无 E 的断头 span。
+fn emit_llm_call_error(st, kind, message) {
+  let now = deps_now(st_deps(st))()
+  let dur = str.to_int(now) - str.to_int(st_llm_start(st))
+  emit_llm_call(st, "E", dict.str_from_list([
+    dict.Entry("duration_ms", json.JInt(dur)),
+    dict.Entry("error", json.JStr(message)),
+    dict.Entry("error_type", json.JStr(kind))]))
+}
+
 // 命中是常态，只有 miss 才发一张即时事件；九个字段逐字照原版。
 fn emit_cache_check(st) {
   match st_verdict(st) {
@@ -1233,6 +1244,7 @@ fn consume(st, streamer, owner, synthetic) {
     llm.Done(usage) -> finish(st, usage, owner, synthetic)
     llm.Error(kind, message) -> {
       emit_response_json_trace(st, kind, message)
+      emit_llm_call_error(st, kind, message)
       if kind == "context_length" {
         recover_context(st, owner, kind, message, synthetic)
       } else {

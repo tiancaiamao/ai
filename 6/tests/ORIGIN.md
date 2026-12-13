@@ -2673,11 +2673,15 @@ sink / 并发多连接，该结构性竞态会被踩。
 | 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
 | --- | --- | --- | --- | --- | --- |
 | `llm/transport/head-reset-retry` | 运行事故 + 原源码 | 运行事故 run `a1797074491309-66686-1`（头阶段非超时读错误直接终止 turn）；对齐 connect 失败的既有整流重试路径（`llm/transport/connect-retry` 同批登记）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | fake `reset` 模式（读完请求即断开，不写任何字节）→ 客户端 `read_head` 得 EOF（非超时）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰 2 次、HTTP 请求落 2 条（首连接的请求已被对端读取） | `tests/vectors/llm/transport/head-reset-retry.json` |
+| `llm/transport/body-eof-retry` | 运行事故 + 原源码 | 同族事故窗口：响应头已写、body 未开始的 EOF/连接重置（新 run `a1797162935861-51365-1` trace 实证 `socket read failed (errno 100)`）；此刻零 delta，整流重试不产生重复输出，与 connect/头阶段同理；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | fake `body-eof` 模式（写完 `sse_head()` 即断开）→ 客户端 `sse_loop`/`end_body` 得 EOF（非超时、零 delta）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰 2 次、HTTP 请求落 2 条 | `tests/vectors/llm/transport/body-eof-retry.json` |
+| `llm/transport/body-eof-retry-exhausted` | 设计推导 + 原源码 | 重试耗尽终态：transport 上限 1（`providers.max_retries`），两次 `body-eof` 后以 `Error("transport", "unexpected eof")` 终止；对齐原版 auto-retry 耗尽后返回 last error（`pkg/agent/llm_retry.go`）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | modes `[body-eof, body-eof]` → 恰 2 条 HTTP 请求、connect 2 次；事件 `start, error:transport`；`starts=1, terminals=1, has_done=false`（Start 每 stream 一次，重试不重发） | `tests/vectors/llm/transport/body-eof-retry-exhausted.json` |
 
-实现锚点：`modules/llm/client.ta` attempt_request 的 read_head 错误臂，非 timeout 分支
-由 `send(caller, Error("transport", msg))` 改为 `retry("transport", 0, msg, …)`。
-此刻尚无任何 delta 发射给 caller（连接建立后、响应头到达前），整流重试不产生重复
-输出，与 connect 失败/头阶段超时同属可整流范畴；重试上限走 `max_retries("transport")`
+实现锚点：`modules/llm/client.ta` 三处零 delta 读错误臂统一走 `retry(...)`——
+attempt_request 的 read_head 错误臂（#505，头阶段）、sse_loop 的读错误/未知结果臂、
+end_body 的提前 EOF/chunked 错误臂（本批，body 阶段）。sse_loop 链路穿入
+`req`/`attempt`/`emitted`（feed_sse/decode_sse/finish_sse 逐帧累积「本 attempt 是否
+已发射过事件」，经 Step/BodyStep/Finished 携带），`emitted == true`（已有 delta）
+仍按 R2.11 终态不重试；重试上限走 `max_retries("transport")`
 默认 1。fake_llm 新增 `reset` 脚本模式（`tests/fake_llm.ta` stream_one）。
 
 **语义边界**：流中（终端帧之前）的读错误仍不重试（`sse_loop` 保持 Error 终态）——
@@ -2716,3 +2720,21 @@ stopReason 落
 `agent/context-limit-recovery`（recover-fail / ordinary-error 两案）的
 `wal_messages`/`wal_details`/`wal_types` 补上 error 终态新增的 assistant 行——
 旧行为（错误在 WAL 不可见）正是本修复要消除的缺陷。
+
+## R8.28 — LLM 流错误路径补 `llm_call E` span（消除断头 B span，提升错误可调试性）
+
+锚点：原版 `pkg/agent/llm_stream.go` ChunkError 臂的 `llmSpan.AddField`（错误原因
+/ 错误类型进 llm span），以及 `llm_retry.go` 的 `llm_retry_exhausted` traceevent。
+ai6 此前只有 `finish()`（正常路径）发 `llm_call E`，错误 turn 的 trace 只剩 B——
+本次事故（`socket read failed (errno 100)`）定位时无法从 trace 看到错误落在哪次
+LLM 调用、错误是什么、耗时多少，正是该缺口。
+
+实现：`modules/agent/loop.ta` 新增 `emit_llm_call_error(st, kind, message)`，
+在 `consume` 的 `llm.Error` 臂、终态分支之前发 `llm_call E`，fields
+`duration_ms`（口径同 R8.20：`now - llm_start`）/`error`（消息逐字）/
+`error_type`（kind）。context_length 恢复路径同样先发 E（该次调用确以错误结束），
+恢复成功后的新调用有自己的 B/E 配平，不影响 span 因果。
+
+| 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `trace/llm-response-json`（期望更新） | 原源码（R8.28） | 非排错向量自身语义不变；`trace_event_shapes` 在 `error|I|event` 前补 `llm_call|E|llm`——旧行为（错误路径无 E span）正是本修复要消除的缺陷 | 无 | 错误 turn 的 trace 出现 `llm_call E`，且在 `error` 镜像事件之前 | `tests/vectors/agent/llm-response-json.json` |
