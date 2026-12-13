@@ -1,0 +1,14 @@
+{
+  "id": "deps/default-roots",
+  "module": "deps",
+  "source": "用户验收场景（2026-12-12，个人 agent 的 /tmp 必须可直接读写）+ 规格推导 docs/design/security-and-simplification.md §3.1 / docs/modules/03-tools.md R3.3",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tmpdir": "/var/folders/test/T/",
+    "home": "/home/tester",
+    "cwd": "/workspace"
+  },
+  "expect": {
+    "roots": ["/var/folders/test/T", "/tmp", "/home/tester", "/workspace"]
+  }
+}

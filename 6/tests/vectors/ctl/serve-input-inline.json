@@ -1,0 +1,35 @@
+{
+  "id": "ctl/serve-input-inline",
+  "module": "ctl",
+  "source": "原源码，实测：/Users/genius/project/ai/subcommand/run/run.go:52,83-99（--input 内联初始 prompt；--input-file 覆盖 --input）；subagent 技能原文短指令用 --input；ta 补 flag 读取，保持技能原文 --input 可用",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "home": "/tmp/ai6-home",
+    "id": "run-input-inline",
+    "port": 47002,
+    "pid": 4102,
+    "now": "2026-11-22T00:00:00Z",
+    "id_file": "/tmp/ai6-home/.ai/runs/run-input-inline/id.json",
+    "input_file": "/tmp/ai6-task-inline.md",
+    "files": {},
+    "argv": [
+      "--id",
+      "run-input-inline",
+      "--id-file",
+      "/tmp/ai6-home/.ai/runs/run-input-inline/id.json",
+      "--input",
+      "hello inline"
+    ]
+  },
+  "expect": {
+    "code": 0,
+    "agent_calls": [
+      "prompt|hello inline|user"
+    ],
+    "input_file_read": "",
+    "id_written": true
+  }
+}
