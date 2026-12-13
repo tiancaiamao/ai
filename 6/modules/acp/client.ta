@@ -408,12 +408,18 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
             let next = emit_lines(deps, lines, printed)
             let next_seq = seq + list.length(lines)
             if turn_end {
-              let _ = if str.index_of(end_error, "error:") == 0 {
+              // end_error 实际是 TurnEnd reason（成功为 "done"，失败为 "error: ..."），
+              // 成功也是非空串——exit 3 判据必须按 error: 前缀，不能按非空。
+              // （2026-12-13 复盘：str.length 判据把每个成功 turn 都标成 exit 3，
+              // 与 stderr 的 ai: turn complete 自相矛盾；ACP 帧 _meta.success
+              // 经原始 UDS 探针确认无误，是本文件 map 侧的判定错误。）
+              let failed = str.index_of(end_error, "error:") == 0
+              let _ = if failed {
                 ctl.ops_warn(ctl.deps_ops(deps), str.concat("ai: turn ended with error",
                   str.concat(": ", str.substr(end_error, 6, str.length(end_error) - 6))))
               } else { 0 }
               watch_finish(deps, c, timer_ms, follow, next_seq,
-                if str.length(end_error) > 0 { 3 } else { 0 }, next)
+                if failed { 3 } else { 0 }, next)
             } else {
               watch_loop(deps, c, follow, timer_ms, next_seq, next, code, false, replay_done)
             }

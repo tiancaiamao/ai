@@ -376,6 +376,14 @@ fn case_watch_actor(path) {
     fn() { fetch_out(out) })
   let writes = harness.wait_call("peer writes", 1000, "peer", "<none>", nil,
     fn() { fetch_writes(peer) })
+  // watch exit code：成功 _turn_end（_meta.success=true）必须 exit 0。
+  // 2026-12-13 复盘：watch_finish 的 code 判据曾用 str.length(end_error)，
+  // 把成功 turn（reason="done" 非空）也标成 exit 3。
+  let watch_result = harness.wait_call("watch result", 1000, "pid", "<none>", nil,
+    fn() { fetch_watch_result(pid) })
+  let watch_code = match harness.value(watch_result) {
+    ctlclient.WatchResult(c, _) -> c
+  }
   let want = [legacy_line(1, event_obj("TextDelta", [dict.Entry("text", json.JStr("old"))])),
     legacy_line(2, event_obj("TurnStart", nil)),
     legacy_line(3, event_obj("TextDelta", [dict.Entry("text", json.JStr("new"))])),
@@ -390,6 +398,7 @@ fn case_watch_actor(path) {
   let joined = str.join(list.map(fn(x) { x }, harness.value(writes)), "\n")
   harness.failed(done) + harness.failed(lines) + harness.failed(writes) +
   harness.expect_bool("watch actor converged", harness.value(done), true) +
+  harness.expect_int("watch exit code on success turn_end", watch_code, 0) +
   harness.expect_list_str("ACP updates → legacy event lines", harness.value(lines), want) +
   harness.expect_bool("initialize frame sent", str.index_of(joined, "\"method\":\"initialize\"") >= 0, true) +
     harness.expect_bool("session/load frame sent", str.index_of(joined, "\"method\":\"session/load\"") >= 0, true) +
