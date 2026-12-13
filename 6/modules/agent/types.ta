@@ -30,6 +30,7 @@ pub type TurnEvent {
   CompactionAsk
   CompactionStart
   CompactionEnd(summary : String)
+  LlmRetry(attempt : Int, maxRetries : Int, delayMs : Int, errorType : String, error : String)
   Error(msg : String, stack : String)
 }
 

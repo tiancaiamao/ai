@@ -44,6 +44,11 @@ fn event_text(e) {
     types.ToolCallDelta(_, id, name, args) ->
       str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args)))))
     types.Done(_) -> "done"
+    types.Retry(attempt, max_retries, delay_ms, kind, _) ->
+      str.concat("retry:", str.concat(str.from_int(attempt),
+        str.concat("/", str.concat(str.from_int(max_retries),
+          str.concat(":", str.concat(str.from_int(delay_ms),
+            str.concat(":", kind)))))))
     types.Error(kind, msg) -> str.concat("error:", str.concat(kind, str.concat("|", msg)))
   }
 }

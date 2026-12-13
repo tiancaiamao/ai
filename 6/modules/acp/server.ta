@@ -398,6 +398,14 @@ fn adapt_event(event, tools) {
     types.CompactionAsk -> Adapted(protocol.Internal, tools)
     types.CompactionStart -> Adapted(protocol.CompactionStart(empty_obj()), tools)
     types.CompactionEnd(summary) -> Adapted(protocol.CompactionEnd(json.JStr(summary)), tools)
+    types.LlmRetry(attempt, max_retries, delay_ms, error_type, error) ->
+      Adapted(protocol.LlmRetry(json.JObj(dict.str_from_list([
+        dict.Entry("attempt", json.JInt(attempt)),
+        dict.Entry("maxRetries", json.JInt(max_retries)),
+        dict.Entry("delayMs", json.JInt(delay_ms)),
+        dict.Entry("errorType", json.JStr(error_type)),
+        dict.Entry("error", json.JStr(error))
+      ]))), tools)
     types.Error(msg, stack) -> Adapted(protocol.Error(msg, stack), tools)
     // TurnEnd 由 handle_turn_end 单独处理；这里只兜住非终态事件。
     types.TurnEnd(_) -> Adapted(protocol.Internal, tools)

@@ -83,12 +83,14 @@
 
 ai6 的 `resolve`（`modules/tools/fs.ta:55-69`）做 `~` 展开 + 相对 cwd + 归一 + `allowedRoots` 检查，
 越界返回 `nil` 并由调用方报错 `path outside allowed root`（`modules/tools/fs.ta:121-126`）。
-这比原版更严格，属于**行为偏离**而非 bug 修复；必须登记 ORIGIN，不能写成「与原版一致」。
+默认允许根是 `cwd` + `HOME` + `/tmp` + `$TMPDIR`（个人 agent 取舍，用户 2026-12-12）：
+临时目录是任务书 / 结果文件 / 子 agent 报告的默认落点，不能把它当越界。
+允许的绝对路径仍需在 `allowedRoots` 内（对当前实现而言比原版略窄，登记 ORIGIN）；
 git 根 sanitize / CWD 恢复由 DECISIONS Q5 决定，见 `session-and-resume.md`。
 
 | 面 | 原版 | ai6 现状 | 契约判定 |
 |---|---|---|---|
-| 绝对路径 `read` / `write` / `edit` | 接受（`pkg/tools/read.go:114-116` 等） | `resolve` 检查 `allowedRoots`（`modules/tools/fs.ta:55-69`） | 有意收紧，登记 ORIGIN（A1）；**用户 2026-11-27 确认保留收紧** |
+| 绝对路径 `read` / `write` / `edit` | 接受（`pkg/tools/read.go:114-116` 等） | `resolve` 检查 `allowedRoots`（`modules/tools/fs.ta:55-69`），默认含 `/tmp`/`$TMPDIR` | 当前实现仍比原版略窄；`/tmp` 可写是用户 2026-12-12 明确决定 |
 | `~` 展开 | 由 shell/工具按需处理 | `resolve` 显式展开 `homeDir`（`modules/tools/fs.ta:60-61`） | 需与原版对照验证，不能自称等价 |
 | session 目录 | git 根 sanitize，跨 worktree 共享（`pkg/session/session.go:816-824`） | UUID 目录，无路径 sanitize（`docs/modules/04-session.md:72`） | Q5 决定 git 根 sanitize + CWD 恢复 |
 | 越界报错 | 无 allowedRoots 概念 | `path outside allowed root: <requested>`（`modules/tools/fs.ta:126`） | ai6 新增行为，必须登记 |
@@ -228,7 +230,7 @@ Codex 生产路径 `resolveCodexAPIKey(proxyURL)` 调 `LoadCodexCredentialsWithP
 
 | # | 偏离 | 理由 |
 |---|---|---|
-| A1 | ai6 `allowedRoots` 拒绝根目录外路径；原版接受绝对路径 | 原版 `pkg/tools/read.go:114-116` 等直接接受绝对路径；ai6 更严格是安全收紧，**不等价**，必须登记 |
+| A1 | ai6 `allowedRoots` 拒绝根目录外路径；原版接受绝对路径 | 原版 `pkg/tools/read.go:114-116` 等直接接受绝对路径；ai6 更严格是安全收紧，**不等价**，必须登记；但默认根包含 `/tmp` 与 `$TMPDIR`（用户 2026-12-12 决定：个人 agent 不与临时目录较劲） |
 | A2 | 暂不做 middleware / hooks，因此不实现原版 `destructive_guard` 的自动检测 | DECISIONS §Q9；若用户改主意，必须保持「追加 warning、不阻断」语义 |
 | A3 | Codex OAuth 过期只报错，不做 refresh；不实现 `parseProxyURL` / 环境代理 | DECISIONS §Q12 / §P2；原版生产路径有代理支持（`pkg/config/auth_codex.go:9-16`） |
 | A4 | 原版 `/env` 状态在 App 内存，进程退出即消失；ai6 尚未实现，当前命令回复反而进 replay entries 并广播 | DECISIONS §Q10 要求实现时同时改掉；这是待修 bug，不是等价行为 |

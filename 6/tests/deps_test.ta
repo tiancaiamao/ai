@@ -1308,8 +1308,39 @@ fn f3a_request_shape_vector() {
       }
     _ -> false
   }) +
-  harness.check("F3a compact: result non-empty", str.length(
+    harness.check("F3a compact: result non-empty", str.length(
     match compacted { compact.CompactResult(s, _, _, _, _, _, _) -> s }) > 0)
+}
+
+// run a1797074491309：ctx 的编码 role（"toolResult:<id>" / "assistant:<ids>"）此前原样进摘要请求，
+// 上游按非法 role 拒绝（400）→ compaction 永远失败。old 走真实编码路径 llm_to_ctx_message。
+fn f3a_summary_wire_roles_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(), deps.ask_ctx_new(), "seed-1")
+  let m1 = f3a_model("m1", 20000, false)
+  let base = f3a_base_deps(m1, "BASE", f3a_budget(20000), stream)
+  let d = deps.recompute_deps(base, m1, spec)
+  let shape = compact.deps_shape(deps.deps_compact_ctx(d))
+  let call = llm.ToolCall("call-1", "bash", "{\"command\":\"ls\"}")
+  let raw = list.append(cons(llm.Message("user", "run ls", "", nil, ""), nil),
+    cons(llm.Message("assistant", "", "", cons(call, nil), ""),
+      cons(llm.Message("toolResult", "a.txt", "call-1", nil, ""), nil)))
+  let old = list.map(agent_loop.llm_to_ctx_message, raw)
+  let sreq = deps.llm_request_for_summary(compact.summary_request_for(shape, old), shape, m1,
+    f3a_tool_specs())
+  let wire = match sreq { llm.LLMRequest(_, _, msgs, _, _, _) -> msgs }
+  let roles = str.join(list.map(fn(x) {
+    match x { llm.Message(r, _, _, _, _) -> r }
+  }, wire), ",")
+  let tool_msgs = list.filter(fn(x) {
+    match x { llm.Message(r, _, _, _, _) -> r == "toolResult" }
+  }, wire)
+  harness.expect_str("F3a summary wire: encoded ctx roles become bare wire roles", roles,
+    "user,user,assistant,toolResult,user") +
+  harness.expect_str("F3a summary wire: toolResult keeps tool_call_id", match car(tool_msgs) {
+    llm.Message(_, _, tid, _, _) -> tid
+  }, "call-1")
 }
 
 fn f3a_recompute_vector() {
@@ -2601,6 +2632,18 @@ fn w82_refresh_vector(path) {
     json.bool_value(json.object_get(e, "missing_run_id_unchanged")))
 }
 
+// /tmp 可写（用户 2026-12-12）：生产 deps 的默认允许根含 TMPDIR + /tmp + HOME + cwd。
+fn default_roots_vector() {
+  let v = harness.load_vector("tests/vectors/deps/default-roots.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let got = deps.default_roots(js(input, "tmpdir", ""), js(input, "home", ""),
+    js(input, "cwd", ""))
+  harness.check(harness.vector_id(v), true) +
+  harness.expect_list_str("default roots include TMPDIR, /tmp, home, cwd",
+    got, strings(json.object_get(expect, "roots")))
+}
+
 // W16 回归（W15 probe5 挂死根因）：once_get / meta_cwd_get 必须是带标签
 // 回应 + 选择性 receive。调用方邮箱里预先排队的外来消息不得被当作回应
 // 吞掉 —— 旧裸 match recv() 会把它当头弹掉且无缓冲丢弃。
@@ -2766,7 +2809,8 @@ fn session_ai_cwd_vector(path) {
 pub fn main() {
 
 
-  let n = w16_tagged_recv_vector() +
+  let n = default_roots_vector() +
+    w16_tagged_recv_vector() +
     session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
     run_vector("tests/vectors/deps/bash-timeout-no-output.json") +
@@ -2793,7 +2837,8 @@ pub fn main() {
     f3a_collector_vector() +
     f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
-    f3a_request_shape_vector() +
+        f3a_request_shape_vector() +
+    f3a_summary_wire_roles_vector() +
     f3a_recompute_vector() +
     f3b_prod_idle_vector() +
     f3c_flag_vector(json.object_get(json.object_get(json.object_get(

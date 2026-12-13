@@ -100,6 +100,14 @@ pub fn event_to_json(event) {
       dict.Entry("used", json.JInt(used)),
       dict.Entry("size", json.JInt(size))
     ])
+    types.LlmRetry(attempt, max_retries, delay_ms, error_type, error) -> obj([
+      dict.Entry("type", json.JStr("LlmRetry")),
+      dict.Entry("attempt", json.JInt(attempt)),
+      dict.Entry("maxRetries", json.JInt(max_retries)),
+      dict.Entry("delayMs", json.JInt(delay_ms)),
+      dict.Entry("errorType", json.JStr(error_type)),
+      dict.Entry("error", json.JStr(error))
+    ])
     types.CompactionAsk -> obj([dict.Entry("type", json.JStr("CompactionAsk"))])
     types.CompactionStart -> obj([dict.Entry("type", json.JStr("CompactionStart"))])
     types.CompactionEnd(summary) -> obj([
@@ -133,6 +141,9 @@ pub fn event_from_json(v) {
     result.Ok(types.TokenUsage(ji(v, "input", 0), ji(v, "output", 0)))
   } else if t == "ContextUsage" {
     result.Ok(types.ContextUsage(ji(v, "used", 0), ji(v, "size", 0)))
+  } else if t == "LlmRetry" {
+    result.Ok(types.LlmRetry(ji(v, "attempt", 0), ji(v, "maxRetries", 0),
+      ji(v, "delayMs", 0), js(v, "errorType", ""), js(v, "error", "")))
   } else if t == "CompactionAsk" {
     result.Ok(types.CompactionAsk)
   } else if t == "CompactionStart" {

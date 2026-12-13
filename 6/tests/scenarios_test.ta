@@ -122,6 +122,7 @@ fn event_label(event) {
     types.ToolEnd(_, _, _) -> "ToolEnd"
     types.TokenUsage(_, _) -> "TokenUsage"
     types.ContextUsage(_, _) -> "ContextUsage"
+    types.LlmRetry(_, _, _, _, _) -> "LlmRetry"
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
@@ -142,6 +143,8 @@ fn event_detail(event) {
       str.concat("TokenUsage:", str.concat(str.from_int(i), str.concat("|", str.from_int(o))))
     types.ContextUsage(u, s) ->
       str.concat("ContextUsage:", str.concat(str.from_int(u), str.concat("|", str.from_int(s))))
+    types.LlmRetry(a, m, _, _, _) ->
+      str.concat("LlmRetry:", str.concat(str.from_int(a), str.concat("/", str.from_int(m))))
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)

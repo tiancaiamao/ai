@@ -1008,6 +1008,7 @@ fn event_name(e) {
     types.ToolEnd(_, _, _) -> "ToolEnd"
         types.TokenUsage(_, _) -> "TokenUsage"
     types.ContextUsage(_, _) -> "ContextUsage"
+    types.LlmRetry(_, _, _, _, _) -> "LlmRetry"
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
@@ -1392,6 +1393,7 @@ fn run_serve_input_file(path) {
   vector_header(v, path)
   let input_file = js(input, "input_file", "")
   let id_file = js(input, "id_file", "")
+  let expected_file_read = js(expect, "input_file_read", input_file)
   let file_text = js(json.object_get(input, "files"), input_file, "")
   let rec = spawn(fn {
     recorder(dict.str_from_list([dict.Entry(input_file, file_text), dict.Entry(id_file, "")]),
@@ -1406,7 +1408,9 @@ fn run_serve_input_file(path) {
   vec_list(v, path, "agent prompt from input-file", agent_calls(agent),
     strings(json.object_get(expect, "agent_calls"))) +
   vec_bool(v, path, "input-file was read",
-    count_prefix(calls, str.concat("read|", input_file)) > 0, true) +
+    str.length(expected_file_read) > 0 &&
+    count_prefix(calls, str.concat("read|", expected_file_read)) > 0,
+    str.length(expected_file_read) > 0) +
   vec_bool(v, path, "id-file was written", count_prefix(calls, str.concat("write|", id_file)) > 0,
     jb(expect, "id_written", true))
 }
@@ -2625,6 +2629,7 @@ fn main() {
     run_watch_follow_exit("tests/vectors/ctl/watch-follow-exit.json") +
     run_watch_timeout("tests/vectors/ctl/watch-timeout.json") +
     run_serve_input_file("tests/vectors/ctl/serve-input-file.json") +
+    run_serve_input_file("tests/vectors/ctl/serve-input-inline.json") +
         run_session_id("tests/vectors/ctl/session-id.json") +
     run_send_wait("tests/vectors/ctl/send-wait.json") +
     run_send_wait_output("tests/vectors/ctl/send-wait-output.json") +

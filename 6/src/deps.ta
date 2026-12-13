@@ -505,6 +505,21 @@ pub fn refresh_run_session(home, run_id, sid) {
   }
 }
 
+// 个人 agent 取舍（用户 2026-12-12）：/tmp 与 $TMPDIR 都是默认允许根。
+// 原版 read/write/edit 直接接受绝对路径；临时目录是日常任务书/结果文件的落点，
+// 不再把它当越界。home/cwd 仍保留，避免相对路径和 ~ 展开回归。
+fn trim_trailing_slash(p) {
+  if str.length(p) > 1 && str.char_at(p, str.length(p) - 1) == 47 {
+    str.substr(p, 0, str.length(p) - 1)
+  } else { p }
+}
+
+pub fn default_roots(tmpdir, home, cwd) {
+  let roots = cons("/tmp", cons(home, cons(cwd, nil)))
+  let t = str.trim(tmpdir)
+  if str.length(t) == 0 { roots } else { cons(trim_trailing_slash(t), roots) }
+}
+
 // 诊断一律写 fd 2；fd 1 只留给 ACP 协议帧 / CLI 结果输出。
 fn warn(text) { acp_io.log(text) }
 
@@ -2126,9 +2141,13 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
   }
 }
 
+// ctx 的 role 是编码形态（"assistant:<ids>" / "toolResult:<id>"，见 messages.ta），不是 wire role。
+// 摘要请求直接上 wire：必须还原裸 role 并带回 tool_call_id，否则上游按非法 role 拒绝（400），
+// 历史里只要有工具调用，compaction 就永远失败。
 fn ctx_message_to_llm(m) {
   match m {
-    ctx_messages.LLMMessage(role, content) -> llm.Message(role, content, "", nil, "")
+    ctx_messages.LLMMessage(role, content) ->
+      llm.Message(ctx_messages.bare_role(role), content, ctx_messages.encoded_result_id(role), nil, "")
   }
 }
 
@@ -3479,7 +3498,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let env_base = env_base_pairs()
           let exec_ctx = tools.ExecCtx(cwd, 120, match output {
             config.ToolOutput(max_chars) -> max_chars
-          }, visible, cons(home, cons(cwd, nil)), home,
+          }, visible, default_roots(getenv("TMPDIR", ""), home, cwd), home,
                     tools.Fs(file_read, file_write, file_mkdir), skills,
                               tools.EnvView(fn() { env_lib.box_snapshot(env_box) }),
           // W7-4：sudo 密码回退读取的继承底表；commands.EnvPair → tools.EnvPair。

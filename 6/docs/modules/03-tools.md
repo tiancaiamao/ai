@@ -63,7 +63,7 @@ fn truncate(s: String, maxChars: Int) -> String
 
 - **R3.1** `bash`：shell 固定 `/bin/sh`，不是 bash；`timeout` 单位是秒；超时硬杀进程组并返回部分 stdout + 超时说明。
 - **R3.2** `bash` 执行完毕后做 AfterTool 守卫（与原版 `destructive_guard.go` 一致）：扫描 output 的 text 内容，命中 `rm -rf` / `rm -fr` / `rm -r` / `kill -9` / `mkfs` / `dd if=` / fork-bomb 模式时，在原文后追加 `\n\n⚠️ WARNING: Destructive command detected in output. Please verify before proceeding.`，原内容与退出码保持不变；不阻止执行。
-- **R3.3** 路径解析：`~` 前缀展开为 HOME；相对路径相对 `ExecCtx.cwd`；解析后必须仍在允许根目录内，否则拒绝。
+- **R3.3** 路径解析：`~` 前缀展开为 HOME；相对路径相对 `ExecCtx.cwd`；解析后必须仍在允许根目录内，否则拒绝。生产 deps 的默认允许根包含 `cwd`、`HOME`、`/tmp` 与 `$TMPDIR`（用户 2026-12-12：个人 agent 的临时目录必须可写）。
 - **R3.4** 输出截断：stdout 与 stderr 合并后按 `maxChars` 截断；截断时在末尾追加原版标记 `…N tokens truncated…`（N 为按 4 chars/token 估算的省略 token 数）；截断点回退到合法 UTF-8 边界，不得把多字节字符切成两半（锚点：原版 splitString 按 rune 迭代保证 boundary safety）。
 - **R3.5** 退出码语义（ok 修正，2026-11-26 E2E 实跑发现）：bash 非零退出与超时都是 `ok:true`（工具本身执行成功），退出码/超时说明作为正文；`ok:false` 仅限工具层失败（参数校验、队列满、路径沙箱）。锚点：原版 `pkg/tools/bash.go:498/483` 超时与非零退出均返回 `(content, nil)`，`tool_exec.go:258` 仅 `outcome.err != nil` 才 `IsError` → ACP `tool_call_update` status=completed。output 含 exit code 与 stderr 摘要（最多 500 字符）不变。
 - **R3.6** 并发：最多 `concurrency.maxConcurrentTools`（实测默认 5，旧 Go 默认 10，本实现以现有 config 为准）；排队超过 `queueTimeout`（60s）返回 `ok:false` + `tool queue full`。

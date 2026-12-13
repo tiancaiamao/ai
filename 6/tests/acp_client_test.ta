@@ -127,11 +127,11 @@ fn case_compat(path) {
 }
 
 fn mapped_lines(mapped) {
-  match mapped { acpclient.Mapped(lines, _) -> lines }
+  match mapped { acpclient.Mapped(lines, _, _) -> lines }
 }
 
 fn mapped_turn_end(mapped) {
-  match mapped { acpclient.Mapped(_, turn_end) -> turn_end }
+  match mapped { acpclient.Mapped(_, turn_end, _) -> turn_end }
 }
 
 fn case_bounded_wait(path) {

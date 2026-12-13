@@ -416,7 +416,10 @@ fn retry(kind, status, body, deps, req, caller, attempt, start) {
   } else {
     match deps {
       types.LLMDeps(_, _, _, _, sleep_fn, _, _, base, _, _) -> {
-        let _ = sleep_fn(providers.backoff_ms(base, attempt))
+        let delay = providers.backoff_ms(base, attempt)
+        let max_retries = providers.max_retries(kind)
+        let _ = send(caller, types.Retry(attempt + 1, max_retries, delay, kind, body))
+        let _ = sleep_fn(delay)
         attempt_request(req, caller, deps, attempt + 1, start)
       }
     }

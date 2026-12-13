@@ -173,8 +173,14 @@ fn start_flags(f, deps, id_file) {
   // "coder" or it misreports the stats path (role file vs global).
   let role = flags.string(f, "role", "")
   let input_file = flags.string(f, "input-file", "")
+  // --input-file 优先于 --input，与原版 ServeSubcommand 的覆盖顺序一致。
   if str.length(input_file) == 0 {
-    start_after_input(f, deps, id_file, id, name, role, option.None)
+    let inline = flags.string(f, "input", "")
+    if str.length(inline) == 0 {
+      start_after_input(f, deps, id_file, id, name, role, option.None)
+    } else {
+      start_after_input(f, deps, id_file, id, name, role, option.Some(inline))
+    }
   } else {
     let text = ctl.fs_read(ctl.deps_fs(deps), input_file)
     if null?(text) {

@@ -1219,6 +1219,10 @@ fn consume(st, streamer, owner, synthetic) {
         st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic)
     }
     llm.Done(usage) -> finish(st, usage, owner, synthetic)
+    llm.Retry(attempt, max_retries, delay_ms, kind, message) -> {
+      emit(st, types.LlmRetry(attempt, max_retries, delay_ms, kind, message))
+      consume(st, streamer, owner, synthetic)
+    }
     llm.Error(kind, message) -> {
       emit_response_json_trace(st, kind, message)
       if kind == "context_length" {

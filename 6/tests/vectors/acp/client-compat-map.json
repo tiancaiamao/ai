@@ -48,6 +48,13 @@
         "turn_end": false
       },
       {
+        "name": "llm retry maps to LlmRetry",
+        "replay": false,
+        "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "_llm_retry", "_meta": {"attempt": 3, "maxRetries": 8, "delayMs": 12000, "errorType": "rate_limit", "error": "slow down"}}}},
+        "lines": [{"method": "update", "params": {"event": {"type": "LlmRetry", "attempt": 3, "maxRetries": 8, "delayMs": 12000, "errorType": "rate_limit", "error": "slow down"}, "seq": 1}}],
+        "turn_end": false
+      },
+      {
         "name": "turn end maps to done",
         "replay": false,
         "update": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": {"sessionUpdate": "_turn_end", "_meta": {"success": true}}}},

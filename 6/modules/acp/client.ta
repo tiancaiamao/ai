@@ -24,7 +24,7 @@ pub type Route {
 }
 
 pub type Mapped {
-  Mapped(lines : List(String), turn_end : Bool)
+  Mapped(lines : List(String), turn_end : Bool, error : String)
 }
 
 type AcpStart { AcpStart(sid : String) }
@@ -252,25 +252,30 @@ fn map_update_value(update, seq, replay) {
   let kind = js(update, "sessionUpdate", "")
   if kind == "user_message_chunk" {
     // 回放里的用户历史不能伪装成本次 TurnStart；live prompt echo 才合成它。
-    if replay { Mapped(nil, false) }
-    else { Mapped([event_line(seq, types.TurnStart)], false) }
+    if replay { Mapped(nil, false, "") }
+    else { Mapped([event_line(seq, types.TurnStart)], false, "") }
   } else if kind == "agent_message_chunk" {
-    Mapped([event_line(seq, types.TextDelta(content_text(update)))], false)
+    Mapped([event_line(seq, types.TextDelta(content_text(update)))], false, "")
   } else if kind == "agent_thought_chunk" {
-    Mapped([event_line(seq, types.ThinkingDelta(content_text(update)))], false)
+    Mapped([event_line(seq, types.ThinkingDelta(content_text(update)))], false, "")
   } else if kind == "tool_call" {
     Mapped([event_line(seq, types.ToolStart(js(update, "toolCallId", ""),
-      js(update, "title", ""), raw_input_text(update)))], false)
+      js(update, "title", ""), raw_input_text(update)))], false, "")
   } else if kind == "tool_call_update" {
     let status = js(update, "status", "")
     let ok = status != "failed" && status != "error" && status != "cancelled"
     Mapped([event_line(seq, types.ToolEnd(js(update, "toolCallId", ""), ok,
-      tool_output(update)))], false)
+      tool_output(update)))], false, "")
     } else if kind == "usage_update" {
     // D19/W3-4b：usage_update(used, size) 的 stdout 字面行改用独立 ContextUsage；
     // 不再伪装成 TokenUsage(input, output)，后者的 ADT 与编解码保持原样。
     Mapped([event_line(seq, types.ContextUsage(jint(update, "used", 0),
-      jint(update, "size", 0)))], false)
+      jint(update, "size", 0)))], false, "")
+    } else if kind == "_llm_retry" {
+    let meta = json.object_get(update, "_meta")
+    Mapped([event_line(seq, types.LlmRetry(jint(meta, "attempt", 0),
+      jint(meta, "maxRetries", 0), jint(meta, "delayMs", 0),
+      js(meta, "errorType", ""), js(meta, "error", "")))], false, "")
   } else if kind == "_turn_end" {
 
     let meta = json.object_get(update, "_meta")
@@ -279,15 +284,15 @@ fn map_update_value(update, seq, replay) {
     let reason = if failed {
       str.concat("error: ", js(meta, "error", ""))
     } else { "done" }
-    Mapped([event_line(seq, types.TurnEnd(reason))], true)
-  } else { Mapped(nil, false) }
+    Mapped([event_line(seq, types.TurnEnd(reason))], true, reason)
+  } else { Mapped(nil, false, "") }
 }
 
 pub fn map_update(line, seq, replay) {
   match json.try_parse(str.trim(line)) {
-    result.Err(_) -> Mapped(nil, false)
+    result.Err(_) -> Mapped(nil, false, "")
     result.Ok(v) -> {
-      if js(v, "method", "") != "session/update" { Mapped(nil, false) }
+      if js(v, "method", "") != "session/update" { Mapped(nil, false, "") }
       else { map_update_value(json.object_get(json.object_get(v, "params"), "update"),
         seq, replay) }
     }
@@ -301,6 +306,36 @@ fn emit_lines(deps, lines, printed) {
     cons(line, acc)
   }, printed, lines)
 }
+// Go 风格 stderr 判据文案（subagent 技能依赖）：stdout 保持 NDJSON 不变，
+// 只在 watch 侧把 LlmRetry / TurnEnd 额外投影成人类可读的 meta 行。
+fn meta_line_of(event) {
+  match ctlprotocol.entry_event(event) {
+    types.LlmRetry(attempt, max_retries, delay_ms, error_type, _) ->
+      option.Some(str.concat("ai: LLM retry ",
+        str.concat(str.from_int(attempt), str.concat("/", str.concat(str.from_int(max_retries),
+          str.concat(" (", str.concat(error_type, str.concat(", waiting ",
+            str.concat(str.from_int(delay_ms / 1000), "s)")))))))))
+    types.TurnEnd(reason) -> if str.index_of(reason, "error:") == 0 {
+      option.None
+    } else { option.Some("ai: turn complete") }
+    _ -> option.None
+  }
+}
+
+fn emit_meta_lines(deps, lines) {
+  let _ = list.foldl(fn(acc, line) {
+    match ctlprotocol.decode_update(line) {
+      result.Ok(entry) -> match meta_line_of(entry) {
+        option.Some(text) -> ctl.ops_warn(ctl.deps_ops(deps), text)
+        option.None -> 0
+      }
+      result.Err(_) -> 0
+    }
+    acc
+  }, 0, lines)
+  0
+}
+
 
 fn write_error_text(stage) {
   str.concat("error sending message: write ", str.concat(stage, " failed"))
@@ -368,11 +403,17 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
         watch_finish(deps, c, timer_ms, follow, seq, 2, printed)
       } else {
         match map_update(line, seq, replay_done == false) {
-          Mapped(lines, turn_end) -> {
+          Mapped(lines, turn_end, end_error) -> {
+            let _ = emit_meta_lines(deps, lines)
             let next = emit_lines(deps, lines, printed)
             let next_seq = seq + list.length(lines)
             if turn_end {
-              watch_finish(deps, c, timer_ms, follow, next_seq, 0, next)
+              let _ = if str.index_of(end_error, "error:") == 0 {
+                ctl.ops_warn(ctl.deps_ops(deps), str.concat("ai: turn ended with error",
+                  str.concat(": ", str.substr(end_error, 6, str.length(end_error) - 6))))
+              } else { 0 }
+              watch_finish(deps, c, timer_ms, follow, next_seq,
+                if str.length(end_error) > 0 { 3 } else { 0 }, next)
             } else {
               watch_loop(deps, c, follow, timer_ms, next_seq, next, code, false, replay_done)
             }
@@ -497,7 +538,7 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
           sid, run_id, wait)
       } else {
         match map_update(line, seq, false) {
-          Mapped(lines, turn_end) -> {
+          Mapped(lines, turn_end, _) -> {
             let next_printed = if summary { printed } else {
               emit_lines(deps, lines, printed)
             }

@@ -74,6 +74,7 @@ pub type LLMEvent {
   ThinkingDelta(s : String)
   ToolCallDelta(index : Int, id : String, name : String, argsDelta : String)
   Done(usage : Usage)
+  Retry(attempt : Int, maxRetries : Int, delayMs : Int, kind : String, message : String)
   Error(kind : String, message : String)
 }
 
