@@ -1,7 +1,8 @@
 // modules/trace/types.ta — trace 业务事件类型与 payload 序列化（无状态纯函数）。
 // 不 import 任何业务模块；不读时钟/文件/网络，不打印；时间与 ID 都由调用方注入。
-// payload 交 tinyactor `trace.emit` 进进程级文件环；解码契约由 tools/trace_decode
-// 读取 {name, phase, cat}，其余字段解码器原样透传（args.payload）。
+// B/E payload 交 tinyactor `trace.span`（环 + append-only ledger），其余走
+// `trace.emit` 进进程级文件环；解码契约由 tools/trace_decode 读取
+// {name, phase, cat, fields}，fields 原样成为 Perfetto 的 args。
 
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json

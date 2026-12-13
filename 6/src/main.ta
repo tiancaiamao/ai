@@ -56,8 +56,8 @@ fn arr_of(v, key) {
 }
 
 pub type CliHandlers {
-  CliHandlers(serve, watch, send, kill, ls, history, help, unknown)
-  CliHandlersAcp(serve, watch, send, kill, ls, acp, history, help, unknown)
+  CliHandlers(serve, watch, send_cmd, kill, ls, history, help, unknown)
+  CliHandlersAcp(serve, watch, send_cmd, kill, ls, acp, history, help, unknown)
 }
 
 fn usage() {
