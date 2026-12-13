@@ -301,12 +301,20 @@ pub fn session_store_of(rd) {
   match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, _, store) -> store }
 }
 // ACP set_config_option 切模型时同步斜杠命令侧的活动模型（与 wrapper 同一 Model）。
+// cmd 未装配（L1 假 deps 用 nil 占位）时跳过，不炸 match。
 pub fn command_set_model(rd, model) {
-  match command_deps_of(rd) {
-    commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _, _,
-      _, _, _, _, _, _, _, _, _)) -> match model {
-      config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
-    }
+  match rd {
+    RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) ->
+      if null?(cd) {
+        0
+      } else {
+        match cd {
+          commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _,
+            _, _, _, _, _, _, _, _, _)) -> match model {
+            config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
+          }
+        }
+      }
   }
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。

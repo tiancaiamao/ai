@@ -1490,9 +1490,12 @@ pub fn apply_model_flag(rd, value) {
   if str.length(v) == 0 {
     result.Ok(0)
   } else {
-    match resolve_model_value(deps.config_of(rd), v) {
+        match resolve_model_value(deps.config_of(rd), v) {
       result.Ok(m) -> {
         let _ = deps.set_agent_model(rd, m, acp_io.log)
+        // 与 ACP set_config_option 同一语义：wrapper 之外还要同步斜杠命令侧的
+        // model_box，否则 /context /stats 仍显示 config 默认模型与窗口。
+        let _ = deps.command_set_model(rd, m)
         result.Ok(0)
       }
       result.Err(msg) -> result.Err(msg)
