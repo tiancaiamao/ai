@@ -416,9 +416,11 @@ def check_original_history(wal_path):
     for stamp in want:
         if not (len(stamp) >= 20 and stamp[19] in ('Z', '.') and
                 datetime.fromisoformat(stamp.replace('Z', '+00:00')).tzinfo == timezone.utc):
-            stop('WAL timestamp not RFC3339Nano: %r' % stamp)
+                        stop('WAL timestamp not RFC3339Nano: %r' % stamp)
     before = time.time()
-    limit = max(20, len(want))
+    # Original history list clamps --limit at session.HistoryMaxLimit (100);
+    # request a page no larger than that, comparing exactly within the page.
+    limit = min(max(20, len(want)), 100)
     proc = subprocess.run([ORIGINAL_HISTORY, 'history', 'list',
                            '--session', os.path.dirname(wal_path),
                            '--json', '--limit', str(limit), '--oldest-first'],
