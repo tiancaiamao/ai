@@ -25,11 +25,15 @@ type Body {
 }
 
 type BodyStep {
-  BodyStep(body : Body, stop : Bool)
+  BodyStep(body : Body, stop : Bool, emitted : Bool)
 }
 
 type Step {
-  Step(st : types.SseState, stop : Bool)
+  Step(st : types.SseState, stop : Bool, emitted : Bool)
+}
+
+type Finished {
+  Finished(got : Bool, emitted : Bool)
 }
 
 type ErrorBody {
@@ -223,41 +227,42 @@ fn poll_cancel(caller, conn, deps) {
   }
 }
 
-fn decode_sse(caller, st, chunk) {
+fn decode_sse(caller, st, chunk, emitted) {
   match sse.sse_decode(chunk, st) {
     types.Decoded(frames, st2) -> {
       let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
-      Step(st2, stop)
+      Step(st2, stop, emitted || null?(frames) == false)
     }
   }
 }
 
 // feed_sse：chunked 解码得到的 payload 片段逐个喂给 SSE 解码器。
-fn feed_sse(caller, st, parts) {
+fn feed_sse(caller, st, parts, emitted) {
   if null?(parts) {
-    Step(st, false)
+    Step(st, false, emitted)
   } else {
     match sse.sse_decode(car(parts), st) {
       types.Decoded(frames, st2) -> {
         let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
-        if stop { Step(st2, true) } else { feed_sse(caller, st2, cdr(parts)) }
+        let em = emitted || null?(frames) == false
+        if stop { Step(st2, true, em) } else { feed_sse(caller, st2, cdr(parts), em) }
       }
     }
   }
 }
 
 // feed_bytes：200 响应的增量 body 解码。framing 与 SSE 分片独立，跨 TCP 分片由各自状态机累积。
-fn feed_bytes(caller, body, bytes) {
+fn feed_bytes(caller, body, bytes, emitted) {
   match body {
     Body(sst, cst, is_chunked) -> if is_chunked {
       match chunked.decode(bytes, cst) {
-        chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts) {
-          Step(sst2, stop) -> BodyStep(Body(sst2, cst2, true), stop)
+        chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts, emitted) {
+          Step(sst2, stop, em) -> BodyStep(Body(sst2, cst2, true), stop, em)
         }
       }
     } else {
-      match decode_sse(caller, sst, bytes) {
-        Step(sst2, stop) -> BodyStep(Body(sst2, cst, false), stop)
+      match decode_sse(caller, sst, bytes, emitted) {
+        Step(sst2, stop, em) -> BodyStep(Body(sst2, cst, false), stop, em)
       }
     }
   }
@@ -269,42 +274,65 @@ fn chunk_done(body) {
   }
 }
 
-fn finish_sse(caller, st) {
+fn finish_sse(caller, st, emitted) {
   match sse.finish(st) {
-    types.Decoded(frames, _) -> emit(caller, list.flat_map(sse.frame_to_events, frames))
-  }
-}
-
-// finish_body：EOF 或 chunked 终止块到达时 flush 尾部；chunked 错误也是 transport。
-fn finish_body(caller, body) {
-  match body {
-    Body(sst, cst, is_chunked) -> if is_chunked {
-      match chunked.finish(cst) {
-        chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts) {
-          Step(sst2, stop) -> if stop {
-            true
-          } else if str.length(chunked.error(cst2)) > 0 {
-            send(caller, types.Error("transport", chunked.error(cst2)))
-            true
-          } else {
-            finish_sse(caller, sst2)
-          }
-        }
-      }
-    } else {
-      finish_sse(caller, sst)
+    types.Decoded(frames, _) -> {
+      let stop = emit(caller, list.flat_map(sse.frame_to_events, frames))
+      Finished(stop, emitted || null?(frames) == false)
     }
   }
 }
 
-fn end_body(caller, deps, conn, body) {
-  let got = finish_body(caller, body)
-  let _ = socket_close(deps, conn)
-  if got {
-    true
-  } else {
-    send(caller, types.Error("transport", "unexpected eof"))
-    true
+// end_body：EOF 或 chunked 终止块到达时 flush 尾部并收尾。
+// chunked 错误与提前 EOF 也是 transport；若本次 attempt 尚未发射任何事件
+//（零 delta），整流重试不产生重复输出，与 connect/头阶段同理（R2.9b）。
+fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
+  match body {
+    Body(sst, cst, is_chunked) -> if is_chunked {
+      match chunked.finish(cst) {
+                chunked.Decoded(parts, cst2) -> match feed_sse(caller, sst, parts, emitted) {
+          Step(sst2, stop, em) -> {
+            let _ = socket_close(deps, conn)
+            if stop {
+              true
+            } else if str.length(chunked.error(cst2)) > 0 {
+              if em {
+                send(caller, types.Error("transport", chunked.error(cst2)))
+                true
+              } else {
+                retry("transport", 0, chunked.error(cst2), deps, req, caller, attempt, start)
+              }
+            } else {
+              match finish_sse(caller, sst2, em) {
+                Finished(true, _) -> true
+                Finished(false, em2) -> if em2 {
+                  send(caller, types.Error("transport", "unexpected eof"))
+                  true
+                } else {
+                  retry("transport", 0, "unexpected eof", deps, req, caller, attempt, start)
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      match finish_sse(caller, sst, emitted) {
+        Finished(true, _) -> {
+          let _ = socket_close(deps, conn)
+          true
+        }
+        Finished(false, em) -> {
+          let _ = socket_close(deps, conn)
+          if em {
+            send(caller, types.Error("transport", "unexpected eof"))
+            true
+          } else {
+            retry("transport", 0, "unexpected eof", deps, req, caller, attempt, start)
+          }
+        }
+      }
+    }
   }
 }
 
@@ -344,40 +372,51 @@ fn read_err(msg) {
 }
 
 // sse_loop：终止帧到达后立即停止读，不等待 EOF。
-fn sse_loop(caller, conn, deps, body, start) {
+// emitted：本次 attempt 是否已向 caller 发射过事件。零 delta 的读错误
+//（含超时）可整流重试——与 connect/头阶段同理；已有 delta 则按 R2.11
+// 终态（重试会造成事件重复发射）。
+fn sse_loop(caller, conn, deps, req, attempt, body, start, emitted) {
   match socket_read(deps, conn, 4096, start) {
     result.Err(msg) -> {
       let _ = socket_close(deps, conn)
-      // R2.11：流中（终端帧之前）超时不重试——部分 delta 已发给 caller，
-      // 整流重试会造成事件重复发射；直接以 Error("timeout") 终止。
-      if msg == "timeout" || msg == "total timeout" {
-        send(caller, types.Error("timeout", msg))
+      if emitted {
+        if msg == "timeout" || msg == "total timeout" {
+          send(caller, types.Error("timeout", msg))
+        } else {
+          send(caller, types.Error("transport", read_err(msg)))
+        }
+        true
+      } else if msg == "timeout" || msg == "total timeout" {
+        retry("timeout", 0, msg, deps, req, caller, attempt, start)
       } else {
-        send(caller, types.Error("transport", read_err(msg)))
+        retry("transport", 0, read_err(msg), deps, req, caller, attempt, start)
       }
-      true
     }
-    result.Ok(option.None) -> end_body(caller, deps, conn, body)
+    result.Ok(option.None) -> end_body(caller, deps, conn, req, attempt, start, body, emitted)
     result.Ok(option.Some(bytes)) -> {
       if poll_cancel(caller, conn, deps) {
         true
       } else {
-        match feed_bytes(caller, body, bytes) {
-          BodyStep(body2, stop) -> if stop {
+        match feed_bytes(caller, body, bytes, emitted) {
+          BodyStep(body2, stop, em) -> if stop {
             let _ = socket_close(deps, conn)
             true
           } else if chunk_done(body2) {
-            end_body(caller, deps, conn, body2)
+            end_body(caller, deps, conn, req, attempt, start, body2, em)
           } else {
-            sse_loop(caller, conn, deps, body2, start)
+            sse_loop(caller, conn, deps, req, attempt, body2, start, em)
           }
         }
       }
     }
     _ -> {
       let _ = socket_close(deps, conn)
-      send(caller, types.Error("transport", "transport read failed"))
-      true
+      if emitted {
+        send(caller, types.Error("transport", "transport read failed"))
+        true
+      } else {
+        retry("transport", 0, "transport read failed", deps, req, caller, attempt, start)
+      }
     }
   }
 }
@@ -425,14 +464,14 @@ fn retry(kind, status, body, deps, req, caller, attempt, start) {
 
 fn handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start) {
   if status >= 200 && status < 300 {
-    match feed_bytes(caller, Body(sse.state_new(), chunked.state_new(), is_chunked), tail) {
-      BodyStep(body, stop) -> if stop {
+    match feed_bytes(caller, Body(sse.state_new(), chunked.state_new(), is_chunked), tail, false) {
+      BodyStep(body, stop, em) -> if stop {
         let _ = socket_close(deps, conn)
         true
       } else if chunk_done(body) {
-        end_body(caller, deps, conn, body)
+        end_body(caller, deps, conn, req, attempt, start, body, em)
       } else {
-        sse_loop(caller, conn, deps, body, start)
+        sse_loop(caller, conn, deps, req, attempt, body, start, em)
       }
     }
   } else {

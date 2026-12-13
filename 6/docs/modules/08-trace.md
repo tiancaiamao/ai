@@ -150,6 +150,11 @@ pub fn flush() -> Int                                         // 仅测试/关�
   exporter 与封段 checkpoint 均为旧实现的防事故设计，随落盘职责移交 runtime
   与解码器而删除；规则号保留仅用于历史 ORIGIN/向量来源追溯。
 - **R8.25**（历史）delta C→I 与 1MB 截断口径已并入 R8.4/R8.13。
+- **R8.28** LLM 流错误路径（`consume` 的 `llm.Error` 臂）在终态前发 `llm_call E`，
+  fields `duration_ms`/`error`（错误消息逐字）/`error_type`（kind），对齐原版
+  `pkg/agent/llm_stream.go` ChunkError 臂的 `llmSpan.AddField`——错误 turn 的
+  trace 不再只有 B 无 E 的断头 span，`duration_ms` 口径与 R8.20 相同
+  （`now - llm_start`）。
 
 ## 6. 错误与边界
 
@@ -188,6 +193,7 @@ L2/L3：
 | R8.10 / R8.17 / R8.18 / R8.19 / R8.20 / R8.21 | `trace/events-toggle`, `trace/cancel-turn-pair`, `trace/write-fail`, `tests/deps_test.ta#W11T3B` |
 | R8.11 / R8.12 / R8.13 / R8.14 / R8.16 | `trace/events-toggle`, `deps/trace-events-settings`, `trace/log-bridge`, `trace/oversize-field`, `trace/field-verbatim` |
 | R8.23 / R8.24 / R8.26 / R8.27 | 退役；历史来源仍登记在 `tests/ORIGIN.md` |
+| R8.28 | `agent/llm-response-json`（错误路径补 `llm_call E` span） |
 
 ## 8. 锚点
 
