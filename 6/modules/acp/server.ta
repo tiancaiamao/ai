@@ -262,12 +262,29 @@ fn handle_prompt(rt, conn, state, env) {
       state
     }
     protocol.Valid -> {
-      let text = protocol.prompt_text(params)
+                  let text = protocol.prompt_text(params)
       let commands = rt_commands(rt)
             match protocol.match_slash(text, command_names(commands)) {
         protocol.SlashMatch(name, args) -> {
-                    write_messages(conn, protocol.slash_messages(id, sid, name,
-            slash_outcome(rt, name, args)))
+          // /abort 特判（对齐原版 handleAbortSlash）：ACP turn 跑在 reuse broker
+          // 的常驻 agent actor 上，不经 wrapper，commands.run 的 busy 守卫
+          // （wrapper AgentBusyAsk）永远 miss，导致 streaming 中 /abort 误报
+          // "agent is not streaming"。busy 与当前 agent pid 都在本 actor 的
+          // State 里，与 handle_cancel 同源。
+          if name == "abort" {
+            match state {
+              State(_, true, _, _, _, _, _, option.Some(pid), _) -> {
+                let _ = rt_cancel(rt, pid)
+                write_messages(conn, protocol.slash_messages(id, sid, name,
+                  protocol.CommandOk("{\n  \"status\": \"aborting\"\n}", json.JNull)))
+              }
+              _ -> write_messages(conn, protocol.slash_messages(id, sid, name,
+                protocol.CommandFail("agent is not streaming")))
+            }
+          } else {
+            write_messages(conn, protocol.slash_messages(id, sid, name,
+              slash_outcome(rt, name, args)))
+          }
           state
         }
                 protocol.SlashNone -> match state {
