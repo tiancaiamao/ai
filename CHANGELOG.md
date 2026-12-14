@@ -14,8 +14,9 @@ artifact and hotspots, the Go/TA `watch --session` divergence, and the limits of
 
 **Why**: The first fix stops automation from treating a cancelled turn as a completed turn. The second
 stops a dead ctl subscriber from producing unbounded log noise and repeated writes; this is a TA-only
-behaviour because Go cancel semantics were verified correct and Go hub was intentionally left
-unchanged. The earlier flamegraph note was wrong about `TA_PROF=1`/`--profile`; the correct workflow
+behaviour because the Go tree was explicitly out of scope in this round. Go `send --wait` returns 0 on
+any `_turn_end` and Go hub does not prune dead subscribers, so the two trees are not equivalent here.
+The earlier flamegraph note was wrong about `TA_PROF=1`/`--profile`; the correct workflow
 uses `TA_PROF_REQ` plus two `SIGUSR2` signals, which produced
 `/tmp/ai6-flame/attachdir/ai6-serve-flame.svg`. The SSE/JSON hot path shown there is recorded as a
 future performance candidate, not bundled into these fixes.
