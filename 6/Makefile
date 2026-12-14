@@ -75,6 +75,9 @@ TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
 # 注意：export 指令会把未定义变量定格成空变量，必须放在上述定义之后。
 export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS
 
+# 默认目标显式指向构建：ta-gate 定义在前，make 否则会把裸 `make` 当成只校验工具链。
+.DEFAULT_GOAL := all
+
 
 .PHONY: all vendor toolchain trace-decode build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress
 
