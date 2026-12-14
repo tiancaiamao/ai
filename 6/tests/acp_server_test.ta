@@ -534,6 +534,38 @@ fn run_load() {
     harness.expect_int(lab(id, "missing sessionId"), f5, -32602) + f6 + f7 + f8
 }
 
+fn run_new_busy() {
+  let id = "acp/new-busy"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  let calls0 = calls_now(fx)
+  feed(fx, request(3, "session/new", empty_obj()))
+  let rejected = msgs(fx, 4)
+  feed(fx, notify("session/new", empty_obj()))
+  let calls1 = calls_now(fx)
+  let writes_after_notify = writes_now(fx)
+  let agent = option.unwrap(agent_now(fx))
+  let _ = send(agent, Emit([types.TurnEnd("done")]))
+  let _ = msgs(fx, 6)
+  feed(fx, request(4, "session/new", empty_obj()))
+  let after = msgs(fx, 8)
+  let calls2 = calls_now(fx)
+  let created = fn(calls) {
+    list.length(list.filter(fn(c) { c == "new_session:" }, calls))
+  }
+  harness.expect_int(lab(id, "busy session/new rejected"),
+    err_code(list.nth(rejected, 3)), -32600) +
+    harness.expect_int(lab(id, "busy notification writes nothing"),
+      list.length(writes_after_notify), 4) +
+    harness.expect_int(lab(id, "busy does not create a session"),
+      created(calls1), created(calls0)) +
+    harness.expect_bool(lab(id, "new succeeds after turn end"),
+      created(calls2) == created(calls0) + 1 &&
+      js(result(list.nth(after, 6)), "sessionId", "") == "sess-1", true)
+}
+
 fn run_eof() {
   let id = "acp/eof-shutdown"
   let fx = fixture()
@@ -676,7 +708,7 @@ fn run_context_usage_update() {
 }
 
 pub fn run_all() {
-  run_methods() + run_deferred() + run_cancel() + run_load() +
+  run_methods() + run_deferred() + run_cancel() + run_load() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }
@@ -684,7 +716,7 @@ pub fn run_all() {
 fn main() {
   let failures = run_all()
   if failures == 0 {
-    print("acp server: PASS (8 actor scenarios)")
+    print("acp server: PASS (9 actor scenarios)")
 
     0
   } else {

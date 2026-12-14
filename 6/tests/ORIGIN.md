@@ -2741,3 +2741,19 @@ LLM 调用、错误是什么、耗时多少，正是该缺口。
 | 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 |---|---|---|---|---|---|
 | `trace/llm-response-json`（期望更新） | 原源码（R8.28） | 非排错向量自身语义不变；`trace_event_shapes` 在 `error|I|event` 前补 `llm_call|E|llm`——旧行为（错误路径无 E span）正是本修复要消除的缺陷；另补 `llm_call_error_fields_contains` 断言钉住 E span 的 `error`/`error_type` 字段值（`duration_ms` 随墙钟不可逐字钉，用 contains 同 `trace_request_contains` 先例） | 无 | 错误 turn 的 trace 出现 `llm_call E` 且在 `error` 镜像事件之前；E fields 含 `"error":"upstream boom"` 与 `"error_type":"api"` | `tests/vectors/agent/llm-response-json.json` |
+
+## compaction-consolidate — WAL 压缩触发 / hydrate / ACP 崩溃止损修复
+
+来源：线上 `role invalid` 400、`socket read failed (errno 100)` 与 `crash:oom` 复盘，完整证据与更正见 `COMPACTION_ANALYSIS.md`。role 裸化已由 `465f477`（#510）合入 main，本 PR 不重复。原版没有 ai6 的 64MiB actor arena、WAL lazy 扫描和常驻 sid agent，下面的锚点与止损是 ai6 推导，不声称与原版逐字等价。
+
+| 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `F3a summary wire roles`（inline，上游 #510） | 线上 400 `messages[4].role invalid`；`bare_role` 已由 `465f477` 合入 main，本 PR 仅以该向量作回归基线 | 摘要请求上送前把 `toolResult:<id>` / `assistant:<ids>` 还原成裸 role，并回填原 `tool_call_id` | 无 | role 序列 `user,user,assistant,toolResult,user`；toolResult 的 `tool_call_id=call-1` | `tests/deps_test.ta#f3a_summary_wire_roles_vector` |
+| `deps/wal-pressure`（inline） | 事故 trace：1M 窗口 soft 80k/hard 200k 下零压缩、WAL 2.56MB/2029 条；`modules/session/actor.ta:25` TAIL_WINDOW 翻倍回退全量加载 | 与 token 估算解耦的 WAL 压力也能触发一次压缩锚点 | 无 | WAL ≥ 512KiB 且 `compaction_count==0` → pending；有 compaction 行 → 不 pending | `tests/deps_test.ta#wal_pressure_vector` |
+| `deps/wal-pressure-latch`（inline） | Review P1：摘要失败时不写 compaction 行，原判定会在每次 append 重新置位 | 请求只消费一次，失败后不重复 Force | 无 | 首次 claim 为 true，第二次为 false | `tests/deps_test.ta#wal_pressure_latch_vector` |
+| `actor/wal-size`（inline） | 同上；字节数查询是压力判定的输入 | owner 用 `fs_size` 读 WAL；懒加载/缺失文件不误报 | 无 | 已有文件字节数、append 后增长、缺失为 0 | `tests/session_test.ta#check_wal_size` |
+| `hydrate/scale`（inline） | 事故 hydrate O(n²)：`list.append` 复制左表，20k 条 10.5s | `decode_history` fold 用 `cons` + 末尾一次 `reverse`，顺序不变且耗时受控 | 无 | 20k history 首尾为 `msg-0`/`msg-19999`；耗时 < 2000ms（修复前 10.5s） | `tests/hydrate_test.ta#scale_check` |
+| `acp/new-busy`（inline） | 原版 `pkg/protocol/acp.go` 只对 load 做 busy 守卫；事故推断并发 `session/new` 可重入 `switch_session` | 忙时 `session/new` 请求返回 -32600、notification 静默、不建 session；turn 结束后成功 | 无 | 错误码、忙时写帧快照、`new_session` 调用次数、恢复后 sessionId | `tests/acp_server_test.ta#run_new_busy` |
+| `acp/actor-reap/crash-reap` | run a1796906 `on_crash` + 本次 `crash:oom` 后孤儿 agent 继续跑约 34 分钟 | watchdog 崩溃回调 fire-and-forget reap 全部 per-sid agent，不等回执 | 无 | monitor 观察 Down(Normal)；GetAgent 返回 None（registry 已清）；对话先正常收敛 | `tests/acp_wiring_test.ta#run_crash_reap` |
+
+**代码改动**：`modules/agent/hydrate.ta` 的 `decode_history` 从 `list.append` 改 `cons`+`reverse`；`modules/session/actor.ta` 新增 `SizeMsg`/`wal_size`（owner 内选择性接收，不吞 `InnerCancel`）；`src/deps.ta` 新增 `WAL_COMPACT_BYTES=524288`/`wal_pressure_pending`，在非 compaction 的 `wal_append` 分支复用 `manual_compact_flag`，并用一次性 latch 保证摘要失败后不重复置位（下一工具步边界由 `ctx_decide` 触发一次 Force）；`modules/acp/protocol.ta` 新增 `busy_new_error`，`modules/acp/server.ta#handle_new` 加 busy 守卫；`src/main.ta` 把 `acp_runtime` 拆出 `acp_runtime_with_registry`，`core_on_crash` 调用 `acp_agent_reap_no_wait`，registry 共用 `stop_agents`。
