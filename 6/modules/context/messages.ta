@@ -56,6 +56,18 @@ fn after_prefix(prefix, s) {
 pub fn tool_call_id(m) { after_prefix("assistant:", role(m)) }
 pub fn tool_result_id(m) { after_prefix("toolResult:", role(m)) }
 
+// wire role 与内部编码 role 的转换：摘要请求直接发上游，必须先还原裸 role。
+// compact 内部判定仍用 tool_call_id / tool_result_id；只有直接发上游的调用方需要。
+pub fn bare_role(r) {
+  if str.length(after_prefix("toolResult:", r)) > 0 || str.length(after_prefix("assistant:", r)) > 0 {
+    str.substr(r, 0, str.index_of(r, ":"))
+  } else {
+    r
+  }
+}
+
+pub fn encoded_result_id(r) { after_prefix("toolResult:", r) }
+
 pub fn with_visibility(m, v) {
   match m {
     types.Message(r, b, _) -> types.Message(r, b, v)
