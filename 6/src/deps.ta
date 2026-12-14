@@ -2134,9 +2134,13 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
   }
 }
 
+// ctx 的 role 是编码形态（"assistant:<ids>" / "toolResult:<id>"，见 messages.ta），不是 wire role。
+// 摘要请求直接上 wire：必须还原裸 role 并带回 tool_call_id，否则上游按非法 role 拒绝（400），
+// 历史里只要有工具调用，compaction 就永远失败。
 fn ctx_message_to_llm(m) {
   match m {
-    ctx_messages.LLMMessage(role, content) -> llm.Message(role, content, "", nil, "")
+    ctx_messages.LLMMessage(role, content) ->
+      llm.Message(ctx_messages.bare_role(role), content, ctx_messages.encoded_result_id(role), nil, "")
   }
 }
 
