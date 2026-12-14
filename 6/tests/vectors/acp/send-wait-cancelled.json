@@ -1,7 +1,7 @@
 {
   "id": "acp/send-wait-cancelled",
   "module": "acp",
-  "source": "本轮 trace/session 实测：取消 turn 仍可能以 success exit 结束；向量基于 send-wait-turn-end 的同一 ACP _turn_end 驱动状态机，仅把 cancelled reason 写入 _meta.reason",
+  "source": "本轮 trace/session 实测：取消 turn 仍可能以 success exit 结束；向量基于 send-wait-turn-end 的同一 ACP _turn_end 驱动状态机，按 TA server 真实帧同时把 success 置 false、reason 置 cancelled",
   "normalize": [],
   "input": {
     "session_id": "sid",
