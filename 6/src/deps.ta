@@ -173,9 +173,9 @@ fn connect_reason(kind, host, port, ms, e) {
         str.concat(str.from_int(ms), str.concat("ms: ", target))))
     tcp.ConnErr(_) ->
       str.concat(kind, str.concat(" connect failed: ", target))
-    tcp.IoErr(n) ->
+            tcp.IoErr(n) ->
       str.concat(kind, str.concat(" connect failed (errno ",
-        str.concat(str.from_int(n), str.concat("): ", target))))
+        str.concat(errno_text(n), str.concat("): ", target))))
     _ -> str.concat(kind, str.concat(" connect failed: ", target))
   }
 }
@@ -2026,15 +2026,40 @@ fn ask_ctx_get(actor) {
 fn llm_cancel(pid) { let _ = send(pid, llm.Cancel); 0 }
 fn llm_wait(ms) { if ms < 0 { 0 } else { ms } }
 
+// errno_symbol：常见 socket errno → 符号名（issue #514）。
+// 用户看到的 "socket read failed (errno 54)" 无法判断是连接重置还是协议错，
+// 这里补上符号名。errno 数值是平台相关的：表里同时登记 macOS（BSD）与
+// Linux 的数值（同表覆盖两者，TA 侧无法探测宿主 OS，见 tests/ORIGIN.md）。
+// 未登记的数值返回 ""，调用方保持裸 "(errno N)" 形式，不臆造符号。
+fn errno_symbol(n) {
+  if n == 54 || n == 104 { "ECONNRESET" }
+  else if n == 32 { "EPIPE" }
+  else if n == 60 || n == 110 { "ETIMEDOUT" }
+  else if n == 61 || n == 111 { "ECONNREFUSED" }
+  else { "" }
+}
+
+// errno_text：括号内的 errno 文本——有符号名时 "54: ECONNRESET"，否则 "54"。
+fn errno_text(n) {
+  let sym = errno_symbol(n)
+  if str.length(sym) == 0 {
+    str.from_int(n)
+  } else {
+    str.concat(str.from_int(n), str.concat(": ", sym))
+  }
+}
+
 // read_reason：把 vendor socket 层的失败符翻译成可读原因，避免所有读失败
 // 都被压成 "socket read failed"（与 connect_reason 同源思路）。
-fn read_reason(kind, e) {
+// pub：errno 翻译是 issue #514 的可诊断性契约，tests/llm_test.ta 用它构造
+// 与生产适配层同源的注入失败文本。
+pub fn read_reason(kind, e) {
   match e {
     tcp.ConnErr('refused) -> str.concat(kind, ": connection refused")
     tcp.ConnErr('dns_error) -> str.concat(kind, ": dns lookup failed")
     tcp.ConnErr('error) -> str.concat(kind, ": connection error")
     tcp.IoErr(n) -> str.concat(str.concat(kind, " (errno "),
-      str.concat(str.from_int(n), ")"))
+      str.concat(errno_text(n), ")"))
     _ -> kind
   }
 }

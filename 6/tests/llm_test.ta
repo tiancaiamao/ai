@@ -875,6 +875,106 @@ fn collect_retries(acc, wait_ms) {
   }
 }
 
+// ---------- P2-T1（issue #514）：终态错误文本的可诊断性 ----------
+
+// terminal_context：terminal_error 追加的上下文段（含方括号），供逐字断言复用。
+fn terminal_context(phase, attempt, kind, model, url) {
+  let parts = [str.concat("phase=", phase), str.concat("attempt=", attempt),
+    str.concat("type=", kind), "provider=openai", str.concat("model=", model),
+    "api=openai-completions", str.concat("url=", url)]
+  str.concat("[", str.concat(str.join(parts, " "), "]"))
+}
+
+// collect_terminal：只取第一条终态 Error 的 message（其余事件丢弃）。
+fn collect_terminal(wait_ms) {
+  match recv_after(wait_ms) {
+    nil -> ""
+    'closed -> collect_terminal(wait_ms)
+    types.Error(_, msg) -> msg
+    _ -> collect_terminal(wait_ms)
+  }
+}
+
+// read_err_deps：连接/写成功、读一律失败的注入适配层。失败文本由
+// src/deps.read_reason 生成——与生产适配层同一个函数，断言因此同时锁住
+// errno → 符号表的接线，测试里不再复制一份翻译。
+fn read_err_deps(key, errno) {
+  types.LLMDeps(
+    fn(_scheme, _host, _port, _ms) { result.Ok(types.Plain(tcp.Conn(-1))) },
+    fn(_sock, _n, _ms) {
+      result.Err(deps.read_reason("socket read failed", tcp.IoErr(errno)))
+    },
+    fn(_sock, _text, _ms) { result.Ok(0) },
+    fn(_sock) { 0 },
+    fn(_ms) { 0 }, fn() { time.now_ms() }, key, 0, 0, 0)
+}
+
+// terminal_transport_case：注入读失败 → 零 delta 整流重试耗尽 → 终态 Error。
+// 断言逐字比较：原始原因 + errno 符号 + phase/attempt/type/目标四元组。
+fn terminal_transport_case(label, req, errno, want) {
+  let _ = client.stream(req, self(), read_err_deps("sk-terminal", errno))
+  harness.expect_str(label, collect_terminal(5000), want)
+}
+
+// terminal_body_eof_case：真实 loopback 上"已发射 delta 后对端 EOF"的流中终态。
+// 这条出口在 end_body 里直接发 Error、不经过 retry()——用来证明多个出口
+// 共用同一个拼装点（而不是只改 retry 的放弃点）。
+fn terminal_body_eof_case(label, path, mode) {
+  let vec = harness.load_vector(path)
+  let input = json.object_get(vec, "input")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, mode, payload)], log, 1, self()) {
+    fake.FakeServer(port, pid) -> {
+      let deps = types.LLMDeps(test_connect, plain_read, plain_write, plain_close,
+        fn(_ms) { 0 }, fn() { time.now_ms() }, jstr(input, "apiKey"), 0, 0, 0)
+      let _ = client.stream(integration_request(port), self(), deps)
+      let msg = collect_terminal(5000)
+      fake.stop(pid)
+      let url = str.concat("http://127.0.0.1:",
+        str.concat(str.from_int(port), "/chat/completions"))
+      harness.expect_str(label, msg,
+        str.concat("unexpected eof ",
+          terminal_context("body", "1/2", "transport", "gpt-4o-mini", url)))
+    }
+  }
+}
+
+// run_terminal_error_context：issue #514 的终态错误文本契约。
+// 端口固定 18080（注入 connect，无真实 server），因此 url 可逐字断言；
+// 多个 errno 数值覆盖 macOS 与 Linux 两套编号，未登记的数值保持裸 "(errno N)"。
+fn run_terminal_error_context() {
+  let label = "llm/terminal-error"
+  let model = config.Model("test-model", "openai", "http://127.0.0.1:18080/v1",
+    "openai-completions", 8192, 128, false, nil, "")
+  let req = types.LLMRequest(model, "", nil, nil, "", "sess-terminal")
+  let url = "http://127.0.0.1:18080/v1/chat/completions"
+  let head_ctx = terminal_context("head", "2/2", "transport", "test-model", url)
+  let a = terminal_transport_case(str.concat(label, " errno 54 -> ECONNRESET (macOS)"),
+    req, 54, str.concat("socket read failed (errno 54: ECONNRESET) ", head_ctx))
+  let b = terminal_transport_case(str.concat(label, " errno 104 -> ECONNRESET (Linux)"),
+    req, 104, str.concat("socket read failed (errno 104: ECONNRESET) ", head_ctx))
+  let c = terminal_transport_case(str.concat(label, " unknown errno stays bare"),
+    req, 99, str.concat("socket read failed (errno 99) ", head_ctx))
+  // 分类过的错误类别不改写：context_length/cancel 等有自己的上报语义，
+  // 追加上下文只会污染既有 ACP 错误文案。
+  let d = harness.expect_str(str.concat(label, " context_length not enriched"),
+    client.terminal_error("context_length", "context length exceeded", "head", 0, req),
+    "context length exceeded")
+  let e = harness.expect_str(str.concat(label, " cancelled not enriched"),
+    client.terminal_error("cancelled", "stream cancelled", "stream", 0, req),
+    "stream cancelled")
+  // timeout 面同样只在终态追加（type 反映类别，attempt 用该类别的上限）。
+  let f = harness.expect_str(str.concat(label, " timeout kind enriched"),
+    client.terminal_error("timeout", "total timeout", "request", 0, req),
+    str.concat("total timeout ",
+      terminal_context("request", "1/2", "timeout", "test-model", url)))
+  let g = terminal_body_eof_case(str.concat(label, " post-delta eof"),
+    "tests/vectors/llm/error/mid-stream-eof.json", "eof")
+  a + b + c + d + e + f + g
+}
+
 fn run_scripted_vector(path, mode) {
   let vec = harness.load_vector(path)
   let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
@@ -1488,14 +1588,15 @@ fn main() {
   let f17 = f16 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
   let f18 = f17 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
   let f19 = f18 + run_retry_info_fields()
-  if f19 == 0 {
-    print("PASS (37 llm vectors + 1 retry event field case)")
+  let f20 = f19 + run_terminal_error_context()
+  if f20 == 0 {
+    print("PASS (37 llm vectors + 1 retry event field case + 1 terminal error context)")
   } else {
-    // f18 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // f20 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
-        print(str.concat("FAILURES: ", str.from_int(f19)))
-    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f19），
+        print(str.concat("FAILURES: ", str.from_int(f20)))
+    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f20），
     // 否则只有最后一项失败时进程仍退出 0，CI 不会变红。
-    harness.finish("llm", f19)
+    harness.finish("llm", f20)
   }
 }

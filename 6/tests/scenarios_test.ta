@@ -3,6 +3,7 @@
 // 同一次运行里同时观察 TurnEvent / WAL / tool 调用 / trace / HTTP 请求体，
 // 断言四者可互相印证。所有产物只在 tests/tmp；不读真实时钟、不执行危险进程。
 
+import "ai6:modules/acp/protocol" as acp
 import "ai6:modules/agent/loop" as loop
 import "ai6:modules/agent/types" as types
 import "ai6:modules/config" as config
@@ -130,6 +131,34 @@ fn event_label(event) {
   }
 }
 
+// loopback-port：向量 normalize 里声明的 `loopback-port`——把 fake server 的
+// 临时端口归一化成 <PORT>。终态 Error 文案带上请求 url 后端口随每次运行变化，
+// 断言面必须先掩码再比较。
+fn mask_port(s) { mask_port_from(s, 0, "") }
+
+fn mask_port_from(s, from, acc) {
+  let marker = "127.0.0.1:"
+  let rest = str.substr(s, from, str.length(s) - from)
+  let idx = str.index_of(rest, marker)
+  if idx < 0 {
+    str.concat(acc, rest)
+  } else {
+    let start = from + idx + str.length(marker)
+    let n = digit_run(s, start, 0)
+    mask_port_from(s, start + n,
+      str.concat(acc, str.concat(str.substr(s, from, start - from), "<PORT>")))
+  }
+}
+
+fn digit_run(s, i, n) {
+  if i + n >= str.length(s) {
+    n
+  } else {
+    let c = str.substr(s, i + n, 1)
+    if str.index_of("0123456789", c) >= 0 { digit_run(s, i, n + 1) } else { n }
+  }
+}
+
 fn event_detail(event) {
   match event {
     types.TurnStart -> "TurnStart"
@@ -153,7 +182,8 @@ fn event_detail(event) {
         str.from_int(ji(meta, "maxRetries", 0)),
         str.from_int(ji(meta, "delay", 0)), js(meta, "errorType", ""),
         js(meta, "phase", ""), bool_text(jb(meta, "emitted", false))], "/"))
-    types.Error(msg, stack) -> str.concat("Error:", str.concat(msg, str.concat("|", stack)))
+    types.Error(msg, stack) ->
+      str.concat("Error:", str.concat(mask_port(msg), str.concat("|", stack)))
   }
 }
 
@@ -197,8 +227,49 @@ fn wal_detail(payload) {
   if js(payload, "op", "") == "compaction" {
     str.concat("compact|", js(payload, "summary", ""))
   } else {
-    str.join([js(payload, "role", ""), block_text(payload),
+    str.join([js(payload, "role", ""), mask_port(block_text(payload)),
       js(payload, "toolCallId", ""), calls_text(payload)], "|")
+  }
+}
+
+// ---- ACP 面（issue #514）：TUI 用户看到的两条线 ----
+// agent 的终态 types.Error 经 acp/protocol 映射成 `_error`（session/update）与
+// turn 结束时的 `_turn_end`（_meta.error）。这里按 server.ta 的同一条路径
+// 生成这两条，断言它们带与 WAL 一致的可诊断文本（端口先掩码）——否则只在
+// WAL 里丰富、用户界面仍是裸错误时，场景向量会假绿。
+fn is_error_event(e) {
+  match e {
+    types.Error(_, _) -> true
+    _ -> false
+  }
+}
+
+// acp_meta_error：从 session/update 通知里取 update._meta.error。
+fn acp_meta_error(note) {
+  let params = json.object_get(note, "params")
+  let update = json.object_get(params, "update")
+  js(json.object_get(update, "_meta"), "error", "")
+}
+
+fn acp_error_lines(sid, events) {
+  match list.filter(is_error_event, events) {
+    nil -> nil
+    cons(types.Error(msg, stack), _) -> {
+      let errors = list.map(acp_meta_error, acp.map_event(sid, acp.Error(msg, stack)))
+      let ends = list.map(acp_meta_error,
+        acp.emit_messages(acp.map_events(sid, [acp.AgentEnd(msg)], false, json.JNull)))
+      list.append(acp_prefixed("_error:", errors), acp_prefixed("_turn_end:", ends))
+    }
+  }
+}
+
+// acp_prefixed：给每条 ACP 文本打上面名（`_error:` / `_turn_end:`），
+// 否则两条相同的字符串无法证明两个面都拿到上下文，也看不出缺了哪条。
+fn acp_prefixed(prefix, items) {
+  if null?(items) {
+    nil
+  } else {
+    cons(str.concat(prefix, mask_port(car(items))), acp_prefixed(prefix, cdr(items)))
   }
 }
 
@@ -620,6 +691,7 @@ fn run_scenario(path) {
         } else { 0 }) +
         check_forbidden(vec, path, e, requests) +
         vec_int(vec, path, "llm_calls", list.length(records), ji(e, "llm_calls", 0)) +
+        expect_if_list(vec, path, e, "acp_error_details", acp_error_lines(sid, events)) +
         check_retry_trace(vec, path, events, fake_agent.trace_events(ff)) +
         cleanup
     }

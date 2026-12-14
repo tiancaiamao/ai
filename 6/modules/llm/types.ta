@@ -78,7 +78,8 @@ pub type Usage {
 //   outcome      "scheduled"（会再试一次）| "exhausted"（预算耗尽，随后 Error）
 //   errorType    错误类别（transport/timeout/rate_limit/…），与 LLMEvent.Error 的 kind 同源
 //   errorMessage 原始错误文本（如 "socket read failed"），排障时直接可读
-//   phase        失败的 socket 阶段：connect | write | head | body | stream
+//   phase        失败的 socket 阶段：request | connect | write | head | body | stream
+//                （request = 总时限在本次 attempt 开始前已耗尽）
 //   provider/model/api/url  失败请求的目标；url 由 baseUrl + api 解析，含端口
 pub type RetryInfo {
   RetryInfo(attempt : Int, maxRetries : Int, backoffMs : Int, emitted : Bool,
