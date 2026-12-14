@@ -125,13 +125,13 @@ func emitTable(runs []tui.RunMeta) {
 	}
 
 	// Header
-	fmt.Printf("%-10s  %-12s  %-30s  %s\n", "ID", "STATUS", "NAME", "AGE")
+	fmt.Printf("%-24s  %-12s  %-30s  %s\n", "ID", "STATUS", "NAME", "AGE")
 
 	for _, r := range runs {
+		// TA run IDs share a millisecond timestamp prefix; truncating to the
+		// first 6 chars made unrelated runs display identically. Show the
+		// whole ID so every listed run is addressable from its table output.
 		id := r.ID
-		if len(id) > 6 {
-			id = id[:6]
-		}
 
 		displayStatus := r.Status
 		// Re-check actual liveness for display accuracy.
@@ -153,7 +153,7 @@ func emitTable(runs []tui.RunMeta) {
 
 		age := formatAge(r.StartedAt)
 
-		fmt.Printf("%-10s  %-12s  %-30s  %s\n", id, coloredStatus, name, age)
+		fmt.Printf("%-24s  %-12s  %-30s  %s\n", id, coloredStatus, name, age)
 	}
 }
 

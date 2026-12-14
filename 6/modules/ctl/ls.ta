@@ -161,16 +161,17 @@ fn colorize(status) {
 }
 
 fn table_header() {
-  str.join([str.pad_end("ID", 10, 32), str.pad_end("STATUS", 12, 32),
+  str.join([str.pad_end("ID", 24, 32), str.pad_end("STATUS", 12, 32),
     str.pad_end("NAME", 30, 32), "AGE"], "  ")
 }
 
 fn table_line(row, status, now) {
   match row {
     LsRow(id, _, started, name, cwd, _, _) -> {
-      let short = if str.length(id) > 6 { str.substr(id, 0, 6) } else { id }
+      // TA run IDs share a millisecond timestamp prefix; truncating to 6
+      // chars made unrelated runs display identically. Show the whole ID.
       let display_name = if str.length(name) > 0 { name } else { truncate_str(cwd, 30) }
-      str.join([str.pad_end(short, 10, 32), str.pad_end(colorize(status), 12, 32),
+      str.join([str.pad_end(id, 24, 32), str.pad_end(colorize(status), 12, 32),
         str.pad_end(display_name, 30, 32), format_age(started, now)], "  ")
     }
   }
