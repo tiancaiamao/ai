@@ -1,0 +1,20 @@
+{
+  "id": "tools/bash/kill-guard-allow",
+  "module": "tools",
+  "source": "原源码 /Users/genius/project/ai/pkg/tools/bash.go:706-707（\\b 词边界：xtmux 不算命中；kill-session/list-sessions 不算命中）与 pkg/tools/bash_timeout_test.go:175-181（允许用例）；docs/modules/03-tools.md §6 R3.14",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "args": {"command": "xtmux kill-server; tmux kill-session -t gen-001; tmux list-sessions; grep -r 'kill-server' file.txt"},
+    "proc": {"code": 0, "stdout": "", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": []}
+  },
+  "expect": {
+    "ok": true,
+    "output": "",
+    "proc_calls": [
+      ["/bin/sh", "-c", "xtmux kill-server; tmux kill-session -t gen-001; tmux list-sessions; grep -r 'kill-server' file.txt"]
+    ],
+    "call_timeout_sec": 120
+  }
+}

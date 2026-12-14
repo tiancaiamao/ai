@@ -1118,6 +1118,8 @@ fn main() {
     cons("tests/vectors/tools/bash/timeout-string.json",
     cons("tests/vectors/tools/bash/timeout-clamp.json",
         cons("tests/vectors/tools/bash/guard.json",
+        cons("tests/vectors/tools/bash/kill-guard-block.json",
+        cons("tests/vectors/tools/bash/kill-guard-allow.json",
         cons("tests/vectors/tools/env/override.json",
     cons("tests/vectors/tools/env/delete.json",
     cons("tests/vectors/tools/env/quote.json",
@@ -1143,7 +1145,7 @@ fn main() {
     cons("tests/vectors/tools/find-skill/skill-index.json",
     cons("tests/vectors/tools/find-skill/index-missing.json",
     cons("tests/vectors/tools/skill-stats-selection.json",
-            nil)))))))))))))))))))))))))))))))
+            nil)))))))))))))))))))))))))))))))))
     let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths) +
     run_env_checks() + run_sudo_checks() + run_sudo_runtime_checks(0)
   if failures == 0 {
