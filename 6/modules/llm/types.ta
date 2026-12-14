@@ -96,10 +96,11 @@ pub type LLMEvent {
   // instant + ACP _llm_retry；不改变重试次数与零 delta 政策。
   Retry(info : RetryInfo)
   Done(usage : Usage)
-  // stack 是「源头」处抓到的 TA 调用栈（vm.backtrace，叶→根，逐行 "at <fn>"）；
-  // 本地失败（transport/timeout/cancelled）在 client 的 send 点埋栈。远端来源
-  // （SSE ErrorFrame / HTTP 非 200 body）没有本地源头栈，留空串。消费方
-  // （agent）原样透传到 types.Error 的 stack 槽，不在消费点重新抓。
+    // stack 是「源头」处抓到的 TA 调用栈（vm.backtrace，叶→根，逐行 "at <fn>"）；
+  // 本地失败（transport/timeout/cancelled）在 client 的 send 点埋栈。SSE ErrorFrame
+  // 是远端载荷、没有本地源头栈，留空串；HTTP 非 200 body 的错误经 retry 耗尽后仍由
+  // 本地 mkerr 发出，因此照常带栈。消费方（agent）原样透传到 types.Error 的 stack
+  // 槽，不在消费点重新抓。
   Error(kind : String, message : String, stack : String)
 }
 

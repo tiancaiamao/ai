@@ -1206,7 +1206,7 @@ fn error_result(st, message) {
 }
 
 // context_length：向外层申请一次性恢复许可；外层拒绝则走 R6.7，不再重试。
-fn recover_context(st, owner, kind, message, stack, synthetic) {
+fn recover_context(st, owner, message, stack, synthetic) {
     let _ = send(owner, RecoveryAsk(self()))
   receive {
     RecoveryAnswer(allowed) -> {
@@ -1310,7 +1310,7 @@ fn consume(st, streamer, owner, synthetic) {
       emit_response_json_trace(st, kind, message)
       emit_llm_call_error(st, kind, message)
       if kind == "context_length" {
-        recover_context(st, owner, kind, message, stack, synthetic)
+        recover_context(st, owner, message, stack, synthetic)
       } else {
         emit(st, types.Error(message, stack))
         error_result(st, message)
