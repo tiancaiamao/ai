@@ -31,6 +31,11 @@ pub type TurnEvent {
   CompactionStart
   CompactionEnd(summary : String)
   Error(msg : String, stack : String)
+    // LlmRetry：整流重试的可观察事件（issue #514）。meta 是 ACP update 的 _meta
+    // 形状 JSON（attempt/maxRetries/delay/errorType/error + provider/model/api/
+    // url/phase/emitted），由 loop 在 llm.Retry 决策点构造，acp 层只透传，
+    // 不重新拼字段（避免两处命名漂移）。
+  LlmRetry(meta)
 }
 
 // sink 只接收这一层包装：agent 不假设 sink 的其他消息协议。

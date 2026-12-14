@@ -25,6 +25,7 @@
     "connect": "http|127.0.0.1|<PORT>",
     "events": [
       "start",
+      "retry:scheduled/1/1/transport/head/false/0",
       "text_delta:h",
       "text_delta:e",
       "text_delta:l",

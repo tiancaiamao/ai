@@ -26,7 +26,12 @@
   },
   "expect": {
     "requests": 2,
-    "events": ["start", "error:timeout"],
+    "events": [
+      "start",
+      "retry:scheduled/1/1/timeout/head/false/0",
+      "retry:exhausted/1/1/timeout/head/false/0",
+      "error:timeout"
+    ],
     "firstReadMs": 5000,
     "secondReadMsMin": 3000,
     "secondReadMsMax": 4800

@@ -111,6 +111,7 @@ fn event_label(event) {
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
+    types.LlmRetry(_) -> "LlmRetry"
     types.Error(_, _) -> "Error"
   }
 }
@@ -131,6 +132,7 @@ fn event_detail(event) {
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
+    types.LlmRetry(meta) -> str.concat("LlmRetry:", json.write(meta))
     types.Error(msg, stack) -> str.concat("Error:", str.concat(msg, str.concat("|", stack)))
   }
 }

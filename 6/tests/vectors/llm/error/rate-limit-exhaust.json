@@ -80,6 +80,17 @@
       32000,
       64000,
       128000
+    ],
+    "retry_events": [
+      "retry:scheduled/1/8/rate_limit/head/false/1000",
+      "retry:scheduled/2/8/rate_limit/head/false/2000",
+      "retry:scheduled/3/8/rate_limit/head/false/4000",
+      "retry:scheduled/4/8/rate_limit/head/false/8000",
+      "retry:scheduled/5/8/rate_limit/head/false/16000",
+      "retry:scheduled/6/8/rate_limit/head/false/32000",
+      "retry:scheduled/7/8/rate_limit/head/false/64000",
+      "retry:scheduled/8/8/rate_limit/head/false/128000",
+      "retry:exhausted/8/8/rate_limit/head/false/0"
     ]
   }
 }

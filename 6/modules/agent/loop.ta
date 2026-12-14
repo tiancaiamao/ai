@@ -1221,10 +1221,74 @@ fn recover_context(st, owner, kind, message, synthetic) {
   }
 }
 
+// llm_retry（issue #514）：整流重试的决策点必须可见。category=llm，span 复用
+// 本次请求的 llm_call span（重试属于同一请求），fields 记录"第几次/上限多少/
+// 为何失败/退避多久/打到哪个端点"；否则事后只看得到一次 B/E span，无从判断
+// 是首次就失败还是重试到上限才失败。
+fn emit_llm_retry_trace(st, info) {
+  match info {
+    llm.RetryInfo(attempt, maxRetries, backoffMs, emitted, outcome, errorType,
+        errorMessage, phase, provider, model, api, url) -> {
+      let fields = dict.str_from_list([
+        dict.Entry("attempt", json.JInt(attempt)),
+        dict.Entry("max_retries", json.JInt(maxRetries)),
+        dict.Entry("backoff_ms", json.JInt(backoffMs)),
+        dict.Entry("emitted", json.JBool(emitted)),
+        dict.Entry("outcome", json.JStr(outcome)),
+        dict.Entry("error_type", json.JStr(errorType)),
+        dict.Entry("error_message", json.JStr(errorMessage)),
+        dict.Entry("phase", json.JStr(phase)),
+        dict.Entry("provider", json.JStr(provider)),
+        dict.Entry("model", json.JStr(model)),
+        dict.Entry("api", json.JStr(api)),
+        dict.Entry("url", json.JStr(url))
+      ])
+      let deps = st_deps(st)
+      emit_trace(deps, session_id(st), "llm_retry", "I", llm_span_id(st),
+        st_turn_span(st), "llm", fields)
+    }
+  }
+}
+
+// ACP _llm_retry：字段名沿用原版 pkg/agent/event.go 的 LLMRetryInfo
+//（attempt/maxRetries/delay/errorType/error），TUI 只读这些已知键，delay 单位
+// 为纳秒；provider/model/api/url/phase/emitted 是排查用附加键。
+// 只有 outcome="scheduled" 才送 UI：预算耗尽的终态由随后的 Error/_error 呈现，
+// 与原版"重试耗尽只留 trace 日志、不再发前端事件"一致。
+fn emit_llm_retry_event(st, info) {
+  match info {
+    llm.RetryInfo(attempt, maxRetries, backoffMs, emitted, outcome, errorType,
+        errorMessage, phase, provider, model, api, url) ->
+      if outcome == "scheduled" {
+        let _ = emit(st, types.LlmRetry(json.JObj(dict.str_from_list([
+          dict.Entry("attempt", json.JInt(attempt)),
+          dict.Entry("maxRetries", json.JInt(maxRetries)),
+          dict.Entry("delay", json.JInt(backoffMs * 1000000)),
+          dict.Entry("errorType", json.JStr(errorType)),
+          dict.Entry("error", json.JStr(errorMessage)),
+          dict.Entry("provider", json.JStr(provider)),
+          dict.Entry("model", json.JStr(model)),
+          dict.Entry("api", json.JStr(api)),
+          dict.Entry("url", json.JStr(url)),
+          dict.Entry("phase", json.JStr(phase)),
+          dict.Entry("emitted", json.JBool(emitted))
+        ]))))
+        0
+      } else { 0 }
+  }
+}
+
 fn consume(st, streamer, owner, synthetic) {
   receive {
     InnerCancel(_, _) -> cancelled_result(st, false, "")
     llm.Start -> consume(st, streamer, owner, synthetic)
+    // 重试不结束本轮：只把决策点翻成 trace instant + ACP _llm_retry，然后继续
+    // 等同一 stream actor 的下一次 attempt（重试次数由 llm 层决定，这里不改）。
+    llm.Retry(info) -> {
+      emit_llm_retry_trace(st, info)
+      emit_llm_retry_event(st, info)
+      consume(st, streamer, owner, synthetic)
+    }
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))
       emit_text_delta_trace(st, s)

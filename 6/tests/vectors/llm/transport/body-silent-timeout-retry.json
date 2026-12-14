@@ -32,6 +32,7 @@
     "requests": 2,
     "events": [
       "start",
+      "retry:scheduled/1/1/timeout/stream/false/0",
       "text_delta:h",
       "text_delta:e",
       "text_delta:l",
