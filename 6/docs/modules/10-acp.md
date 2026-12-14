@@ -118,7 +118,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | R10.3 | 信封校验：`jsonrpc=="2.0"`、request 必须回显 `id`；notification（无 `id`）无响应 | `acp/envelope-notification` |
 | R10.4 | dispatch 恰好 6 个方法：`initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_config_option`；其余 `-32601` | `acp/dispatch-six` |
 | R10.5 | `initialize` 忽略客户端版本，固定回整数 `protocolVersion:1` + `loadSession:true` + `promptCapabilities.embeddedContext:true` | `acp/initialize` |
-| R10.6 | `session/new` 回非空 `sessionId` + model catalog 三拼写（`configOptions` / `config_options` / `_meta.config_options`），随后推 `available_commands_update` | `acp/session-new` |
+| R10.6 | `session/new` 回非空 `sessionId` + model catalog 三拼写（`configOptions` / `config_options` / `_meta.config_options`），随后推 `available_commands_update`；prompt 在途时 request 回 `-32600`、notification 静默 | `acp/session-new`, `acp/new-busy` |
 | R10.7 | `session/load` 校验非空 `sessionId`（`-32602`）并在 prompt 在途时拒绝（`-32600`） | `acp/session-load-validate` |
 | R10.8 | `session/load` 回放历史为固定顺序 update，末尾推 `available_commands_update`，响应 `stopReason:"end_turn"` | `acp/session-load-replay` |
 | R10.9 | `session/prompt` 校验 `sessionId` 与非空文本（`-32602`），正常路径先回显 `user_message_chunk` | `acp/session-prompt-validate` |

@@ -288,13 +288,14 @@ pub fn decode_history(state) {
           result.Err(err) -> result.Err(err)
           result.Ok(hs) -> if role(h) == "" {
             result.Ok(hs)
-          } else { result.Ok(list.append(hs, cons(h, nil))) }
+          } else { result.Ok(cons(h, hs)) }
         }
       }
     }, result.Ok(nil), arr_of(state, "messages"))
     match decoded {
       result.Err(err) -> result.Err(err)
-      result.Ok(hs) -> {
+      result.Ok(reversed) -> {
+        let hs = list.reverse(reversed)
         let has_summary = list.foldl(fn(yes, h) { yes || kind(h) != "message" }, false, hs)
         let compaction = json.object_get(state, "lastCompaction")
         if has_summary || !(json.is_object(compaction)) || field(compaction, "summary", "") == "" { result.Ok(hs) } else {

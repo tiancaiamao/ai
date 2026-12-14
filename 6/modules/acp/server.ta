@@ -159,15 +159,22 @@ fn tool_name(tools, id) {
 // ---- 请求路由（R10.3-R10.13） ----
 
 fn handle_new(rt, conn, state, env) {
-  let sid = rt_new_session(rt)
-  let cat = catalog(rt)
-  write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
-      protocol.session_new_result(sid, cat)),
-    protocol.available_commands_update(sid, rt_commands(rt))])
   match state {
-    State(_, busy, pending, current_id, cancelled, _, _, agent, tools) ->
-      State(sid, busy, pending, current_id, cancelled, "",
+    State(_, true, _, _, _, _, _, _, _) -> {
+      if protocol.is_notification(env) == false {
+        write_error(conn, protocol.envelope_id(env), protocol.busy_new_error())
+      }
+      state
+    }
+    State(_, false, pending, current_id, cancelled, _, _, agent, tools) -> {
+      let sid = rt_new_session(rt)
+      let cat = catalog(rt)
+      write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
+          protocol.session_new_result(sid, cat)),
+        protocol.available_commands_update(sid, rt_commands(rt))])
+      State(sid, false, pending, current_id, cancelled, "",
         rt_history(rt, sid), agent, tools)
+    }
   }
 }
 

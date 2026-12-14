@@ -3,6 +3,30 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## WAL compaction anchoring and crash damage control (2026-12)
+
+**What changed**: Compaction can now be triggered by WAL pressure independently of
+the context-token estimate: at 512 KiB with no compaction anchor yet, a pending
+flag is set during `wal_append` and forced once at the next tool-step boundary.
+The request is claimed once, so a failed summary cannot re-arm on every append.
+The session actor exposes `wal_size` so the check stays in the owner's context.
+`decode_history` folds with `cons` plus one `reverse` instead of `list.append`,
+which copied the growing left list on every message. `session/new` is rejected
+while a turn is busy, and the watchdog crash callback fire-and-forget reaps
+every per-session ACP agent instead of only cancelling the wrapper. The summary
+wire-role fix is already upstream (#510) and is not repeated here.
+
+**Why**: A 2.56 MiB / 2029-entry WAL produced zero compaction events because the
+token estimate was not the real pressure signal; `scan_tail` then doubled its
+window up to 2 MiB and fell back to full replay, and the quadratic hydrate made
+that path ~10.5 s for 20k messages. The second lazy full hydration during an
+in-flight turn ended in `crash:oom`, while the crash path left resident agents
+running for ~34 minutes. An unguarded `session/new` could re-enter
+`switch_session` during a busy turn. The transport retry split between the two
+branches was re-audited rather than merged: main already carries head- and
+body-phase retries and the summary role fix, so this change targets the
+compaction anchoring and lifecycle gaps.
+
 ## Unified process-level trace stream (2026-12)
 
 **What changed**: ai6 no longer owns a trace pipeline. `modules/trace` is a

@@ -1404,6 +1404,25 @@ fn check_lazy_bytes() {
     inline_bool("lazy/bytes", "read bytes << file", load_bytes * 8 < size, true)
 }
 
+// WAL pressure trigger needs a cheap size query that also covers files loaded lazily.
+fn check_wal_size() {
+  let sid = "s-wal-size"
+  let home = "/home/wal-size"
+  let root = "/repo/main"
+  let wal = actor.messages_path(home, root, sid)
+  let text = str.concat(test_header(sid), message_line("old", "", 1, "old"))
+  let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, text)]), nil)
+  let store = lazy_store(home, root, sid, ff, "wal-size-")
+  let before = actor.wal_size(store)
+  let _ = actor.append_message(store, msg_input("new"))
+  let after = actor.wal_size(store)
+  let missing = actor.wal_size(lazy_store(home, root, "s-missing",
+    fake_session.new_fs(dict.str_new(), nil), "wal-missing-"))
+  inline_int("actor/wal-size", "existing file bytes", before, str.length(text)) +
+    inline_bool("actor/wal-size", "grows after append", after > before, true) +
+    inline_int("actor/wal-size", "missing file is zero", missing, 0)
+}
+
 // A4-2：有快照 / 快照缺失 / 无 compaction 三种文件的 lazy ↔ 全量可见序列一致。
 fn check_lazy_equivalence(sid, text, snap, snap_body, want_count) {
   let home = "/home/lazy"
@@ -1799,7 +1818,7 @@ fn main() {
     check_switch_session() + check_append_io() + check_lazy_append() + check_append_crash_prefix() +
     check_concurrent_writers() + check_lock_conflict() +
     check_lazy_bytes() + check_lazy_equivalences() + check_lazy_doubling() +
-
+    check_wal_size() +
     check_lazy_boundaries() + check_ensure_once() + check_real_corpus()
   if failures == 0 { print("session: PASS (18 vectors)"); 0 }
   else { print(str.concat("session: FAIL (", str.concat(str.from_int(failures), " assertions)"))); harness.finish("session", failures) }
