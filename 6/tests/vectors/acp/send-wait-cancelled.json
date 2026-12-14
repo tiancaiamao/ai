@@ -7,7 +7,7 @@
     "session_id": "sid",
     "text": "fix it",
     "run_id": "run-1",
-    "turn_end_success": true,
+    "turn_end_success": false,
     "turn_end_reason": "cancelled"
   },
   "expect": {

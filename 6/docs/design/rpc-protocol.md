@@ -41,7 +41,7 @@
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":"go"}]}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"_turn_end","_meta":{"success":true}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"_turn_end","_meta":{"success":true,"reason":"end_turn"}}}}
 {"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}
 ```
 

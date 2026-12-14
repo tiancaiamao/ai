@@ -277,7 +277,10 @@ fn map_update_value(update, seq, replay) {
     let success = json.object_get(meta, "success")
     let failed = json.is_bool(success) && json.bool_value(success) == false
     let meta_reason = js(meta, "reason", "")
-    let reason = if failed {
+    // 取消是事实标签，不是失败：TA server 发 success=false + reason=cancelled。
+    let reason = if meta_reason == "cancelled" {
+      meta_reason
+    } else if failed {
       str.concat("error: ", js(meta, "error", meta_reason))
     } else if str.length(meta_reason) > 0 { meta_reason } else { "done" }
     Mapped([event_line(seq, types.TurnEnd(reason))], true)
