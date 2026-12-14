@@ -2,7 +2,7 @@
 
 ## 1. 职责 / 非职责
 
-**职责**：维护工具注册表和 JSON Schema；按 role 白名单过滤；限制并发；调用系统命令执行；归一输出（退出码、stderr、截断）；对 `bash` 执行结果做危险命令警告（AfterTool）。
+**职责**：维护工具注册表和 JSON Schema；按 role 白名单过滤；限制并发；调用系统命令执行；对 `bash` 危险命令做执行前阻断；归一输出（退出码、stderr、截断）；对 `bash` 执行结果做危险命令警告（AfterTool）。
 
 **非职责**：不决定何时调用工具（agent 负责）；不解释工具结果语义；不解析 LLM 流；不写 session/trace（只返回事件给调用方）。
 
@@ -81,6 +81,8 @@ fn truncate(s: String, maxChars: Int) -> String
 | `tools/bash/nonzero` | `{"command":"exit 7"}` | `ok:false`，output 含 `exit code 7` 与 stderr 摘要 |
 | `tools/bash/timeout` | `{"command":"sleep 10","timeout":1}` | `ok:false`，output 含 `timeout`；记录到 kill |
 | `tools/bash/guard` | `{"command":"printf 'rm -rf /tmp/x'"}` | 子进程照常执行（`ProcCall` 有 1 条）；output 含原文本 + `⚠️ WARNING: Destructive command detected in output.`；退出码仍决定 ok |
+| `tools/bash/kill-guard-block` | `tmux kill-server` 的 6 种形式（含 `\|\| true`、注释前缀、分号、`&&`、tab） | 每条 `ok:true`、output 与原版逐字一致；`ProcCall` 为 0 条 |
+| `tools/bash/kill-guard-allow` | `xtmux kill-server; tmux kill-session -t gen-001; tmux list-sessions; grep -r 'kill-server' file.txt` | 不阻断；恰好 1 条 `ProcCall`，argv 逐字等于该命令 |
 | `tools/read/range` | 10 行文件，offset=3 limit=2 | output 恰为第 3–4 行 |
 | `tools/write-then-read` | write `a` → read | 临时目录文件内容为 `a` |
 | `tools/edit/ambiguous` | oldText 出现两次 | `ok:false`，output 含两个行号；文件未改 |
@@ -112,14 +114,16 @@ fn truncate(s: String, maxChars: Int) -> String
 | R3.9 | `tools/grep/literal` |
 | R3.10 | `tools/find-skill/rank`, `tools/find-skill/skill-index`, `tools/find-skill/index-missing`（休眠向量 `query-load`/`search-output` 的字典序期望已被 rank 取代，见 ORIGIN） |
 | R3.11 | `tools/unknown`, `tools/specs-sorted` |
+| R3.14 | `tools/bash/kill-guard-block`, `tools/bash/kill-guard-allow` |
 
 - **R3.12** `find_skill` 搜索模式输出与原版对齐：每条 `- <name>: <desc>`，有 path 追加 `  Path: <path>` 行，无 path 打 `  (from index — skill may not be currently loaded)`；排序与原版同为双层 relevance rank（旧的「名字字典序」偏离已撤销）：Phase1 对已加载 skill 做 exact=0 / desc 全 token=5 / name 全 token=6 直配，命中者登记 direct 名单、Phase2 不再重排名；Phase2 对未直配条目按 `$HOME/.ai/skill-index.json` 的 aliases=1 / keywords=2 / categories=3 / use_when=4 做 OR 单 token 匹配，index 独有条目以无 path 形式返回且不记 usage；index 在 search 分支经注入 Fs 惰性读一次，读失败 / 坏 JSON 静默降级为无 index（原版在构造时读一次，机制偏离登记于 ORIGIN）；排序后限 5 条，末尾附提示行 `Use find_skill with name=<skill_name> and load=true to read the full skill.`（缺此提示会让模型拿不到加载入口，转向翻文件系统，真实验证见 AionUi 接入 session）。锚点：原版 `pkg/tools/find_skill.go:44-49,175-287,384-402`。
 - **R3.13** 参数校验错误文案与原版逐字对齐（2026-11-26 E2E 实跑发现：ai6 自拟 `read: missing string parameter 'path'` 类文案，模型误用参数时收到与原版不同的报错）：read/change_workspace `invalid path argument`（read.go:104 / change_workspace.go:50）、grep `invalid pattern argument`（grep.go:76）、bash `invalid command argument`（bash.go:117-119）、write `invalid arguments`（write.go:55）、edit `path/oldText/newText must be a string`（edit.go:61/66/74）；find_skill `query parameter is required` 已对齐。（ai6 曾有自有 `find` 工具，2026-12-06 移除：原版无同名工具，文件名查找用 bash 即可。）
+- **R3.14** `bash` 执行前按原版正则 `\btmux\s+kill-server\b` 阻断 `tmux kill-server`（含 `|| true`、注释前缀、分号/`&&` 拼接等绕过形式；`xtmux` / `kill-session` / `kill-server` 文本提及不命中）：返回 `ok:true` 与原版逐字一致的安全提示文本，**不调用 `Proc`**。这是包在 `exec.ta` 内的执行前硬阻断，与 R3.2 的 AfterTool 输出警告相互独立（后者仍照常执行命令）。锚点：原版 `pkg/tools/bash.go:136-149`、`:704-707`，变体取自 `pkg/tools/bash_timeout_test.go:167-187`。
 
 ## 8. 与原版的锚点
 
 - `pkg/tools/registry.go`：`Registry{Register, All}`。
-- `pkg/tools/bash.go`：`Name/Description/Parameters`，shell=/bin/sh，timeout 单位秒。
+- `pkg/tools/bash.go`：`Name/Description/Parameters`，shell=/bin/sh，timeout 单位秒；`:136-149`、`:704-707` 的 `tmux kill-server` 执行前阻断与提示文案。
 - `pkg/tools/read.go`, `write.go`, `edit.go`, `multiedit.go`, `grep.go`, `find_skill.go`, `change_workspace.go`：参数名与 required 列表（2026-11-21 读取源码）。
 - `pkg/middlewares/destructive_guard.go`：受保护模式列表与 AfterTool 追加警告语义（ai6 按原版对齐）。
 - `pkg/agent/executor.go`：并发默认 10 / 排队 60s（本实现以 config 的 5 为准，差异记录在 ORIGIN）。
@@ -127,4 +131,4 @@ fn truncate(s: String, maxChars: Int) -> String
 
 ## 9. 模块 done 判据
 
-16 个向量 PASS；`execute` 的返回值和 ProcCall 都可被假 Proc 完整观察；没有任何工具 import llm/agent/session/ctl。
+`tests/vectors/tools/**` 全部向量 PASS；`execute` 的返回值和 ProcCall 都可被假 Proc 完整观察；没有任何工具 import llm/agent/session/ctl。

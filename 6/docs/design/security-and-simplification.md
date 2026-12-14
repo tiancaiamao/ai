@@ -30,6 +30,7 @@
 | S12 | **deadcode 证据不能写成裸的 "zero consumers"**：实际是 `LoadCodexCredentials()` 有一个直接调用者 `ResolveCodexAPIKey()`，但后者在非测试代码里没有调用点；`RefreshCodexToken()` 无调用者；公开 API 仍可能有仓库外兼容义务，因此条目是 `deferred` 而非 `rejected`。 | `pkg/auth/codex_oauth.go:463-472`；`pkg/config/auth_codex.go:9-16`；`simplification-notes.md:24-32` |
 | S13 | **`/env` 不引入新基础设施**：注册的是 slash command，bash tool 构造时注入同一个 EnvInjector；没有新 tool schema、没有系统提示注入、不写盘、进程退出即消失。 | `pkg/app/rpc_setup.go:386-399`；`pkg/tools/envinject.go:13-25`；`design-env-slash-command.md:35,43-44` |
 | S14 | **不做企业级 secret 基础设施**：`SecretRef`、redaction hooks、credential helper、MCP per-tool injection、持久化加密 env store 均属明确延后；改变威胁模型才重评。 | `design-env-slash-command.md:223-233`；DECISIONS §Q9 / §P2 |
+| S15 | **`tmux kill-server` 是工具内执行前硬阻断，不是 middleware**：`bash` 在构造 `ProcCall` 之前按 `\btmux\s+kill-server\b` 匹配原始 command，命中返回 `ok:true` + 原版逐字提示文本、不启动子进程；`tmux kill-session -t <name>` 与仅提及 `kill-server` 的文本不命中。与 S7 的 AfterTool 输出警告是两条独立路径（S7 仍然只追加警告、不阻断）。 | `pkg/tools/bash.go:136-149,704-707`；`pkg/tools/bash_timeout_test.go:167-187`；ai6 `docs/modules/03-tools.md` R3.14 |
 
 ## 2. `/env` 契约与 operator channel
 
