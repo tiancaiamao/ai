@@ -507,7 +507,7 @@ fn run_abort_turn_end() {
   let done = msgs(fx, 6)
   let turn_end = list.nth(done, 4)
   let f2 = harness.expect_str(lab(id, "_turn_end reason"),
-    jstr(jobj(update(turn_end), "_meta"), "reason", ""), acp.STOP_CANCELLED)
+    js(jobj(update(turn_end), "_meta"), "reason", ""), acp.STOP_CANCELLED)
   let f3 = harness.expect_bool(lab(id, "cancelled stopReason after /abort"),
     is_response(list.nth(done, 5)) &&
     js(result(list.nth(done, 5)), "stopReason", "") == acp.STOP_CANCELLED, true)
