@@ -3664,11 +3664,14 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 }
               }
               let key_holder = spawn(fn { api_key_loop(api_key) })
+              // baseDelayMs=1000：对齐原版 defaultRetryBaseDelay=1s
+              // （pkg/agent/llm_retry.go:21）。传 0 时 transport/timeout 的唯一
+              // 一次整流重试是立即重发，退避等于不存在（issue #514）。
               let llm_stream = fn(req, target) {
                 llm_client.stream(req, target, llm.LLMDeps(
                   llm_connect, llm_read, llm_write, llm_close,
                                                       fn(ms) { time.sleep(ms) }, fn() { time.uptime_ms() },
-                  api_key_get(key_holder), 0, 120000, 600000))
+                  api_key_get(key_holder), 1000, 120000, 600000))
               }
               let ask_ctx = ask_ctx_new()
               let ctx_build = fn(_system, messages) {

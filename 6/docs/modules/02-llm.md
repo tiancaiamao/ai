@@ -14,6 +14,7 @@
 | 输出 | 发给 caller actor 的消息序列 | `Start, TextDelta("hel"), Done(usage)` |
 | 外部副作用 | 发给 provider 的 HTTP 请求（由 fake server 记录成 JSONL） | request body 中 `messages/tools/thinking` |
 | 错误输出 | `Error(kind, message)` 事件；kind ∈ `rate_limit/context_length/reasoning_required/api/transport` | — |
+| 重试观测 | `Retry(RetryInfo)` 事件 → agent 层翻成 `llm_retry` trace instant + ACP `_llm_retry` | `outcome=scheduled attempt=1 maxRetries=1 backoffMs=1000 phase=connect` |
 | 时间行为 | 只在退避时调用注入的 `sleep`；测试里 sleep=0 | 不依赖真实时间 |
 | 不依赖 | agent / context / tools / session / ctl | — |
 
@@ -33,9 +34,13 @@ type LLMEvent {
   TextDelta(s: String);               // "text_delta"
   ThinkingDelta(s: String);           // "thinking_delta"
   ToolCallDelta(id: String, name: String, argsDelta: String);  // "tool_call_delta"
+  Retry(info: RetryInfo);             // issue #514：重试决策点（原版无此 LLMEvent）
   Done(usage: Usage);                 // 原版 event type: "done"
   Error(kind: String, message: String)
 }
+// RetryInfo = {attempt, maxRetries, backoffMs, emitted, outcome, errorType,
+//              errorMessage, phase, provider, model, api, url}
+// outcome ∈ scheduled（会再试一次）| exhausted（预算耗尽，随后 Error）
 type Usage = {inputTokens: Int, outputTokens: Int, ...}
 
 // 纯函数层（L1 单测直接调用）
@@ -70,7 +75,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 - **R2.5** 一个 SSE frame 的 JSON 解析失败：不发 `Error`，跳过该帧并继续（原版对畸形帧容错）；连续 3 帧解析失败则发 `Error("transport","malformed sse")` 并结束。
 - **R2.6** 事件映射：OpenAI 兼容流 `choices[0].delta.content` → `TextDelta`；`reasoning_content` → `ThinkingDelta`；`tool_calls[].function.{name,arguments}` 片段 → `ToolCallDelta`；Anthropic 流对应 `content_block_delta` 的 `text_delta`/`thinking_delta`/`input_json_delta`。
 - **R2.7** 错误分类（来自 `pkg/llm/errors.go`）：429 或 body 含 rate limit 关键词 → `rate_limit`；context length → `context_length`；reasoning content required → `reasoning_required`（可重试）；500/502/503/504 → `api` 且可重试；其余 → `api` 不可重试。
-- **R2.8** 可重试错误按 `base_delay_ms * 2^n` 退避（测试注入 sleep=0，因此只观察重试次数）；上限按错误类别：通用 1 次、`rate_limit` 8 次、`reasoning_required` 2 次（对齐 `pkg/agent/llm_retry.go`）。超过上限后发 `Error(kind, message)`。
+- **R2.8** 可重试错误按 `base_delay_ms * 2^n` 退避（测试注入 sleep=0，因此只观察重试次数）；上限按错误类别：通用 1 次、`rate_limit` 8 次、`reasoning_required` 2 次（对齐 `pkg/agent/llm_retry.go`）。超过上限后发 `Error(kind, message)`。**生产装配的 `baseDelayMs` 自 issue #514 起为 1000ms**（`src/deps.ta` 的 `LLMDeps` 接线，此前传 0 等于退避不存在），对齐原版 `defaultRetryBaseDelay=1s`（`pkg/agent/llm_retry.go:21`）；`rate_limit` 的原版 3s 基值、30s 上限与 jitter 仍不实现（既有偏离，见 `tests/ORIGIN.md`）。**重试决策点可见**：`retry()` 两条分支各发一个 `Retry(RetryInfo)`（`outcome="scheduled"` 先于 sleep、`outcome="exhausted"` 先于终态 `Error`；不可重试的错误不发），agent 层翻成 `llm_retry` trace instant（category=llm，复用本次 `llm_call` span，fields 含 attempt/max_retries/backoff_ms/emitted/outcome/error_*/phase/provider/model/api/url）与 ACP `_llm_retry`（只发 `scheduled`，`_meta.delay` 单位纳秒，键名沿用原版 `LLMRetryInfo`）；重试次数、退避数值与零 delta 政策（R2.9b）不变。
 - **R2.9** 连接中途 EOF / TLS 错误 → `Error("transport", ...)`；不向 caller 发送 `Done`。
 - **R2.9b**（connect-retry，运行事故 run a1796471943638 驱动）`connect` 失败发生在任何 delta 发射之前，按可重试错误整流重试（同 R2.8 退避与上限，默认重试 1 次），重试耗尽后发 `Error("transport", <原因>)`；对齐原版 agent 层 auto-retry（`pkg/agent/agent.go` SetAutoRetry / `pkg/agent/llm_retry.go`）对瞬态连接故障的容错 —— 单次 connect 抖动不再杀死整个 turn。**头阶段读错误（响应头到达前的 EOF/连接重置等非超时读失败，run a1797074491309-66686-1 驱动）与 body 阶段零 delta 读错误（响应头已写、SSE 帧未开始的 EOF/连接重置，run a1797162935861-51365-1 驱动）同样发生在任何 delta 发射之前，走同一整流重试路径**。读/写中途的 transport 错误不走本规则（已有 delta，不可整流，仍按 R2.9 终态）。错误文案带具体原因：`deps` 适配层（`src/deps.ta connect_reason` / `read_reason`）把 `tcp.NetErr` 映射为 `dns lookup failed: <host>` / `connection refused: <host>:<port>` / `timeout after <ms>ms: <host>:<port>` / `errno <n>: <SYMBOL>`，对齐原版 `pkg/llm/client.go:197-201` 的可诊断文案。**issue #514 起 errno 带符号名**：`errno_symbol` 表覆盖 `ECONNRESET`（macOS 54 / Linux 104）、`EPIPE` 32、`ETIMEDOUT`（60 / 110）、`ECONNREFUSED`（61 / 111），未登记的数值保持裸 `(errno <n>)` 不臆造符号（TA 侧无法探测宿主 OS，两套编号同表登记，见 `tests/ORIGIN.md`）。
 - **R2.10** 取消：`cancel` 到达后停止写 socket、终止 actor，发 `Error("cancelled","...")`；已在途的 delta 不再发送。
@@ -118,6 +123,8 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 
 **fake server 输入**：`tests/vectors/llm/responses/*.sse`，每个脚本按调用序号返回；server 把请求体写到 `tests/tmp/fake_llm_requests.jsonl`。
 
+issue #514 起，`llm/error/*` 与 `llm/transport/*` 的重试向量额外断言 `retry_events`（紧凑文本 `retry:<outcome>/<attempt>/<maxRetries>/<errorType>/<phase>/<emitted>/<backoffMs>`），主事件序列断言前先滤掉 `Retry`（重试不结束本次 stream）；字段齐全性由 `tests/llm_test.ta#run_retry_info_fields` 逐字钉住。
+
 | 向量 ID | 脚本输入 | 期望事件序列 / 请求断言 |
 |---|---|---|
 | `llm/sse/simple-delta` | 3 个 text delta 帧 + `[DONE]` | `Start, TextDelta("h"),TextDelta("e"),TextDelta("l"),Done` |
@@ -150,7 +157,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 | R2.1–R2.2 | `llm/request/openai`, `llm/request/anthropic`, `llm/request/anthropic-messages`, `llm/request/codex-responses` |
 | R2.3–R2.5 | `llm/sse/multi-line-data`, `llm/sse/comment-and-blank`, `llm/sse/malformed-3` |
 | R2.6 | `llm/sse/simple-delta`, `llm/sse/tool-delta`, `llm/sse/thinking` |
-| R2.7–R2.8 | `llm/error/rate-limit`, `llm/error/rate-limit-exhaust`, `llm/error/context-length`, `llm/error/reasoning-required` |
+| R2.7–R2.8 | `llm/error/rate-limit`, `llm/error/rate-limit-exhaust`, `llm/error/context-length`, `llm/error/reasoning-required`；重试事件字段 `tests/llm_test.ta#run_retry_info_fields`、ACP 投影 `tests/acp_test.ta#run_llm_retry_update` |
 | R2.9 | `llm/error/mid-stream-eof` |
 | R2.9b | `llm/transport/connect-retry`, `llm/transport/head-reset-retry`, `llm/transport/body-eof-retry`, `llm/transport/body-eof-retry-exhausted` |
 | R2.10 | `llm/cancel` |
