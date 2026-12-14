@@ -225,7 +225,27 @@ fn scale_check() {
     str.concat(str.from_int(ms),
       str.concat(" decoded=", str.concat(str.from_int(list.length(rs)),
         str.concat(" errors=", str.from_int(bad)))))))
-  if list.length(rs) == 10000 && bad == 0 && ms < 30000 { 0 } else { 1 }
+  let n = 20000
+  let msgs = list.map(fn(e) { json.object_get(e, "message") },
+    list.map(synthetic_entry, list.range(0, n)))
+  let state = json.JObj(dict.str_from_list([
+    dict.Entry("messages", json.JArr(msgs)),
+    dict.Entry("lastCompaction", json.JNull)
+  ]))
+  let t1 = time.now_ms()
+  let history = match hydrate.decode_history(state) {
+    result.Ok(hs) -> hs
+    result.Err(_) -> nil
+  }
+  let hist_ms = time.now_ms() - t1
+  let order_ok = if list.length(history) != n { false } else {
+    hydrate.content(car(history)) == "msg-0" &&
+    hydrate.content(car(list.reverse(history))) == str.concat("msg-", str.from_int(n - 1))
+  }
+  print(str.concat("hydrate 20k history ms=",
+    str.concat(str.from_int(hist_ms),
+      str.concat(" ordered=", if order_ok { "true" } else { "false" }))))
+  if list.length(rs) == 10000 && bad == 0 && ms < 30000 && order_ok && hist_ms < 2000 { 0 } else { 1 }
 }
 
 // W5-11a：session 写出的 message.metadata.kind=runtimeState 必须被 hydrate 回带；

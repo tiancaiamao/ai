@@ -1411,13 +1411,16 @@ fn core_watches(rd, h, s, acp_pid) {
     watchdog.Watch("agent", deps.agent_of(rd))]
 }
 
-// watchdog 升级（run a1796906 修复）：core actor 非 normal 退出时写完 crash.log
-// 还要止损——cancel 在跑的 agent（否则孤儿 agent 继续烧 LLM tokens），并把 run
-// 标 failed（registry.mark_status），`ai ls`/`ai send` 不再误判 running。
-// 本回调在 watchdog actor 内跑，副作用只经注入的 cdep（fs/now）；向已死 agent 发
-// cancel 是安全 no-op。
-fn core_on_crash(rd, cdep, run_id) {
+// watchdog escalation (run a1796906 fix): when a core actor exits non-normally,
+// write crash.log, then stop the damage: cancel the in-flight agent (otherwise
+// orphan agents keep burning LLM tokens), reap every ACP per-sid agent, and mark
+// the run failed via registry.mark_status so `ai ls`/`ai send` no longer treat it
+// as running. The callback runs inside the watchdog actor; side effects only go
+// through injected cdep (fs/now). Cancel to a dead agent is a no-op. Reap is
+// fire-and-forget so a registry killed by the same OOM cannot block the watchdog.
+fn core_on_crash(rd, cdep, run_id, acp_reg) {
   fn(_name) {
+    let _ = acp_agent_reap_no_wait(acp_reg)
     let _ = acp_real_cancel(deps.agent_of(rd))
     let _ = registry.mark_status(cdep, run_id, "failed")
     0
@@ -1438,9 +1441,11 @@ fn serve_acp_socket(rd, dir, cdep, run_id) {
     result.Ok(s) -> {
       // R8.27：UDS 绑定成功才登记 acpSocket；失败时保持空串，路由落回 legacy。
       let _ = servectl.record_acp_socket(cdep, run_id, sock)
-      let rt = acp_runtime(rd, self())
+      let bundle = acp_runtime_with_registry(rd, self())
+      let rt = acp_runtime_bundle_rt(bundle)
+      let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start_with(core_on_crash(rd, cdep, run_id),
+      let _ = watchdog.start_with(core_on_crash(rd, cdep, run_id, acp_reg),
         crash_logger(dir), core_watches(rd, h, s, acp_pid))
       let code = deps.wait_stop(rd)
       let _ = unix.close(s)
@@ -1847,7 +1852,13 @@ type AcpAgentLookup { AcpAgentLookup(found : option.Option(Pid)) }
 type AcpGetAgent { AcpGetAgent(sid : String, reply : Pid) }
 type AcpPutAgent { AcpPutAgent(sid : String, pid : Pid) }
 type AcpReapAgents { AcpReapAgents(reply : Pid) }
+type AcpReapAgentsNoWait { AcpReapAgentsNoWait }
 type AcpReaped { AcpReaped(count : Int) }
+
+fn stop_agents(agents) {
+  list.each(agent_loop.stop, dict.values(agents))
+  dict.str_new()
+}
 
 fn acp_agent_registry_loop(agents) {
   receive {
@@ -1857,10 +1868,12 @@ fn acp_agent_registry_loop(agents) {
     }
     AcpPutAgent(sid, pid) -> acp_agent_registry_loop(dict.insert(agents, sid, pid))
     AcpReapAgents(reply) -> {
-      list.each(agent_loop.stop, dict.values(agents))
-      let _ = send(reply, AcpReaped(dict.size(agents)))
-      acp_agent_registry_loop(dict.str_new())
+      let reaped = dict.size(agents)
+      let next = stop_agents(agents)
+      let _ = send(reply, AcpReaped(reaped))
+      acp_agent_registry_loop(next)
     }
+    AcpReapAgentsNoWait -> acp_agent_registry_loop(stop_agents(agents))
   }
 }
 
@@ -1909,6 +1922,12 @@ pub fn acp_agent_reap_all(registry) -> Int {
   receive {
     AcpReaped(count) -> count
   }
+}
+
+// Watchdog crash callback only: no reply wait, so a dead registry cannot block it.
+pub fn acp_agent_reap_no_wait(registry) -> Int {
+  let _ = send(registry, AcpReapAgentsNoWait)
+  0
 }
 
 // W4-4：复用 broker 把每次 start_turn 收口到同一 sid 的常驻 actor。
@@ -2356,7 +2375,18 @@ pub fn acp_model_from_value(cfg, value) {
 
 // 从 real_acp 抽出的 Runtime 装配：stdio 与 UDS 两个入口共用同一套 ACP 协议能力。
 // pub 供 L1 注入假 wrapper/假 LLM 验证 --model 装配链（P1-2）。
-pub fn acp_runtime(rd, owner) {
+// The bundle also hands out the registry so the watchdog crash callback can reap agents.
+type AcpRuntimeBundle { AcpRuntimeBundle(rt : acp_server.Runtime, registry : Pid) }
+
+pub fn acp_runtime_bundle_rt(bundle) {
+  match bundle { AcpRuntimeBundle(rt, _) -> rt }
+}
+
+pub fn acp_runtime_bundle_registry(bundle) {
+  match bundle { AcpRuntimeBundle(_, registry) -> registry }
+}
+
+pub fn acp_runtime_with_registry(rd, owner) {
   let cfg = deps.config_of(rd)
   let home = deps.home_of(rd)
   let session_root = deps.session_root(home)
@@ -2448,9 +2478,14 @@ pub fn acp_runtime(rd, owner) {
       }
     }
   }
-  acp_server.Runtime(new_session, fn() { models }, fn() { acp_cmds },
+  let rt = acp_server.Runtime(new_session, fn() { models }, fn() { acp_cmds },
     has_session, history, hydrate_session, start_turn, cancel, enqueue, set_model,
     run_command, shutdown, get_config)
+  AcpRuntimeBundle(rt, acp_registry)
+}
+
+pub fn acp_runtime(rd, owner) {
+  acp_runtime_bundle_rt(acp_runtime_with_registry(rd, owner))
 }
 
 // `ai acp` 与 serve 同形制注册 run，再并行开 UDS ACP 入口；stdio 路径不动。
@@ -2471,9 +2506,11 @@ fn acp_register_and_listen(rd) {
     result.Ok(s) -> {
       // R8.27：listen 成功才补记 acpSocket，失败时 run.json 保持空串。
       let _ = servectl.record_acp_socket(cdep, id, sock)
-      let rt = acp_runtime(rd, self())
+      let bundle = acp_runtime_with_registry(rd, self())
+      let rt = acp_runtime_bundle_rt(bundle)
+      let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start_with(core_on_crash(rd, cdep, id),
+      let _ = watchdog.start_with(core_on_crash(rd, cdep, id, acp_reg),
         crash_logger(dir), core_watches(rd, h, s, acp_pid))
       option.Some(s)
     }

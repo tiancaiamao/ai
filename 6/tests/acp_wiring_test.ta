@@ -891,6 +891,46 @@ fn run_actor_reap() {
       vbool(e, "pid_stopped", true))
 }
 
+// Watchdog crash cleanup: fire-and-forget reap stops every resident agent.
+// No reply wait, so a registry killed by the same crash cannot block the callback.
+fn run_crash_reap() {
+  let path = "tests/vectors/acp/actor-reap.json"
+  let v = harness.load_vector(path)
+  let id = str.concat(harness.vector_id(v), "/crash-reap")
+  let input = json.object_get(v, "input")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let reg = main.acp_agent_registry_new()
+  let fx = fixture_reuse_with(reg, sid, input)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+  let ok = feed_sequential(fx, ff, sid, prompts, 0)
+  let holder = main.acp_agent_registry_pid(reg, sid)
+  // Monitor before reap; StopAgent is async and produces the Down later.
+  let watched = match holder {
+    option.Some(agent) -> option.Some(monitor(agent))
+    option.None -> option.None
+  }
+  let _ = main.acp_agent_reap_no_wait(reg)
+  // GetAgent is queued after NoWait: its reply means the registry is already cleared.
+  let cleared = main.acp_agent_registry_pid(reg, sid)
+  let stopped = match watched {
+    option.Some(ref) -> {
+      receive {
+        down.Down(down_ref, _, reason) -> down_ref == ref && match reason {
+          down.Normal -> true
+          _ -> false
+        }
+      }
+    }
+    option.None -> false
+  }
+  e_bool(id, "crash 前仍有常驻 agent", option.is_some(holder), true) +
+    e_bool(id, "fire-and-forget reap 停掉 agent", stopped, true) +
+    e_bool(id, "fire-and-forget reap 清空 registry", option.is_none(cleared), true) +
+    e_bool(id, "crash 前对话正常收敛", ok, true)
+}
+
 // W4-4 必修 B：探测结果必须可观测；忙/超时/异型消息都是拒绝，不被当成接受。
 fn outcome_name(o) {
   match o {
@@ -1205,11 +1245,11 @@ fn main() {
     run_skill_prompt_expansion() + run_slash_last_line_conditions() +
     run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
     run_queued_actor_continuity() + run_cancel_same_actor() +
-    run_steer_sid_isolation() + run_actor_reap() + run_probe_outcomes() +
+    run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
         run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
     run_model_slash_switch_live_deps()
   if failures == 0 {
-    print("acp wiring: PASS (17 real-agent scenarios)")
+    print("acp wiring: PASS (18 real-agent scenarios)")
 
     0
   } else {

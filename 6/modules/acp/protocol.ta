@@ -354,6 +354,10 @@ pub fn busy_load_error() {
   ErrorObj(ERR_INVALID_REQUEST, "cannot load session while a prompt is in flight")
 }
 
+pub fn busy_new_error() {
+  ErrorObj(ERR_INVALID_REQUEST, "cannot create session while a prompt is in flight")
+}
+
 pub fn load_failure_error() { ErrorObj(ERR_INVALID_PARAMS, "unknown sessionId") }
 
 pub fn unknown_session_error() { ErrorObj(ERR_INVALID_PARAMS, "unknown sessionId") }

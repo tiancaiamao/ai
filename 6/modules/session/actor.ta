@@ -72,6 +72,8 @@ type InfoMsg { InfoMsg(name : String, title : String, timestamp : String, reply 
 type QueryMsg { QueryMsg(reply : Pid) }
 type CountMsg { CountMsg(reply : Pid) }
 type CountReply { CountReply(count : Int) }
+type SizeMsg { SizeMsg(reply : Pid) }
+type SizeReply { SizeReply(bytes : Int) }
 type EnsureMsg { EnsureMsg(reply : Pid) }
 type VisibleMsg { VisibleMsg(reply : Pid) }
 type VisibleReply { VisibleReply(messages : List(json.Json)) }
@@ -1173,6 +1175,11 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
       let _ = send(reply, CountReply(compaction_count_of(log_text)))
       owner(deps, id, dir, wal_path, s, header, log_text, created)
     }
+    SizeMsg(reply) -> {
+      let n = fs_size(deps_fs(deps), wal_path)
+      let _ = send(reply, SizeReply(if n > 0 { n } else { 0 }))
+      owner(deps, id, dir, wal_path, s, header, log_text, created)
+    }
     EnsureMsg(reply) -> {
       if jb(s, "fullyLoaded", false) {
         let _ = send(reply, Replay(s))
@@ -1354,6 +1361,19 @@ pub fn ensure_fully_loaded(store) -> json.Json {
       match await_reply() {
         Replay(s) -> s
         _ -> json.JNull
+      }
+    }
+  }
+}
+
+// WAL size is read from the file directly; callers use it to detect long histories
+// that would otherwise cross scan_tail's fallback to a full reload.
+pub fn wal_size(store) -> Int {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, SizeMsg(self()))
+            match recv() {
+        SizeReply(n) -> n
       }
     }
   }

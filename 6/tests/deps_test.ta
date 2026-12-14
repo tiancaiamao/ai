@@ -465,6 +465,69 @@ fn context_count_vector() {
     harness.expect_int("deps/context-count: full reads", read_delta, 0)
 }
 
+// A large WAL without a compaction anchor must request one even when token
+// pressure never reaches the model-window threshold.
+fn wal_pressure_line(seq) {
+  let text = str.from_int(seq)
+  str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(str.concat("e", text))),
+    dict.Entry("message", json.JObj(dict.str_from_list([
+      dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+        dict.Entry("text", json.JStr("x")),
+        dict.Entry("type", json.JStr("text"))
+      ])), nil))),
+      dict.Entry("role", json.JStr("user")),
+      dict.Entry("timestamp", json.JInt(seq))
+    ]))),
+    dict.Entry("seq", json.JInt(seq)),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z")),
+    dict.Entry("type", json.JStr("message"))
+  ]))), "\n")
+}
+
+fn wal_pressure_store(sid, with_anchor) {
+  let home = "/home/wal-pressure"
+  let wal = session_actor.messages_path(home, home, sid)
+  let header = str.concat(json.write(json.JObj(dict.str_from_list([
+    dict.Entry("cwd", json.JStr(home)),
+    dict.Entry("id", json.JStr(sid)),
+    dict.Entry("timestamp", json.JStr("2026-11-21T00:00:00Z")),
+    dict.Entry("type", json.JStr("session")),
+    dict.Entry("version", json.JInt(1))
+  ]))), "\n")
+  let body = str.join(list.map(wal_pressure_line, list.range(1, 6000)), "")
+  let anchor = if with_anchor {
+    "{\"type\":\"compaction\",\"seq\":6001,\"timestamp\":\"2026-11-21T00:00:00Z\",\"summary\":\"S\"}\n"
+  } else { "" }
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, str.concat(header, str.concat(body, anchor)))
+  ]), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
+    fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
+    fn(_) { 0 }, fn(ts) { ts })
+  session_actor.new(sd)
+}
+
+fn wal_pressure_vector() {
+  let pending = deps.wal_pressure_pending(wal_pressure_store("s-no-anchor", false))
+  let anchored = deps.wal_pressure_pending(wal_pressure_store("s-anchor", true))
+  harness.expect_str("deps/wal-pressure: large WAL without anchor is pending",
+    if pending { "true" } else { "false" }, "true") +
+    harness.expect_str("deps/wal-pressure: compaction anchor clears pressure",
+      if anchored { "true" } else { "false" }, "false")
+}
+
+
+fn wal_pressure_latch_vector() {
+  let latch = deps.wal_pressure_latch_new()
+  let first = deps.wal_pressure_latch_claim(latch)
+  let second = deps.wal_pressure_latch_claim(latch)
+  harness.expect_str("deps/wal-pressure: latch claims once",
+    if first { "true" } else { "false" }, "true") +
+    harness.expect_str("deps/wal-pressure: failed force does not re-arm",
+      if second { "true" } else { "false" }, "false")
+}
+
 
 // W4-6 必修 2：/new /resume / ACP load 共用 switch_session_id，box 与 store 一起切。
 fn switch_wal_header(sid) {
@@ -2814,6 +2877,8 @@ pub fn main() {
     trace_events_settings_vector("tests/vectors/deps/trace-events-settings.json") +
     context_stats_vector() +
         context_count_vector() +
+    wal_pressure_vector() +
+    wal_pressure_latch_vector() +
     switch_session_id_vector() +
     compact_small_vector() +
     legacy_hint_vector() +

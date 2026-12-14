@@ -1278,6 +1278,22 @@ pub fn compact_flag_set(flag) {
   let _ = send(flag, ManualCompactFlagSet)
   0
 }
+
+pub fn wal_pressure_pending(store) {
+  session_actor.wal_size(store) >= WAL_COMPACT_BYTES &&
+    session_actor.compaction_count(store) == 0
+}
+
+// Claimed once per session. A failed forced summary appends no compaction entry,
+// so re-arming on every append would repeat try_summary at every tool boundary.
+pub fn wal_pressure_latch_new() {
+  let latch = compact_flag_new()
+  let _ = compact_flag_set(latch)
+  latch
+}
+
+pub fn wal_pressure_latch_claim(latch) { compact_flag_take(latch) }
+
 fn compact_flag_take(flag) {
   let _ = send(flag, ManualCompactFlagGet(self()))
   receive { ManualCompactFlagReply(queued) -> queued }
@@ -1979,6 +1995,10 @@ const F3A_ASK_TOTAL_MS = 600000
 const F3A_SUMMARY_TOTAL_MS = 300000
 const F3A_RESERVE_TOKENS = 16384
 const F3A_MAX_TOKENS = 8000
+
+// WAL pressure trigger: add a compaction anchor before session tail scanning
+// falls back to a full load (TAIL_WINDOW doubles from 256 KiB up to 2 MiB).
+const WAL_COMPACT_BYTES = 524288
 
 type AskCtxSnapshot { AskCtxSnapshot(messages : List(llm.Message), tokens : Int) }
 type AskCtxSet { AskCtxSet(messages : List(llm.Message), tokens : Int) }
@@ -3590,6 +3610,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 // A1：同源取真实 maxChars；此占位 ctx 的 ask/summary 恒 Err，压缩不可达。
                 fn(_) { 0 }, fn(_) { 0 }, exec_ctx_max_chars(exec_ctx))
 
+              let manual_compact_flag = compact_flag_new()
+              let wal_pressure_latch = wal_pressure_latch_new()
               let wal_append = fn(semantic) {
                 if semantic_str(semantic, "op", "") == "compaction" {
                   let _ = session_actor.append_compaction(store,
@@ -3600,6 +3622,14 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 } else {
                   let _ = session_actor.append_message(store,
                     session_actor.message(semantic))
+                  // Token pressure alone can miss very long histories with a large
+                  // model window. A WAL anchor also keeps lazy loading bounded.
+                  // Claim once: a failed summary must not re-arm every append.
+                  if wal_pressure_pending(store) {
+                    if wal_pressure_latch_claim(wal_pressure_latch) {
+                      let _ = compact_flag_set(manual_compact_flag)
+                    } else { 0 }
+                  } else { 0 }
                   0
                 }
               }
@@ -3647,8 +3677,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 meta_cwd_get(meta_cwd), session_repo_root) },
               fn() { runtime_state_lookup(store) })
               let agent_deps = recompute_deps(initial_deps, resolved, recompute_spec)
-              // W6-F3c：queued 手工压缩在下一工具步边界由 ctx_decide 消费并触发 Force。
-              let manual_compact_flag = compact_flag_new()
+              // W6-F3c: queued manual compaction is consumed by ctx_decide at the next tool boundary.
+              // WAL pressure reuses the same flag to create one anchor at that boundary.
               let agent_deps_flagged = with_manual_compact_flag(agent_deps, manual_compact_flag)
 
               // W6-F3b：生产 idle 装配。epoch 由 wrapper 独占；arm/cancel 复用 timer actor；
