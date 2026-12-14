@@ -15,16 +15,19 @@ import "ai6:modules/ctl/events" as eventsctl
 import "ai6:modules/ctl/flags" as flags
 import "ai6:modules/ctl/kill" as killctl
 import "ai6:modules/ctl/list" as listctl
+import "ai6:modules/ctl/ls" as lsctl
 import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/resolve" as resolve
 import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/ctl/send" as sendctl
 import "ai6:modules/ctl/serve" as servectl
 import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/ctl/registry" as registry
 import "ai6:modules/ctl/watchdog" as watchdog
 import "ai6:modules/session/actor" as session_actor
 import "ai6:modules/session/format" as session_format
 import "ai6:modules/session/history" as history
+import "ai6:modules/trace/sink" as trace_sink
 import "ai6:src/acp_io" as acp_io
 import "ai6:src/deps" as deps
 import "ai6:src/transport" as transport
@@ -53,8 +56,8 @@ fn arr_of(v, key) {
 }
 
 pub type CliHandlers {
-  CliHandlers(serve, watch, send, kill, ls, history, help, unknown)
-  CliHandlersAcp(serve, watch, send, kill, ls, acp, history, help, unknown)
+  CliHandlers(serve, watch, send_cmd, kill, ls, history, help, unknown)
+  CliHandlersAcp(serve, watch, send_cmd, kill, ls, acp, history, help, unknown)
 }
 
 fn usage() {
@@ -68,7 +71,7 @@ fn usage() {
   "  watch --id <id> [--follow] [--timeout 2m] [--pretty]",
   "  send  --id <id> [--wait] <text>",
   "  kill  <id>",
-  "  ls",
+  "  ls [--all] [--json]",
   "  acp                   ACP JSON-RPC 2.0 over stdio (NDJSON)"], "\n")
 }
 
@@ -1408,9 +1411,22 @@ fn core_watches(rd, h, s, acp_pid) {
     watchdog.Watch("agent", deps.agent_of(rd))]
 }
 
+// watchdog 升级（run a1796906 修复）：core actor 非 normal 退出时写完 crash.log
+// 还要止损——cancel 在跑的 agent（否则孤儿 agent 继续烧 LLM tokens），并把 run
+// 标 failed（registry.mark_status），`ai ls`/`ai send` 不再误判 running。
+// 本回调在 watchdog actor 内跑，副作用只经注入的 cdep（fs/now）；向已死 agent 发
+// cancel 是安全 no-op。
+fn core_on_crash(rd, cdep, run_id) {
+  fn(_name) {
+    let _ = acp_real_cancel(deps.agent_of(rd))
+    let _ = registry.mark_status(cdep, run_id, "failed")
+    0
+  }
+}
+
 // serve 的 ACP socket：Hub 只复用 W2-2 路由，协议层仍是同一套 acp_server。
 // legacy loopback 控制面继续由 ctl server 提供，二者并存（W2-4 之前不改 CLI）。
-fn serve_acp_socket(rd, dir) {
+fn serve_acp_socket(rd, dir, cdep, run_id) {
   let sock = paths.control_socket(dir)
   let h = hub.new()
     match unix.listen(sock, h) {
@@ -1420,9 +1436,12 @@ fn serve_acp_socket(rd, dir) {
       deps.wait_stop(rd)
     }
     result.Ok(s) -> {
+      // R8.27：UDS 绑定成功才登记 acpSocket；失败时保持空串，路由落回 legacy。
+      let _ = servectl.record_acp_socket(cdep, run_id, sock)
       let rt = acp_runtime(rd, self())
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start(crash_logger(dir), core_watches(rd, h, s, acp_pid))
+      let _ = watchdog.start_with(core_on_crash(rd, cdep, run_id),
+        crash_logger(dir), core_watches(rd, h, s, acp_pid))
       let code = deps.wait_stop(rd)
       let _ = unix.close(s)
       code
@@ -1471,9 +1490,12 @@ pub fn apply_model_flag(rd, value) {
   if str.length(v) == 0 {
     result.Ok(0)
   } else {
-    match resolve_model_value(deps.config_of(rd), v) {
+        match resolve_model_value(deps.config_of(rd), v) {
       result.Ok(m) -> {
         let _ = deps.set_agent_model(rd, m, acp_io.log)
+        // 与 ACP set_config_option 同一语义：wrapper 之外还要同步斜杠命令侧的
+        // model_box，否则 /context /stats 仍显示 config 默认模型与窗口。
+        let _ = deps.command_set_model(rd, m)
         result.Ok(0)
       }
       result.Err(msg) -> result.Err(msg)
@@ -1500,13 +1522,14 @@ fn real_serve_started(f, rd, args, run_id) {
               if str.length(stderr) > 0 { acp_io.log(stderr) }
               code
             } else {
-                                                        let _ = deps.set_server_session(rd, session_id)
+                                                        // R8.27：acpSocket 移到 serve_acp_socket 内 listen Ok 后补记；
+              // session 字段与 listen 成败无关，照旧登记。
+              let _ = deps.set_server_session(rd, session_id)
               // ACP server 的 sid 取自 deps 的 sid_box；必须与 run.json / legacy ctl 同一 sid。
               let _ = deps.set_session_id(rd, session_id)
-              let _ = servectl.record_acp_socket(cdep, run_id, paths.control_socket(dir))
               let _ = servectl.record_session(cdep, run_id, session_id)
               acp_io.log(str.concat("serving ", str.concat(run_id, str.concat(" ", socket))))
-              serve_acp_socket(rd, dir)
+              serve_acp_socket(rd, dir, cdep, run_id)
             }
           }
         }
@@ -1752,9 +1775,10 @@ fn real_kill(args) {
 }
 
 fn real_ls(args) {
-  match deps.build() {
+  match lsctl.parse_flags(args) {
     result.Err(msg) -> fail(msg)
-    result.Ok(rd) -> listctl.run(deps.deps_of(rd))
+    // F-GS7-5：轻量装配——ls 不需要 config/actor/LLM 面，也不该为对账跑 git。
+    result.Ok(opts) -> lsctl.run_view(deps.build_ls(), opts)
   }
 }
 
@@ -2007,8 +2031,6 @@ pub fn acp_prompt_text(cmd_deps, text) {
 
 type SetSid { SetSid(sid : String) }
 type GetSid { GetSid(reply : Pid) }
-type GetModelDeps { GetModelDeps(reply : Pid) }
-type SetModelDeps { SetModelDeps(d : agent_types.Deps) }
 type Closed { Closed }
 
 fn acp_sid_loop(current) {
@@ -2024,22 +2046,6 @@ fn acp_sid_loop(current) {
 fn acp_current_sid(sids) {
   let _ = send(sids, GetSid(self()))
   match recv() { sid -> sid }
-}
-
-// set_config_option 切换模型后，后续 turn 必须用新 deps 起 loop。
-fn acp_model_deps_loop(d) {
-  receive {
-    GetModelDeps(reply) -> {
-      let _ = send(reply, d)
-      acp_model_deps_loop(d)
-    }
-    SetModelDeps(next) -> acp_model_deps_loop(next)
-  }
-}
-
-fn acp_current_model_deps(ref) {
-  let _ = send(ref, GetModelDeps(self()))
-  match recv() { d -> d }
 }
 
 fn acp_models(cfg) {
@@ -2265,6 +2271,66 @@ pub fn acp_history_from_messages(messages) {
   } else { history }
 }
 
+// ---- B（run a1796906 修复）：ACP 回放有界化 ----
+// 故障模式：handle_new / handle_load 在 acp-server actor（64MiB arena）内同步跑
+// read_messages() 全量解析（实测 1.36MB / 1109 条）+ acp_history_from_messages
+// 物化 + State.history + protocol.replay 更新帧，多份表示同时驻留 → arena OOM
+// （crash.log: watchdog acp-server exited reason=crash:oom）。
+// 修法两层：
+// 1. 解析/物化移入短命 worker actor，回包即返回，worker arena 随死亡释放；
+// 2. messages 先做尾部窗口截断（只回放近期窗口；与原版全量回放的有意偏离，
+//    已登记 tests/ORIGIN.md）。
+const ACP_REPLAY_TAIL = 400
+
+type AcpHistoryGo { AcpHistoryGo(reply : Pid) }
+type AcpHistoryDone { AcpHistoryDone(updates : List(acp.HistoryMessage)) }
+
+// 短命 worker：单次请求-回包后返回（actor 函数结束 = arena 释放）。
+fn acp_history_worker(read_messages) {
+  receive {
+    AcpHistoryGo(reply) -> {
+      let updates = acp_history_from_messages(acp_history_tail(read_messages(),
+        ACP_REPLAY_TAIL))
+      let _ = send(reply, AcpHistoryDone(updates))
+      0
+    }
+  }
+}
+
+fn acp_history_wait() {
+  match recv() {
+    AcpHistoryDone(updates) -> updates
+    _ -> acp_history_wait()
+  }
+}
+
+// 尾部窗口：只保留最后 n 条消息（保持原顺序）。
+fn acp_history_tail(messages, n) {
+  let count = list.length(messages)
+  if count <= n {
+    messages
+  } else {
+    acp_drop_front(count - n, messages)
+  }
+}
+
+fn acp_drop_front(n, messages) {
+  if n <= 0 {
+    messages
+  } else {
+    match messages {
+      cons(_, rest) -> acp_drop_front(n - 1, rest)
+      nil -> nil
+    }
+  }
+}
+
+pub fn acp_history_bounded(read_messages) {
+  let worker = spawn(fn { acp_history_worker(read_messages) })
+  let _ = send(worker, AcpHistoryGo(self()))
+  acp_history_wait()
+}
+
 // provider/id 与原版 ResolveModelOption 一致；纯 id 按 config.find_model 解析。
 pub fn acp_model_from_value(cfg, value) {
   let slash = str.index_of(value, "/")
@@ -2294,9 +2360,7 @@ pub fn acp_runtime(rd, owner) {
   let cfg = deps.config_of(rd)
   let home = deps.home_of(rd)
   let session_root = deps.session_root(home)
-  let agent_deps = deps.agent_deps_current(rd)
   let sids = spawn(fn { acp_sid_loop("") })
-  let depref = spawn(fn { acp_model_deps_loop(agent_deps) })
   let acp_registry = acp_agent_registry_new()
   let acp_broker = acp_reuse_broker_new(acp_registry)
   let models = acp_models(cfg)
@@ -2321,13 +2385,13 @@ pub fn acp_runtime(rd, owner) {
       file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
     }
   }
-  let history = fn(sid) {
+    let history = fn(sid) {
     let _ = send(sids, SetSid(sid))
     // D8：UI replay 仍读磁盘全量；先切 deps 的 sid_box，避免新进程里读到空会话。
     let _ = deps.set_session_id(rd, sid)
     match deps.command_deps_of(rd) {
       commands.Deps(commands.Read(_, _, _, read_messages, _, _), _) ->
-        acp_history_from_messages(read_messages())
+        acp_history_bounded(read_messages)
     }
   }
   let hydrate_session = fn(load_sid, sink) {
@@ -2335,7 +2399,7 @@ pub fn acp_runtime(rd, owner) {
     let _ = send(sids, SetSid(load_sid))
     let _ = deps.set_session_id(rd, load_sid)
     let state = session_actor.replay(deps.session_store_of(rd))
-    acp_load_hydrate(acp_current_model_deps(depref), acp_registry, load_sid, sink, state)
+    acp_load_hydrate(deps.agent_deps_current(rd), acp_registry, load_sid, sink, state)
   }
   let cmd_deps = deps.command_deps_of(rd)
   let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
@@ -2344,7 +2408,7 @@ pub fn acp_runtime(rd, owner) {
     // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
     // acp_event_mirror_loop。
     let _ = send(acp_mirror, MirrorSink(sink))
-    acp_real_start_turn_reuse_broker(acp_broker, acp_current_model_deps(depref),
+    acp_real_start_turn_reuse_broker(acp_broker, deps.agent_deps_current(rd),
       prompt_sid, expanded, acp_mirror)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
@@ -2356,9 +2420,6 @@ pub fn acp_runtime(rd, owner) {
       option.Some(m) -> {
         let _ = deps.set_agent_model(rd, m, acp_io.log)
         let _ = deps.command_set_model(rd, m)
-        // W13-M：with_model 基座必须是 wrapper 当前 deps（agent_deps_current），
-        // 否则 recompute 后的派生字段（system/tool_specs/budget）仍停在装配期静态 deps。
-        let _ = send(depref, SetModelDeps(deps.with_model(deps.agent_deps_current(rd), m)))
         value
       }
       option.None -> value
@@ -2399,7 +2460,7 @@ fn acp_register_and_listen(rd) {
   let dir = paths.run_dir(deps.home_of(rd), id)
   let created_at = ctl.deps_now(cdep)
   let sock = paths.control_socket(dir)
-  let _ = servectl.register_acp_run(cdep, id, sock, "acp", id, created_at)
+  let _ = servectl.register_acp_run(cdep, id, "acp", id, created_at)
   let _ = servectl.record_session(cdep, id, deps.session_id(rd))
   let h = hub.new()
   match unix.listen(sock, h) {
@@ -2408,9 +2469,12 @@ fn acp_register_and_listen(rd) {
       option.None
     }
     result.Ok(s) -> {
+      // R8.27：listen 成功才补记 acpSocket，失败时 run.json 保持空串。
+      let _ = servectl.record_acp_socket(cdep, id, sock)
       let rt = acp_runtime(rd, self())
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start(crash_logger(dir), core_watches(rd, h, s, acp_pid))
+      let _ = watchdog.start_with(core_on_crash(rd, cdep, id),
+        crash_logger(dir), core_watches(rd, h, s, acp_pid))
       option.Some(s)
     }
   }
@@ -2451,6 +2515,13 @@ fn real_acp_wait(socket_server) {
 }
 
 fn acp_finish(socket_server) {
+  // stdio EOF is also an exit path: drain the async sink before the VM exits.
+  let _ = trace_sink.flush()
+  let dropped = trace_sink.dropped()
+  let _ = if dropped > 0 {
+    file.write("/dev/stderr", str.concat("ai: trace dropped ", str.concat(
+      str.from_int(dropped), " event(s)\n")))
+  } else { 0 }
   match socket_server {
     option.Some(s) -> {
       let _ = unix.close(s)

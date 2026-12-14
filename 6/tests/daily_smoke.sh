@@ -114,6 +114,14 @@ assert_not_contains() {
 AI6_SMOKE_SLOW="${AI6_SMOKE_SLOW:-1}"
 smoke_tmo() { echo $(( $1 * AI6_SMOKE_SLOW )); }
 
+# Long-run knob: extra one-response prompts after the normal two turns.
+# Default 0 keeps the daily smoke short; >0 forces the bounded ring to wrap
+# while the span ledger must still retain the whole business hierarchy.
+EXTRA_TURNS="${AI6_SMOKE_EXTRA_TURNS:-0}"
+case "$EXTRA_TURNS" in
+  ''|*[!0-9]*) die "AI6_SMOKE_EXTRA_TURNS must be a non-negative integer: got=$EXTRA_TURNS" ;;
+esac
+
 # run_cli <timeout-sec> <log-file> <exit-file> <command...>
 
 # 用 Python 子进程超时，避免快/慢 LLM 或断连时 smoke 永久卡住。
@@ -408,11 +416,14 @@ def check_original_history(wal_path):
     for stamp in want:
         if not (len(stamp) >= 20 and stamp[19] in ('Z', '.') and
                 datetime.fromisoformat(stamp.replace('Z', '+00:00')).tzinfo == timezone.utc):
-            stop('WAL timestamp not RFC3339Nano: %r' % stamp)
+                        stop('WAL timestamp not RFC3339Nano: %r' % stamp)
     before = time.time()
+    # Original history list clamps --limit at session.HistoryMaxLimit (100);
+    # request a page no larger than that, comparing exactly within the page.
+    limit = min(max(20, len(want)), 100)
     proc = subprocess.run([ORIGINAL_HISTORY, 'history', 'list',
                            '--session', os.path.dirname(wal_path),
-                           '--json', '--limit', '20', '--oldest-first'],
+                           '--json', '--limit', str(limit), '--oldest-first'],
                           capture_output=True, text=True,
                           timeout=20 * int(os.environ.get('AI6_SMOKE_SLOW', '1')))
     after = time.time()
@@ -420,8 +431,9 @@ def check_original_history(wal_path):
         stop('original history list failed: code=%d stderr=%r' % (proc.returncode, proc.stderr[:400]))
     got = [obj.get('timestamp') for obj in
            (json.loads(line) for line in proc.stdout.splitlines() if line.strip())]
-    if got != want[:len(got)] or len(got) < len(want):
-        stop('original history timestamps differ from written WAL: got=%r want=%r' % (got, want))
+    # Limit is sized to the WAL; a short WAL must match exactly, not by prefix.
+    if not got or got != want[:limit]:
+        stop('original history timestamps differ from written WAL: got=%r want=%r' % (got, want[:limit]))
     for stamp in want:
         written = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
         if written > before or written < before - 3600:
@@ -430,56 +442,142 @@ def check_original_history(wal_path):
     print('ORIGINAL-HISTORY-OK entries=%d timestamps=written-not-now' % len(want))
 
 
-def check_trace(path, perfetto_path):
-    if not os.path.exists(path):
-        stop('trace.jsonl missing: got=no-file want=non-empty JSONL at ' + path)
-    raw = open(path, 'rb').read()
-    if not raw.strip():
-        stop('trace.jsonl empty: ' + path)
-    events = []
-    for i, line in enumerate(raw.decode('utf-8').splitlines(), 1):
+def check_trace(run_dir, decoder, extra_turns=0):
+    import glob
+    files = sorted(glob.glob(os.path.join(run_dir, 'trace-*.bin')))
+    if not files:
+        stop('trace ring missing: got=no-file want=trace-*.bin at ' + run_dir)
+    ring_files = [f for f in files if os.path.basename(f) != 'trace-spans.bin']
+    if extra_turns and len(ring_files) < 4:
+        stop('trace ring did not wrap: got=%d want=4 ring files' % len(ring_files))
+    ledger = os.path.join(run_dir, 'trace-spans.bin')
+    if not (os.path.isfile(ledger) and os.path.getsize(ledger) > 0):
+        stop('span ledger missing or empty: ' + ledger)
+    raw = subprocess.run([decoder] + files, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    if raw.returncode != 0:
+        stop('trace_decode failed: %s' % raw.stderr[:400])
+    rows = []
+    for line in raw.stdout.splitlines():
         if not line.strip():
-            stop('trace.jsonl blank line %d' % i)
+            continue
         try:
-            event = json.loads(line)
+            rows.append(json.loads(line))
         except ValueError as exc:
-            stop('trace.jsonl line %d invalid JSON: %s' % (i, exc))
-        for key in ('ts', 'name', 'phase', 'traceId', 'spanId', 'parentSpanId', 'category', 'fields'):
+            stop('trace_decode line invalid JSON: %s' % exc)
+    payloads = [r.get('payload') for r in rows if r.get('kind') == 'business']
+    if not payloads:
+        stop('trace decode has no business events')
+    for i, event in enumerate(payloads, 1):
+        if not isinstance(event, dict):
+            stop('trace business payload %d not an object' % i)
+        for key in ('name', 'phase', 'cat', 'fields'):
             if key not in event:
-                stop('trace.jsonl line %d missing %s' % (i, key))
-        events.append(event)
-    names = {(e['name'], e['phase']) for e in events}
+                stop('trace business payload %d missing %s' % (i, key))
+    names = {(e['name'], e['phase']) for e in payloads}
     for pair in (('turn', 'B'), ('turn', 'E')):
         if pair not in names:
-            stop('trace.jsonl missing %r; got=%r' % (pair, sorted(names)))
-        if not os.path.exists(perfetto_path):
-            stop('trace.perfetto.json missing: got=no-file want=jsonl at ' + perfetto_path)
-        # R8.24：perfetto 产物是合法 Chrome trace JSON（{"traceEvents":[...]} 包装），
-    # 可直接被 ui.perfetto.dev / trace_processor 解析（NDJSON 会被静默吞成 0 事件）。
-    # R8.22：末 turn 的尾部事件（prompt E/agent_end/event_loop E）只在下一次 flush
-    # 重建，故 traceEvents 序列是 jsonl 事件序列的前缀。
-    perf_raw = open(perfetto_path, 'rb').read()
+            stop('trace missing %r; got=%r' % (pair, sorted(names)))
+    perf = subprocess.run([decoder, '--perfetto'] + files, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
+    if perf.returncode != 0:
+        stop('trace_decode --perfetto failed: %s' % perf.stderr[:400])
     try:
-        perf_doc = json.loads(perf_raw.decode('utf-8'))
+        perf_doc = json.loads(perf.stdout)
     except ValueError as exc:
-        stop('trace.perfetto.json invalid JSON: %s' % exc)
+        stop('trace_decode --perfetto invalid JSON: %s' % exc)
     perf_events = perf_doc.get('traceEvents') if isinstance(perf_doc, dict) else None
-    if not isinstance(perf_events, list):
-        stop('trace.perfetto.json missing traceEvents array')
-    if not perf_events:
-        stop('trace.perfetto.json traceEvents empty')
-    if len(perf_events) > len(events):
-        stop('trace.perfetto.json has more events than trace.jsonl: %d > %d'
-             % (len(perf_events), len(events)))
+    if not isinstance(perf_events, list) or not perf_events:
+        stop('trace_decode --perfetto missing traceEvents array')
     for i, ev in enumerate(perf_events, 1):
         for key in ('name', 'cat', 'ph', 'ts', 'pid', 'tid'):
             if key not in ev:
-                stop('trace.perfetto.json event %d missing %s' % (i, key))
-        if (ev['name'], ev['ph']) != (events[i - 1]['name'], events[i - 1]['phase']):
-            stop('trace.perfetto.json event %d not prefix of trace.jsonl: %r vs %r'
-                 % (i, (ev['name'], ev['ph']),
-                    (events[i - 1]['name'], events[i - 1]['phase'])))
-    print('TRACE-OK lines=%d perfetto_events=%d' % (len(events), len(perf_events)))
+                stop('trace perfetto event %d missing %s' % (i, key))
+        if not isinstance(ev['ts'], int):
+            stop('trace perfetto event %d ts not integer microseconds' % i)
+    biz_perf = [e for e in perf_events
+                if e.get('name') in {p['name'] for p in payloads}
+                and e.get('cat') in {p['cat'] for p in payloads}]
+    if len(biz_perf) != len(payloads):
+        stop('trace perfetto business count: got=%d want=%d'
+             % (len(biz_perf), len(payloads)))
+    for i, (payload, ev) in enumerate(zip(payloads, biz_perf), 1):
+        want_ph = payload['phase'] if payload['phase'] in ('X', 'B', 'I', 'E') else 'i'
+        if want_ph == 'I':
+            want_ph = 'i'
+        for key, want in (('name', payload['name']), ('cat', payload['cat']),
+                          ('ph', want_ph), ('pid', 1), ('tid', 1)):
+            if ev.get(key) != want:
+                stop('trace perfetto business %d %s: got=%r want=%r'
+                     % (i, key, ev.get(key), want))
+        if ev.get('args') != payload.get('fields', {}):
+            stop('trace perfetto business %d lost fields-as-args' % i)
+        if want_ph == 'i' and ev.get('s') != 't':
+            stop('trace perfetto business %d instant missing scope' % i)
+        if want_ph == 'X':
+            want_dur = payload.get('fields', {}).get('dur_ms',
+                       payload.get('fields', {}).get('duration_ms', 0)) * 1000
+            if want_dur and ev.get('dur') != want_dur:
+                stop('trace perfetto business %d dur: got=%r want=%r'
+                     % (i, ev.get('dur'), want_dur))
+    perf_pairs = {(e['name'], e['ph']) for e in biz_perf}
+    for pair in (('turn', 'B'), ('turn', 'E')):
+        if pair not in perf_pairs:
+            stop('trace perfetto missing %r; got=%r' % (pair, sorted(perf_pairs)))
+    from collections import Counter
+    begun = Counter(e['name'] for e in biz_perf if e['ph'] == 'B')
+    ended = Counter(e['name'] for e in biz_perf if e['ph'] == 'E')
+    if begun != ended:
+        stop('trace perfetto unbalanced B/E: got=%r want=%r' % (dict(begun), dict(ended)))
+    stack = []
+    for i, ev in enumerate(biz_perf, 1):
+        if ev['ph'] == 'B':
+            stack.append((ev['name'], i))
+        elif ev['ph'] == 'E':
+            if not stack:
+                stop('trace perfetto orphan E at event %d: %r' % (i, ev.get('name')))
+            name, opened = stack.pop()
+            if name != ev['name']:
+                stop('trace perfetto crossed B/E: event %d %r closes event %d %r'
+                     % (i, ev.get('name'), opened, name))
+    if stack:
+        stop('trace perfetto unclosed B: %r' % (stack[:5],))
+    # The full business hierarchy must survive even after the bounded ring wraps.
+    required_spans = {'prompt', 'event_loop', 'turn', 'llm_call', 'tool_execution'}
+    missing = required_spans - set(begun)
+    if missing:
+        stop('trace perfetto missing span hierarchy: %r; got=%r'
+             % (sorted(missing), sorted(begun)))
+    if extra_turns and begun.get('turn', 0) < 2 + extra_turns:
+        stop('trace ledger lost turns: got=%d want>=%d'
+             % (begun.get('turn', 0), 2 + extra_turns))
+    jsonl_parks = [r for r in rows if r.get('kind') == 'park']
+    perf_parks = [e for e in perf_events
+                  if e.get('name') == 'park' and e.get('ph') == 'i'
+                  and e.get('s') == 't']
+    if len(perf_parks) != len(jsonl_parks):
+        stop('trace perfetto park count: got=%d want=%d'
+             % (len(perf_parks), len(jsonl_parks)))
+    # The runtime group is opt-in; a vacuous park-only check would pass even
+    # when sched/gc are still off. Require real run X spans and flow arrows.
+    jsonl_runs = [r for r in rows if r.get('kind') == 'run']
+    perf_runs = [e for e in perf_events
+                 if e.get('name') == 'run' and e.get('ph') == 'X'
+                 and isinstance(e.get('dur'), int)]
+    if not jsonl_runs or len(perf_runs) != len(jsonl_runs):
+        stop('trace runtime run X count: got=%d want=%d'
+             % (len(perf_runs), len(jsonl_runs)))
+    if not any(e.get('dur', 0) > 0 for e in perf_runs):
+        stop('trace runtime run X missing positive integer dur: %r' % (perf_runs[:3],))
+    perf_flows = [e for e in perf_events if e.get('flow_ids')]
+    if not perf_flows:
+        stop('trace runtime spawn/send -> run flows missing')
+    if any(e.get('name') == 'child' for e in perf_events):
+        stop('trace perfetto still emits misnamed child events')
+
+    print('TRACE-OK files=%d ring=%d decoded=%d biz=%d perfetto_events=%d ledger=%d runtime_run=%d flows=%d'
+          % (len(files), len(ring_files), len(rows), len(payloads), len(perf_events),
+             os.path.getsize(ledger), len(perf_runs), len(perf_flows)))
 
 
 def check_llm_log(path, want):
@@ -656,7 +754,7 @@ elif cmd == 'check-wal':
 elif cmd == 'check-original-history':
     check_original_history(argv[1])
 elif cmd == 'check-trace':
-    check_trace(argv[1], argv[2])
+    check_trace(argv[1], argv[2], int(argv[3]) if len(argv) > 3 else 0)
 elif cmd == 'check-llm':
     check_llm_log(argv[1], int(argv[2]))
 elif cmd == 'check-usage':
@@ -671,7 +769,7 @@ PY
 
   # ---------- 1. fake LLM ----------
   echo "STEP 1/8: 起脚本化 fake LLM (port=$LLM_PORT)"
-  python3 - "$WORK/fake_llm.json" <<'PY'
+  python3 - "$WORK/fake_llm.json" "$EXTRA_TURNS" <<'PY'
 import json, sys
 cfg = {
   'delay_ms': 350,
@@ -685,6 +783,7 @@ cfg = {
     {'text': 'SECOND-TURN-DONE'}
   ]
 }
+cfg['responses'].extend([{'text': 'LONG-TURN-DONE'}] * int(sys.argv[2]))
 json.dump(cfg, open(sys.argv[1], 'w', encoding='utf-8'), ensure_ascii=False)
 PY
   python3 "$HELPER" llm "$LLM_PORT" "$WORK/fake_llm.json" "$WORK/llm_requests.jsonl" \
@@ -785,6 +884,15 @@ PY
     die "LLM request tools: read 工具缺 description/schema"
   fi
   echo "  ok LLM request tools: 真实 schema（无 parameters:null）"
+  # runtime 组默认关；显式开启后，第二段 prompt 才会产出可断言的 sched 事件。
+  echo "STEP 3b/8: 显式开启 runtime trace 组（默认关闭）"
+  local toggle_code
+  toggle_code=$(run_cli "$(smoke_tmo 20)" "$WORK/toggle.log" "$WORK/toggle.exit" \
+    "$AI" send --id-file "$IDFILE" '/set trace-events enable sched gc')
+  if [ "$toggle_code" != 0 ]; then
+    echo "TOGGLE output: $(cat "$WORK/toggle.log")" >&2
+    die "runtime trace toggle exit: got=$toggle_code want=0"
+  fi
     local FIRST_MAX
   FIRST_MAX=$(python3 "$HELPER" cache "$PORT_NUM" 1 "$WORK/cache-first.log" 2)
   echo "  first turn cached max seq=$FIRST_MAX"
@@ -927,6 +1035,24 @@ PY
     python3 "$HELPER" check-usage "$WORK/send.log" send legacy "$FAKE_USAGE_VECTOR"
   echo "  second turn done: seq $FIRST_MAX -> $LAST_MAX"
 
+  if [ "$EXTRA_TURNS" -gt 0 ]; then
+    echo "STEP 4b/8: long run ($EXTRA_TURNS extra prompts) → ring wrap"
+    local i=1 long_code long_log
+    while [ "$i" -le "$EXTRA_TURNS" ]; do
+      long_log="$WORK/long-$i.log"
+      long_code=$(run_cli "$(smoke_tmo 40)" "$long_log" "$WORK/long-$i.exit" \
+        "$AI" send --id-file "$IDFILE" --wait "LONG PROMPT $i")
+      if [ "$long_code" != 0 ]; then
+        echo "LONG send output: $(cat "$long_log")" >&2
+        die "long send --wait #$i exit: got=$long_code want=0"
+      fi
+      if [ $(( i % 20 )) -eq 0 ] || [ "$i" -eq "$EXTRA_TURNS" ]; then
+        assert_contains "$long_log" 'LONG-TURN-DONE' "long turn $i text"
+      fi
+      i=$((i + 1))
+    done
+  fi
+
   # ---------- 5. kill ----------
   echo "STEP 5/8: kill 清理进程/端口/status 标记（无 tmux 噪音）"
   local kill_code
@@ -941,16 +1067,18 @@ PY
   SERVE_PID=""
 
   # ---------- 6. 产物检查 ----------
-  echo "STEP 6/8: 文件改动 / WAL 重放 / trace.jsonl"
+  echo "STEP 6/8: 文件改动 / WAL 重放 / trace ring + span ledger"
   assert_contains "$REPO/a.txt" 'SMOKE-AFTER-P5T2B' 'edited file marker'
-  local WAL TRACE
+  local WAL TRACE_DIR DECODER
   WAL=$(python3 "$HELPER" pick-wal "$HOME_DIR/.ai/sessions")
-  TRACE="$HOME_DIR/.ai/runs/$RUN_ID/trace.jsonl"
+  TRACE_DIR="$HOME_DIR/.ai/runs/$RUN_ID"
+  DECODER="$ROOT/vendor/tinyactor/tools/trace_decode"
+  [ -x "$DECODER" ] || die "trace_decode missing: $DECODER"
   python3 "$HELPER" check-wal "$WAL" TASK-DONE-L3 SECOND-TURN-DONE
   python3 "$HELPER" check-original-history "$WAL"
-  python3 "$HELPER" check-trace "$TRACE" "$HOME_DIR/.ai/runs/$RUN_ID/trace.perfetto.json"
-  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" 4
-  echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE"
+  python3 "$HELPER" check-trace "$TRACE_DIR" "$DECODER" "$EXTRA_TURNS"
+  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" "$((4 + EXTRA_TURNS))"
+  echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE_DIR"
 
   # ---------- 7. 冷启动空缓存：serve 无 input-file → watch --follow → send ----------
   echo "STEP 7/8: 冷启动 serve（无 input-file）→ watch --follow → send → 工具名/TurnEnd"

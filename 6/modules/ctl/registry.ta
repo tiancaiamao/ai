@@ -44,6 +44,37 @@ fn write_status(deps, id, status) {
   atomic_write(deps, paths.status_path(dir), content)
 }
 
+// F-GS7-2：scan 产 RawRun 记录（id/status/pid/pid_start_time 一次读出），
+// fields_from_dir / reconcile_one_raw / load / all_ids 共用；run.json 全文只在
+// write_meta_status 的写穿路径仍需（它自己重读一次，仅 dead running 才发生）。
+// F-GS7-3：ls 输出面还需要 started_at/name/cwd——也在这里一次读出（scan 已
+// parse 过同一个 run.json），ls 不再重读重解析（旧行为对全部条目二次 parse，
+// 6200+ 历史 run 下多花 ~790ms）。
+type RawRun {
+  RawRun(id : String, status : String, pid : Int, start : Int, started_at : Int,
+    name : String, cwd : String)
+}
+
+fn pid_of(v) {
+  let p = json.object_get(v, "pid")
+  if json.is_int(p) { json.int_value(p) } else { 0 }
+}
+
+fn pid_start_of(v) {
+  let s = json.object_get(v, "pid_start_time")
+  if json.is_int(s) { json.int_value(s) } else { -1 }
+}
+
+fn started_at_of(v) {
+  let s = json.object_get(v, "started_at")
+  if json.is_int(s) { json.int_value(s) } else { 0 }
+}
+
+fn str_of(v, key) {
+  let s = json.object_get(v, key)
+  if json.is_string(s) { json.string_value(s) } else { "" }
+}
+
 // D20：目录扫描只读 run.json；registry.json / status.json 不参与裁决，
 // 因此缓存缺失、截断或多出旧条目都不会改变 ls 的可见集合。
 fn fields_from_dir(deps, name) {
@@ -56,15 +87,11 @@ fn fields_from_dir(deps, name) {
         let id = js(v, "id", "")
         let status = js(v, "status", "")
         if str.length(id) == 0 || str.length(status) == 0 { nil }
-        else { cons(dict.Entry(id, json.JStr(status)), nil) }
+        else { cons(RawRun(id, status, pid_of(v), pid_start_of(v),
+          started_at_of(v), str_of(v, "name"), str_of(v, "cwd")), nil) }
       }
     }
   }
-}
-
-fn pid_of(v) {
-  let p = json.object_get(v, "pid")
-  if json.is_int(p) { json.int_value(p) } else { 0 }
 }
 
 fn pid_alive(deps, pid) {
@@ -77,14 +104,10 @@ fn pid_alive(deps, pid) {
   }
 }
 
-// 旧 run.json 没有 pid_start_time 时退化为只看 PID 存活；新 run 必须带该字段。
-fn pid_reused(deps, v, pid) {
-  let recorded = json.object_get(v, "pid_start_time")
-  if json.is_int(recorded) == false { false } else {
-    let current = ctl.deps_pid_start_time(deps, pid)
-    current <= 0 || json.int_value(recorded) - current > 1 || current - json.int_value(recorded) > 1
-  }
-}
+// F-GS7-4：pid 复用/存活裁决内联进 reconcile_one_raw——recorded >= 0 时只调
+// deps_pid_start_time 一次（ps 对死 PID 必然失败，返回 0），一次 fork 同时完成
+// 探活 + 取启动时间，不再先 fork kill -0。recorded < 0（旧 run.json 无该字段）
+// 沿用 CtlOps.alive 退化分支，与原版 kill-0-only 等价。
 
 // D21：落盘状态只用 running/done/failed/killed；写穿 run.json 并同步缓存。
 fn write_meta_status(deps, id, status, finished_at) {
@@ -100,45 +123,96 @@ fn write_meta_status(deps, id, status, finished_at) {
   }
 }
 
-fn scan_raw(deps) {
+// F-GS7-2 性能（2026-12-11 实测归因）：6000+ 历史 run 下 str_from_list 的
+// 插入排序是 O(n²)（6238 条逆序 ~1.6s，已序 ~1s），list.sort 是 merge sort
+// O(n log n)（同规模 ~15ms）。先 sort 再 str_from_list（已序输入直落）
+// 把建字典从 ~1s 压到 ~20ms。键序不变：dict 升序 = sort 升序。
+fn entries_sorted(entries) {
+  dict.str_from_list(list.sort(fn(a, b) { str.cmp(dict.entry_key(a), dict.entry_key(b)) },
+    entries))
+}
+
+fn raw_id(raw) {
+  match raw { RawRun(id, _, _, _, _, _, _) -> id }
+}
+
+fn raws_sorted(deps) {
   let names = ctl.fs_list_dir(ctl.deps_fs(deps), paths.runs_root(ctl.deps_home(deps)))
-  json.JObj(dict.str_from_list(list.flat_map(fn(name) { fields_from_dir(deps, name) }, names)))
+  list.sort(fn(a, b) { str.cmp(raw_id(a), raw_id(b)) },
+    list.flat_map(fn(name) { fields_from_dir(deps, name) }, names))
+}
+
+fn scan_raw(deps) {
+  json.JObj(entries_sorted(list.map(fn(raw) {
+    match raw { RawRun(id, status, _, _, _, _, _) -> dict.Entry(id, json.JStr(status)) }
+  }, raws_sorted(deps))))
 }
 
 // PID 死 / 复用：原版 ls.go:52-58 写穿 failed + FinishedAt=now。
-fn reconcile_one(deps, id, status) {
-  if status != "running" { dict.Entry(id, json.JStr(status)) } else {
-    let dir = paths.run_dir(ctl.deps_home(deps), id)
-    let v = json.try_parse(ctl.fs_read(ctl.deps_fs(deps), str.concat(dir, "/run.json")))
-    let dead = match v {
-      result.Err(_) -> false
-      result.Ok(meta) -> {
-        let pid = pid_of(meta)
-        pid <= 0 || pid_alive(deps, pid) == false || pid_reused(deps, meta, pid)
-      }
-    }
-    if dead {
-      let now_sec = ctl.deps_now_sec(deps)
-      let _ = write_meta_status(deps, id, "failed", now_sec)
-      let _ = write_status(deps, id, "failed")
-      dict.Entry(id, json.JStr("failed"))
-    } else {
+// F-GS7-2：meta 由 scan 过的 raw 记录带下来（fields_from_dir 顺手取 pid /
+// pid_start_time），不再重读文件——scan 已经 parse 过同一个 run.json。
+// raw = (id, status, pid, pid_start_time, started_at, name, cwd)；pid 缺失记 0，
+// start_time 缺失记 -1（-1 走「旧 run.json 退化只看 PID 存活」分支，与原读路径等价）。
+fn reconcile_one_raw(deps, raw) {
+  match raw {
+    RawRun(id, status, pid, start, _, _, _) -> if status != "running" {
       dict.Entry(id, json.JStr(status))
+    } else if pid <= 0 {
+      mark_failed(deps, id)
+    } else if start < 0 {
+      // 旧 run.json 无 pid_start_time：退化只看 PID 存活（原版 kill-0-only 口径）。
+      if pid_alive(deps, pid) == false { mark_failed(deps, id) } else {
+        dict.Entry(id, json.JStr(status))
+      }
+    } else {
+      // F-GS7-4：新 run.json 一次 ps 同时探活+取启动时间；ps 失败（current<=0）
+      // 或时间漂移超 1s => dead/reused。等价于旧 (kill-0 ok) && (|Δt|<=1)，
+      // 少一次 kill -0 fork（7 个存活 run：14 次 fork -> 7 次，~225ms）。
+      let current = ctl.deps_pid_start_time(deps, pid)
+      if current <= 0 || start - current > 1 || current - start > 1 {
+        mark_failed(deps, id)
+      } else {
+        dict.Entry(id, json.JStr(status))
+      }
     }
   }
 }
 
+// 写穿 failed（run.json + status.json）并返回收敛条目。
+fn mark_failed(deps, id) {
+  let now_sec = ctl.deps_now_sec(deps)
+  let _ = write_meta_status(deps, id, "failed", now_sec)
+  let _ = write_status(deps, id, "failed")
+  dict.Entry(id, json.JStr("failed"))
+}
+
 // W3-2：全部 run id（任何状态）——`--since` 机器模式解析用；只读扫描，不做 PID 对账、不写穿。
 pub fn all_ids(deps) {
-  list.map(fn(f) { json.string_value(json.field_key(f)) },
-    json.object_fields(scan_raw(deps)))
+  list.map(fn(raw) { raw_id(raw) }, raws_sorted(deps))
 }
 
 pub fn load(deps) {
-  json.JObj(dict.str_from_list(list.map(fn(f) {
-    reconcile_one(deps, json.string_value(json.field_key(f)),
-      json.string_value(json.field_value(f)))
-  }, json.object_fields(scan_raw(deps)))))
+  json.JObj(dict.str_from_list(list.map(fn(raw) { reconcile_one_raw(deps, raw) },
+    raws_sorted(deps))))
+}
+
+// F-GS7-3：收敛后的 RawRun 列表（status 写穿同 load），ls 输出面专用。
+pub fn load_raw(deps) {
+  list.map(fn(raw) { reconcile_raw(deps, raw) }, raws_sorted(deps))
+}
+
+// F-GS7-3：load 后的收敛视图。reconcile 只裁决 status（与 load 同一写穿语义），
+// 但保留 RawRun 载体，ls 输出面直接消费 started/name/cwd/pid/pst——
+// 避免对全部条目二次 read+parse run.json。
+fn reconcile_raw(deps, raw) {
+  match raw {
+    RawRun(id, status, pid, start, started_at, name, cwd) ->
+      match reconcile_one_raw(deps, raw) {
+        dict.Entry(_, json.JStr(final_status)) ->
+          RawRun(id, final_status, pid, start, started_at, name, cwd)
+        _ -> raw
+      }
+  }
 }
 
 // 新 run 登记：权威 run.json 已在 serve/acp 写好，这里只写自己的 status.json。

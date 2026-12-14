@@ -1,0 +1,25 @@
+{
+  "id": "trace/near-limit-field",
+  "module": "trace",
+  "source": "规格推导：tinyactor src/trace.c set_sink 的 max_payload 约 64 KiB，超限 payload 整条丢弃；docs/modules/08-trace.md §6 要求先按 60 KiB 事件级阈值剪字段并加 truncated:true。70KB llm_request_json 不得静默消失。",
+  "normalize": [],
+  "input": {
+    "ts": "2026-11-21T00:00:00.000Z",
+    "name": "llm_request_json",
+    "phase": "I",
+    "traceId": "tr-10",
+    "spanId": "s-10",
+    "parentSpanId": "s-1",
+    "category": "llm",
+    "unit": "z",
+    "length": 70000,
+    "raw": "raw<&>\"value"
+  },
+  "expect": {
+    "limit": 10000,
+    "blob_length": 10000,
+    "blob_prefix": "zzzzzzzzzz",
+    "raw": "raw<&>\"value",
+    "truncated": true
+  }
+}

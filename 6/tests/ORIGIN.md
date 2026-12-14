@@ -7,6 +7,23 @@
 ` 规格推导` （用户/ 设计约束，备注中写明依据）。归一化只能消除与被测行为无关的差异，
 不得掩盖事件顺序、载荷内容或副作用次数。
 
+## 统一 trace 事件流迁移（2026-12，规则状态）
+
+来源：`docs/design/observability.md` + tinyactor #614（`lib/trace.ta` /
+`src/trace.c` / `tools/trace_decode`）+ 本仓库实现 `modules/trace/{types,sink,config}.ta`。
+本表保留历史向量来源，不改写已执行过的取证记录；R8.1/R8.5/R8.6/R8.7/R8.22/
+R8.23/R8.24/R8.26/R8.27 的**落盘/导出/flush 语义已退役**，现行为以
+`docs/modules/08-trace.md` 为准：业务 B/E 经 `trace.span`（环 + ledger）、其余事件经
+`trace.emit` 进进程级文件环，
+断言在 `tools/trace_decode` 的解码产物上做；R8.2/R8.3/R8.4/R8.9/R8.10/
+R8.11/R8.12/R8.13/R8.14/R8.16/R8.17/R8.18/R8.19/R8.20 的事件语义继续有效。
+退役规则的向量 ID 与来源字符串保留作历史追溯，字节契约不再适用。
+
+review #501 后续修正：`types.ta` 的截断阈值从 1 MiB 下调到 60 KiB（低于
+`src/trace.c` 约 64 KiB 的 payload 上限），新增 `trace/near-limit-field`
+回归；`trace/events-toggle` 增加 runtime op，覆盖 `all/on` 不隐式开 runtime、
+显式 `enable sched` 才进 `runtime_enabled()`、`disable/off` 再关的双层门。
+
 ## W9-2：L3 E2E env 读取点契约（G9.2）
 
 来源：`.pge/tasks/task-W9-2.md`（基线 `fca884f`）+ `.pge/w9-decisions.md`（G9.2 做，
@@ -187,12 +204,13 @@ docs/modules 现有 160 条 distinct 规则中，清单纳入 95 条；其余 65
 | ` context/tokens/deterministic ` | 原源码| ` / Users/genius/project/ai/pkg/context/token_estimation.go : 10 -20 ` ` EstimateTokens ` | ` sort : fields ` | ` tests/vectors/context/tokens/deterministic.json ` | 公式` floor((len(system) + Σlen(message)) / 4) ` ；输入为固定10 / 4 / 8 / 12 / 1 / 9 字符|
 | ` agent/text-only ` | 原源码| ` / Users/genius/project/ai/pkg/agent/event.go : 60 -67 ` 事件名；` docs/modules/06-agent.md ` §7 | ` drop : ts `, ` sort : fields ` | ` tests/vectors/agent/text-only.json ` | 依据设计§5 P0 Feature 4 (1) ：纯文本回复仅一个TurnEnd ，WAL 含user+assistant |
 | ` ctl/flags ` | 原源码| ` / Users/genius/project/ai/subcommand/run/watch_model.go : 413 -415 ` 、` / Users/genius/project/ai/subcommand/send/send.go : 24 ` | ` sort : fields ` | ` tests/vectors/ctl/flags.json ` | 现有CLI 接受` - - pretty ` / ` - - timeout ` ；未知flag 报错|
-| `ctl/serve-idfile` | 原源码 + 用户验收场景 | `/Users/genius/project/ai/subcommand/run/run.go:352-353`（id-file 写 `id+"\n"`）；B1 Bug 3（2026-11-28 实测 `ID=$(cat $ID_FILE)` 互操作失败） | `sort:fields`, `replace:HOME`, `trim:trailing` | `tests/vectors/ctl/serve-idfile.json` | B1 起公开 id-file 与原版逐字对齐；ai6 控制面元数据拆到 `<run_dir>/run.json`（socket/pid/role 等），是有意拆分而非等价：原版元数据文件名同为 run.json。 |
+| `ctl/serve-idfile` | 原源码 + 用户验收场景 | `/Users/genius/project/ai/subcommand/run/run.go:352-353`（id-file 写 `id+"\n"`）；B1 Bug 3（2026-11-28 实测 `ID=$(cat $ID_FILE)` 互操作失败） | `sort:fields`, `replace:HOME`, `trim:trailing` | `tests/vectors/ctl/serve-idfile.json`、`tests/vectors/ctl/serve-idfile-no-role.json` | B1 起公开 id-file 与原版逐字对齐；ai6 控制面元数据拆到 `<run_dir>/run.json`（socket/pid/role 等），是有意拆分而非等价：原版元数据文件名同为 run.json。无 `--role` 时 `run.json.role` 必须为空串（原版 `ai serve` 不默认 coder；空 role 对应全局 skill stats 路径），不得写死 `"coder"`。 |
 | `ctl/no-run-limit` | 原源码 + 实测 + 用户决定 | 原版源码 grep（`pkg`/`subcommand`/`cmd` 中 `max 5 concurrent runs`、`MAX_RUNS`、`concurrent runs`、`acquire_slot` 均 0 命中，exit=1）；用户机器实测（`~/.ai/runs` ~5952 个历史 run 目录时 `bin/ai serve` 启动 ~3.6s，干净 HOME 仅 ~69ms，唯一变量是 run 目录数）；W12-1（本次会话）用户明确决定移除 ai6 自加的 ≤5 并发闸门 | `sort:fields`, `replace:HOME`, `replace:PID`, `trim:trailing` | `tests/vectors/ctl/no-run-limit.json`、`tests/ctl_test.ta#run_no_run_limit` | W12-1 强化：7 个历史 run 均为 PID 存活且带 `subagent` 标记的 live subagent run，7 个新 serve 仍全部成功（code=0、7 个 id-file 写入、无 `limit reached` 文案）、缓存历史状态不变，且启动调用序中无 runs 目录 `list` 扫描（`register_run` 增量写缓存，启动与历史 run 数量解耦）。原 `ctl/limit-6*` 7 个向量随闸门移除一并删除，规则非 weaken 而是整体移除（见 W12-1 小节）。 |
 
 | ` ctl/registry-isolation ` | 规格推导| ` docs/design.md ` §4.1 / §4.2 、` docs/modules/07-ctl-subagent.md ` §5 R7.12 ；锚点原版` subcommand/run/tui/meta.go : 47 -67 ` （` ~ / . ai/runs ` ）；W12-1 断言反转：启动不再扫描 runs 目录 | ` sort : fields `, ` replace : HOME `, ` trim : trailing ` | ` tests/vectors/ctl/registry-isolation.json ` | 有意偏离：ai6 只读` ~ / . ai/runs ` ；断言旧` ~ / . ai/runs ` 零fs/proc/socket 访问，旧文件内容不变。W12-1 起断言 serve 启动调用序中**无** runs 目录 `list` 扫描（`register_run` 增量写缓存，启动与历史 run 数解耦）。A2 就地更新：base 从 `~/.ai6` 切到 `~/.ai`，fixture/期望路径随新 base 改变，行为断言不变。 |
 | ` ctl/tmux-naming ` | 规格推导| 原版` skills/subagent/SKILL.md ` 的` agent- $ RUN_ID-* ` 命名纪律；` docs/modules/07-ctl-subagent.md ` §5 R7.12 （slug `[a-z0-9-] ` ）| ` sort : fields `, ` trim : trailing ` | ` tests/vectors/ctl/tmux-naming.json ` | slug 规则来自设计；空格丢弃而非替换；断言fake proc 的argv 与slug 字符集合法性|
 | `ctl/watchdog-crash-log` | 规格推导（ai6 健壮性补强，偏离登记） | 2026-02 PID 55423 事故：serve stderr 被重定向 /dev/null，关键 actor（hub/acp-server/ctl-server/agent/unix-acceptor）死亡零取证；原版 Go 无此问题（pprof/日志体系不同） | 无 | `tests/vectors/ctl/watchdog-crash-log.json`；`tests/watchdog_test.ta#main` | watchdog monitor 关键 actor，DOWN（含 normal）逐条追加 `<run_dir>/crash.log`（毫秒时间戳前缀）并写 stderr；断言 crash 与 normal 两种 reason 都落盘。 |
+| `ctl/watchdog-on-crash` | 故障取证（run a1796906456169-83728-1）+ 规格推导 | 故障：acp-server `crash:oom` 后 agent 孤儿化继续烧 LLM tokens、run 状态停在 running；`modules/ctl/watchdog.ta#start_with`、`src/main.ta#core_on_crash`（cancel agent + `registry.mark_status(cdep, run_id, "failed")`） | 无（内联断言） | `tests/watchdog_test.ta#main`（on_crash 场景） | watchdog 升级：`start_with(on_crash, log_line, watches)` 在非 normal 退出（crash/noproc）时触发回调，normal 退出不触发；serve/acp 装配注入 cancel 在跑 agent + 标 run failed。**ai6 增强（无原版对应）**：原版 supervisor 语义由进程树天然兜底，ai6 actor 树需显式止损。
 | `acp/watch-seq` | 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:616-653` `followWatch`（每 update `seq++`、结束无条件 stderr `__seq:%d` 单行）；`docs/design/agent-control.md` §3.3 C8/D5/D9 | `drop:ts`, `sort:fields` | `tests/vectors/acp/watch-seq.json` | 断言 from_seq 起点接续（行内 seq 从 from_seq+1 起）与结束 `__seq` 终值单调递增。非等价/推导：①`__seq` 只在 watch 结束 stderr 输出单行（契约 C8/D5/D9「不每行输出一个」+原版 :652），任务书 C「每条事件行带单调递增的 __seq 输出」解释为「每条事件行使 seq 计数递增」——原版 ACPUpdate 无 Seq 字段，envelope 不落 seq；②跨 follow 接续的持久起点 `run.json` 的 `watchSeq` 字段是 ai6 推导（原版 fromSeq CLI 恒 0），依据任务书 C/向量 4「不倒退不重复」指 seq 值。 |
 | `agent/events-mirror` | 原源码 | `/Users/genius/project/ai/subcommand/run/run.go:380-419` `mirror`（只镜像 `_turn_end`、每 turn 恰一次）；`/Users/genius/project/ai/subcommand/run/acp.go:776-778` `meta`（success=Error==""）；`docs/modules/06-agent.md` §3 TurnEnd 不变量 | `drop:ts`, `sort:fields` | `tests/vectors/agent/events-mirror.json` | 断言每次 TurnEnd 恰好一次镜像回调（`events_mirror_calls: ["true:"]` 单元素=恰一次）。error/cancelled/max_turns 的映射由 `tests/vectors/ctl/events-since-seq.json` 的 mirror_reason_cases 覆盖（推导依据同该条目）。 |
 | `ctl/events-since-seq` | 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:495-555` `machineWatch`（stat+seek+ReadString 到 EOF 原样打印、末尾 `__offset`、offset>size 不报错）；`/Users/genius/project/ai/subcommand/run/run.go:380-419` `mirror`（agent_end 四字段 JSON）；`/Users/genius/project/ai/subcommand/run/acp.go:776-778` `meta`（success=Error==""） | `sort:fields`, `drop:ts` | `tests/vectors/ctl/events-since-seq.json` | machine_read 三组边角（缺失报错 exit 1／空文件 `__offset:0`／offset 超 EOF 输出 `<offset>`）与尾残行拼 `__offset` 的字面形态逐条对齐 `machineWatch`。非等价/推导：①镜像映射表 ai6 reason→(success,error)：done/max_turns/cancelled→(true,"")，error→(false,"error")——ai6 链路缺失错误文本，原版 meta 只有 success/error 两字段；②warn 文案 `error: cannot open events file: <path>` 与原版 Go `%v` 错误串不同；③原版 Seek 失败分支（`error: seek failed`）在 ai6 不可达（offset>=0 恒成功）故不实现。 |
@@ -389,7 +407,7 @@ docs/modules 现有 160 条 distinct 规则中，清单纳入 95 条；其余 65
 
 err ": ...}` 脚本，错误文本作为`errorLeakFree` 反例断言| `tests/vectors/context/ask/failed.json` | ask 错误仍压缩，事件/session 与yes 同形；错误文本既不进summary 请求也不进summary。|
 | `context/compact/history-not-recalled` | 原源码 + 设计契约 + 规格推导 | `/Users/genius/project/ai/pkg/compact/compact.go:434-500` `Compact` 仅对旧前缀做摘要并重建`summary+recent`；`/Users/genius/project/ai/pkg/context/constants.go:3-4` `RecentMessagesKeep=5`；`/Users/genius/project/ai/pkg/session/entries.go:28-31,91-103` `CompactionSummaryPrefix/Suffix` 与`summaryMessage(role=user)`；`docs/modules/05-context.md` §5 R5.5/R5.6/R5.8、§7；契约 `docs/design/context-management.md` I7；`.pge/w6-decisions.md` W6-D8 | 同上；summary 消息逐字断言`user|<prefix>+summary+<suffix>` | `tests/vectors/context/compact/history-not-recalled.json` | 前15 条OLD-xx 只出现在summary 请求，后5 条RECENT-xx 全保留；下一次请求OLD-xx 零出现。W6-D8 澄清两义：本向量只证明**压缩后 LLM 请求体不含旧消息**；I7 另要求旧消息归档到 `compactions/archived_NNNNN.jsonl`，agent 可由 ai6 `ai history` CLI 召回（命令面 W8）。原版 CLI 不读归档页，不把两者混写成「history 不可召回」。 |
-| `context/compact/failure` | 原源码 + 设计契约 + 规格推导 | `/Users/genius/project/ai/pkg/compact/compact_summary.go:96-135` 摘要失败返回错误、`compact.go:467-472` 失败不改消息；`/Users/genius/project/ai/pkg/agent/loop_state.go:115-147` 失败事件语义；`docs/modules/05-context.md` §5 R5.9、§6、§7；契约 `docs/design/context-management.md` I5/A9；`.pge/w6-decisions.md` W6-D2、`.pge/eval-W6-F1.md` | 同上；错误kind 固定渲染为`Error:compact-llm-failed` | `tests/vectors/context/compact/failure.json` | 摘要失败 3 次 retryable 调用后退避事件 `Error:summary-retry:1:2000`/`:2:4000`、末次 `Error:compact-llm-failed`；无 `CompactionEnd`、无 compact entry、错误文本不泄漏。W6-D2 修正旧文「保留最近5条」：`finalExcludes=[]`、`finalIncludes`/`builtIncludes` 为全部 20 条 OLD-*+RECENT-*，下一次请求仍是压缩前全文，turn 继续。**非等价项**：原版 `loop_state.go:115-147` 失败发 End(error)，ai6 阶段实现只发 Error、不发 `CompactionEnd`；不改称为逐字等价。 |
+| `context/compact/failure` | 原源码 + 设计契约 + 规格推导 | `/Users/genius/project/ai/pkg/compact/compact_summary.go:96-135` 摘要失败返回错误、`compact.go:467-472` 失败不改消息；`/Users/genius/project/ai/pkg/agent/loop_state.go:115-147` 失败事件语义；`docs/modules/05-context.md` §5 R5.9、§6、§7；契约 `docs/design/context-management.md` I5/A9；`.pge/w6-decisions.md` W6-D2、`.pge/eval-W6-F1.md` | 同上；错误kind 固定渲染为`Error:compact-llm-failed` | `tests/vectors/context/compact/failure.json` | 摘要失败 3 次 retryable 调用后退避事件 `Error:summary-retry:1:2000:retryable:model-down`/`:2:4000:retryable:model-down`、末次 `Error:compact-llm-failed:retryable:model-down`（A2 kind 透传，run a1796906 修复：事件文本追加底层错误 kind，`CompactResult.kind` 语义不变）；无 `CompactionEnd`、无 compact entry、错误文本不泄漏。W6-D2 修正旧文「保留最近5条」：`finalExcludes=[]`、`finalIncludes`/`builtIncludes` 为全部 20 条 OLD-*+RECENT-*，下一次请求仍是压缩前全文，turn 继续。**非等价项**：原版 `loop_state.go:115-147` 失败发 End(error)，ai6 阶段实现只发 Error、不发 `CompactionEnd`；不改称为逐字等价。 |
 | `context/visibility` | 原源码| `/Users/genius/project/ai/pkg/context/message.go:215-229` `IsAgentVisible`（`AgentVisible=false` 不发给模型）；`/Users/genius/project/ai/pkg/session/entries.go:91-103` 会话消息日志保留原始消息；`docs/modules/05-context.md` §2/§5 R5.10、§7 | 同上；session 日志与LLM 视图分别记录，逐项比较包含/排除| `tests/vectors/context/visibility.json` | HIDDEN-MARKER 在session 日志出现，既不在`build_llm_messages` 结果也不在下一次请求；可见消息不受影响。|
 | `context/summary-twice` | 规格推导| `docs/modules/05-context.md` §5 R5.9、§6「summary 本身超过window →二次摘要（最多2 次）」、§7；对照`/Users/genius/project/ai/pkg/compact/compact_summary.go:70-135`（原版重试只针对可重试错误）| 同上；`spec:docs/modules/05-context.md §6` 标明「大小触发二次」而非错误重试；第三次脚本项用于检测多余调用| `tests/vectors/context/summary-twice.json` | 第一次长summary 注入后tokens>=window →第二次短summary 成功；调用恰好2 次、无第三次；事件仍只有一轮Start/End。|
 
@@ -436,7 +454,7 @@ compact-llm-failed ")`、保留最近`keepRecent` 条、不写entry，也不重�
 | `context/idle/prompt-cancels` | 原源码+ 设计推导| `/Users/genius/project/ai/pkg/app/idle_compact.go:53-66`（cancel epoch+1）、`:69-79`（waitForIdleCompaction）、`:100-108`（stale epoch 丢弃）、`pkg/app/idle_compact_test.go:153-199,202-233`；`docs/modules/05-context.md` §5 R5.13、§7 | 同上；in-flight 压缩用`begin/finish` 两个注入阶段模拟「已持有idleCompactMu」，不启动真实goroutine | `tests/vectors/context/idle/prompt-cancels.json` | 新prompt →epoch 1→2、timer.cancel、prompt 立即入队；stale 回调`note:idle.stale@1` 后无entry；压缩运行中prompt 进入queued，finish 后入队。|
 | `context/idle/opt-out` | 原源码+ 设计推导| `/Users/genius/project/ai/pkg/app/rpc_config_handlers.go:169-175`（set auto_compaction）、`pkg/app/idle_compact.go:110-115`（auto=false skip）、`pkg/app/idle_compact_test.go:135-151`；`docs/modules/05-context.md` §5 R5.14、§7 | 同上| `tests/vectors/context/idle/opt-out.json` | auto=false 令epoch+1 并取消timer；重新true 不arm，只有下一次TurnEnd 才安排（向量中epoch 从1→2→3 连续可见）。|
 | `context/idle/provider-ttl` | 原源码| `/Users/genius/project/ai/pkg/compact/idle.go:15-45`（promptCacheTTL/IdleCompactDelay：anthropic/openai/zai=5min−5s，其余禁用）、`pkg/app/idle_compact.go:31-46`（delay<=0 不arm）、`pkg/app/idle_compact_test.go:236-270`；`docs/modules/05-context.md` §5 R5.11、§7 | 同上；provider 取当前模型对象的`provider` 字段并做`lower(trim(...))`，`api` 字段是干扰项| `tests/vectors/context/idle/provider-ttl.json` | anthropic/api=deepseek、OPENAI、zai →295000 且arm；deepseek/api=anthropic、gateway、custom-proxy →0、只cancel、无entry。|
-| `context/idle/failure` | 原源码+ 设计推导| `/Users/genius/project/ai/pkg/app/idle_compact.go:118-124`（失败不重试）、`pkg/agent/loop_state.go:115-147`（End 带error）、`pkg/app/idle_compact_test.go:44-74`；`docs/modules/05-context.md` §5 R5.15、§7 | 同上| `tests/vectors/context/idle/failure.json` | 摘要脚本始终`err=model-down`：调用一次、无entry、无重试/无二次arm，`CompactionEnd|idle|err:compact-llm-failed|`，下一次请求仍含全部原消息。|
+| `context/idle/failure` | 原源码+ 设计推导| `/Users/genius/project/ai/pkg/app/idle_compact.go:118-124`（失败不重试）、`pkg/agent/loop_state.go:115-147`（End 带error）、`pkg/app/idle_compact_test.go:44-74`；`docs/modules/05-context.md` §5 R5.15、§7 | 同上| `tests/vectors/context/idle/failure.json` | 摘要脚本始终`err=model-down`：调用一次、无entry、无重试/无二次arm，`CompactionEnd|idle|err:compact-llm-failed:model-down|`（A2 kind 透传，run a1796906 修复），下一次请求仍含全部原消息。|
 
 分段说明（注入、拆分与非行为偏离）：
 
@@ -460,7 +478,8 @@ idle ")` →`compactNow(trigger, true)` →`CompactionInfo.Trigger=" idle "`、`
 traceEvents ":[...]," displayTimeUnit ":" ms "}`，每个事件字段顺序name,ph,ts,pid,tid,args，pid/tid 固定1，ts 为注入ISO 时间的Unix 微秒整数文本。|
 | `trace/counter` | 原源码+ 规格推导| `/Users/genius/project/ai/pkg/traceevent/types.go:29-34`（PhaseCounter）；`/Users/genius/project/ai/pkg/llm/types.go:GetEventType()`（TextDelta/ThinkingDelta）；`docs/modules/08-trace.md` §5 R8.4、§7 | `replace:ts=quote`（同上）| `tests/vectors/trace/counter.json` | 3 个增量片段经`text_delta`/`thinking_delta` 生成`C` 事件；断言name、ph、`args.chars` = 片段长度（3/2/4）与jsonl phases。向量全为ASCII，`str.length` 的字节长度与字符长度一致。|
 | `trace/oversize-field` | 规格推导| `docs/modules/08-trace.md` §6（字段字符串截断到10000 + `truncated:true`；不可序列化值转字符串）；任务约束把触发边界明确为单字段字符串>10000 | `[]`（以字段长度/marker/整行sha256 断言，不保存20000 字符golden）| `tests/vectors/trace/oversize-field.json` | 输入20000 字符`blob` + 含`"
-| `trace/field-verbatim` | 原源码+ 用户验收| `/Users/genius/project/ai/pkg/llm/client.go:157-163`（jsonBody 逐字全存，无截断）；`docs/modules/08-trace.md` §6（事件 <=1MB 不截断）；用户验收：run a1796829333808 的 22KB `llm_request_json` 不得截断 | `[]`（以字段长度/marker/整行sha256 断言）| `tests/vectors/trace/field-verbatim.json` | 22000 字符`blob` 的单事件（约 22KB < 1MB）：jsonl 与 perfetto 的字段逐字保留、无 `truncated` 标记、仍为 1 条。|
+| `trace/field-verbatim` | 原源码+ 用户验收| `/Users/genius/project/ai/pkg/llm/client.go:157-163`（jsonBody 逐字全存，无截断）；`docs/modules/08-trace.md` §6（事件 <60 KiB 不截断）；用户验收：run a1796829333808 的 22KB `llm_request_json` 不得截断 | `[]`（以字段长度/marker/整行sha256 断言）| `tests/vectors/trace/field-verbatim.json` | 22000 字符`blob` 的单事件（约 22KB < 60 KiB）：jsonl 与 perfetto 的字段逐字保留、无 `truncated` 标记、仍为 1 条。|
+| `trace/near-limit-field` | 规格推导 | tinyactor `src/trace.c` `set_sink` 的 ~64 KiB payload 上限 + `docs/modules/08-trace.md` §6；70KB 字段必须在 `types.ta` 以 60 KiB 阈值剪到 10000 + `truncated:true`，防止 sink 整条丢弃 | `[]`（字段长度 + truncated 标记） | `tests/vectors/trace/near-limit-field.json` | review #501 回归：1 MiB 阈值在 64 KiB sink 下不可达。 |
 
 ` / ` < & > ` 的raw 字段；断言截断为恰好10000 、marker 出现在jsonl 与perfetto 的` fields/args ` 、事件仍为1 条、原始raw 字符串被转义后仍可解析。|
 | ` trace/deterministic ` | 原源码+ 规格推导| ` / Users/genius/project/ai/pkg/traceevent/perfetto.go : 36 -47 ` （JSON 编码结构）；` docs/modules/08-trace.md ` §3 （纯函数）、§6 （乱序按接收顺序，不排序）；任务约束「100 次哈希相同」| ` replace : ts=quote ` （同上）| ` tests/vectors/trace/deterministic.json ` | 同一列表调用` to_perfetto ` 100 次，逐次sha256 与golden 哈希相同；输入ts 故意倒序，断言输出顺序保持接收顺序（顺序即因果）。|
@@ -675,6 +694,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `llm/transport/head-timeout-shared-budget` | R2.11-D 判定表第二行的直接数值向量。来源：原版`pkg/agent/llm_retry.go:292-296` 每次 retry 新建 `attemptCtx`，`pkg/llm/client.go:181-195` 把该次 deadline 剩余赋给 `client.Timeout`（同一 attempt 重新拿满额上限）；ai6 有意偏离：`stream` 入口锚定总预算，重试只取 `start+total-now()`。| fake server `mode:"silent"` 两条脚本；注入 `chunkTimeoutMs=5000,totalTimeoutMs=9000`，并用记录 `read_fn(ms)` 的注入 deps。B2.4 起 `now_fn` 改为确定性假时钟（前三次调用返回 0，此后 5000ms），`read_fn` 立即返回 timeout，避免真实等待的调度抖动；请求日志在断言前轮询等待落盘（上限约 1s，`requests=2` 不放宽）。可观察向量：第一次 read 预算=5000（chunk 上限），第二次 read 预算=3000–4800ms（剩余精确 4000ms），不是重新计满后的 5000ms；请求数=2，事件 `start, error:timeout`。若改为每 attempt 重置，第二次预算会是 5000，向量 FAIL。真实 `tcp.read_timeout` 的 deadline 生效仍由 `head-chunk-timeout` / `total-timeout` / `write-no-read-timeout` 覆盖。|
 | `llm/transport/total-timeout` | R2.11（docs/modules/02-llm.md）：流中总时限耗尽（真实默认600s 来自原版`pkg/agent/loop.go:25` TotalTimeout 的context deadline）。原版超时后整个请求取消，不重试；ai6：流中部分delta 已发射，重试会重复发射，故直接`Error("timeout")` 终止。| fake server `mode:"head-then-silent"`：写响应头+ 一帧（infinite.sse 的单帧tick）后沉默；注入totalTimeoutMs=300。可观察向量：恰好1 条请求（不重试）、事件`start, text_delta:tick, error:timeout`、无done。|
 | `llm/transport/write-no-read-timeout` | 原源码 + 用户验收场景：原版`pkg/llm/client.go:181-195` 把context deadline 剩余值赋给`client.Timeout`；Go `$(go env GOROOT)/src/net/http/client.go:90-94` 明确 Timeout 覆盖连接、请求体写出与响应体读取。B2.1 三条故障对端之(a)：accept 后永不读请求体。修前真实 loopback 悬挂>8s、只有`TurnStart`，`sample` 显示 actor 挂在 poller（POLLOUT）；修后用 TinyActor 原生 `net.write_timeout`/`tcp.write_timeout`/`tls.write_timeout`（非 sleep 兜底），在注入 totalTimeoutMs=400 内发`Error("timeout")` 并继续服务。| fake server `mode:"no-read"`：accept 后一字节不读、连接保持打开；请求体 system 为 4MiB，确保写阻塞真实发生；两条脚本供头阶段超时整流重试，对端不记录请求体（故`requests=0`）。断言事件`start, error:timeout`、无done、collect 未超时（不悬挂）。未改既有 timeout 重试次数/退避；总时限改为跨重试共享预算，**有意偏离**原版每次 attempt 新建 context（`llm_stream.go:26-32`、`llm_retry.go:292-296`、`client.go:181-195`）：避免单次超时被 N 次重试无限续命、让 4min CLI 等待与 10min 总限关系可预测；后果是首个 attempt 吃掉大部分预算后重试可能只剩 0ms、直接 `Error("timeout","total timeout")` 且不开第二条连接。登记为**设计决策**，判定表见 `docs/modules/02-llm.md` R2.11-D。 |
+| `llm/transport/sleep-clock-source` | 原源码 + 实跑事故：原版 `pkg/agent/llm_stream.go:26-32` 的 `context.WithTimeout`、`pkg/llm/client.go:181-195` 的 `client.Timeout` 都从 `time.Now()` 取带单调读数的 deadline；Darwin 上 Go runtime 的单调源是 `mach_absolute_time`（`$(go env GOROOT)/src/runtime/sys_darwin_arm64.s:147`），而 macOS `CLOCK_UPTIME_RAW` 与之等价、`CLOCK_MONOTONIC` 在休眠时继续走（`man 3 clock_gettime`）。ai6 生产装配原把墙钟 `time.now_ms()`（`CLOCK_REALTIME`）注入 `LLMDeps.now`，休眠时长被算进 600s 整流预算。 | run `a1797165800406-5932-1` 现场：`pmset -g log` 23:21:32 进入 Maintenance Sleep（与最后一条 `llm_call B` trace 同秒），23:36:52 / 23:53:31 DarkWake；`events.jsonl` 的失败时刻 23:54:42 在唤醒窗口。预算归零后错误序列正是 `LLM retry 1/1 (timeout)` → `Error("timeout","total timeout")`。修复把生产 `now_fn` 换成休眠停走的 `time.uptime_ms()`（macOS `CLOCK_UPTIME_RAW`，Linux `CLOCK_MONOTONIC`），数组默认 `chunk=120000,total=600000` 与 L1 假时钟注入都不变；这是恢复原版计时语义，不是新偏离。无法用 L1/L2 假时钟模拟 macOS 休眠，故本向量只能靠真机唤醒后 turn 不再因墙钟跳变而 `total timeout` 复验；门禁只保证既有超时语义未被破坏。 |
 
 
 
@@ -753,7 +773,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 
 | 向量ID | 来源类型| 来源锚点| 归一化| 向量文件| 备注|
 |---|---|---|---|---|---|
-| `ctl/serve-model` | 原项目实测/ 设计推导| `cmd/ai/usage.go:33,46`（`--model` flag，provider/id 语法）；`pkg/app/rpc_app.go:516` `ResolveModelOption`（provider/id 精确匹配，失败`unknown model: %s`，空值`empty model value`）；`docs/modules/07-ctl-subagent.md` R7.15 | `trim:trailing` | `tests/vectors/ctl/serve-model.json` | 纯解析向量（`src/main.ta` `resolve_model_value`）：解析成功id/provider、未知值错误文案、空值错误文案；serve 层接线（flag→SetAgentModel→首prompt 前生效）由向量+ L3 真模型smoke 覆盖。|
+| `ctl/serve-model` | 原项目实测/ 设计推导| `cmd/ai/usage.go:33,46`（`--model` flag，provider/id 语法）；`pkg/app/rpc_app.go:516` `ResolveModelOption`（provider/id 精确匹配，失败`unknown model: %s`，空值`empty model value`）；`docs/modules/07-ctl-subagent.md` R7.15 | `trim:trailing` | `tests/vectors/ctl/serve-model.json` | 纯解析向量（`src/main.ta` `resolve_model_value`）：解析成功id/provider、未知值错误文案、空值错误文案；serve 层接线（flag→SetAgentModel→首prompt 前生效）由向量+ L3 真模型smoke 覆盖。2026-12-12 修复：接线补 `deps.command_set_model`（与 ACP `set_config_option` 同构），斜杠命令侧 `/context` `/stats` 同步显示切换后的模型；L1 见 `tests/acp_replay_test.ta#run_serve_model_flag_sync`。 |
 | `ctl/send-wait-output` | 原源码| `/Users/genius/project/ai/subcommand/send/send.go:99-165`（`sendAndWait`：`--wait` 流式打印事件；`--summary` 抑制事件、TurnEnd 后`finishSend` 打 trim 后的最终assistant 文本；:110 `currentText` + :137-139 仅累计assistant 文本）| `trim:trailing` | `tests/vectors/ctl/send-wait-output.json` | summary 恰打1 次累计文本、0 次事件行；默认模式每条update 行（含TurnEnd）NDJSON emit，与watch 默认输出同形（ai6 自洽约定，非原版tui 格式，见`docs/modules/07-ctl-subagent.md` R7.16）；两模式退出码0。L3 真模型smoke 复核。|
 | `tools/output/truncate-utf8` | 原源码 + 回归| `/Users/genius/project/ai/pkg/truncate/truncate.go:60-105`（splitString 按 rune 迭代，UTF-8 boundary safety）；`pkg/truncate/estimate.go:5-23`（ceil(chars/4)）；E2E 实跑发现（2026-11-26 skill-discovery-path：WAL 中 0xe5 悬空字节紧邻截断 marker）| `trim:trailing` | `tests/vectors/tools/output/truncate-utf8.json` | 回归：字节预算截断会把多字节字符切成两半产生非法 UTF-8。修复=`modules/tools/exec.ta` rune_backoff（截断点回退到 s[n] 非续字节处）。断言 73 字节 prefix（回退 1 字节）+ `…14982 tokens truncated…`。|
 | `tools/param-error-texts` | 原源码（E2E 实跑发现偏离）| `pkg/tools/read.go:104`、`grep.go:76`、`change_workspace.go:50`、`bash.go:117-119`、`write.go:55`、`edit.go:61/66/74` | — | — | 行为规则登记（无独立向量；错误文案在 L1 各工具向量中以具体 input 断言，L2 场景+E2E 覆盖）：ai6 原自拟文案已逐字改为原版。发现来源：E2E case file-read-answer 实跑，模型误发 `file_path`/`cmd` 参数名暴露文案差异。|
@@ -1189,6 +1209,7 @@ B2 附属断言调整（同一撤销）：
 | `ctl/ls-scan-six-w31` | 原源码 + 验收场景 | `/Users/genius/project/ai/subcommand/ls/ls.go:15-80,122-178`；任务书验收 1/6 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/ls-scan-six-w31.json`；`tests/ctl_test.ta#run_ls_scan_w31` | `ls` 只扫 `runs/*/run.json`，六 run 全列出；无 `registry.json` 也能工作；保留 ` acp`/` legacy`。 |
 | `ctl/ls-pid-failed-w31` | 原源码 | `/Users/genius/project/ai/subcommand/ls/ls.go:52-58`、`meta.go:138-173`；D21 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/ls-pid-failed-w31.json`；`tests/ctl_test.ta#run_ls_reconcile_w31` | `running` 且 PID 死 → 写穿 `failed` + `finished_at=now`，不再写 `stale`。 |
 | `ctl/ls-pid-reuse-w31` | 原源码 | `/Users/genius/project/ai/subcommand/ls/ls.go:52-58`、`meta.go:138-173,207-220`；D20 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/ls-pid-reuse-w31.json`；`tests/ctl_test.ta#run_ls_reconcile_w31` | PID 存活但 `pid_start_time` 偏差 >1s → 写穿 `failed`；取不到 start time 也不静默判活。 |
+| `ctl/ls-output-parity` | 实测（2026-12-10） | `/Users/genius/project/ai/bin/ai ls` 在隔离 HOME 的 5-run fixture 上逐字采集（`subcommand/ls/ls.go:15-178` emitTable/emitJSON + `tui/meta.go:141-173` + `tui/agent_end.go:129-167` FindLastAgentEndFast + `pkg/truncate` truncateStr）；黄金文件 `/tmp/ls-golden-default.{table,json}`、`/tmp/ls-golden-all.{table,json}` | `drop:age`, `trim:trailing` | `tests/vectors/ctl/ls-output-parity.json`；`tests/ls_output_test.ta#main` | F-GS7-1 输出面：表头/列宽（ID 6 截断、STATUS 12、NAME 30）/ANSI 色/truncateStr/formatAge 与 `--json` 的 RunMeta+age+status+end 字段序逐字对齐原版。run 状态派生：running+末条 agent_end(success)→idle；--json 里 success=false→error（表格仍 running）。fixture 全存活 → 无写穿（断言 write 调用数=0）。W8-2 的 session 末列在此输出面按实测移除，本条为权威（见 W8-2 偏离登记的时效注记）。 |
 | `ctl/kill-terminal-killed` | 已定裁定 | `.pge/w3-decisions.md` D21/D23；`docs/design/agent-control.md:43` | 无 | `tests/vectors/ctl/kill-*.json`、`tests/daily_smoke.sh`、`tests/real_smoke.sh` | `stopped` / `stale` 不再是落盘状态；kill 终态写 `killed`。 |
 
 改前 → 改后断言（均因对齐原版行为而改）：
@@ -1266,12 +1287,13 @@ B2 附属断言调整（同一撤销）：
 | 未修（同根源，登记不修→W13-M 已修） | ① `/model` 斜杠命令切换后已注册的 reuse actor 仍持旧 deps（actor 复用带模型快照）；② ACP `set_config_option` 切模型只影响其后新建 actor；③ `SetModelDeps` 基座用装配期静态 deps（派生字段不随 recompute 更新）。三者均已于 W13-M 兑现修复（见下节「W13-M」与向量 `acp/model-switch-reuse`、`acp/model-switch-derived-deps`），来源 = 原版 GetModel 逐请求语义（pkg/agent/loop.go:32）+ 用户验收场景（切换后 `transport read failed`）。 |
 ### W13-M：`/model` 切换后常驻 actor 的 deps 快照修复（逐请求 GetModel 语义）
 
-修复机制：外层 agent loop 新增 `DepsSet` 消息与 `os_set_deps`（只换 deps，不动 messages/queue/cancel 语义，TurnEnd/cancel/排队/hydrate 不变）；`src/main.ta` `acp_reuse_start_one` reuse 分支在 probe/enqueue 前投递 `agent_loop.update_deps(pid, 活跃 deps)`；`set_config_option` 路径 `SetModelDeps` 基座改用 `deps.agent_deps_current(rd)`（与 depref 初值同源）；wrapper `SetAgentModel` 臂同步转发 DepsSet 给常驻 actor（serve/TUI 同根源）。等价于原版 `GetModel()` 每请求回读：模型在每次 LLM 请求层面生效，连接目标（client.ta `connect` 从 req.model 取 baseUrl）与共享 key_holder 的新 provider key 重新对齐，消除「旧 endpoint + 错配 key」→ `transport read failed`。
+修复机制：外层 agent loop 新增 `DepsSet` 消息与 `os_set_deps`（只换 deps，不动 messages/queue/cancel 语义，TurnEnd/cancel/排队/hydrate 不变）；`src/main.ta` `acp_reuse_start_one` reuse 分支在 probe/enqueue 前投递 `agent_loop.update_deps(pid, 活跃 deps)`；wrapper `SetAgentModel` 臂同步转发 DepsSet 给常驻 actor（serve/TUI 同根源）。后续补修：`acp_runtime` 的 `start_turn` / `hydrate_session` 直接取 `deps.agent_deps_current(rd)`，移除 `depref` 快照与 `SetModelDeps`，使 `/model` 斜杠命令与 `set_config_option` 共用同一活跃 deps 口径（向量 `acp/model-slash-switch-live-deps`）。等价于原版 `GetModel()` 每请求回读：模型在每次 LLM 请求层面生效，连接目标（client.ta `connect` 从 req.model 取 baseUrl）与共享 key_holder 的新 provider key 重新对齐，消除「旧 endpoint + 错配 key」→ `transport read failed`。
 
 | 向量 | 来源类型 | 来源 / 锚点 | 归一化 | 测试入口 | 断言与偏离说明 |
 | --- | --- | --- | --- | --- | --- |
 | `acp/model-switch-reuse` | 用户验收场景 + 原源码 | 用户报告：`/model` 切换后同 session 下一条消息报 `ai: error: transport read failed`（旧模型 base_url + 新 provider api_key 错配）；原版 `/Users/genius/project/ai/pkg/agent/loop.go:32`（每请求 `GetModel()` 回读，`pkg/agent/agent.go:145,572`）无 actor 级模型快照；本文件 W3-1b「登记不修」①②欠账；任务书 W13-M | drop:ts, sort:fields | `tests/acp_wiring_test.ta#run_model_switch_reuse`；`tests/vectors/acp/model-switch-reuse.json` | 同 sid 常驻 actor 完成第一 turn 后切模型（deps A→B），reuse broker 第二次 start_turn 必须先向常驻 actor 投递新 deps：第二轮请求体 `model` 必须是 B，actor pid 不变（单一常驻 actor，上下文保留），且第二轮请求体仍含第一轮 user+assistant。回退 `modules/agent/loop.ta` 的 DepsSet/os_set_deps 或 `src/main.ta` reuse 分支的 update_deps 投递，此向量红（第二轮 model 仍是 A）。**非等价**：不断言真实网络 RST/key 错配行为；错配链由 deps 联动更新消除，可观察面选请求体 model 与 actor pid 稳定性。 |
 | `acp/model-switch-derived-deps` | 实测缺陷 + 原源码 | `src/main.ta` `set_config_option` 路径 `SetModelDeps(with_model(agent_deps_of(rd), m))` 基座是装配期静态 deps；`src/deps.ta` `agent_deps_current` 注释（W3-1b）已指明活跃 deps 应从 wrapper 取（depref 初值即如此） | trim:trailing | `tests/acp_wiring_test.ta#run_model_switch_derived`；`tests/vectors/acp/model-switch-derived-deps.json` | 真 `acp_runtime` + 假 wrapper（持有与静态 deps 不同 system 的活跃 deps）：`set_model("p2/m2")` 后 turn 请求体 `model` 必须是 `m2`，且 system 消息必须来自 wrapper 活跃 deps（recompute 后派生字段），而非装配期静态 deps。回退 `src/main.ta` set_model 基座为 `agent_deps_of` 时此向量红（请求由静态 deps 承载，system 停在静态值）。**非等价**：fake wrapper 用 `with_model` 模拟 recompute，只区分 system 来源；不逐字段断言 tool_specs/budget recompute。 |
+| `acp/model-slash-switch-live-deps` | 用户实测缺陷 + 原源码 | `~/.ai/runs/a1796882564277-1487-1` 用户报告 `/model` 切换后下一条 prompt 报 `transport read failed`（trace 请求体 model 仍是旧 `glm-5.3-flash`）；`src/main.ta` `acp_runtime` 的 `depref` 只由 `set_config_option` 的 `SetModelDeps` 更新，而 `/model` 斜杠命令经 `commands.run → SetAgentModel` 只更新 wrapper；reuse broker 下一 turn 仍把旧 deps 投回常驻 actor。原版逐请求 `GetModel()` 语义 `pkg/agent/loop.go:32` | trim:trailing | `tests/acp_wiring_test.ta#run_model_slash_switch_live_deps`；`tests/vectors/acp/model-slash-switch-live-deps.json` | 真 `acp_runtime` + 假 wrapper + 假 commands 的 `set_model` effect：首 turn 后经 `run_command("model", "p2/m2")` 切模型，第二 turn 请求体 `model` 必须是 `m2`，仍为单一常驻 actor、两次真实 LLM 请求。回退 `src/main.ta` 的 `start_turn` 取 `depref` 快照时此向量红（第二轮仍是 `fake-model`）。**非等价**：不模拟真实网络 RST/key 错配；以请求体 model 作为活跃 deps 的可观察面。 |
 
 ### W3-3：`send --wait` 完成标准 + `kill` 三层 fallback
 
@@ -1328,7 +1350,7 @@ B2 附属断言调整（同一撤销）：
 
 | 向量ID | 来源类型 | 来源 / 锚点 | 归一化 | 测试入口 | 断言与偏离说明 |
 | --- | --- | --- | --- | --- | --- |
-| `tools/skill-stats-selection` | 原源码 + 设计契约 + 设计推导 | `/Users/genius/project/ai/pkg/skill/stats.go:21-28,42,53-56,105-145,180-274`（`sessionDecayFactor=0.5^(1/4)`、`LastDecay` 锚点、`RecordUsage`、`mergeWithDisk` 的逐项 max 与条目并集、temp+rename）；`/Users/genius/project/ai/pkg/skill/formatter.go:14-17,39-45,48-123,145-173`（topN=10、explore=2、最久未展示、必列位、footer 最多 10）；`docs/design/prompt-injection.md:105-128` §4.1/§4.2、P11/P12/A7/A8；`docs/design/prompt-injection.md:174-200`；`.pge/w5-decisions.md` W5-D5/W5-D11；任务书 W5-2 | 无 | `tests/tools_test.ta#run_stats_vector`；`tests/vectors/tools/skill-stats-selection.json` | 10 个 case：冷启动取前 10 且空 entries 的 DecayStep 不落盘、8 利用 + 2 探索（并列分数/并列 LastShown 都按 name tie-break）、pinned/project 越 topN 必列（#470 删除 path 来源后 pathLow 不再必列，其 stats 条目保留以断言不可见 skill 不参与 selection）且 disabled 排除、四 session 半衰期（8→4→2 口径）、usage 记 Count+1/Score+1 并重置 decay clock、Save 前与磁盘单调合并且写临时文件再 rename、全 stale 回退已加载 skill、footer 省略名按分数降序且最多 10、从 SKILL.md frontmatter 与目录解析 source/pinned/disable 字段（#470 后只有 user/project 两个来源）、RecordShown 重置 LastShown/衰减 clock 并落盘。**非等价、ai6 推导**：原版 `time.Time` 在 ai6 用调用方注入的整数逻辑时钟表达（只比较先后），`LastShown=0` 表示从未展示；并列时按 name 排序是为消除 map 迭代不确定性；持久化 JSON 的 `entries` 用数组而非原版 map（TA 侧保持有序、便于纯函数归并），只返回候选名与省略名，不拼 `<agent:skills>` 文本（W5-7），也不改 `find_skill` 字典序偏离登记（W5-3）。 |
+| `tools/skill-stats-selection` | 原源码 + 设计契约 + 设计推导 | `/Users/genius/project/ai/pkg/skill/stats.go:21-28,42,53-56,105-145,180-274`（`sessionDecayFactor=0.5^(1/4)`、`LastDecay` 锚点、`RecordUsage`、`mergeWithDisk` 的逐项 max 与条目并集、temp+rename）；`/Users/genius/project/ai/pkg/skill/formatter.go:14-17,39-45,48-123,145-173`（topN=10、explore=2、最久未展示、必列位、footer 最多 10）；`docs/design/prompt-injection.md:105-128` §4.1/§4.2、P11/P12/A7/A8；`docs/design/prompt-injection.md:174-200`；`.pge/w5-decisions.md` W5-D5/W5-D11；任务书 W5-2 | 无 | `tests/tools_test.ta#run_stats_vector`；`tests/vectors/tools/skill-stats-selection.json` | 11 个 case：冷启动取前 10 且空 entries 的 DecayStep 不落盘、8 利用 + 2 探索（并列分数/并列 LastShown 都按 name tie-break）、pinned/project 越 topN 必列（#470 删除 path 来源后 pathLow 不再必列，其 stats 条目保留以断言不可见 skill 不参与 selection）且 disabled 排除、四 session 半衰期（8→4→2 口径）、usage 记 Count+1/Score+1 并重置 decay clock、Save 前与磁盘单调合并且写临时文件再 rename、全 stale 回退已加载 skill、footer 省略名按分数降序且最多 10、从 SKILL.md frontmatter 与目录解析 source/pinned/disable 字段（#470 后只有 user/project 两个来源）、RecordShown 重置 LastShown/衰减 clock 并落盘、Go 真实输出特征解码（`go-real-file-decode`：小数秒 + 本地时区偏移 RFC3339 字符串、Go 零值 `0001-01-01T00:00:00Z` 折为 0=从未展示、合并 reanchor 重锚 lastDecay）。**非等价、ai6 推导**：原版 `time.Time` 在 ai6 用调用方注入的墙钟 unix 秒整数表达（只比较先后），`LastShown=0` 表示从未展示；并列时按 name 排序是为消除 map 迭代不确定性；持久化 JSON 已与 Go 版对齐（`entries` 为 name→条目对象、`lastUsed`/`lastShown` 为 RFC3339 字符串，decode 兼容旧数组容器与整数时间戳），只返回候选名与省略名，不拼 `<agent:skills>` 文本（W5-7），也不改 `find_skill` 字典序偏离登记（W5-3）。 |
 
 ### W5-4：role 目录来源与符号链接（G5.12）
 
@@ -1388,6 +1410,7 @@ B2 附属断言调整（同一撤销）：
 | `hydrate/runtime-state-kind` | 设计契约 + 设计推导 | `docs/design/prompt-injection.md:30` P7、`:166-172` C7/O10（成功水合后 kind 可去重/可识别）；`docs/design/session-and-resume.md:98`；`modules/agent/hydrate.ta:31-40,73-77,341-342`（`Hydrated.kind` 是 llm.Message 放不下的旁路字段）；任务书 W5-11a | 无（内联断言） | `tests/hydrate_test.ta#check_runtime_state_kind` | 解码 `message.metadata.kind="runtimeState"` 的 canonical entry：`hydrate.kind == "runtimeState"`、content/summary 未被 kind 改变、`llm.Message` 的 role 仍是 `user`（形状不变）；`metadata.kind="canary"` 仍归为普通 `"message"`。**ai6 推导**：只新增一个 kind 识别分支，不为之扩 `llm.Message`。 |
 | `acp/runtime-state-kind-skip` | 原源码 + 既有契约回归 | `/Users/genius/project/ai/pkg/protocol/acp.go:350-443`（`replayHistory` 跳过非用户可见消息）；`docs/design/prompt-injection.md:156-162,202-208` §6/O10（runtimeState 不展示）；`docs/design/rpc-protocol.md:73,156`（会话回放跳过 compaction summary / runtimeState）；ai6 `src/main.ta:806-811,894,917,947`（`acp_skip_payload` 认两种形状的 kind）；任务书 W5-11a | 无（内联断言） | `tests/acp_replay_test.ta#check_runtime_state_skip` | 一条带 `meta.kind="runtimeState"` 的历史消息在 ACP replay 中不产生任何 update，前后两条普通 user 消息照常回放；断言完整 update 序列与隐藏文本不出现。 |
 | `acp/runtime-state-kind-store-shape` | 原源码 + 实测 + 设计推导 | `/Users/genius/project/ai/pkg/protocol/acp.go:350-410`（回放按 Kind 跳过不可见消息）；`docs/design/rpc-protocol.md:73,156`；`docs/design/prompt-injection.md:156-162` §6（真实持久化 Kind 是 `runtimeState`）；`docs/design/session-and-resume.md:98`（store 消息字段为 `metadata.kind`）；`.pge/eval-W5-11a.md` §0（真实路径探针：store 形状未跳过，`meta.kind` 对照跳过）；`src/deps.ta:1353-1356`（`cmd_full_messages` 取 session store 的 `messages` 数组）、`src/main.ta:806-811`（helper 同时识别 `meta.kind` 与 `metadata.kind`）；任务书 W5-11a-fix | 无（内联断言） | `tests/acp_replay_test.ta#check_store_metadata_kind_skip` | 真实 `acp_history_from_messages` 路径回放 store 形状消息：head/tail 无 `metadata`、中间一条普通消息带空 `metadata`，三条可见 user 消息顺序逐字断言；`metadata.kind="runtimeState"` 与 `metadata.kind="compactionSummary"` 两条的隐藏文本均不得出现。**ai6 推导/偏离**：原版用 `llm.Message.Kind` 承载 kind，ai6 经 W5-11a 的 WAL 映射后 kind 落在 `message.metadata.kind`；`acp_skip_payload` 在保留语义 payload `meta.kind` 规则的同时新增 store 侧读取，同一 helper 覆盖 `acp_message_history` / `acp_calls_of` / `acp_turn_complete_rev`；空 `metadata` 仍视为普通消息。 |
+| `acp/history-bounded` | 故障取证（run a1796906456169-83728-1 crash:oom）+ 设计推导 | `src/main.ta#acp_history_bounded`（短命 worker + 尾部窗口）；故障模式：handle_load/handle_new 在 acp-server actor（64MiB arena）内全量解析 1.36MB/1109 条历史并物化 HistoryMessage + State.history + protocol.replay 更新帧 → arena OOM；`tests/acp_replay_test.ta#check_history_bounded` | 无（内联断言） | `tests/acp_replay_test.ta#check_history_bounded` | ACP 回放有界化：read_messages 移入短命 worker actor（回包即亡、arena 释放），messages 先截尾部窗口 `ACP_REPLAY_TAIL=400`。断言：窗口 = 手取最后 400 条的全量 `acp_history_from_messages` 转换逐字相等；窗口外更老消息不进入回放。**ai6 偏离（有意）**：原版全量回放，ai6 只回放近期窗口——生产 run 的 64MiB arena 无法承受无界物化，窗口内语义与原版一致。
 ### W5-11b：runtime_state 身份快照生成与去重（G5.7 后半）
 
 | 向量ID | 来源类型 | 来源 / 锚点 | 归一化 | 测试入口 | 断言与偏离说明 |
@@ -1449,7 +1472,7 @@ B2 附属断言调整（同一撤销）：
 | `agent/compaction#failure` / `#cap` | 原源码 + 规格推导 | 原版 `pkg/context/agent_state.go:36-60`、`pkg/agent/llm_prefix_cache.go:48-64`；契约 I5/A9；W6-D2/D4/D5；`.pge/eval-W6-F2.md` | 无（内联逐字段断言） | `tests/agent_test.ta#run_compaction_failure_case` / `#run_archived_cap_case`（：`1006`、`:1079`） | 摘要失败：events 仅 `CompactionStart`、无 compact entry、两次 LLM 请求均为原文、无 reset check event、`TurnEnd` 仍一次；cap：200 条被截到 ≤128 条且 ≤262144 字节、保留最新端、分片元数据字段齐全。 |
 | `deps/F3a#collector` / `#ask-verdict` / `#request-shape` / `#recompute` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/compact/compact.go:743-788`、`pkg/agent/llm_stream.go:42-83`；契约 I3/I4；`.pge/eval-W6-F3a.md` | 无（fake LLM/WAL 逐调用断言） | `tests/deps_test.ta#f3a_collector_vector`、`#f3a_ask_verdict_vector`、`#f3a_request_shape_vector`、`#f3a_recompute_vector` | 真 ask LLM 的 yes/no 按逐字 canary 判定；ask/summary 请求复用 system/tools/prefix/sessionID；`/model` 与 session 切换触发重算，不回退 F2 reset/no-op。来源非「自洽夹具」：fake 只提供网络边界，断言读真实注入路径的请求/事件。 |
 | `deps/F3b#production-idle` | 原源码 + 设计契约 + 规格推导 | 契约 §7 的 5 条 idle 调度；`modules/context/idle.ta`；`src/deps.ta` wrapper；`.pge/eval-W6-F3b.md`；`tests/vectors/ctl/set-config-auto-compaction.json#production.expect` | 无（fake arm/cancel/run 逐事件断言） | `tests/deps_test.ta#f3b_prod_idle_vector`、`#f3b_gates_vector`、`#f3b_prompt_vector`、`#f3b_queued_vector`、`#f3b_real_compact_vector` | provider TTL 295s arm、deepseek=0 不 arm；新 prompt 取消旧 epoch 且排队等 run 完成；fire 四门禁（epoch/busy/auto/threshold）；真压缩 trace `source=idle` 且写 WAL；失败只记 `idle.failed:failed`、不重试不再 arm。 |
-| `deps/F3c#tri-state` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/app/rpc_message_handlers.go:17-30,37-111`；契约 §7；`.pge/eval-W6-F3c.md`；`tests/vectors/ctl/set-config-auto-compaction.json#production.f3c.expect` | 无（回包/trace 逐字断言） | `tests/deps_test.ta#f3c_flag_vector`、`#f3c_auto_off_vector`、`#f3c_manual_compact_vector` | queued → 逐字 `{"status":"queued"}`；idle 成功 → B/E trace `source=manual_command`、`wal|compaction` 且上下文真替换；失败 → `trace|compaction|E|manual_command|compact-llm-failed`、无 WAL、回 `compact failed: failed`；auto=false 时手工 `/compact` 仍可执行。 |
+| `deps/F3c#tri-state` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/app/rpc_message_handlers.go:17-30,37-111`；契约 §7；`.pge/eval-W6-F3c.md`；`tests/vectors/ctl/set-config-auto-compaction.json#production.f3c.expect` | 无（回包/trace 逐字断言） | `tests/deps_test.ta#f3c_flag_vector`、`#f3c_auto_off_vector`、`#f3c_manual_compact_vector` | queued → 逐字 `{"status":"queued"}`；idle 成功 → B/E trace `source=manual_command`、`wal|compaction` 且上下文真替换；失败 → `trace|compaction|E|manual_command|compact-llm-failed:llm-error`（A2 kind 透传，run a1796906 修复）、无 WAL、回 `compact failed: failed`；auto=false 时手工 `/compact` 仍可执行。 |
 | `archive/f2-shape` | 原源码 + 设计推导 | 原版 `pkg/context/message.go:35-38,79-84,104`（`AgentMessage` 字段）、`pkg/compact/compact.go:592-635`（归档落盘）；`.pge/eval-W6-F4.md` §4 来源 1–5；`/tmp/w6-f4-result.md` §4 | 无（inline 精确逐字段断言，51 条） | `tests/session_test.ta#archive/f2-shape`（：`861-871`） | session owner 把 producer 的 `archived` 数组逐字段落盘：`role/content blocks/entryId/metadata.kind/字符串 timestamp/toolCallId` 全部保真，3 页/3 WAL 行/seq=2；内容块类型 `["text","tool_call","text"]`、kind `["user","assistant","tool_result_archived"]`。`entryId`/`timestamp` 是 producer 注入值，不声称与原版生成来源等价。 |
 | `archive/f2-cap` | 原源码 + 设计推导 | 原版字段统计 `.pge/eval-A6.md:40-48`；producer 上限 `modules/agent/loop.ta:1023-1090`；W6-D5；`.pge/eval-W6-F4.md`、`.pge/w6-decisions.md`；`/tmp/w6-f4-result.md` §4 | 无（inline 精确断言，12 条） | `tests/session_test.ta#archive/f2-cap`（：`930-948`） | capped 数组（128 条 / 262144 字节）透传不破坏：页 1 行数=`keptEntries=128`、`first/last entryId=archived-12/archived-139`、页 2 一行、无半截页、WAL seq 1/2/3；`archivedShard` 元数据只留 agent 侧 WAL，归档页不写分片行。上限本身为 ai6 自加、非等价，见下表。 |
 
@@ -1579,7 +1602,8 @@ B2 附属断言调整（同一撤销）：
 
 | 向量 ID | 来源类型 | 来源（文件:行号 / 符号） | 归一化 | 向量文件 / 用例 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| `session/resume-list-g82` | 原源码 + 设计推导 | 原版 `pkg/session/manager.go` `ListSessions`（扫 `<base>/sessions/--<root>--/`、meta.json 缺失反推 header、按 `updatedAt` 升序）；`docs/design/session-and-resume.md` §2/§7、G8.2；H2「列表可列全部，选择须显式 sid」 | `sort:rows-by-id` | `tests/vectors/session/resume-list-g82.json`；`tests/session_test.ta#run_resume_list` | 断言每条 row 的 id/workspace/role/updatedAt 与整段格式化输出；无 meta 的会话只读 4096 字节 header 窗口（S12），不读整个 WAL。同时间戳用 id 打破平局只为向量确定性。 |
+| `session/resume-list-g82` | 用户验收场景 + 原源码 | 用户验收「resume 列表可读性重排：序号/name/分钟级时间/messages、去 workspace 列」（2026-12-14）；原版 `pkg/session/manager.go` `ListSessions`（扫 `<base>/sessions/--<root>--/`、meta.json 缺失反推 header、按 `updatedAt` 升序）+ `pkg/app/render.go:391-429`（index/usage 布局）+ `pkg/session/helpers.go:53` `ResolveSessionName`（name 缺省回退 id）；`docs/design/session-and-resume.md` §2/§7、G8.2；H2「列表可列全部，选择须显式 sid」 | `sort:rows-by-id` | `tests/vectors/session/resume-list-g82.json`；`tests/session_test.ta#run_resume_list` | 断言每条 row 的 id/name/role/updatedAt/messages 与整段格式化输出（含 index 与 Usage 行）；无 meta 的会话只读 4096 字节 header 窗口（S12），messages 置 -1 渲染 `-`（不数 WAL 行数）。同时间戳用 id 打破平局只为向量确定性。 |
+| `deps_test#w82_resume_index_select_vector` | 用户验收场景 + 原源码 | 用户验收「序号选择」；原版 `rpc_session_handlers.go:147-176`（Atoi→index→越界报错；id 匹配 + `s.Name == arg` 二次匹配）；偏离：ai6 目录名匹配优先、越界数字回退按 id（登记本文件「选择语义」条） | 无 | `tests/deps_test.ta#w82_resume_index_select_vector` | index 0/1 按 snapshot 序选中对应 sid 且水合其 meta.currentWorkdir；纯数字目录名 `187` 按 id 直选（非 index 误判）；`meta.name`（zed）二次匹配命中；越界 index 与未知 name 均 `session not found`。 |
 | `deps/resume-refresh-w82` | 设计契约 + 原版锚点 | `docs/design/history-cli.md` H3「run→session 调用时解析、`/resume` 刷新」；原版 `subcommand/run/tui/meta.go` `json:"session,omitempty"` 与 `SetRunSession` 就地覆盖；`.pge/w8-decisions.md` D8 | `trim:trailing` | `tests/vectors/deps/resume-refresh-w82.json`；`tests/deps_test.ta#w82_refresh_vector` | 刷新只改 `session`，保留其余字段；无 `run_id` 的调用不改文件。生产接线在 `command_deps` 尾部注入闭包，不动 commands/tools env 区。 |
 | `deps_test#w81_resume_happy_vector`（W8-2 加断言） | 设计契约 | H3「切换成功后刷新」；`.pge/w8-decisions.md` D4「先切再水合」 | 无 | `tests/deps_test.ta#w81_resume_happy_vector` | 成功分支的 `session_set` 闭包收到新 sid `w81-next`。原版无对应斜杠命令，属设计推导。 |
 | `deps_test#w81_resume_busy_vector`（W8-2 加断言） | 设计裁定 | `.pge/w8-decisions.md` D3「busy 拒绝、不排队不覆盖」；H3「失败不改元数据」 | 无 | `tests/deps_test.ta#w81_resume_busy_vector` | busy 分支 `session_set` 闭包零调用；sid/cwd/agent/server/WAL 全部不动，已有断言不削弱。 |
@@ -1599,8 +1623,9 @@ B2 附属断言调整（同一撤销）：
 
 ### 有意偏离 / 非等价登记
 
-- **`ai ls` 新增 session 末列**：原版 `/Users/genius/project/ai/subcommand/ls/ls.go:122-178` 只输出 `<id> <status>`（含传输标记），无 session 列。ai6 为 G8.3/H3 增加末列，无 session 时显示 `-`。这是**有意偏离，不等价**；原版消费者若按两列解析需自行适配。
-- **`/resume` 无参列表格式与原版 UI 不同**：原版会话列表由 TUI 自行渲染 meta.json 字段；ai6 `/resume` 输出 `Sessions:` 加每行 `id / workspace= / role= / updatedAt=` 的可观察文本快照。字段语义取自原版 `ListSessions`，但**文案与列布局非逐字等价**。
+- **`ai ls` 新增 session 末列**（已被 `ctl/ls-output-parity` 取代）：原版 `/Users/genius/project/ai/subcommand/ls/ls.go:122-178` 只输出 `<id> <status>`（含传输标记），无 session 列。ai6 曾为 G8.3/H3 在 `listctl.run` 输出末列加 session（无值显示 `-`）。2026-12-10 F-GS7-1 复核实测原版 `ai ls` 表格/JSON 后，该增列在 `ai ls` 输出面移除、改回原版形态（表头 ID/STATUS/NAME/AGE + `--all`/`--json`）；session 仍由 `/session` 与 run.json 承载。本条保留作历史记录，现行为以 `ctl/ls-output-parity` 向量为权威。
+- **`/resume` 无参列表格式与原版 UI 不同（2026-12-14 按用户验收重排）**：原版会话列表由 TUI 自行渲染（`Available Sessions` 表格：`<index>: <name> (id: <id>)` + `updated`/`messages` 两行，尾部 `Usage: /resume <index|id|path>`，`pkg/app/render.go:391-429`）；ai6 无 TUI，由服务端输出同构可读文本：`<index>: <name>` + `id/updated/messages/role` 行 + 同形 Usage 提示。对齐项：index 即显示序即选择序（updatedAt 升序）、name 缺省回退 id（`ResolveSessionName`）、messageCount 来自 meta.json（缺失显示 `-`）。偏离项：①时间截到分钟（原版 `TruncateString(updatedAt, 16)` 同为前 16 字符，ai6 相同口径，非偏离）；②ai6 不显示原版的括号内 short id——id 已单列一行；③`role` 列为 ai6 增列（原版列表无）。字段语义取自原版 `ListSessions`，**文案与列布局非逐字等价**。messageCount 为 O(1)：只读 meta.json 字段，不数 WAL 行数（S12）；无 meta 的会话走 header 降级窗口，messages 显示 `-`。
+- **`/resume <index>` 选择语义与原版同构、越界数字 id 行为相反**：原版 `handleResume` 先 `strconv.Atoi`，成功即按 index（`rpc_session_handlers.go:147-152`）——会话 id 恰为纯数字时被误判为 index 且越界直接报错，数字 id 永远无法直选；ai6 按目录名精确匹配 → `meta.name` 二次匹配（同原版 `s.Name == arg`，`rpc_session_handlers.go:158-163`）→ 快照序上范围校验的 index 选择三层解析，越界/未命中统一报 `session not found`。效果：序号与 name 用法与原版一致，数字 id（如 `187`）可直选。属**有意偏离**（修复原版缺陷）。index 寻址必须用 `catalog.snapshot` 的排序结果，不能用 `fs list_dir` 序（readdir 顺序不保证）。
 - **列表快照同时间按 id 排序**：原版 `ListSessions` 只保证 `updatedAt` 升序；ai6 追加 id 打破平局以获得确定性向量。平局顺序属**有意偏离**，不影响不同时间的排序。
 - **`/resume` 成功后刷新 run.json `session`**：原版没有 ai6 的斜杠命令路径，此行为按 H3 与 D3/D4 设计推导；失败（busy / sid 不存在 / 非 serve run）不改元数据，属**非等价设计扩展**，不冒称原版行为。
 ## W8-3a — history windows 枚举 / entry 寻址 / 发布门（G8.5 读侧前半 + H5）
@@ -2538,3 +2563,181 @@ sink / 并发多连接，该结构性竞态会被踩。
   全量 24199 字节逐字保存）。
 - 测试基建：`tests/trace_test.ta` 的 `repeat_text` 由 fold 逐字符拼接（O(n²)，
   1MB 输入跑不完）改为倍增拼接。
+
+| `deps/session-ai-cwd` | 原源码/原版锚点 | 原版 `pkg/app/rpc_session_handlers.go:394`（`AIWorkingDir: app.ws.GetCWD()`）、`pkg/tools/workspace.go:36`（`GetCWD` 返回当前 cwd）、`pkg/app/render.go:226`（逐字渲染）；对照 ai6 `src/deps.ta#command_deps` 旧值硬编码 `home` | 无 | `tests/vectors/deps/session-ai-cwd.json`；`tests/deps_test.ta#session_ai_cwd_vector` | `/session` 的 `ai-cwd` 取当前工作目录（原版语义，随 `/resume`、`change_workspace` 变化），不是 HOME；生产装配把已有 `meta_cwd` cell 的 getter 注入 `command_deps`，不引入新状态源。向量断言初始 cwd 与 cell 更新后的 cwd 两次都逐字命中。 |
+
+
+## R8.26 — perfetto 分段导出（消除 flush 的 O(n) 写放大）
+
+- 来源：规格推导（`docs/modules/08-trace.md` §4/§5：flush 后产物立即可读、jsonl 为 SSOT）+ 设计推导（R8.24 每次 flush 全量重建，写放大 O(n)/flush；按 turn 边界触发时文件与耗时随 run 历史线性增长）。
+- **修正**：perfetto 从单文件全量重建改为有界分段：`trace.perfetto.json` 保留为第 0 段，第 n 段写 `trace.perfetto.part-<n>.json`，每段是独立合法的 `{"traceEvents":[...]}`。`trace.perfetto.state` 存 `<段起点字节> <段号>`，仅在切段时写；flush 从段起点流式读到 EOF，整体重写当前段（单段整体 write，不再 append 尾巴），单次读/写 ≤ 段阈值 + 一行。小 run 不切段，字节输出与 R8.24 相同（写序由 write+append×N 变为单次 write）。
+- **崩溃恢复**：state 指向当前段起点，重启后从该偏移重放当前段并整体重写；跨段边界的事件不会被跳过（段起点而非 jsonl 总长作游标），历史段只读不改。非 serve 启动截断 jsonl 时同步清空 state。
+- **不在范围**：不改 tinyactor 上游 Fs 原语（无 write_at）；段选择只在行边界，不做字节级重写。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `trace/segment-rotation` | 规格推导 | `docs/modules/08-trace.md` R8.5（flush 立即可读）、R8.26（阈值切段、state 游标、part 命名） | 无 | 3 条事件、阈值 200 字节 → 第 2 条触发切段；写序 append×3 + part0 + part1 + state；两段 perfetto 字节与 state `290 1` 逐字节钉死 | `tests/vectors/trace/segment-rotation.json` |
+| `trace/segment-restart` | 设计推导 | R8.26 的 state 重放语义（jsonl 为 SSOT，当前段可重写，历史段不可变） | 无 | 同一 fake 上连续启动 3 个 actor 模拟重启：第 1 个切段，第 2/3 个按 state 重写 part-1；写序、jsonl、part0/part1 与 state 全字节钉死 | `tests/vectors/trace/segment-restart.json` |
+
+## R8.27 — acpSocket 只在 UDS listen 成功后登记（修 send --wait unknown sessionId）
+
+- 来源：实测复现（生产 bug，2026-02-19）：同 id 起两个 serve 时，后启动者 UDS
+  `unix.listen` 报 `in_use`（活实例占用；kill -9 残留的 stale 文件已由
+  `transport/unix-stale-rebind` 自愈，不在本条范围），但 serve 装配在 listen 之前
+  就无条件把 `acpSocket` 写进 run.json。`send --wait` 的路由探针因此命中
+  **前一个实例**的 ACP server，prompt 携带本实例的 session id →
+  `error: session/prompt failed: unknown sessionId`（exit 1）。
+- **修正**：登记时序从「listen 前无条件写」改为「listen Ok 后补记」——
+  `serve`：`real_serve_started` 的 `record_acp_socket` 移入 `serve_acp_socket`
+  的 Ok 分支；`ai acp`：`register_acp_run` 不再带 socket 参数登记，
+  由 `acp_register_and_listen` 在 listen Ok 后补记。listen 失败（in_use /
+  sun_path 超限）时 run.json 保持 `acpSocket:""`，路由探针失败自动落回
+  legacy TCP，与既有语义「只放弃 UDS 入口；legacy loopback 与 agent loop
+  照常跑」（serve.ta 头注释）一致；`ai ls` 的 ` acp`/` legacy` 标记随之正确。
+- **不在范围**：不改 `unix.listen` 的 stale rebind / in_use 语义；不处理
+  同 id 双 serve 互踩 registry 的更广问题（历史行为，另行裁定）。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `ctl/acp-socket-gated` | 实测复现 | 同上生产 bug；`transport/unix-live-in-use` 证明 in_use 仅活实例触发 | `replace:HOME` | `register_acp_run`（listen 前）后 run.json `acpSocket==""`；`record_acp_socket`（listen Ok 补记）后逐字等于 UDS 路径 | `tests/vectors/ctl/acp-socket-gated.json`；`tests/ctl_test.ta#run_acp_socket_gated` |
+
+## F-GS7-3 — `ai ls` 单次解析化（6200+ 历史 run 下 2.15s → 1.4s 的第一步）
+
+- 来源：实测归因（2026-12-11，生产 HOME ~6246 个 run 目录）。`ai ls` 默认模式
+  2.15s vs 原版 Go 0.25s。旧实现的成本形状：`registry.load` 的 scan 已对全部
+  run.json 各 parse 一次（~790ms），但只保留 (id, status, pid, pid_start_time)；
+  `ls.row_of` 为取 started_at/name/cwd **对全部 6188 条再次 read+parse**
+  （又一个 ~790ms），`running` 可见性过滤发生在二次解析之后——绝大多数永不
+  展示的行也付了全价。
+- **修正**：`fields_from_dir` 的 RawRun 扩为 (id, status, pid, pid_start_time,
+  started_at, name, cwd)，scan 一次 parse 全带走；`registry.load_raw` 返回
+  写穿后的 RawRun 列表（reconcile 语义与 `load` 完全一致，含 dead-running
+  写穿 failed）；`ls.run_view` 先过滤可见行再组装 LsRow，`row_of` 只补 running
+  行的 events.jsonl 尾窗。`--json` 的 pid/pid_start_time 由 RawRun 直接派生，
+  不再保留整棵 meta Json 树。
+- **行为面不变**：表格/JSON 输出与改前逐字节一致（同机 6055 行 diff 0 差异，
+  仅 age 分钟级漂移）；`ls_output_test` 13 项全绿（fixture 断言零写穿不变）。
+- **已知边界**：`--json` 的 `finished_at` 字段旧实现从 meta 读取（本机 run.json
+  从不落该字段，恒 0）；新实现恒写 0——展示面等价，若未来 run.json 开始落
+  finished_at，此字段需要重新接线。
+- **不在范围**：探活 fork 合并、deps 轻量化（见后续小节）；TA json 解析器
+  本身的 ~100µs/文件成本（TinyActor 标准库议题）。
+
+## F-GS7-4/5 — `ai ls` 探活合并 + 轻量 deps（1.4s → 0.98s）
+
+### F-GS7-4 探活合并（registry.ta）
+
+- 来源：实测归因（2026-12-11）。TA 无进程内 signal 原语，旧路径对每个
+  running 条目 fork 2 次：`/bin/sh -c 'kill -0'`（探活）+ `/usr/bin/env
+  LC_TIME=C ps -o lstart=`（取 pid_start_time）。同机 7 个存活 run = 14 次
+  fork ~450ms；原版 Go 用进程内 `proc.Signal(syscall.Signal(0))`（0 fork）
+  + 仅在 kill-0 通过后 fork 一次 ps，~200ms。
+- **修正**：`ps -o lstart=` 对死 PID 必然失败（非零退出 → `ps_line_epoch`
+  回 0）——一次 ps 同时完成探活 + 取启动时间。裁决：`current <= 0` 或
+  `|recorded - current| > 1` ⇒ dead/reused，等价旧 `(kill-0 ok) && (|Δt|<=1)`。
+  旧 run.json 无 `pid_start_time`（recorded = -1）保持 `CtlOps.alive` 退化
+  分支（原版 kill-0-only 口径）。`pid_reused_vals` 内联删除。
+- **行为面不变**：真机三分支验证——死 PID 写穿 failed、PID 复用（recorded
+  漂移 >1s）写穿 failed、存活且时间匹配保持 running；`ls-pid-failed-w31` /
+  `ls-pid-reuse-w31` / `ls-scan-six-w31` 向量全绿。
+
+### F-GS7-5 ls 轻量装配（src/deps.ta `build_ls`）
+
+- 来源：实测归因（同日）。`real_ls` 走全量 `deps.build()`，ls 只消费
+  `CtlDeps` 的 home/fs/now_sec/pid_start_time/output/ops.alive，却付出
+  `git rev-parse` ×2（build_common A2 + RecomputeSpec 的 `session_root`）、
+  `/usr/bin/env`、~20 个 actor spawn、tool registry、skill-stats decay
+  ~150–200ms。
+- **修正**：`build_ls()` 只装配 ls 消费的字段，不读 config、不起 actor、
+  不跑 git/env 子进程。
+- **stderr 噪声同根修复**：非 git cwd 下 `git rev-parse` 的「致命错误：
+  不是 git 仓库」两行经 TA `process.run` 的 inherited stderr（vendor
+  `process.c:50`）直落终端；ls 不再跑 git 后消失（`/tmp/nogit` 实测
+  stderr 0 行）。全量装配路径（serve/send/watch/acp/history）仍会跑 git，
+  噪声根治需要 `process.run` 提供 stderr 捕获/丢弃——TinyActor 标准库
+  议题，不在本条范围。
+- **不在范围**：TA json 解析 ~100µs/文件的解析器成本；`process.run`
+  stderr 原语。二者均属 tinyactor 标准库。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `ctl/ls-output-parity` | 实测（回归确认） | 改后同机实测：默认/`--all` 表格行数与逐字段（id/status/name/age 除外）与改前 diff 0；`--json` 与现行 Go 二进制（`/Users/genius/go/bin/ai`，12-08 构建）9 个存活 run 逐字段 0 差异 | `drop:age`, `trim:trailing` | `tests/vectors/ctl/ls-output-parity.json`；`tests/ls_output_test.ta#main` | 13 项全绿；真机 dead/reused/alive 三分支写穿行为与改前一致 |
+
+## fix/ai6-transport-error-handling — 头阶段传输错误整流重试 + 错误终态落 WAL
+
+背景：运行事故 run `a1797074491309-66686-1`。zai/glm-5.3-flash 网关自 19:42:10Z 起
+对 ~213KB 请求体确定性掐 TLS（头阶段非超时读错误，errno 100 EPROTO），同 turn 连续
+三次失败（213043/213107/213150 字节）后整个 turn 以 error 终态。事故暴露两处缺陷：
+
+### 修复 1：read_head 非超时读错误整流重试（R2.9b 延伸）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `llm/transport/head-reset-retry` | 运行事故 + 原源码 | 运行事故 run `a1797074491309-66686-1`（头阶段非超时读错误直接终止 turn）；对齐 connect 失败的既有整流重试路径（`llm/transport/connect-retry` 同批登记）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | fake `reset` 模式（读完请求即断开，不写任何字节）→ 客户端 `read_head` 得 EOF（非超时）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰 2 次、HTTP 请求落 2 条（首连接的请求已被对端读取） | `tests/vectors/llm/transport/head-reset-retry.json` |
+| `llm/transport/body-eof-retry` | 运行事故 + 原源码 | 同族事故窗口：响应头已写、body 未开始的 EOF/连接重置（新 run `a1797162935861-51365-1` trace 实证 `socket read failed (errno 100)`）；此刻零 delta，整流重试不产生重复输出，与 connect/头阶段同理；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | fake `body-eof` 模式（写完 `sse_head()` 即断开）→ 客户端 `sse_loop`/`end_body` 得 EOF（非超时、零 delta）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；connect 恰 2 次、HTTP 请求落 2 条 | `tests/vectors/llm/transport/body-eof-retry.json` |
+| `llm/transport/body-eof-retry-exhausted` | 设计推导 + 原源码 | 重试耗尽终态：transport 上限 1（`providers.max_retries`），两次 `body-eof` 后以 `Error("transport", "unexpected eof")` 终止；对齐原版 auto-retry 耗尽后返回 last error（`pkg/agent/llm_retry.go`）；规则 `docs/modules/02-llm.md` R2.9b | `trim:trailing` | modes `[body-eof, body-eof]` → 恰 2 条 HTTP 请求、connect 2 次；事件 `start, error:transport`；`starts=1, terminals=1, has_done=false`（Start 每 stream 一次，重试不重发） | `tests/vectors/llm/transport/body-eof-retry-exhausted.json` |
+| `llm/transport/body-silent-timeout-retry` | 设计推导 + 原源码 | R2.9b × R2.11 边界：body 阶段（响应头已写、SSE 帧未开始）读超时同样零 delta，按 R2.9b 整流重试一次；已有 delta 的流中超时才按 R2.11 终态不重试；对齐原版 auto-retry 超时也重试（`pkg/agent/llm_retry.go`）；规则 `docs/modules/02-llm.md` R2.11 | `trim:trailing` | fake `body-silent` 模式（写完 `sse_head()` 后沉默）→ `chunkTimeoutMs=300` 读超时（零 delta）→ 整流重试第二次成功：事件序列完整 `start,h,e,l,done` 无 error 终态；恰 2 条 HTTP 请求 | `tests/vectors/llm/transport/body-silent-timeout-retry.json` |
+
+实现锚点：`modules/llm/client.ta` 三处零 delta 读错误臂统一走 `retry(...)`——
+attempt_request 的 read_head 错误臂（#505，头阶段）、sse_loop 的读错误/未知结果臂、
+end_body 的提前 EOF/chunked 错误臂（本批，body 阶段）。sse_loop 链路穿入
+`req`/`attempt`/`emitted`（feed_sse/decode_sse/finish_sse 逐帧累积「本 attempt 是否
+已发射过事件」，经 Step/BodyStep/Finished 携带），`emitted == true`（已有 delta）
+仍按 R2.11 终态不重试；重试上限走 `max_retries("transport")`
+默认 1。fake_llm 新增 `reset` 脚本模式（`tests/fake_llm.ta` stream_one）。
+
+**语义边界**：已有 delta 的流中（终端帧之前）读错误/读超时仍不重试（`sse_loop` 保持
+Error 终态）——整流重试会重复输出；零 delta 覆盖头阶段（`reset`）与 body 阶段
+（`body-eof` / `body-silent`）。
+
+### 修复 2：错误终态 assistant 消息携带失败说明并落 WAL（R4.12 延伸）
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `scenarios/transport-error-wal` | 运行事故 + 原源码 | 运行事故 run `a1797074491309-66686-1`（三次失败在 session WAL 完全不可见，seq 直接跳过）；对齐原版 `pkg/agent/messages.go` `sanitizeMessageForNonSuccessStopReason`（非成功终止的 assistant 消息必须携带失败说明，UI 与 session 持久化双通道）；规则 `docs/modules/04-session.md` R4.12 | `drop:ts`, `sort:fields`, `loopback-port`, `fixed:apiKey`, `inline:sse` | 两次 `reset` 耗尽 transport 重试 → `TurnEnd(error)`；WAL 恰两条：`user|trigger transport error||` + `assistant|unexpected eof before head||`（stopReason=stop）；事件 `Error:unexpected eof before head\|transport`；llm_calls=2 | `tests/vectors/scenarios/transport-error-wal.json` |
+
+实现锚点：`modules/agent/loop.ta` `error_result(st)` → `error_result(st, message)`：
+assistant 消息携带错误文本、进 `st_messages`（下一 turn LLM 上下文可见，对齐原版
+TurnEnd 无论成败都 AddMessage）并经 `append_wal` 落一条 assistant 行。三个调用点
+（consume 的 `llm.Error` 臂、`recover_context` 外层拒绝臂、压缩失败 Force 臂）同步
+传入各自 message。外层 InnerDone 对 reason="error" 的既有处理（TurnEnd 镜像、
+`os_idle(result_messages)`）不变，WAL seq 由内层 `append_wal` 递增后经
+`result_seq` 带出。
+
+**与原版的偏离（登记）**：原版 sanitize 写入的是按 stopReason 查表的通用文案
+（如 "[Error] The request failed. Please try again."）；ai6 的错误在 transport 层
+已带具体原因（EOF/errno/dns，见 `connect_reason`），故 WAL 行直接落具体错误文本
+而非通用文案——事故取证价值更高，且与 live `Error` 事件文本一致。流中错误时
+`st_text` 已有部分输出（用户已见）：对齐原版 sanitize 的「保留部分文本、仅空时
+替代」语义，WAL 行落部分文本而非错误说明（live Error 事件仍带原因，不丢失）。
+stopReason 落
+`stop`（`append_wal_payload` 的 assistant 无 calls 分支），非原版的 `error`——
+沿用外层 max_turns 分支既有的 WAL 行形状（"max turns reached" 文本行 stopReason
+同为 stop），不为此扩 WAL 格式。
+
+场景测试基建：`tests/scenarios_test.ta` `make_scripts` 增加 `sse_modes`（与
+`sse_bodies` 一一对应，缺省仍 "json"），复用 fake_llm 的 `reset` 模式。
+
+既有向量期望同步（非凑绿，行为即本修复目标）：`agent/llm-error`、
+`agent/compaction-fail-hard`、`agent/llm-response-json`、
+`agent/context-limit-recovery`（recover-fail / ordinary-error 两案）的
+`wal_messages`/`wal_details`/`wal_types` 补上 error 终态新增的 assistant 行——
+旧行为（错误在 WAL 不可见）正是本修复要消除的缺陷。
+
+## R8.28 — LLM 流错误路径补 `llm_call E` span（消除断头 B span，提升错误可调试性）
+
+锚点：原版 `pkg/agent/llm_stream.go` ChunkError 臂的 `llmSpan.AddField`（错误原因
+/ 错误类型进 llm span），以及 `llm_retry.go` 的 `llm_retry_exhausted` traceevent。
+ai6 此前只有 `finish()`（正常路径）发 `llm_call E`，错误 turn 的 trace 只剩 B——
+本次事故（`socket read failed (errno 100)`）定位时无法从 trace 看到错误落在哪次
+LLM 调用、错误是什么、耗时多少，正是该缺口。
+
+实现：`modules/agent/loop.ta` 新增 `emit_llm_call_error(st, kind, message)`，
+在 `consume` 的 `llm.Error` 臂、终态分支之前发 `llm_call E`，fields
+`duration_ms`（口径同 R8.20：`now - llm_start`）/`error`（消息逐字）/
+`error_type`（kind）。context_length 恢复路径同样先发 E（该次调用确以错误结束），
+恢复成功后的新调用有自己的 B/E 配平，不影响 span 因果。
+
+| 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `trace/llm-response-json`（期望更新） | 原源码（R8.28） | 非排错向量自身语义不变；`trace_event_shapes` 在 `error|I|event` 前补 `llm_call|E|llm`——旧行为（错误路径无 E span）正是本修复要消除的缺陷；另补 `llm_call_error_fields_contains` 断言钉住 E span 的 `error`/`error_type` 字段值（`duration_ms` 随墙钟不可逐字钉，用 contains 同 `trace_request_contains` 先例） | 无 | 错误 turn 的 trace 出现 `llm_call E` 且在 `error` 镜像事件之前；E fields 含 `"error":"upstream boom"` 与 `"error_type":"api"` | `tests/vectors/agent/llm-response-json.json` |

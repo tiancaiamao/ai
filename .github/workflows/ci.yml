@@ -91,6 +91,17 @@ jobs:
       - name: Vendor pinned deps
         run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
+      - name: Verify vendored toolchain bootstrap
+        # Cover the local/vendor TA path: a fresh vendor tree has sources only.
+        # Without an explicit `all`, the pinned Makefile's default goal built
+        # only tools/trace_decode and ta-gate failed with tavm MISSING.
+        run: |
+          for f in 6/vendor/tinyactor/tavm 6/vendor/tinyactor/tools/trace_decode; do
+            [ ! -e "$f" ] || mv "$f" "$f.bootstrap-check"
+          done
+          make -C 6 build TA=$GITHUB_WORKSPACE/6/vendor/tinyactor/tinyactor
+          make -C 6 trace-decode TA=$GITHUB_WORKSPACE/6/vendor/tinyactor/tinyactor
+
       - name: Run ta tests
         run: make -C 6 test TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 

@@ -1,0 +1,41 @@
+{
+  "id": "llm/transport/body-silent-timeout-retry",
+  "module": "llm",
+  "source": "R2.9b × R2.11 边界：body 阶段（响应头已写、SSE 帧未开始）读超时同样零 delta，按 R2.9b 整流重试一次；已有 delta 的流中超时才按 R2.11 终态不重试（llm/transport/total-timeout 覆盖该侧）；对齐原版 auto-retry（pkg/agent/llm_retry.go）超时也重试的语义",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [{"role": "user", "content": "hi"}],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "",
+    "mode": "silent",
+    "script_file": "tests/vectors/llm/responses/connect-retry.sse",
+    "modes": ["body-silent", "sse"],
+    "chunkTimeoutMs": 300,
+    "totalTimeoutMs": 0
+  },
+  "expect": {
+    "requests": 2,
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "done"
+    ]
+  }
+}

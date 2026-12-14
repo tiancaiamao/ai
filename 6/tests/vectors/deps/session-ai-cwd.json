@@ -1,0 +1,12 @@
+{
+  "id": "deps/session-ai-cwd",
+  "module": "deps",
+  "source": "原源码/原版锚点：/Users/genius/project/ai/pkg/app/rpc_session_handlers.go:394（AIWorkingDir: app.ws.GetCWD()）、pkg/tools/workspace.go:36（GetCWD 返回当前 cwd）、pkg/app/render.go:226（ai-cwd 逐字渲染）；对照 ai6 src/deps.ta command_deps read_session 旧值硬编码 home",
+  "normalize": [],
+  "input": {
+    "home": "/Users/genius",
+    "sid": "session-cwd-probe",
+    "initialCwd": "/Users/genius/project/adme",
+    "resumedCwd": "/Users/genius/project/ai/6"
+  }
+}

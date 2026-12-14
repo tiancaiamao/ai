@@ -67,7 +67,8 @@
       "Error:compact-llm-failed|context still over hard limit after failed compaction",
       "TurnEnd:error"
     ],
-    "wal_types": [
+        "wal_types": [
+      "msg",
       "msg",
       "msg",
       "msg"

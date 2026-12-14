@@ -1,0 +1,92 @@
+{
+  "id": "trace/segment-restart",
+  "module": "trace",
+  "source": "设计推导（R8.26 崩溃后按 state 段起点重放当前段：只重写当前 part，历史段不变；jsonl 为 SSOT）",
+  "normalize": [],
+  "input": {
+    "dir": "/run/trace/segment-restart",
+    "ids": [
+      "tr-restart",
+      "tr-restart",
+      "tr-restart"
+    ],
+    "times": [
+      "2026-11-21T00:00:00.000Z",
+      "2026-11-21T00:00:00.001Z",
+      "2026-11-21T00:00:00.002Z",
+      "2026-11-21T00:00:00.003Z"
+    ],
+    "segment_bytes": 200,
+    "phases": [
+      [
+        {
+          "op": "emit",
+          "ts": "2026-11-21T00:00:00.000Z",
+          "name": "a",
+          "phase": "I",
+          "traceId": "tr-restart",
+          "spanId": "s-a",
+          "parentSpanId": "",
+          "category": "event",
+          "fields": {
+            "n": 0
+          }
+        },
+        {
+          "op": "emit",
+          "ts": "2026-11-21T00:00:00.001Z",
+          "name": "b",
+          "phase": "I",
+          "traceId": "tr-restart",
+          "spanId": "s-b",
+          "parentSpanId": "",
+          "category": "event",
+          "fields": {
+            "n": 1
+          }
+        },
+        {
+          "op": "flush"
+        }
+      ],
+      [
+        {
+          "op": "emit",
+          "ts": "2026-11-21T00:00:00.002Z",
+          "name": "c",
+          "phase": "I",
+          "traceId": "tr-restart",
+          "spanId": "s-c",
+          "parentSpanId": "",
+          "category": "event",
+          "fields": {
+            "n": 2
+          }
+        },
+        {
+          "op": "flush"
+        }
+      ],
+      [
+        {
+          "op": "flush"
+        }
+      ]
+    ]
+  },
+  "expect": {
+    "calls": [
+      "append:/run/trace/segment-restart/trace.jsonl",
+      "append:/run/trace/segment-restart/trace.jsonl",
+      "write:/run/trace/segment-restart/trace.perfetto.json",
+      "write:/run/trace/segment-restart/trace.perfetto.state",
+      "append:/run/trace/segment-restart/trace.jsonl",
+      "write:/run/trace/segment-restart/trace.perfetto.part-1.json",
+      "write:/run/trace/segment-restart/trace.perfetto.part-1.json"
+    ],
+    "jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a\",\"phase\":\"I\",\"traceId\":\"tr-restart\",\"spanId\":\"s-a\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":0}}\n{\"ts\":\"2026-11-21T00:00:00.001Z\",\"name\":\"b\",\"phase\":\"I\",\"traceId\":\"tr-restart\",\"spanId\":\"s-b\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.002Z\",\"name\":\"c\",\"phase\":\"I\",\"traceId\":\"tr-restart\",\"spanId\":\"s-c\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
+    "state": "298 1",
+    "part0": "{\"traceEvents\":[{\"name\":\"a\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200000000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":0}},\n{\"name\":\"b\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200001000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":1}}\n]}",
+    "part1": "{\"traceEvents\":[{\"name\":\"c\",\"cat\":\"event\",\"ph\":\"I\",\"ts\":1795219200002000,\"pid\":1,\"tid\":1,\"s\":\"t\",\"args\":{\"n\":2}}\n]}"
+  }
+}

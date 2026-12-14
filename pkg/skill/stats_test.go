@@ -498,3 +498,54 @@ func TestStatsLegacyFileMigration(t *testing.T) {
 		t.Errorf("expected skill-a to rank with its stored score, got %v", top)
 	}
 }
+
+// TestStatsLoadCrossImplementationFile pins the on-disk contract shared with the
+// TinyActor port (6/modules/tools/skill_stats.ta): entries as a JSON object and
+// timestamps as RFC3339 strings in UTC ("Z"). The port encodes unix-second wall
+// clock values as "1970-01-01T00:MM:SSZ" for its logical fixtures; Go must load
+// such a file instead of discarding it as invalid JSON (which would reset stats
+// and make both implementations clobber each other).
+func TestStatsLoadCrossImplementationFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.json")
+	ai6Written := `{"decayStep":55,"entries":{"tmux":{"count":24,"lastDecay":55,"lastUsed":"2026-12-10T05:12:23Z","lastShown":"2026-12-10T05:12:23Z","name":"tmux","score":2.2961},"cold-skill":{"count":1,"lastDecay":54,"lastUsed":"1970-01-01T00:00:00Z","lastShown":"1970-01-01T00:00:00Z","name":"cold-skill","score":0.5}},"topN":10,"version":1}`
+	if err := os.WriteFile(path, []byte(ai6Written), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := LoadStats(path)
+	if len(loaded.Entries) != 2 {
+		t.Fatalf("expected 2 entries from ai6-style file, got %d", len(loaded.Entries))
+	}
+	if loaded.DecayStep != 55 {
+		t.Errorf("DecayStep: expected 55, got %d", loaded.DecayStep)
+	}
+	tmux := loaded.Entries["tmux"]
+	if tmux == nil {
+		t.Fatal("tmux entry missing")
+	}
+	if tmux.Count != 24 || tmux.Score != 2.2961 || tmux.LastDecay != 55 {
+		t.Errorf("tmux entry mismatch: %+v", tmux)
+	}
+	if want := time.Date(2026, 12, 10, 5, 12, 23, 0, time.UTC); !tmux.LastShown.Equal(want) {
+		t.Errorf("tmux LastShown: expected %v, got %v", want, tmux.LastShown)
+	}
+	cold := loaded.Entries["cold-skill"]
+	if !cold.LastShown.IsZero() && cold.LastShown.Unix() != 0 {
+		t.Errorf("cold-skill LastShown: expected epoch or zero, got %v", cold.LastShown)
+	}
+	if top := loaded.TopSkills(2); len(top) != 2 || top[0] != "tmux" {
+		t.Errorf("TopSkills ranking from ai6-style file: got %v", top)
+	}
+
+	// Save from the Go side must keep the file loadable again.
+	if err := loaded.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := LoadStats(path)
+	if len(reloaded.Entries) != 2 {
+		t.Errorf("after Save: expected 2 entries, got %d", len(reloaded.Entries))
+	}
+	if reloaded.Entries["tmux"].Score != 2.2961 {
+		t.Errorf("after Save: tmux score drifted: %v", reloaded.Entries["tmux"].Score)
+	}
+}

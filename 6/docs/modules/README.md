@@ -27,7 +27,7 @@
 | [05-context.md](05-context.md) | context（消息 / 预算 / compact） | session 的可见消息、llm 的摘要调用 | 发给 LLM 的消息列表、compact 事件 |
 | [06-agent.md](06-agent.md) | agent loop（核心状态机） | 注入的 llm/tools/context/session/trace | `TurnEvent` 流 |
 | [07-ctl-subagent.md](07-ctl-subagent.md) | CLI + 控制协议 + subagent | agent + process + os | serve/watch/send/kill 可观察行为 |
-| [08-trace.md](08-trace.md) | traceevent | 仅事件输入 | `trace.jsonl` / Perfetto JSON |
+| [08-trace.md](08-trace.md) | trace | 仅事件输入 | 进程级 `trace-*.bin` 文件环（经 `tools/trace_decode` 解码） |
 | [09-test-harness.md](09-test-harness.md) | 验证基础设施 | 全部 | 向量格式、fake LLM、smoke 脚本 |
 
 依赖方向严格单向：`01/02/03/04/08` 不依赖上层；`05` 依赖 `02/04`；`06` 只依赖注入的接口；`07` 在最外层。

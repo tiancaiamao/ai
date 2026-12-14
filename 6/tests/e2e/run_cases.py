@@ -198,9 +198,66 @@ def acp_wal_text(sid):
         return ""
 
 
-def acp_resolve_trace_id(sentinels, start_ms, end_ms):
-    """ACP session/new 的 sid 与 agent traceId 的序号可不同；按 prompt 内容+时间窗对账。"""
-    rows = acp_read_jsonl(AI6 / "traces" / "trace.jsonl")
+DECODER = REPO / "vendor" / "tinyactor" / "tools" / "trace_decode"
+TRACE_DIR = AI6 / "traces"
+
+
+def acp_trace_files():
+    return sorted(str(p) for p in TRACE_DIR.glob("trace-*.bin"))
+
+
+def acp_decode_trace(files=None):
+    """Decode the tinyactor binary ring; normalize business payload for old assertions."""
+    files = acp_trace_files() if files is None else list(files)
+    if not files:
+        return []
+    proc = subprocess.run([str(DECODER)] + files, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return []
+    rows = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(row, dict):
+            continue
+        payload = row.get("payload")
+        if row.get("kind") == "business" and isinstance(payload, dict):
+            for key in ("name", "phase", "cat", "fields", "traceId", "spanId",
+                        "parentSpanId", "ts"):
+                if key in payload:
+                    row[key] = payload[key]
+            try:
+                row["ts"] = int(row.get("ts") or "0")
+            except (TypeError, ValueError):
+                row["ts"] = 0
+        rows.append(row)
+    return rows
+
+
+def decoded_jsonl(rows):
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+
+
+def acp_row_key(row):
+    payload = row.get("payload")
+    if not isinstance(payload, (str, int, float, bool, type(None))):
+        payload = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return (row.get("ts_ns"), row.get("kind"), payload)
+
+
+def acp_new_rows(before, after):
+    seen = {acp_row_key(row) for row in before}
+    return [row for row in after if acp_row_key(row) not in seen]
+
+
+def acp_resolve_trace_id(sentinels, start_ms, end_ms, rows=None):
+    """sid 与 traceId 的序号可不同；按 decode 后的业务 payload 内容+时间窗对账。"""
+    rows = acp_decode_trace() if rows is None else rows
     hits = {}
     for row in rows:
         ts = int(row.get("ts") or 0)
@@ -216,7 +273,6 @@ def acp_resolve_trace_id(sentinels, start_ms, end_ms):
             hits[tid] = hits.get(tid, 0) + 1
     if hits:
         return max(hits, key=hits.get), rows
-    # 退化路径：同一时间窗内唯一的 turn(B) 事件；不按 sid 后缀猜测。
     starts = {str(r.get("traceId") or "") for r in rows
               if r.get("name") == "turn" and r.get("phase") == "B"
               and start_ms - 1000 <= int(r.get("ts") or 0) <= end_ms + 1000}
@@ -237,11 +293,14 @@ def run_acp_case(case_path, model, report_dir):
     r = CaseResult(cid)
     evidence = report_dir / cid
     evidence.mkdir(parents=True, exist_ok=True)
-    # 多进程取证：ai acp 启动会整体截断 ~/.ai/traces/trace.jsonl；
-    # 每个 case 先备份上一进程的 trace，结束后再复制本进程 trace，最后按 traceId 分离。
-    trace_path = AI6 / "traces" / "trace.jsonl"
-    if trace_path.exists():
-        shutil.copy2(trace_path, evidence / "trace.before.jsonl")
+    # 进程级 trace 文件环：acp 非 serve 装配落到 ~/.ai/traces/trace-*.bin；
+    # case 前保存解码快照，结束后用 trace_decode 解码并按新行隔离本 case。
+    trace_files = acp_trace_files()
+    trace_before_rows = acp_decode_trace(trace_files)
+    (evidence / "trace.before.jsonl").write_text(
+        decoded_jsonl(trace_before_rows), encoding="utf-8")
+    for src in trace_files:
+        shutil.copy2(src, evidence / (pathlib.Path(src).name + ".before"))
     for p, content in case.get("fixture", {}).items():
         pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(p).write_text(content, encoding="utf-8")
@@ -312,8 +371,14 @@ def run_acp_case(case_path, model, report_dir):
         rc = driver.close()
     run_end_ms = int(time.time() * 1000)
     r.add("acp process exit 0", rc == 0, f"exit={rc}")
-    if trace_path.exists():
-        shutil.copy2(trace_path, evidence / "trace.after.jsonl")
+    trace_files_after = acp_trace_files()
+    trace_after_rows = acp_decode_trace(trace_files_after)
+    (evidence / "trace.after.jsonl").write_text(
+        decoded_jsonl(trace_after_rows), encoding="utf-8")
+    for src in trace_files_after:
+        shutil.copy2(src, evidence / (pathlib.Path(src).name + ".after"))
+    r.add("trace ring decoded", bool(trace_files_after),
+          f"files={len(trace_files_after)} rows={len(trace_after_rows)}")
 
     (evidence / "frames.ndjson").write_text(
         "".join(f["raw"] + "\n" for f in frames), encoding="utf-8")
@@ -339,9 +404,12 @@ def run_acp_case(case_path, model, report_dir):
     r.add("_turn_end count", len(ends) == expect.get("turn_end", len(case["prompts"])),
           f"got={len(ends)} want={expect.get('turn_end', len(case['prompts']))}")
     sentinels = case.get("trace_sentinels") or [case["prompts"][0][:24]]
-    trace_id, all_trace_rows = acp_resolve_trace_id(sentinels, run_start_ms, run_end_ms)
+    case_rows = acp_new_rows(trace_before_rows, trace_after_rows)
+    trace_id, all_trace_rows = acp_resolve_trace_id(
+        sentinels, run_start_ms, run_end_ms, case_rows)
     r.add("trace turn B correlated", bool(trace_id), trace_id or "no traceId in window")
-    trace = acp_trace_rows(all_trace_rows, trace_id)
+    trace = [x for x in acp_trace_rows(all_trace_rows, trace_id)
+              if x.get("kind") == "business"]
     (evidence / "trace.case.jsonl").write_text(
         "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in trace),
         encoding="utf-8")
@@ -414,7 +482,7 @@ def run_acp_case(case_path, model, report_dir):
         "id": cid, "model": model, "sid": sid, "trace_id": trace_id,
         "run_dir": str(evidence),
         "session_dir": str(sanitized_session_root() / sid) if sid else "",
-        "trace": str(AI6 / "traces" / "trace.jsonl"),
+        "trace": str(TRACE_DIR / "trace-*.bin"),
         "trace_rows": len(trace), "llm_requests": len(llm_requests),
         "turn_end_frames": len(ends), "tool_calls": len(tool_calls),
         "tool_updates": len(tool_updates), "turn_trace_ends": len(turn_ends),

@@ -1,25 +1,25 @@
 {
   "id": "session/resume-list-g82",
   "module": "session",
-  "source": "原源码：/Users/genius/project/ai/pkg/session/manager.go ListSessions（扫会话目录、meta.json 缺失反推 header、按 updatedAt 升序）；设计：docs/design/session-and-resume.md §2/§7、G8.2；裁定：H2 列表列全部但选择须显式 sid",
+  "source": "用户验收场景（resume 列表可读性重排：index/name/messages/分钟级时间；目录列）+ 原源码：/Users/genius/project/ai/pkg/session/manager.go ListSessions（扫会话目录、meta.json 缺失反推 header、按 updatedAt 升序）+ ResolveSessionName（name 缺失回退 id）；设计：docs/design/session-and-resume.md §2/§7、G8.2；裁定：H2 列表列全部但选择须显式 sid",
   "normalize": ["sort:rows-by-id"],
   "input": {
     "root": "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--",
     "files": {
       "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-b": "dir",
-      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-b/meta.json": "{\"workspace\":\"/ws/b\",\"role\":\"coder\",\"updatedAt\":\"2026-11-21T00:00:03Z\"}",
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-b/meta.json": "{\"name\":\"fix bug\",\"role\":\"coder\",\"updatedAt\":\"2026-11-21T00:00:03Z\",\"messageCount\":12}",
       "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-old-ts": "dir",
       "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-old-ts/messages.jsonl": "{\"type\":\"session\",\"cwd\":\"/ws/from-header\",\"timestamp\":\"2026-11-21T00:00:01Z\"}\n{\"type\":\"message\",\"role\":\"user\"}\n",
       "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-a": "dir",
-      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-a/meta.json": "{\"workspace\":\"/ws/a\",\"role\":\"reviewer\",\"updatedAt\":\"2026-11-21T00:00:02Z\"}"
+      "/tmp/ai6-w82-catalog/sessions/--Users-genius-project-ai6--/session-meta-a/meta.json": "{\"role\":\"reviewer\",\"updatedAt\":\"2026-11-21T00:00:02Z\"}"
     }
   },
   "expect": {
     "rows": [
-      {"id": "session-old-ts", "workspace": "/ws/from-header", "role": "", "updatedAt": "2026-11-21T00:00:01Z"},
-      {"id": "session-meta-a", "workspace": "/ws/a", "role": "reviewer", "updatedAt": "2026-11-21T00:00:02Z"},
-      {"id": "session-meta-b", "workspace": "/ws/b", "role": "coder", "updatedAt": "2026-11-21T00:00:03Z"}
+      {"id": "session-old-ts", "name": "session-old-ts", "role": "", "updatedAt": "2026-11-21T00:00:01Z", "messages": -1},
+      {"id": "session-meta-a", "name": "session-meta-a", "role": "reviewer", "updatedAt": "2026-11-21T00:00:02Z", "messages": -1},
+      {"id": "session-meta-b", "name": "fix bug", "role": "coder", "updatedAt": "2026-11-21T00:00:03Z", "messages": 12}
     ],
-    "format": "Sessions:\n  session-old-ts  workspace=/ws/from-header  role=  updatedAt=2026-11-21T00:00:01Z\n  session-meta-a  workspace=/ws/a  role=reviewer  updatedAt=2026-11-21T00:00:02Z\n  session-meta-b  workspace=/ws/b  role=coder  updatedAt=2026-11-21T00:00:03Z"
+    "format": "Sessions:\n0: session-old-ts\n    id: session-old-ts  updated: 2026-11-21T00:00  messages: -  role: -\n1: session-meta-a\n    id: session-meta-a  updated: 2026-11-21T00:00  messages: -  role: reviewer\n2: fix bug\n    id: session-meta-b  updated: 2026-11-21T00:00  messages: 12  role: coder\n\nUsage:\n  - /resume <index|id|name>"
   }
 }

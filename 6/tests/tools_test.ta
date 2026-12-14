@@ -947,10 +947,8 @@ fn sub_stats(s, p) {
   }
 }
 
-fn json_entry_named(entries, name) {
-  list.foldl(fn(found, e) {
-    if found != nil || jstr(e, "name", "") != name { found } else { e }
-  }, nil, arr_of(entries, "entries"))
+fn json_entry_named(parsed, name) {
+  json.object_get(json.object_get(parsed, "entries"), name)
 }
 
 fn expect_file(v, path, st, payload, expect) {
@@ -982,11 +980,12 @@ fn expect_file(v, path, st, payload, expect) {
           vec_int(v, path, str.concat("file lastDecay ", name),
             int_field(e, "lastDecay"),
             int_field(want_e, "lastDecay")) +
+          // 落盘时间戳是 RFC3339 字符串；经 decode 换算回 unix 秒后断言，顺带验证回读兼容。
           vec_int(v, path, str.concat("file lastUsed ", name),
-            int_field(e, "lastUsed"),
+            skill_stats.last_used_of(saved, name),
             int_field(want_e, "lastUsed")) +
           vec_int(v, path, str.concat("file lastShown ", name),
-            int_field(e, "lastShown"),
+            skill_stats.last_shown_of(saved, name),
             int_field(want_e, "lastShown"))
       }
     }, 0, object_keys(entries_want))

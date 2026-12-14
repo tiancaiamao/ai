@@ -1,0 +1,35 @@
+{
+  "id": "llm/transport/body-eof-retry-exhausted",
+  "module": "llm",
+  "source": "body 阶段零 delta 读错误的重试耗尽终态：transport 上限 1（providers.max_retries），两次 body-eof 后按 R2.9b 以 Error(\"transport\", \"unexpected eof\") 终止；对齐原版 auto-retry 耗尽后返回 last error 的语义（pkg/agent/llm_retry.go）；docs/modules/02-llm.md R2.9b",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "script_file": "tests/vectors/llm/responses/connect-retry.sse",
+    "modes": ["body-eof", "body-eof"]
+  },
+  "expect": {
+    "requests": 2,
+    "connects": 2,
+    "connect": "http|127.0.0.1|<PORT>",
+    "events": [
+      "start",
+      "error:transport"
+    ],
+    "starts": 1,
+    "terminals": 1,
+    "has_done": false
+  }
+}

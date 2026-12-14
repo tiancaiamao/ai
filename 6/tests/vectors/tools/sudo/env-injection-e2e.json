@@ -21,7 +21,7 @@
       "sudo 自身 argv（含 -S/-p 重写后的调用）",
       "/bin/sh -c 命令行（含 env 前缀；原版经 cmd.Env 传环境，命令行无密文）",
       "watch 事件流（ToolStart/ToolEnd/文本帧）",
-      "trace.jsonl",
+      "trace-*.bin（进程级文件环）",
       "messages WAL",
       "serve stderr 诊断",
       "fake LLM 请求日志",

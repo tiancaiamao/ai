@@ -8,6 +8,7 @@ import "ai6:modules/common" as common
 import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/ctl/types" as ctl
 import "ai6:modules/tools/types" as tools
+import "ai6:modules/tools/env" as env_lib
 import "ai6:modules/trace/types" as trace_types
 import "ai6:modules/config" as config
 import "ai6:modules/context/budget" as budget
@@ -16,9 +17,7 @@ import "ai6:modules/context/messages" as ctx_messages
 import "ai6:modules/context/types" as ctx_types
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/llm/types" as llm
-import "ai6:modules/trace/actor" as trace_actor
 import "ai6:modules/trace/config" as trace_config
-import "ai6:tests/fake_trace" as fake_trace
 
 import "ai6:modules/commands" as commands
 import "ai6:modules/session/actor" as session_actor
@@ -1206,8 +1205,21 @@ fn f3a_collector_vector() {
     deps.llm_text_once(no_done, f3a_req(), clock, 100, 400)), "timeout") +
   harness.expect_str("F3a collector: total deadline is error", f3a_err_kind(
     deps.llm_text_once(tick, f3a_req(), clock, 60, 45)), "timeout")
-  let _ = f3a_drain()
+    let _ = f3a_drain()
   n
+}
+
+// 原因透传：ask/summary 的 collector 保留 llm.Error message；普通收集仍只留 kind。
+fn f3a_reason_collector_vector() {
+  let reason = "tls connect failed: dns lookup failed: api.example.com"
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", reason), nil)))
+  let clock = fn() { time.now_ms() }
+  let plain = f3a_err_kind(deps.llm_text_once(err, f3a_req(), clock, 100, 400))
+  let detailed = f3a_err_kind(deps.llm_text_once_reason(err, f3a_req(), clock, 100, 400))
+  let _ = f3a_drain()
+  harness.expect_str("F3a reason: plain collector keeps bare kind", plain, "transport") +
+  harness.expect_str("F3a reason: summary collector keeps detail", detailed,
+    str.concat("transport: ", reason))
 }
 
 fn f3a_ask_verdict_vector() {
@@ -1298,6 +1310,37 @@ fn f3a_request_shape_vector() {
   }) +
   harness.check("F3a compact: result non-empty", str.length(
     match compacted { compact.CompactResult(s, _, _, _, _, _, _) -> s }) > 0)
+}
+
+// run a1797074491309：ctx 的编码 role（"toolResult:<id>" / "assistant:<ids>"）此前原样进摘要请求，
+// 上游按非法 role 拒绝（400）→ compaction 永远失败。old 走真实编码路径 llm_to_ctx_message。
+fn f3a_summary_wire_roles_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(), deps.ask_ctx_new(), "seed-1")
+  let m1 = f3a_model("m1", 20000, false)
+  let base = f3a_base_deps(m1, "BASE", f3a_budget(20000), stream)
+  let d = deps.recompute_deps(base, m1, spec)
+  let shape = compact.deps_shape(deps.deps_compact_ctx(d))
+  let call = llm.ToolCall("call-1", "bash", "{\"command\":\"ls\"}")
+  let raw = list.append(cons(llm.Message("user", "run ls", "", nil, ""), nil),
+    cons(llm.Message("assistant", "", "", cons(call, nil), ""),
+      cons(llm.Message("toolResult", "a.txt", "call-1", nil, ""), nil)))
+  let old = list.map(agent_loop.llm_to_ctx_message, raw)
+  let sreq = deps.llm_request_for_summary(compact.summary_request_for(shape, old), shape, m1,
+    f3a_tool_specs())
+  let wire = match sreq { llm.LLMRequest(_, _, msgs, _, _, _) -> msgs }
+  let roles = str.join(list.map(fn(x) {
+    match x { llm.Message(r, _, _, _, _) -> r }
+  }, wire), ",")
+  let tool_msgs = list.filter(fn(x) {
+    match x { llm.Message(r, _, _, _, _) -> r == "toolResult" }
+  }, wire)
+  harness.expect_str("F3a summary wire: encoded ctx roles become bare wire roles", roles,
+    "user,user,assistant,toolResult,user") +
+  harness.expect_str("F3a summary wire: toolResult keeps tool_call_id", match car(tool_msgs) {
+    llm.Message(_, _, tid, _, _) -> tid
+  }, "call-1")
 }
 
 fn f3a_recompute_vector() {
@@ -1718,7 +1761,7 @@ fn w6g_trace_events(actor) {
 }
 
 fn w6g_trace_json(events) {
-  str.join(list.map(trace_types.to_jsonl, events), "\n")
+  str.join(list.map(trace_types.to_payload, events), "\n")
 }
 
 fn w6g_semantic_loop(items) {
@@ -2090,14 +2133,10 @@ fn w11_compaction_phase_vector() {
 }
 
 // ---------- W11-3b 补充(2)：生产过滤点 prod_emit_step 的 L1 覆盖 ----------
-// prod_emit_step 与 serve 装配的 trace_emit_prod 闭包逐行同源：allowed 事件落
-// trace actor、被过滤事件不落、turn E 触发 flush（R8.9/R8.5）。
+// prod_emit_step 与 serve 装配的 trace_emit_prod 闭包逐行同源：TA 侧按业务
+// selector 过滤后交 tinyactor sink；allowed/emitted 是唯一 L1 可观察结果
+// （落盘产物由 L3 的 tools/trace_decode 断言），turn 边界不 flush。
 fn w11_prod_filter_vector() {
-  let ff = fake_trace.new(nil, nil, nil)
-  let traceDeps = trace_actor.TraceDeps(fn() { fake_trace.next_time(ff) },
-    fn() { fake_trace.next_id(ff) }, fake_trace.fs(ff),
-    fn(text) { fake_trace.warn(ff, text) })
-  let trace = trace_actor.start("tests/tmp/w11-prod-filter", traceDeps)
   let filter = deps.trace_filter_box_new()
 
   let eTurnB = trace_types.event("1", "turn", "B", "t1", "sp-1", "", "event",
@@ -2109,36 +2148,27 @@ fn w11_prod_filter_vector() {
   let eDelta = trace_types.event("4", "tool_call_delta", "C", "t1", "sp-1", "sp-1", "llm",
     dict.str_new())
 
-  let oDelta = match deps.prod_emit_step(filter, trace, eDelta) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B tool_call_delta default off",
-      allowed == false && flushed == false)
+    let oDelta = match deps.prod_emit_step(filter, eDelta) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B tool_call_delta default off",
+      allowed == false && emitted == false)
   }
-  let o1 = match deps.prod_emit_step(filter, trace, eTurnB) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn B allowed and not flushed",
-      allowed == true && flushed == false)
+  let o1 = match deps.prod_emit_step(filter, eTurnB) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B turn B allowed and emitted",
+      allowed == true && emitted == true)
   }
   let _ = match trace_config.apply(trace_config.default_state(), "disable tool.cancel") {
     trace_config.Applied(next, _) -> deps.trace_filter_box_set(filter, next)
     trace_config.Bad(_) -> 0
   }
-  let o2 = match deps.prod_emit_step(filter, trace, eCancel) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B tool.cancel filtered and not flushed",
-      allowed == false && flushed == false)
+    let o2 = match deps.prod_emit_step(filter, eCancel) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B tool.cancel filtered",
+      allowed == false && emitted == false)
   }
-  let o3 = match deps.prod_emit_step(filter, trace, eTurnE) {
-    deps.ProdEmitOutcome(allowed, flushed) -> harness.check("W11T3B turn E allowed and flushes",
-      allowed == true && flushed == true)
+  let o3 = match deps.prod_emit_step(filter, eTurnE) {
+    deps.ProdEmitOutcome(allowed, emitted) -> harness.check("W11T3B turn E allowed and emitted",
+      allowed == true && emitted == true)
   }
-  let text = fake_trace.content(ff, "tests/tmp/w11-prod-filter/trace.jsonl")
-  oDelta + o1 + o2 + o3 +
-    harness.check("W11T3B flushed jsonl has turn B",
-      str.index_of(text, "\"name\":\"turn\",\"phase\":\"B\"") >= 0) +
-    harness.check("W11T3B flushed jsonl has turn E",
-      str.index_of(text, "\"phase\":\"E\"") >= 0) +
-    harness.check("W11T3B filtered tool.cancel absent from jsonl",
-      str.index_of(text, "tool.cancel") < 0) +
-    harness.check("W11T3B default-off tool_call_delta absent from jsonl",
-      str.index_of(text, "tool_call_delta") < 0)
+  oDelta + o1 + o2 + o3
 }
 
 // 失败/no-op 后 sinceCheck 必须按原版 lastAskCount=当前计数语义归零：
@@ -2498,6 +2528,32 @@ fn w6g_production_retry_vector() {
 }
 
 // W6-FINAL/F3：noop 也有 Start+End 与闭合 span，但不写 WAL / 不换上下文。
+// 生产 transport 原因必须进入 compact 事件；带 ":" 的原因不能破坏重试分类。
+fn w6g_transport_reason_vector() {
+  let detail = "tls connect failed: dns lookup failed: api.example.com"
+  let probe = f3a_probe_new(cons(llm.Error("transport", detail), nil))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+  let collector = w6g_trace_new()
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(collector, W6gTraceMsg(event)); 0 }), m1, spec)
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, w6g_messages(60))
+  let _ = deps.deps_ctx_compact(d)(ctxMsgs, deps.deps_compact_ctx(d))
+  let text = w6g_trace_json(w6g_trace_events(collector))
+  harness.expect_int("compact reason: transport still retried to max 3",
+    list.length(f3a_probe_reqs(probe)), 3) +
+  harness.check("compact reason: dns detail in retry events",
+    str.index_of(text, "dns lookup failed") >= 0) +
+  harness.check("compact reason: dns detail in failure event",
+    str.index_of(text, "compact-llm-failed:transport:") >= 0) +
+  harness.check("compact reason: summary llm_call span visible",
+    str.index_of(text, "\"source\":\"summary\"") >= 0) +
+  harness.check("compact reason: llm_call outcome carries reason",
+    str.index_of(text, "\"outcome\":\"transport: tls connect failed") >= 0)
+}
+
 fn w6g_noop_event_vector() {
   let input = json.parse("{\"known_tools\":[],\"tools\":[],\"expected_concurrency\":0,\"tokens_by_call\":[100,100],\"decide_script\":[\"force\",\"none\"],\"ask_answer\":false,\"llm_script\":[[\"start\",\"text_delta:done\",\"done:1:2\"]]}")
     let ff = fake_agent.new(input)
@@ -2686,10 +2742,63 @@ fn progressive_wiring_vector(path) {
   usage_fails + omitted_fails + decay_fails
 }
 
+// 回归向量：/session 的 ai-cwd 必须是当前工作目录（原版 app.ws.GetCWD()），
+// 不能是 HOME。生产装配把 meta_cwd cell 的 getter 注入 command_deps；
+// /resume 或 change_workspace 后同一 cell 变更，下一次 /session 立即跟随。
+fn outcome_text_of(outcome) {
+  match outcome {
+    commands.Reply(t) -> t
+    commands.ReplyValue(t, _) -> t
+    commands.Fail(t) -> t
+    commands.Prompt(t) -> t
+    commands.Quit -> "quit"
+  }
+}
+
+fn session_ai_cwd_vector(path) {
+  let v = harness.load_vector(path)
+  let input = json.object_get(v, "input")
+  let id = harness.vector_id(v)
+  let home = js(input, "home", "")
+  let sid = js(input, "sid", "")
+  let initial_cwd = js(input, "initialCwd", "")
+  let resumed_cwd = js(input, "resumedCwd", "")
+  let model = config.Model("m1", "p1", "", "api", 200000, 1000, false, nil, "m1")
+  let compactor = config.Compactor(1000, 20000, 16384, 0, "", 0, true)
+  let role = config.Role("default", "", "", dict.str_new(), nil, nil, "")
+  let cfg = config.Config(model, "medium", compactor,
+    config.Concurrency(4, 60), config.ToolOutput(1000), config.Log("", ""),
+    cons(model, nil), nil, role, "", "", nil)
+  let cwd_cell = deps.meta_cwd_cell_new(initial_cwd)
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-12-10T00:00:00Z" }, fn() { sid },
+    fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
+    fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let sink = spawn(fn { receive { _ -> 0 } })
+  let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
+    deps.sid_box_new(sid), sink, sink, sink, nil, "", nil, fn() { false },
+    nil, fn(_) { false }, fn(_) { false },
+    fn(_cwd) { 0 }, fn() { deps.meta_cwd_cell_get(cwd_cell) },
+    env_lib.box_new(), nil, fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
+  let cwd_field = fn(s) {
+    let lines = str.split(s, "\n")
+    let found = list.filter(fn(l) { common.starts_with(l, "  ai-cwd: ") }, lines)
+    if null?(found) { "" } else { str.substr(car(found), 10, str.length(car(found)) - 10) }
+  }
+  let first = cwd_field(outcome_text_of(commands.run(cdeps, "/session")))
+  let fails = harness.expect_str(str.concat(id, ": initial cwd"), first, initial_cwd)
+  // 同一 cell 被 /resume 或 change_workspace 更新后，命令侧无需重建 deps。
+  let _ = deps.meta_cwd_cell_set(cwd_cell, resumed_cwd)
+  let after = cwd_field(outcome_text_of(commands.run(cdeps, "/session")))
+  fails + harness.expect_str(str.concat(id, ": cwd after workspace change"), after, resumed_cwd)
+}
+
 pub fn main() {
 
 
   let n = w16_tagged_recv_vector() +
+    session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
     run_vector("tests/vectors/deps/bash-timeout-no-output.json") +
     run_vector("tests/vectors/deps/bash-timeout-partial-hang.json") +
@@ -2713,8 +2822,10 @@ pub fn main() {
     progressive_wiring_vector("tests/vectors/deps/skill-progressive-wiring.json") +
     session_clock_vector("tests/vectors/deps/session-clock-rfc3339.json") +
     f3a_collector_vector() +
+    f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
     f3a_request_shape_vector() +
+    f3a_summary_wire_roles_vector() +
     f3a_recompute_vector() +
     f3b_prod_idle_vector() +
     f3c_flag_vector(json.object_get(json.object_get(json.object_get(
@@ -2739,12 +2850,14 @@ pub fn main() {
     w6g_reset_vector() +
     w6g_auto_hidden_visibility_vector() +
     w6g_production_retry_vector() +
+    w6g_transport_reason_vector() +
     w6g_noop_event_vector() +
     w6g_idle_archive_cap_vector() +
     w81_resume_happy_vector() +
     w81_resume_busy_vector() +
     w82_unknown_sid_unchanged_vector() +
     w81_resume_cwd_fallback_vector() +
+    w82_resume_index_select_vector() +
     w81_resume_tool_cwd_vector() +
     w81_wrapper_hydrate_full_chain_vector() +
     w81_wrapper_compacted_vector()
@@ -3234,6 +3347,78 @@ fn w81_resume_cwd_fallback_vector() {
     match res2 { result.Ok(_) -> true; result.Err(_) -> false }, true) +
   harness.expect_str("W8-1/cwd-fallback: missing meta keeps current cwd",
     deps.sid_box_get(cwd_box2), "")
+}
+
+// 用户验收场景（resume 可读性重排）：列表 index 与显示序一致；
+// 纯数字 id 越界时回退按 id 匹配、仍不命中报 not found（原版 strconv.Atoi
+// 会把纯数字 id 误判成 index 且越界即报错）；name 匹配对齐原版二次匹配。
+fn w82_resume_index_select_vector() {
+  let home = w81_real_meta("indexsel", w81_meta_json("/tmp/ai6-w81-cwd", ""))
+  // 再造两个会话：w81-z（updatedAt 更晚）→ 快照序 = [w81-next, w81-z]，
+  // index 1 应选中 w81-z（显示序 = 列表序 = 选择序）；
+  // w81-187（纯数字目录名，不在任何 index 位上）→ 数字直选按 id 命中。
+  let dir_z = path.join(deps.session_root(home), "w81-z")
+  let _ = fs_lib.mkdir_p(dir_z)
+  let _ = fs_lib.write_sync(path.join(dir_z, "meta.json"),
+    "{\"id\":\"w81-z\",\"name\":\"zed\",\"updatedAt\":\"2026-11-21T00:01:00Z\"}")
+  let dir_num = path.join(deps.session_root(home), "187")
+  let _ = fs_lib.mkdir_p(dir_num)
+  let _ = fs_lib.write_sync(path.join(dir_num, "meta.json"),
+    "{\"id\":\"187\",\"name\":\"num-id\",\"updatedAt\":\"2026-11-21T00:02:00Z\"}")
+  let ff = w81_make_fs(home)
+  let store = w81_make_store(ff, home, "w81-old")
+  let agent = w81_agent_new()
+  let sref = deps.server_ref_new(w81_server_new())
+  // index 1 = w81-z（updatedAt 更晚）。它的 meta 无 currentWorkdir/workspace
+  // → cwd 保持不变；cwd 断言改用 index 0（w81-next，meta 带 currentWorkdir）。
+  let cwd_box = deps.sid_box_new("")
+  let res0 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(cwd) { let _ = deps.sid_box_set(cwd_box, cwd); 0 },
+    fn(_) { 0 }, "0")
+  let ok0 = match res0 {
+    result.Ok(s) -> str.index_of(s, "w81-next") >= 0
+    result.Err(_) -> false
+  }
+  let res1 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "1")
+  let ok1 = match res1 {
+    result.Ok(s) -> str.index_of(s, "w81-z") >= 0
+    result.Err(_) -> false
+  }
+  // 纯数字目录名直选：187 是第 3 行（index 2），按 id 命中而非 index 误判。
+  let res_num = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "187")
+  let ok_num = match res_num {
+    result.Ok(s) -> str.index_of(s, "Resumed session: 187") >= 0
+    result.Err(_) -> false
+  }
+  // 纯数字越界（index 9 不存在）→ not found，不崩、不切换。
+  let res2 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "9")
+  let err2 = match res2 { result.Err(e) -> e; result.Ok(_) -> "<ok>" }
+  // 非数字且目录不存在 → not found。
+  let res3 = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "zed-not-a-dir")
+  let err3 = match res3 { result.Err(e) -> e; result.Ok(_) -> "<ok>" }
+  // 显式 name 选择（meta.name 与目录名不同）：对齐原版 s.Name == arg 二次匹配。
+  let res_name = deps.cmd_resume(home, deps.sid_box_new("w81-old"), store, sref, agent,
+    fn() { false }, fn(_) { 0 }, fn(_) { 0 }, "zed")
+  let ok_name = match res_name {
+    result.Ok(s) -> str.index_of(s, "w81-z") >= 0
+    result.Err(_) -> false
+  }
+  harness.expect_bool("W8-2/index-select: index 1 resolves to w81-z", ok1, true) +
+  harness.expect_bool("W8-2/index-select: index 0 resolves to w81-next", ok0, true) +
+  harness.expect_str("W8-2/index-select: cwd hydrated from index-0 meta",
+    deps.sid_box_get(cwd_box), "/tmp/ai6-w81-cwd") +
+  harness.expect_bool("W8-2/index-select: numeric dir id is direct-selected by id",
+    ok_num, true) +
+  harness.expect_bool("W8-2/index-select: out-of-range index is not found",
+    str.index_of(err2, "not found") >= 0, true) +
+  harness.expect_bool("W8-2/index-select: unknown name is not found",
+    str.index_of(err3, "not found") >= 0, true) +
+  harness.expect_bool("W8-2/index-select: meta.name match resolves session",
+    ok_name, true)
 }
 
 // W8-1 wrapper 侧（S5③④/O5）：AgentResumeHydrated 后 wrapper recompute（新 sid 的

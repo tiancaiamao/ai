@@ -1013,13 +1013,23 @@ fn run_timeout_vector(path) {
   let key = jstr(input, "apiKey")
   let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
   let mode = jstr(input, "mode")
-  let connects = if mode == "silent" { 2 } else { 1 }
-  let payload = if mode == "silent" { "" } else { file.read(jstr(input, "script_file")) }
-  let scripts = if mode == "silent" {
-    // 头超时重试一次，第二次也沉默：两条脚本、两个连接。
-    [fake.Script(200, "silent", ""), fake.Script(200, "silent", "")]
+  let modes_v = json.object_get(input, "modes")
+  let connects = if null?(modes_v) {
+    if mode == "silent" { 2 } else { 1 }
   } else {
-    [fake.Script(200, mode, payload)]
+    list.length(strings(modes_v))
+  }
+  let payload = if mode == "silent" && null?(modes_v) { "" } else { file.read(jstr(input, "script_file")) }
+    let scripts = if null?(modes_v) {
+    if mode == "silent" {
+      // 头超时重试一次，第二次也沉默：两条脚本、两个连接。
+      [fake.Script(200, "silent", ""), fake.Script(200, "silent", "")]
+    } else {
+      [fake.Script(200, mode, payload)]
+    }
+  } else {
+    // 向量可用 modes 指定每次连接的 fake 模式序列（body 阶段零 delta 超时重试等）。
+    scripts_of(strings(modes_v), payload)
   }
   fake.clear_log(log)
   match fake.start(scripts, log, connects, self()) {
@@ -1181,9 +1191,77 @@ fn run_connect_retry_vector(path) {
   }
 }
 
+// 头阶段非超时读错误（对端提前 EOF/连接重置）的整流重试向量：
+// 首连接读到请求后立即断开（fake "reset" 模式），第二次连上后正常 SSE 返回。
+// transport 阶段整流重试向量通用 runner：头阶段 reset 与 body 阶段 body-eof
+// 共用同一套断言（events / http requests / connect 序列）。
+fn run_transport_retry_vector(path) {
+  let vec = harness.load_vector(path)
+  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
+  let input = json.object_get(vec, "input")
+  let expect = json.object_get(vec, "expect")
+  let key = jstr(input, "apiKey")
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  let payload = file.read(jstr(input, "script_file"))
+  // 向量可用 modes 指定每次连接的 fake 模式序列；缺省保持旧语义 [reset, sse]。
+  let modes_v = json.object_get(input, "modes")
+  let modes = if null?(modes_v) {
+    cons("reset", cons("sse", nil))
+  } else {
+    strings(modes_v)
+  }
+  fake.clear_log(log)
+  match fake.start(scripts_of(modes, payload),
+    log, list.length(modes), self()) {
+    fake.FakeServer(port, pid) -> {
+      let owner = self()
+      let probe = spawn(fn { connect_probe(owner, nil) })
+      let cnt = spawn(fn { connect_count(0) })
+      let base_url = str.replace(jstr(json.object_get(input, "model"), "baseUrl"),
+        "<PORT>", str.from_int(port))
+      let connect_fn = fn(scheme, host, p, _ms) {
+        let _ = send(cnt, ConnectCount(self()))
+        let n = receive {
+          AttemptNo(n) -> n
+        }
+        let _ = send(probe, ConnectCall(scheme, host, p))
+        match tcp.connect("127.0.0.1", p, 3000) {
+          result.Ok(c) -> result.Ok(types.Plain(c))
+          result.Err(_) -> result.Err("tcp connect failed")
+        }
+      }
+      let deps = transport_deps(key, connect_fn)
+      let req = request_with_base(input, base_url)
+      let _ = client.stream(req, self(), deps)
+      let run = collect(nil, nil, false, 5000)
+      send(probe, 'flush)
+      let calls = wait_calls()
+      fake.stop(pid)
+      let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
+        strings(json.object_get(expect, "events")))
+      let b = harness.expect_int(str.concat(label, " http requests"),
+        list.length(records_from_log(log)), jint(expect, "requests"))
+      let want = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
+      let n = jint(expect, "connects")
+      let c = harness.expect_list_str(str.concat(label, " connect call"), calls,
+        rep_str(want, n))
+      a + b + c + check_invariants(label, expect, run)
+    }
+  }
+}
+
 // 构造 n 个相同元素的期望列表（向量 connects 驱动，见 run_connect_retry_vector）。
 fn rep_str(x, n) {
   if n <= 0 { nil } else { cons(x, rep_str(x, n - 1)) }
+}
+
+// 由向量 modes 构造 fake 脚本序列；body 载荷对断连模式无意义，仅 sse 模式使用。
+fn scripts_of(modes, payload) {
+  if null?(modes) {
+    nil
+  } else {
+    cons(fake.Script(200, car(modes), payload), scripts_of(cdr(modes), payload))
+  }
 }
 
 fn connect_count(n) {
@@ -1306,15 +1384,19 @@ fn main() {
   let f11 = f10 + run_connect_retry_vector("tests/vectors/llm/transport/connect-retry.json")
   let f12 = f11 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
   let f13 = f12 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
-  let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
-  if f14 == 0 {
-    print("PASS (33 llm vectors)")
+    let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
+  let f15 = f14 + run_transport_retry_vector("tests/vectors/llm/transport/head-reset-retry.json")
+  let f16 = f15 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry.json")
+  let f17 = f16 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
+  let f18 = f17 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
+  if f18 == 0 {
+    print("PASS (37 llm vectors)")
   } else {
-    // f14 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // f18 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
-        print(str.concat("FAILURES: ", str.from_int(f14)))
-    // P1 修复（review #458）：必须传最后一个累加器 f13→f14，否则只有 f14
-    // 那一项失败时进程仍退出 0，CI 不会变红。
-    harness.finish("llm", f14)
+        print(str.concat("FAILURES: ", str.from_int(f18)))
+    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f18），
+    // 否则只有最后一项失败时进程仍退出 0，CI 不会变红。
+    harness.finish("llm", f18)
   }
 }

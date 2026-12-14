@@ -1,0 +1,24 @@
+{
+  "id": "ctl/acp-socket-gated",
+  "module": "ctl",
+    "source": "实测复现（2026-02-19，生产 bug）：同 id 起两个 serve，后者 UDS unix.listen 报 in_use（活实例占用；stale 文件由 transport/unix-stale-rebind 自愈），但 run.json 仍在 listen 前登记了 acpSocket，send --wait 路由探针命中前一实例的 ACP server → session/prompt failed: unknown sessionId（exit 1）。修正：acpSocket 只在 listen 成功后补记（见 tests/ORIGIN.md）",
+  "normalize": [
+    "replace:HOME"
+  ],
+  "input": {
+    "home": "/home/ai6-acpg",
+    "id": "acpg",
+    "pid": 7001,
+    "now": "2026-02-19T00:00:00Z",
+    "name": "acpg",
+    "role": "",
+    "created_at": "2026-02-19T00:00:00Z",
+    "acp_socket": "/home/ai6-acpg/.ai/runs/acpg/control.sock",
+    "files": {}
+  },
+  "expect": {
+    "meta_file": "/home/ai6-acpg/.ai/runs/acpg/run.json",
+    "acp_socket_before_listen": "",
+    "acp_socket_after_listen": "/home/ai6-acpg/.ai/runs/acpg/control.sock"
+  }
+}

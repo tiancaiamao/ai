@@ -14,6 +14,7 @@ import "ai6:modules/llm/types" as llm
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/prompt" as prompt
 import "ai6:modules/tools/types" as tools
+import "ai6:modules/trace/sink" as trace_sink
 import "ai6:modules/trace/types" as trace
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
@@ -448,6 +449,17 @@ fn emit_llm_call_end(st, usage) {
       }
     }
   }
+}
+
+// 流错误路径的 llm_call E span：错误原因 / 错误类型 / 耗时入 trace（对齐原版
+// llm_stream.go ChunkError 臂的 llmSpan.AddField），避免只留 B 无 E 的断头 span。
+fn emit_llm_call_error(st, kind, message) {
+  let now = deps_now(st_deps(st))()
+  let dur = str.to_int(now) - str.to_int(st_llm_start(st))
+  emit_llm_call(st, "E", dict.str_from_list([
+    dict.Entry("duration_ms", json.JInt(dur)),
+    dict.Entry("error", json.JStr(message)),
+    dict.Entry("error_type", json.JStr(kind))]))
 }
 
 // 命中是常态，只有 miss 才发一张即时事件；九个字段逐字照原版。
@@ -1065,6 +1077,7 @@ fn dispatch_tool(st, i, call, owner) {
     let parent = self()
     let deps = st_deps(st)
     let child = spawn(fn { tool_worker(deps, i, call, parent) })
+    let _ = deps_trace_emit(deps)(trace_sink.actor_spawn_event(child, "tool-worker"))
     let _ = send(owner, ToolReadyPid(child))
     0
   }
@@ -1175,9 +1188,21 @@ fn run_tools(st, calls, usage, owner, synthetic) {
 
 
 
-fn error_result(st) {
-  types.LoopResult("error", llm.Message("assistant", "", "", nil, ""),
-    false, false, st_seq(st), st_messages(st))
+// 错误终态：assistant 消息必须携带失败说明并落 WAL。对齐原版
+// sanitizeMessageForNonSuccessStopReason：非成功终止的 assistant 消息若为空，
+// UI 与 session 持久化都只见一条静默空行，事后无法从 WAL 还原失败原因
+//（曾导致 run a1797074491309-66686-1 三次 transport 失败在 WAL 完全不可见）。
+fn error_result(st, message) {
+  // 流中错误时 st_text 已有部分输出（用户已见）：对齐原版 sanitize
+  // 语义——保留部分文本，仅在为空时以失败说明替代。
+  let text = if st_text(st) == "" { message } else { st_text(st) }
+  let assistant = llm.Message("assistant", text, "", nil, "")
+  let withAnswer = st_with_messages(st,
+    list.append(st_messages(st), cons(assistant, nil)))
+  let next = append_wal(withAnswer, "assistant", text, "", nil,
+    text == "", "")
+  types.LoopResult("error", assistant, false, false, st_seq(next),
+    st_messages(next))
 }
 
 // context_length：向外层申请一次性恢复许可；外层拒绝则走 R6.7，不再重试。
@@ -1189,7 +1214,7 @@ fn recover_context(st, owner, kind, message, synthetic) {
         compact_history(st, owner, "context_limit_recovery", synthetic)
       } else {
         emit(st, types.Error(message, kind))
-        error_result(st)
+        error_result(st, message)
       }
     }
         InnerCancel(_, _) -> cancelled_result(st, false, "")
@@ -1219,11 +1244,12 @@ fn consume(st, streamer, owner, synthetic) {
     llm.Done(usage) -> finish(st, usage, owner, synthetic)
     llm.Error(kind, message) -> {
       emit_response_json_trace(st, kind, message)
+      emit_llm_call_error(st, kind, message)
       if kind == "context_length" {
         recover_context(st, owner, kind, message, synthetic)
       } else {
         emit(st, types.Error(message, kind))
-        error_result(st)
+        error_result(st, message)
       }
     }
   }
@@ -1594,7 +1620,7 @@ fn compact_history(st, owner, source, synthetic) {
           context.Force -> {
             emit(st, types.Error("compact-llm-failed",
               "context still over hard limit after failed compaction"))
-            error_result(st)
+            error_result(st, "context still over hard limit after failed compaction")
           }
           _ -> send_request(st_with_check(st, 0), owner, synthetic)
         }

@@ -1,0 +1,34 @@
+{
+  "id": "llm/transport/head-reset-retry",
+  "module": "llm",
+  "source": "运行事故 run a1797074491309-66686-1：zai/glm-5.3-flash 网关对大请求确定性掐 TLS，头阶段非超时读错误（EOF/连接重置）此前直接 Error 终止整个 turn，与 connect 失败的可整流重试路径不一致；此刻尚无任何 delta 发射，可安全整流重试；对齐原版 auto-retry（pkg/agent/llm_retry.go）对瞬态传输故障的重试语义；docs/modules/02-llm.md R2.9b",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "script_file": "tests/vectors/llm/responses/connect-retry.sse"
+  },
+  "expect": {
+    "requests": 2,
+    "connects": 2,
+    "connect": "http|127.0.0.1|<PORT>",
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "done"
+    ]
+  }
+}

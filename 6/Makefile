@@ -28,6 +28,8 @@ endif
 # tinyactor sha；运行期只信 `tinyactor --version`（不信目录名/stamp）。挂成
 # order-only prerequisite：漂移时在真正编译/测试前 fail-closed，又不让 phony
 # 依赖把产物判成永远过期。临时对照别的工具链：TA_LOOSE=1 显式降级。
+# 漂移报错不改 fail-closed 语义，但按 TA 来源分支给出可照做的修法：
+# vendor 树 → 重新解析到 lock 的 sha；安装根/PATH → 按 sha 重装。
 TA_LOCK_SHA := $(shell awk '$$1 == "tinyactor" {print $$4; exit}' $(ROOT)tinyactor.lock 2>/dev/null)
 TA_SHA7 := $(word 1,$(shell echo $(TA_LOCK_SHA) | cut -c1-7))
 TA_ROOT := $(if $(wildcard $(TA)/tavm),$(TA),$(patsubst %/,%,$(dir $(TA))))
@@ -43,7 +45,13 @@ ta-gate: | toolchain
 	  exit 0; \
 	fi; \
 	echo "make: ERROR 工具链版本漂移 @ $(TA)（lock 要求 $(TA_SHA7)，实际: $${got:-MISSING}）" >&2; \
-	echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链；临时对照别的版本: TA_LOOSE=1 make ..." >&2; \
+	if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ]; then \
+	  echo "make:   原因: vendor/ 是生成物不入 git，pull 到新的 tinyactor.lock 后本地旧树不会自动跟进" >&2; \
+	  echo "make:   修法: ./vendor/tinyactor/tinyactor vendor && make build（重解析 vendor 树并自举重建 tavm；再跑一次 make 会因 ta-gate 挡在 vendor 前面而卡住）" >&2; \
+	else \
+	  echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链（git clone https://github.com/tiancaiamao/tinyactor && git -C tinyactor checkout --detach $(TA_LOCK_SHA) && make -C tinyactor && make -C tinyactor install PREFIX=...，或 export TINYACTOR_HOME=<tinyactor 源码根>）" >&2; \
+	fi; \
+	echo "make:   临时对照别的版本: TA_LOOSE=1 make ...（绿不构成可复现性证据）" >&2; \
 	exit 1
 
 BUILD := build/ai6.tabc
@@ -68,17 +76,27 @@ TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
 export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS
 
 
-.PHONY: all vendor toolchain build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress
+.PHONY: all vendor toolchain trace-decode build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress
 
 
 all: vendor build
 
+# Explicit `all`: in the pinned tinyactor Makefile the first target is
+# tools/trace_decode, so a bare sub-make would skip tavm/lib entirely.
 # TA 落在 vendor 树内时，脚本旁边的 tavm / dylib 需要一次树内构建（自举）；
 # TA 来自安装根 / PATH 时这是 no-op。order-only 前置，不做无谓重建。
 toolchain:
 	@if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ] && [ ! -x vendor/tinyactor/tavm ]; then \
 	  echo "toolchain: building pinned toolchain in vendor/tinyactor"; \
-	  $(MAKE) --no-print-directory -C vendor/tinyactor || { echo "FAIL - toolchain: vendor 树内构建失败" >&2; exit 1; }; \
+	  $(MAKE) --no-print-directory -C vendor/tinyactor all || { echo "FAIL - toolchain: vendor 树内构建失败" >&2; exit 1; }; \
+	fi
+
+# trace_decode lives in the pinned vendor tree as source and is not part of
+# tinyactor's default `all`. Build it explicitly for gates that decode rings;
+# this also works when TA comes from an external TINYACTOR_HOME.
+trace-decode: | vendor toolchain ta-gate
+	@if [ ! -x vendor/tinyactor/tools/trace_decode ]; then \
+	  $(MAKE) --no-print-directory -C vendor/tinyactor tools/trace_decode; \
 	fi
 
 vendor: | toolchain ta-gate
@@ -160,7 +178,7 @@ test-scenarios: vendor origin-check | toolchain ta-gate
 	fi
 
 # L3-offline：fake LLM 的日常机械回归（网络不可用 / CI 用）；交付门禁以 real 为准。
-smoke: build
+smoke: build trace-decode
 	@./tests/daily_smoke.sh
 
 # L3-real：真实模型 + 真实 HOME 的机械流程门禁（需要网络与 ~/.ai/auth.json）。
@@ -187,7 +205,7 @@ test-acp: build
 # L3：真模型端到端 case（答案级 oracle + 通用不变量），详见 tests/e2e/README.md。
 # 用法：make test-e2e [CASES="tests/e2e/cases/x.json ..."] [E2E_MODEL=<m>]
 E2E_MODEL ?= ollama/qwen
-test-e2e: build
+test-e2e: build trace-decode
 	@if [ -n "$(CASES)" ]; then \
 		python3 tests/e2e/run_cases.py --model $(E2E_MODEL) $(CASES); \
 	else \

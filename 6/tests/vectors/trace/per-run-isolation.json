@@ -75,21 +75,15 @@
   "expect": {
     "a_jsonl": "{\"ts\":\"2026-11-21T00:00:00.000Z\",\"name\":\"a1\",\"phase\":\"I\",\"traceId\":\"tr-a\",\"spanId\":\"sa1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":1}}\n{\"ts\":\"2026-11-21T00:00:00.010Z\",\"name\":\"a2\",\"phase\":\"I\",\"traceId\":\"tr-a\",\"spanId\":\"sa2\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":2}}\n",
     "b_jsonl": "{\"ts\":\"2026-11-21T00:00:00.020Z\",\"name\":\"b1\",\"phase\":\"I\",\"traceId\":\"tr-b\",\"spanId\":\"sb1\",\"parentSpanId\":\"\",\"category\":\"event\",\"fields\":{\"n\":3}}\n",
-    "a_calls": [
+        "a_calls": [
       "append:/run/trace/run-a/trace.jsonl",
       "write:/run/trace/run-a/trace.perfetto.json",
-      "append:/run/trace/run-a/trace.perfetto.json",
-      "append:/run/trace/run-a/trace.perfetto.json",
       "append:/run/trace/run-a/trace.jsonl",
-      "write:/run/trace/run-a/trace.perfetto.json",
-      "append:/run/trace/run-a/trace.perfetto.json",
-      "append:/run/trace/run-a/trace.perfetto.json"
+      "write:/run/trace/run-a/trace.perfetto.json"
     ],
     "b_calls": [
       "append:/run/trace/run-b/trace.jsonl",
-      "write:/run/trace/run-b/trace.perfetto.json",
-      "append:/run/trace/run-b/trace.perfetto.json",
-      "append:/run/trace/run-b/trace.perfetto.json"
+      "write:/run/trace/run-b/trace.perfetto.json"
     ]
   }
 }

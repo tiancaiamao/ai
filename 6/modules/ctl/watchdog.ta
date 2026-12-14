@@ -22,16 +22,24 @@ pub fn reason_str(r) {
   }
 }
 
-fn loop(log_line, names) {
+fn loop(on_crash, log_line, names) {
   receive {
     down.Down(ref, _, reason) -> {
       match dict.get(names, str.from_int(ref)) {
-        option.Some(name) ->
+        option.Some(name) -> {
           let _ = log_line(str.concat("watchdog ", str.concat(name,
             str.concat(" exited reason=", reason_str(reason)))))
+          // 升级（run a1796906 修复）：非 normal 退出（crash/noproc）触发止损回调。
+          // 回调由装配方注入（如 cancel 孤儿 agent + mark run failed）；回调抛错
+          // 不应影响 watchdog 自身存活，但本模块不做 try/catch——回调自身须兜底。
+          let _ = match reason {
+            down.Normal -> 0
+            _ -> on_crash(name)
+          }
+        }
         option.None -> 0
       }
-      loop(log_line, names)
+      loop(on_crash, log_line, names)
     }
   }
 }
@@ -40,10 +48,15 @@ fn loop(log_line, names) {
 // 自己内部做（DOWN 发给 monitor 的调用者）；正常退出也产生 DOWN(normal)，
 // 一并记录——关闭时 acceptor/server 的 normal 退出就是 shutdown 的时间线证据。
 pub fn start(log_line, watches) {
+  start_with(fn(_) { 0 }, log_line, watches)
+}
+
+// start_with：同 start，另注入崩溃回调 on_crash(name)，只在非 normal 退出时触发。
+pub fn start_with(on_crash, log_line, watches) {
   spawn(fn {
     let refs = list.foldl(fn(acc, w) {
       match w { Watch(name, pid) -> dict.insert(acc, str.from_int(monitor(pid)), name) }
     }, dict.str_new(), watches)
-    loop(log_line, refs)
+    loop(on_crash, log_line, refs)
   })
 }

@@ -481,13 +481,19 @@ PY
   assert_contains "$WORK/watch-nopw.log" 'SUDO-NOPW-DONE' 'watch-nopw 最终文本'
   assert_not_contains "$WORK/watch-nopw.log" '0101001' 'watch-nopw 事件流无密文' 'watch-nopw.log'
 
-  # oracle 把 trace.jsonl / messages WAL 列为禁入信道：sweep 对缺失路径静默
+  # oracle 把 trace 文件环 / messages WAL 列为禁入信道：sweep 对缺失路径静默
   # 跳过，故先钉死两者存在且非空，否则 SWEEP-OK 是恒真的。
-  echo "CHECK: 禁入信道存在且非空（trace.jsonl / messages WAL）"
-  local TRACE_PATH WAL_PATH
-  TRACE_PATH="$HOME_DIR/.ai/runs/$RUN_ID/trace.jsonl"
+  echo "CHECK: 禁入信道存在且非空（trace-*.bin / messages WAL）"
+  local TRACE_DIR TRACE_PATH WAL_PATH
+  TRACE_DIR="$HOME_DIR/.ai/runs/$RUN_ID"
+  TRACE_PATH=$(python3 - "$TRACE_DIR" <<'PICK'
+import glob, sys
+files = sorted(glob.glob(sys.argv[1] + '/trace-*.bin'))
+print(files[0] if files else '')
+PICK
+)
   WAL_PATH=$(python3 "$HELPER" pick-wal "$HOME_DIR/.ai/sessions")
-  [ -s "$TRACE_PATH" ] || die "禁入信道断言失效: trace.jsonl 不存在或为空: $TRACE_PATH"
+  [ -n "$TRACE_PATH" ] && [ -s "$TRACE_PATH" ] || die "禁入信道断言失效: trace-*.bin 不存在或为空: $TRACE_DIR"
   [ -s "$WAL_PATH" ] || die "禁入信道断言失效: messages WAL 不存在或为空: $WAL_PATH"
   echo "  ok 禁入信道存在: trace=$TRACE_PATH wal=$WAL_PATH"
 

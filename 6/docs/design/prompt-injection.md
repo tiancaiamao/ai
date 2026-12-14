@@ -127,6 +127,8 @@ turn 2:
 stats 默认路径 `~/.ai/skill-stats.json`；指定 role 时随 role 变化并自动创建空文件（ai6 的 base 见 §10 A7）。
 （`pkg/app/rpc_setup.go:202-215,447`、`pkg/skill/stats.go:53-59`）
 
+文件格式与 Go 实现互通：ai6 读写同一 JSON（`entries` 为 name→条目的对象、`lastUsed`/`lastShown` 为 RFC3339 字符串；decode 兼容旧版数组容器与整数时间戳），因此 ai6 可直接消费 Go 写出的 stats 并按分数排序，其保存的文件也能被 Go `LoadStats` 读回。
+
 ### 4.3 `find_skill` 工具契约
 
 | 参数 / 路径 | 行为 | 原版锚点 |

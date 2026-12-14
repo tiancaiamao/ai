@@ -1146,15 +1146,70 @@ fn run_model_switch_derived() {
       body_has_text(body, js(input_wrap, "system", "")), true)
 }
 
+// W13-M 缺口：/model 斜杠命令只经 commands.run → SetAgentModel 更新 wrapper 活跃 deps，
+// acp_runtime 的 depref 快照不随之刷新，reuse broker 下一 turn 又把旧 deps 投给常驻 actor
+// （旧 base_url + 新 provider key 错配 → transport read failed）。
+fn run_model_slash_switch_live_deps() {
+  let path = "tests/vectors/acp/model-slash-switch-live-deps.json"
+  let v = harness.load_vector(path)
+  let id = harness.vector_id(v)
+  let input = json.object_get(v, "input")
+  let e = json.object_get(v, "expect")
+  let ff = fake_agent.new(input)
+  let deps_static = fake_agent.deps(ff, input)
+  let m2 = config.Model(js(input, "model_b_id", ""), "p2", "url2", "api", 200, 20,
+    false, nil, "")
+  let wrapper = spawn(fn { fake_wrapper_current(deps_static) })
+  let unused1 = fn(_a) { result.Err("unused") }
+  let slash_set_model = fn(_args) {
+    let _ = send(wrapper, deps.SetAgentModel(m2, "key2"))
+    result.Ok("Model: p2/m2")
+  }
+  let cmds = commands.Deps(
+    commands.Read(fn() { nil }, fn() { nil }, fn() { 0 }, fn() { nil },
+      fn() { 0 }, fn() { nil }),
+    commands.Effects(slash_set_model, unused1, unused1, unused1, unused1, unused1,
+      unused1, unused1, unused1, unused1, unused1, unused1, unused1, unused1,
+      unused1, unused1, fn(_name, _args) { result.Err("unused") }, fn() { false },
+      fn(_, default) { default }, fn(_op) { result.Err("unused") }))
+  let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", deps_static,
+    cfg_with_models(), nil, "", cmds, nil)
+  let rt = main.acp_runtime(rd, self())
+  let start_turn = match rt {
+    acp_server.Runtime(_, _, _, _, _, _, st, _, _, _, _, _, _) -> st
+  }
+  let run_command = match rt {
+    acp_server.Runtime(_, _, _, _, _, _, _, _, _, _, rc, _, _) -> rc
+  }
+  let sink = fake_agent.sink(ff)
+  let _ = start_turn(js(input, "session_id", ""), "first", sink)
+  let r1 = wait_events(ff, 4)
+  let _ = run_command("model", "p2/m2")
+  let _ = start_turn(js(input, "session_id", ""), "second", sink)
+  let r2 = wait_events(ff, 8)
+  let bodies = trace_bodies(ff)
+  let first = if null?(bodies) { "" } else { list.nth(bodies, 0) }
+  let second = if list.length(bodies) > 1 { list.nth(bodies, 1) } else { "" }
+  e_bool(id, "两次 turn 事件收敛", r1 && r2, true) +
+    e_int(id, "两次真实 LLM 请求", list.length(trace_pids(ff)),
+      vint(e, "llm_requests", 2)) +
+    e_int(id, "同 sid 单一常驻 actor", list.length(uniq(trace_pids(ff))),
+      vint(e, "pid_count", 1)) +
+    e_str(id, "切换前请求 model（A）", body_model(first), js(e, "first_body_model", "")) +
+    e_str(id, "/model 后请求 model（B）", body_model(second),
+      js(e, "second_body_model", ""))
+}
+
 fn main() {
     let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
     run_skill_prompt_expansion() + run_slash_last_line_conditions() +
     run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
     run_queued_actor_continuity() + run_cancel_same_actor() +
     run_steer_sid_isolation() + run_actor_reap() + run_probe_outcomes() +
-    run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived()
+        run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
+    run_model_slash_switch_live_deps()
   if failures == 0 {
-    print("acp wiring: PASS (16 real-agent scenarios)")
+    print("acp wiring: PASS (17 real-agent scenarios)")
 
     0
   } else {

@@ -1,0 +1,62 @@
+{
+ "id": "scenarios/transport-error-wal",
+ "module": "scenarios",
+ "source": "运行事故 run a1797074491309-66686-1：zai/glm-5.3-flash 网关连续三次在头阶段掐断 TLS，turn 以 error 终态但 error_result 丢弃错误 message，session WAL 完全不可见（seq 直接跳过）；对齐原版 sanitizeMessageForNonSuccessStopReason（pkg/agent/messages.go）：非成功终止的 assistant 消息必须携带失败说明并进持久化；docs/modules/04-session.md R4.12",
+ "normalize": [
+  "drop:ts",
+  "sort:fields",
+  "loopback-port",
+  "fixed:apiKey",
+  "inline:sse"
+ ],
+ "input": {
+  "system": "sys-transport-err",
+  "sessionId": "transport-error-wal",
+  "prompt": "trigger transport error",
+  "tools": [],
+  "now": "2026-12-12T00:00:00Z",
+  "sse_bodies": [
+   "",
+   ""
+  ],
+  "sse_modes": [
+   "reset",
+   "reset"
+  ]
+ },
+ "expect": {
+  "events": [
+   "TurnStart",
+   "Error",
+   "TurnEnd(error)"
+  ],
+  "event_details": [
+   "TurnStart",
+   "Error:unexpected eof before head|transport",
+   "TurnEnd:error"
+  ],
+  "turn_boundaries": [
+   "TurnStart",
+   "TurnEnd(error)"
+  ],
+    "turn_start_count": 1,
+  "turn_end_count": 0,
+  "wal_types": [
+   "msg",
+   "msg"
+  ],
+  "wal_details": [
+   "user|trigger transport error||",
+   "assistant|unexpected eof before head||"
+  ],
+  "wal_tool_names": [
+   "",
+   ""
+  ],
+  "wal_stop_reasons": [
+   "",
+   "stop"
+  ],
+  "llm_calls": 2
+ }
+}

@@ -1,72 +1,64 @@
-# AGENTS.md — ai6 项目共同指令
+# AGENTS.md — `6/`（TinyActor / `ta`）
 
-本文件对所有在本目录工作的 agent（主 agent 与 subagent）生效。开始工作前先读完。
+适用于 `6/` 子树所有 agent；与根 `AGENTS.md` 冲突时以本文件为准。本子树文档/注释用中文，术语保留英文。
+代码：当前 checkout 的 `6/`（相对路径）；Go 参考实现：本仓库根 `../`，只读锚点。历史独立检出路径（如 `~/project/ai6`）已过时。
 
-## 项目目标
+## 现状与过渡
 
-用 TinyActor 重写 `/Users/genius/project/ai`，交付一个日常可用的 agent：
-tmux 下 `serve` / `watch` / `send` / `kill`，带 skills、tools、subagent、
-context compaction、session WAL 与 trace。目录：`/Users/genius/project/ai6`。
+- `docs/design.md` 已 APPROVED，brainstorm hard gate 已过；施工单 `docs/design/GAPS.md`（W1–W9）。
+- Go 版仍生产，TA parity 后停维护；新功能/改行为两边都做、各自跑部分测试，共享契约（ACP/session/prompt/压缩）同步 `docs/` + `6/docs/`，偏离记 `tests/ORIGIN.md`；PR 写明覆盖哪几棵树。
+- 依赖 pin 在 `tinyactor.deps`/`tinyactor.lock`（第 4 列 sha），`vendor/` 生成物不入库；`bin/ai` → `build/ai6.tabc` + `tavm`（`TINYACTOR_HOME` → PATH → `vendor/tinyactor`）。
+- TinyActor 语言摩擦记到 `tiancaiamao/tinyactor` 的 `docs/ux-log.md`，不在本目录堆 workaround；通用库上移标准库。
+- 复现优先假 LLM / 离线 smoke，不用真实会话和模型做日常回归。
 
-## 硬门（brainstorm 纪律）
+## 必读（按顺序）
 
-- **`docs/design.md` 标记 DRAFT 且用户未明确批准前，禁止写 ai6 的实现代码**
-  （`src/`、`tests/*.ta`、`bin/` 等）。可以写文档、计划、审计、独立基础库。
-- 用户已授权在独立仓库 `/Users/genius/project/tinyactor`（及 `tinyactor-pkgs`）
-  补基础库；那里的工作不受 ai6 实现门限制。
-- 遇到 TinyActor 语言摩擦，记录到
-  `/Users/genius/project/tinyactor/docs/ux-log.md`，不在 ai6 里堆 workaround。
+`docs/design.md` → `docs/design/README.md` + 相关 `docs/design/*.md` → `docs/upstream/DECISIONS.md`（Q1–Q7，**冲突以此为准**）→ `docs/design/GAPS.md` → `docs/modules/README.md` + 相关模块文档 → `tests/ORIGIN.md`（向量来源/归一化）→ `docs/analysis-acp-context-loss-and-architecture-deviation.md`。
 
-## 必读文档（按顺序）
+## 架构纪律（旧稿作废）
 
-1. `docs/design.md` — 总体架构与 P0 验收场景。
-2. `docs/modules/README.md` — 模块索引与「规则 → 向量」约定。
-3. 与你任务相关的 `docs/modules/*.md` — 每个模块的可观测边界、契约、规则、向量。
-4. `/Users/genius/project/ai` 对应源码只在需要锚点时只读查阅；不修改。
+- 单内核、长寿命 agent：每进程一个 App + 一个共享 Agent（DECISIONS Q1）；不要每 turn/prompt 新建 actor。`session/prompt` 只投递，`session/load` 按上次 compaction 点水合；ACP 路径「每 prompt 新建、messages 空」是已知失忆根因。
+- ACP 是唯一控制协议（D8）：`Conn` 抽象 stdio/Unix socket，`ls/send/watch/kill` 也是 ACP client（`~/.ai/runs/<id>/control.sock`）；禁止新增 ctl 自有 JSONL 信封。
+- 会话（D9/D11）：`~/.ai` base，sanitize/header/entry/`meta.json` 逐字对齐原版；lazy 加载；不做 fork/rewind/entry 树。
+- 压缩（D10）：真 ask-LLM、canary、官方模板、归档分页、`compaction_hint`、按 token 切分；禁止简化版。
+- prompt 前缀（D11）：按 session+workspace 冻结，skills 先于 instructions，`runtime_state` 等易变量只在前缀后。
+- 不做 hooks/middlewares（D12，含 `destructive_guard`）；`allowedRoots` 收紧是有意偏离，必须登记 `tests/ORIGIN.md`。
+- 依赖单向：`common ← config/llm/tools/trace ← context ← agent ← acp/ctl ← CLI`，无环；副作用注入窄接口，actor 只持 `Pid`。
+- agent loop 双层：内层工具回合（LLM 流→聚合 tool_call→并发执行→回喂→再 LLM，不发 `TurnEnd`）；外层完整 turn（prompt 队列 + cancel，恰好一个 `TurnEnd`，写最终 WAL，唤醒 `send --wait`）。`--max-turns` 已移除。
+- 改契约顺序：契约 → `DECISIONS` → `ORIGIN` 候选 → 实现；不得只改代码。
+- 默认以 Go 版既有行为为准；任何偏离写 `tests/ORIGIN.md`（来源+理由），不得称「等价」。
 
-## 默认取舍原则
+## 命令（在 `6/` 下）
 
-- 用户未明确指定且我拿不准时，**以原版 ai 的既有行为为准**，以 `/Users/genius/project/ai` 的源码与文档为锚点。
-- 任何有意的偏离必须写进 `tests/ORIGIN.md`，注明来源与理由；不得把偏离当成「与原版等价」。
+Targets: `build`, `test`, `test-module M=<name>`, `test-scenarios`, `smoke`, `smoke-real`,
+`test-acp`, `test-e2e [CASES="..."]`, `check-real`, `origin-check`, `test-gate-integrity`,
+`test-corpus`, `trace-decode`, `vendor`.
 
-## 架构纪律
+`test`/`test-module`/`test-scenarios` 带 watchdog（缺 `timeout`/`gtimeout` 显式失败）；`smoke` 离线 fake LLM，`smoke-real` 需 `~/.ai/auth.json`，`test-corpus` 只读真实 sessions。
 
-- **actor 模型**：一个 session 一个 agent actor，独占 `messages` / queue /
-  cancel 状态；llm stream、tool exec、trace、session 都是被注入的窄接口，
-  由 deps 创建 actor，agent 只持有 Pid。agent 源码禁止直接出现
-  `tcp.connect` / `os.read_file` / `process.run` / 文件句柄操作。
-- **agent loop 是双层**：
-  - 内层「工具回合循环」：LLM 流 → 聚合 tool_call → 并发执行 → 回喂结果
-    → 再次 LLM；直到 LLM 给出无 tool_call 的最终响应。内层**不发 TurnEnd**。
-  - 外层「完整 turn 循环」：管 prompt 队列与 cancel，内层结束后**恰好发一个
-    `TurnEnd(reason)`**，写最终 WAL，唤醒 `send --wait` 的等待者。
-  - `maxTurns`（默认 0 = 不限）计的是内层工具回合数，不是外层 turn 数。
-- 模块依赖单向：`common ← llm / tools / trace ← agent ← ctl ← CLI`，无环。
-  所有副作用通过 `Deps` 注入，测试里可替换为 fake。
-- 通用基础能力（数据结构、json 等跨项目复用的）放 TinyActor 仓库标准库，不在 ai6 里手写第二份；单项目使用的模块不进标准库，放项目内（用户决策：标准库只收最通用内容；如 `modules/llm/wire/{sse,chunked}.ta` 只服务 ai6 的流式解码，不申请上移）。
+部分测试（本地开发默认）：
 
-## 验证纪律
+```bash
+make test-module M=agent                                   # tests/agent_test.ta
+make test TESTS="tests/agent_test.ta tests/llm_test.ta"    # 覆盖 TESTS
+TEST_JOBS=1 make test TESTS="tests/agent_test.ta"          # 单 worker 查并发踩踏
+```
 
-- 先证据后代码：每条行为规则必须有可观察向量；向量来源写入
-  `tests/ORIGIN.md`（来源：原项目测试 / 设计推导 / 用户验收场景）。
-- 三层门：L1 模块独立测试（`make test-module M=<name>`）、L2 内核场景
-  （fake LLM/tools，`make test-scenarios`）、L3 真实 smoke
-  （`serve/watch/send/kill` 跑一个读代码→改文件→跑测试的任务）。
-- 不写「自洽但不等价」的测试：断言必须来自原项目行为或明确写进设计文档的推导。
-- 测试失败时报告真实命令、退出码、关键输出；不要改断言让它变绿。
+仍带 origin-check + E2E skip 门；`TA_LOOSE=1` 绿不算可复现证据。`tests/tmp` 文件加 `monotonic_ms` 后缀或独占名，否则 pool 互踩（`tests/pool.sh`）。
 
-## Subagent 纪律
+## 验证与交付
 
-- 同时运行的 subagent ≤ 5（provider 限流）。
-- `ai serve` 必须用 tmux 后台；spawn 时登记 `~/.ai/runs/$RUN_ID/subagent`；
-  任务结束/失败都要 `ai kill` 并只清理 `agent-$RUN_ID-*` session。
-- 长输出任务要求在任务书里指定结果文件路径，回报写文件而不是长 stdout。
-- **审计/核对类 subagent 只读**：可以写独立报告文件，禁止修改
-  `docs/design.md`、`docs/modules/*.md` 或任何实现文件。
-- 子 agent 不得自行派出孙 agent，除非任务书明确授权。
+每条行为规则必须有向量；来源仅 `原源码`（路径+行号/符号）、`实测`（真实命令）、`规格推导`（依据），收在 `tests/ORIGIN.md`。断言不得自洽但不等价。失败如实报命令/退出码/输出，不改断言求绿。
+交付前：`make build test test-scenarios smoke origin-check`；再按需 `smoke-real` / `test-acp` / `test-e2e` / `check-real`。单模块绿 ≠ 交付绿。
 
-## 风格
+## 维护 / Git
 
-- 文档用中文，代码注释用中文；术语保留英文原名（如 `TurnEnd`、`Deps`）。
-- 改动要小而可归因：每个 changed line 都能追溯到某个规则/向量/用户请求。
-- 不擅自「顺手改进」无关代码；发现死代码或疑点先报告。
+根 `AGENTS.md` 的分支/PR/审计规则适用（不提交 `main`，worktree + feature branch，`reclaim-entropy` + append-only `docs/simplification-notes.md`）。
+TA 依赖升级 `tinyactor vendor --update` + 提交新 lock；`ta-gate` 漂移按提示重装到 lock sha 或在 vendor 树重解析，不要改目录名蒙混。
+CI `ta-tests` 跑 vendor/build/trace-decode/test/test-scenarios/smoke（`AI6_SMOKE_SLOW=8`）；`check-real`/`test-e2e`/`test-corpus` 手工按需要跑。无发布流程，不打 tag/加版本号。
+本地闭环：`make build` → `bin/ai --help` → `bin/ai serve --id <id> --id-file <path>`（`--role coder`/`--input-file f`）→ `bin/ai watch --id <id> [--follow --pretty]` / `send --id <id> --wait "text"` / `kill <id>`；`bin/ai acp` 是 stdio NDJSON。
+
+## Subagent / 风格
+
+并发 ≤ 5；`ai serve` 用 tmux 后台，spawn 登记 `~/.ai/runs/$RUN_ID/subagent`，结束/失败都 `ai kill`，只清 `agent-$RUN_ID-*`。长输出指定结果文件路径。审计/核对类只读，可写独立报告，禁改设计/ORIGIN/实现。子 agent 不得自派孙 agent（除非明确授权）。
+改动小而可归因；不顺手改无关代码，疑点先报告。

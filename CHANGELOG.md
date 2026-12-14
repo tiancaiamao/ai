@@ -3,6 +3,33 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Unified process-level trace stream (2026-12)
+
+**What changed**: ai6 no longer owns a trace pipeline. `modules/trace` is a
+stateless library (`types`, `sink`, `config`) that serializes business events into
+an opaque JSON payload and hands them to tinyactor's process-wide trace sink;
+the `actor`, `spans` table, jsonl writer, and Perfetto segment/exporter actors
+are gone. Runtime (`sched`/`gc`) and business events share one binary file ring
+and one decoder. `/set trace-events` is now a two-layer gate: business selectors
+are filtered in the TA emit closure, runtime groups in the C sink, and runtime
+groups stay factory-off so `all`/`default` cannot enable them implicitly. Span
+handles carry their own name/category/parent, so no lookup state is needed for
+end events. `flush()` is only called before test assertions, at ctl shutdown, and on
+`ai acp` stdio EOF; turn boundaries no longer flush. Fields over 60 KiB are
+clipped before the sink's ~64 KiB payload cap so large request bodies are
+recorded as truncated instead of silently dropped, and non-zero `dropped()`
+counts are reported at shutdown. Assertions now decode `trace-*.bin` with
+`tools/trace_decode`, which also produces the Perfetto wrapper offline.
+
+**Why**: The old flush path rebuilt Perfetto from the jsonl on every turn, and
+its segmented export needed a state cursor and a separate exporter actor to
+avoid blocking the sink during multi-minute exports. Moving durability to a
+single-writer runtime sink removes that write amplification and the
+owner/exporter split by construction, and gives runtime and business events one
+ordered stream instead of a post-hoc join. The decoder becomes the single
+format boundary, so format changes fail loudly instead of silently changing
+byte contracts.
+
 ## ai6 trace parity with the Go agent (2026-12)
 
 **What changed**: ai6's trace stream now matches the Go agent's observable shape
@@ -23,8 +50,37 @@ truncation made request bodies unusable, the X-only tool event lost the call
 arguments and error state present in the Go trace, and without prompt-level
 spans there was no way to tell which turns belonged to one user prompt. File
 rotation, prompt-based file naming, and the trace actor's unbounded event
-retention were deliberately left out and tracked separately; they need a
+retention were deliberately left out of the event-shape change (segmented
+perfetto export is covered in the next section); they need a
 storage/lifecycle design rather than an event-shape change.
+
+## Bounded perfetto export via segmented parts (2026-12)
+
+**What changed**: ai6's `flush` no longer rebuilds `trace.perfetto.json` from
+the first byte of `trace.jsonl` on every turn boundary. `trace.jsonl` remains
+the single source of truth; the derived Perfetto view is now split into
+independently valid `{"traceEvents":[...]}` files — `trace.perfetto.json` is
+segment 0 and later segments are `trace.perfetto.part-<n>.json`. A small
+`trace.perfetto.state` cursor records the byte offset where the current segment
+starts and its index, and is written only when a segment seals. Each flush
+streams from that offset to EOF, rewrites only the current segment in a single
+write, and stops at a line boundary once the configured size is reached; work
+per flush is bounded by the segment size rather than by total run history.
+Restarting the process replays the current segment from the state cursor, so
+recovery is idempotent and earlier segments are never rewritten. The segment
+size is injected through `TraceDeps` (4 MB in production, small in golden
+vectors), and non-serve startup clears the cursor along with the jsonl.
+
+**Why**: The full rebuild made flush cost and written bytes grow linearly with
+session length, so long runs spent increasing time rewriting history that
+never changes. Incremental appends were rejected because the Fs primitive has
+no positional write and a completion marker would have to be rewritten across
+segment boundaries; a state cursor plus whole-segment rewrite fits the existing
+primitives while keeping every exported file valid at any flush point. Going
+through tinyactor's Fs layer rather than adding `write_at` upstream keeps the
+VM boundary unchanged.
+
+
 
 ## Removal of the `--max-turns` turn limit (2026-11)
 

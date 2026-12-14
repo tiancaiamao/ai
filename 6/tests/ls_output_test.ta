@@ -1,0 +1,338 @@
+// tests/ls_output_test.ta — `ai ls` 输出面对齐原版的回归门（F-GS7-1）。
+// 输入 run.json / events.jsonl 用 fake CtlDeps(fs) 完整重建，不碰真实 HOME / PID；
+// 断言逐字来自原版 2026-12-10 隔离 HOME 实测（tests/vectors/ctl/ls-output-parity.json）：
+// 表头/列宽/ANSI 色/truncateStr/formatAge 与 --json 的 RunMeta+age+status+end 字段序。
+
+import "ai6:modules/ctl/ls" as lsctl
+import "ai6:modules/ctl/paths" as paths
+import "ai6:modules/ctl/types" as ctl
+import "ai6:modules/commands" as commands
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// ---------- 最小 fake：单 actor recorder，同步回信（同 tests/ctl_test.ta 形制） ----------
+
+type RecMsg { RecordOp(kind : String, path : String, detail : String, reply) }
+type SnapMsg { FetchSnap(reply) }
+type ResetMsg { ResetCalls(reply) }
+type SnapState { SnapState(calls : List(String), files) }
+
+fn recorder(files, calls) {
+  receive {
+    RecordOp(kind, path, detail, reply) -> {
+      let call = str.join([kind, path, detail], "|")
+      // 按调用序尾插，保证 lines_of 的时间顺序与真实输出一致。
+      if kind == "read" {
+        let _ = send(reply, option.unwrap_or(nil, dict.get(files, path)))
+        recorder(files, list.append(calls, cons(call, nil)))
+      } else if kind == "write" {
+        let _ = send(reply, 0)
+        recorder(dict.insert(files, path, detail), list.append(calls, cons(call, nil)))
+      } else if kind == "rename" {
+        let content = option.unwrap_or(nil, dict.get(files, path))
+        let moved = if null?(content) { files } else {
+          dict.remove(dict.insert(files, detail, content), path)
+        }
+        let _ = send(reply, 0)
+        recorder(moved, list.append(calls, cons(call, nil)))
+      } else if kind == "mkdir" {
+        let _ = send(reply, 0)
+        recorder(files, list.append(calls, cons(call, nil)))
+      } else if kind == "list" {
+        let names = dirs_in(files, str.concat(path, "/"))
+        let _ = send(reply, str.join(names, "\n"))
+        recorder(files, list.append(calls, cons(call, nil)))
+      } else if kind == "alive_hit" || kind == "alive_miss" {
+        let _ = send(reply, kind == "alive_hit")
+        recorder(files, list.append(calls, cons(call, nil)))
+      } else if kind == "pid_start" {
+        let _ = send(reply, 1796925768)
+        recorder(files, list.append(calls, cons(call, nil)))
+      } else if kind == "now" {
+        let _ = send(reply, detail)
+        recorder(files, list.append(calls, cons(call, nil)))
+      } else {
+        let _ = send(reply, 0)
+        recorder(files, list.append(calls, cons(call, nil)))
+      }
+    }
+    FetchSnap(reply) -> {
+      let _ = send(reply, SnapState(calls, files))
+      recorder(files, calls)
+    }
+    ResetCalls(reply) -> {
+      let _ = send(reply, 0)
+      recorder(files, nil)
+    }
+  }
+}
+
+fn entry_component(prefix, path) {
+  if str.index_of(path, prefix) != 0 { "" } else {
+    let rest = str.substr(path, str.length(prefix), str.length(path) - str.length(prefix))
+    let slash = str.index_of(rest, "/")
+    if slash > 0 { str.substr(rest, 0, slash) } else { "" }
+  }
+}
+
+fn dirs_in(files, prefix) {
+  list.foldl(fn(acc, p) {
+    let d = entry_component(prefix, p)
+    if str.length(d) > 0 && list.member(d, acc) == false { cons(d, acc) } else { acc }
+  }, nil, dict.keys(files))
+}
+
+fn snap_calls(rec) {
+  let _ = send(rec, FetchSnap(self()))
+  receive { SnapState(calls, _) -> calls }
+}
+
+fn reset_calls(rec) {
+  let _ = send(rec, ResetCalls(self()))
+  receive { _ -> 0 }
+}
+
+fn files_from(v) {
+  if json.is_object(v) {
+    dict.str_from_list(list.map(fn(f) {
+      dict.Entry(json.string_value(json.field_key(f)),
+        json.string_value(json.field_value(f)))
+    }, json.object_fields(v)))
+  } else { dict.str_from_list(nil) }
+}
+
+// input.runs: {<id>: {pid, cwd, status, started_at, name, pid_start_time, events, ...}}
+// → fake FS 路径字典：<runs_root>/<id>/run.json 与 events.jsonl。向量采集时全部
+// running（原版 ls 读时刻的落盘态）；events 字段展开成独立文件。
+fn pre_reconciled(home, runs_v) {
+  let root = str.concat(paths.runs_root(home), "/")
+  list.foldl(fn(acc, f) {
+    let id = json.string_value(json.field_key(f))
+    let meta = json.field_value(f)
+    let body_fields = list.filter(fn(e) {
+      json.string_value(json.field_key(e)) != "events"
+    }, json.object_fields(meta))
+    let body = json.JObj(dict.str_from_list(list.map(fn(e) {
+      dict.Entry(json.string_value(json.field_key(e)), json.field_value(e))
+    }, body_fields)))
+    let with_id = json.JObj(dict.insert(dict.insert(json.object_dict(body),
+      "id", json.JStr(id)), "finished_at", json.JInt(0)))
+    let run_path = str.concat(root, str.concat(id, "/run.json"))
+    let ev_path = str.concat(root, str.concat(id, "/events.jsonl"))
+    let ev = js(meta, "events", "")
+    dict.insert(dict.insert(acc, run_path, json.write(with_id)),
+      ev_path, ev)
+  }, dict.str_new(), json.object_fields(runs_v))
+}
+
+fn strings(v) {
+  list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } },
+    json.array_items(v))
+}
+
+fn js(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_string(x) { json.string_value(x) } else { default }
+  } else { default }
+}
+
+fn ji(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_int(x) { json.int_value(x) } else { default }
+  } else { default }
+}
+
+// ---------- fake CtlDeps：fs / alive / pid_start 走 recorder，其余纯常量 ----------
+
+fn fake_deps(rec, home, alive_pids, now_sec) {
+  let alive_set = str.concat(str.concat(",", alive_pids), ",")
+  let read = fn(path) {
+    let _ = send(rec, RecordOp("read", path, "", self()))
+    receive { t -> t }
+  }
+  let write = fn(path, content) {
+    let _ = send(rec, RecordOp("write", path, content, self()))
+    receive { _ -> 0 }
+  }
+  let mkdir_p = fn(path) {
+    let _ = send(rec, RecordOp("mkdir", path, "", self()))
+    receive { _ -> 0 }
+  }
+  let rename = fn(old, new) {
+    let _ = send(rec, RecordOp("rename", old, new, self()))
+    receive { _ -> 0 }
+  }
+  let list_dir = fn(path) {
+    let _ = send(rec, RecordOp("list", path, "", self()))
+    receive { t -> str.split(t, "\n") }
+  }
+  let alive = fn(pid) {
+    let hit = str.index_of(alive_set, str.concat(str.concat(",", str.from_int(pid)), ",")) >= 0
+    let kind = if hit { "alive_hit" } else { "alive_miss" }
+    let _ = send(rec, RecordOp(kind, str.from_int(pid), "", self()))
+    let b = receive { b -> b }
+    b
+  }
+  let pid_start = fn(pid) {
+    let _ = send(rec, RecordOp("pid_start", str.from_int(pid), "", self()))
+    receive { n -> n }
+  }
+  let ops = ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, alive,
+    fn(_, _) { true }, fn(_, _) { 0 }, fn(_) { commands.Fail("unused") },
+    fn(_) { commands.Fail("unused") }, fn(_) { "" })
+  ctl.CtlDeps(home, ctl.Fs(read, write, mkdir_p, rename, list_dir),
+    ctl.Proc(fn(_) { ctl.ProcOutcome(code: 0, stdout: "", stderr: "", timedOut: false) }),
+    fn { "" }, fn { now_sec }, fn { "/tmp/ai6-cwd" }, pid_start, fn { "x" }, fn { 0 },
+    fn { 26000 }, fn(_) { 0 }, fn(_, _) { 0 }, fn(_) { 0 },
+    fn(line) {
+      let _ = send(rec, RecordOp("print", "", line, self()))
+      receive { _ -> 0 }
+    },
+    fn(_, _) { 0 }, fn(_) { 0 }, fn(_, _) { ctl.Socket("") },
+    fn(_, _) { 0 }, fn(_) { 0 }, ops)
+}
+
+
+// 连续两次 --json 输出都在 print 调用里，逐次 run_view 只产生一条多行输出；
+// 取最近一次 run_view 的全部 print 行拼回 JSON 文本。
+fn json_text_of(calls) {
+  let printed = lines_of(calls)
+  str.join(printed, "\n")
+}
+
+fn snap_file(rec, path) {
+  let _ = send(rec, FetchSnap(self()))
+  receive { SnapState(_, files) -> option.unwrap_or(nil, dict.get(files, path)) }
+}
+
+fn vec_str(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), got, want)
+}
+
+// 列表 → [(i, x), ...] 下标对。
+fn indexed(xs) {
+  list.zip(list.range(0, list.length(xs)), xs)
+}
+
+// ---------- 断言助手 ----------
+
+fn label(v, path, what) {
+  str.concat(harness.vector_id(v),
+    str.concat(" (", str.concat(path, str.concat("): ", what))))
+}
+
+fn lines_of(calls) {
+  list.foldl(fn(acc, c) {
+    if str.index_of(c, "print||") == 0 {
+      list.append(acc, cons(str.substr(c, 7, str.length(c) - 7), nil))
+    } else { acc }
+  }, nil, calls)
+}
+
+fn vec_list(v, path, what, got, want) {
+  harness.expect_str(label(v, path, what), str.join(got, "|"), str.join(want, "|"))
+}
+
+fn vec_bool(v, path, what, got, want) {
+  harness.expect_bool(label(v, path, what), got, want)
+}
+
+fn vec_int(v, path, what, got, want) {
+  harness.expect_int(label(v, path, what), got, want)
+}
+
+fn items_of(out) {
+  match json.try_parse(out) {
+    result.Err(_) -> nil
+    result.Ok(v) -> if json.is_array(v) { json.array_items(v) } else { nil }
+  }
+}
+
+// --json：id/status 列表 + end 有无与 success 布尔逐条断言（AGE 逐字断言在表格里做）。
+fn check_json(v, path, what, out, ids, statuses, ends) {
+  let items = items_of(out)
+  let got_ids = list.map(fn(x) { js(x, "id", "<missing>") }, items)
+  let got_statuses = list.map(fn(x) { js(x, "status", "<missing>") }, items)
+  let base = vec_list(v, path, str.concat(what, " ids"), got_ids, ids) +
+    vec_list(v, path, str.concat(what, " statuses"), got_statuses, statuses)
+  base + check_ends(v, path, what, ends, indexed(items), 0)
+}
+
+// ends: 向量期望；pairs: (下标, 实际 entry) 对；逐条断言 end 的有无与 success/error。
+fn check_ends(v, path, what, ends, pairs, acc) {
+  match pairs {
+    nil -> acc
+    cons(p, rest) -> {
+      let idx = match p { list.Zip(l, _) -> l }
+      let item = match p { list.Zip(_, r) -> r }
+      let want_end = list.nth(ends, idx)
+      let e = json.object_get(item, "end")
+      let has_end = null?(e) == false && json.is_object(e) && json.is_null(e) == false
+      let tag = str.concat(str.concat(what, " end["), str.concat(str.from_int(idx), "]"))
+      let acc2 = acc + (match want_end {
+        json.JNull -> vec_bool(v, path, str.concat(tag, " absent"), has_end == false, true)
+        _ -> vec_bool(v, path, str.concat(tag, " found"), has_end, true) +
+          vec_bool(v, path, str.concat(tag, " success"),
+            if has_end { json.bool_value(json.object_get(e, "success")) } else { false },
+            json.bool_value(json.object_get(want_end, "success"))) +
+          (if has_end && json.bool_value(want_end) == false {
+            vec_str(v, path, str.concat(tag, " error"),
+              js(e, "error", ""), json.string_value(json.object_get(want_end, "error")))
+          } else { 0 })
+      })
+      check_ends(v, path, what, ends, rest, acc2)
+    }
+  }
+}
+
+pub fn main() {
+  let v = harness.load_vector("tests/vectors/ctl/ls-output-parity.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let home = js(input, "home", "")
+  let now_sec = match str.parse_int(js(input, "now", "0")) {
+    result.Ok(n) -> n
+    result.Err(_) -> 0
+  }
+  // 预对账 fixture：runs 里的每个 run 展开成 <runs_root>/<id>/run.json + events.jsonl，
+  // 全部 running（原版 ls 在读时刻的落盘态）；dead-run 的 pid 不在 alive_pids，触发写穿 failed。
+  let rec = spawn(fn { recorder(pre_reconciled(home, json.object_get(input, "runs")), nil) })
+  let deps = fake_deps(rec, home, "49101", now_sec)
+
+  // 表格输出（default：只列 running/idle/error；AGE 由固定 now 派生，逐字无漂移）。
+  let _ = lsctl.run_view(deps, lsctl.LsOpts(false, false))
+  let table = lines_of(snap_calls(rec))
+  let f1 = vec_list(v, "default", "table", table, strings(json.object_get(expect, "default_table")))
+
+  // --all 表格。
+  reset_calls(rec)
+  let _ = lsctl.run_view(deps, lsctl.LsOpts(true, false))
+  let table_all = lines_of(snap_calls(rec))
+  let f2 = vec_list(v, "all", "table", table_all, strings(json.object_get(expect, "all_table")))
+
+  // --json：字段 id/pid/cwd/started_at/finished_at/name/parent_run/pid_start_time/age/status/end。
+  reset_calls(rec)
+  let _ = lsctl.run_view(deps, lsctl.LsOpts(false, true))
+  let out_json = json_text_of(snap_calls(rec))
+  let f3 = check_json(v, "json", "json", out_json,
+    strings(json.object_get(expect, "json_ids")),
+    strings(json.object_get(expect, "json_statuses")),
+    json.array_items(json.object_get(expect, "json_end")))
+
+  // 全存活采集窗：无 PID 死亡 → 零写穿（原版 IsRunning=true 跳过 reconcile）；
+  // 五个 run 的 run.json 内容不被 ls 改动。
+  let writes = list.foldl(fn(acc, c) {
+    if str.index_of(c, "write|") == 0 { list.append(acc, cons(c, nil)) } else { acc }
+  }, nil, snap_calls(rec))
+  let f4 = vec_int(v, "reconcile", "no write-through when all pids alive",
+    list.length(writes), 0)
+
+  harness.finish("ls_output", f1 + f2 + f3 + f4)
+}
