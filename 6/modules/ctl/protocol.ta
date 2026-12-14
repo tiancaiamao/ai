@@ -111,6 +111,12 @@ pub fn event_to_json(event) {
       dict.Entry("message", json.JStr(msg)),
       dict.Entry("stack", json.JStr(stack))
     ])
+    // LlmRetry（issue #514）：agent 的观察面事件，ctl 只做无损透传（meta 已是
+    // 结构化 JSON），既保证 match 穷尽，也让 watch 端能看到重试。
+    types.LlmRetry(meta) -> obj([
+      dict.Entry("type", json.JStr("LlmRetry")),
+      dict.Entry("meta", meta)
+    ])
   }
 }
 
@@ -141,6 +147,8 @@ pub fn event_from_json(v) {
     result.Ok(types.CompactionEnd(js(v, "summary", "")))
   } else if t == "Error" {
     result.Ok(types.Error(js(v, "message", ""), js(v, "stack", "")))
+  } else if t == "LlmRetry" {
+    result.Ok(types.LlmRetry(json.object_get(v, "meta")))
   } else {
     result.Err(str.concat("unknown event type: ", t))
   }

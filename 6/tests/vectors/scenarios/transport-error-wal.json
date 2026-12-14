@@ -27,11 +27,13 @@
  "expect": {
   "events": [
    "TurnStart",
+   "LlmRetry",
    "Error",
    "TurnEnd(error)"
   ],
   "event_details": [
    "TurnStart",
+   "LlmRetry:1/1/50000000/transport/head/false",
    "Error:unexpected eof before head|transport",
    "TurnEnd:error"
   ],
@@ -39,7 +41,7 @@
    "TurnStart",
    "TurnEnd(error)"
   ],
-    "turn_start_count": 1,
+  "turn_start_count": 1,
   "turn_end_count": 0,
   "wal_types": [
    "msg",

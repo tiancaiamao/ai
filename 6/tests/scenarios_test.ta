@@ -125,6 +125,7 @@ fn event_label(event) {
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
+    types.LlmRetry(_) -> "LlmRetry"
     types.Error(_, _) -> "Error"
   }
 }
@@ -145,6 +146,13 @@ fn event_detail(event) {
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
+    // url 含 loopback 临时端口，provider/model/api 由 llm 层向量覆盖；
+    // 场景向量只断言决策点本身（与 tests/llm_test.ta 的 retry: 字符串同构）。
+    types.LlmRetry(meta) -> str.concat("LlmRetry:",
+      str.join([str.from_int(ji(meta, "attempt", 0)),
+        str.from_int(ji(meta, "maxRetries", 0)),
+        str.from_int(ji(meta, "delay", 0)), js(meta, "errorType", ""),
+        js(meta, "phase", ""), bool_text(jb(meta, "emitted", false))], "/"))
     types.Error(msg, stack) -> str.concat("Error:", str.concat(msg, str.concat("|", stack)))
   }
 }
@@ -220,6 +228,81 @@ fn trace_label(e) {
 
   str.join([trace.name(e), trace.phase(e), trace.span_id(e),
     trace.parent_span_id(e), shown], "|")
+}
+
+// ---- llm_retry（issue #514）：重试决策点在 trace 与 ACP 两个平面上的一致性 ----
+// agent 侧只看得到"排上了"的重试（outcome=scheduled），trace 里还多一条
+// outcome=exhausted——那是终态，UI 由随后的 _error 呈现。断言：
+//   1) 可见的 LlmRetry 事件条数 == trace 里 outcome=scheduled 的 instant 条数；
+//   2) 每条 instant 的字段完整（attempt/max_retries/phase/provider/model/api/url），
+//      否则事后无法回答"重试打到哪个端点、第几次、退避多久"。
+fn is_retry_event(e) {
+  match e {
+    types.LlmRetry(_) -> true
+    _ -> false
+  }
+}
+
+fn retry_instant_fields(e) {
+  let f = json.JObj(trace.fields(e))
+  [trace.name(e), trace.phase(e), js(f, "outcome", ""),
+    str.from_int(ji(f, "attempt", 0)), str.from_int(ji(f, "max_retries", 0)),
+    str.from_int(ji(f, "backoff_ms", 0)), bool_text(jb(f, "emitted", false)),
+    js(f, "error_type", ""), js(f, "phase", ""), js(f, "provider", ""),
+    js(f, "model", ""), js(f, "api", ""), js(f, "url", "")]
+}
+
+fn non_empty(xs) {
+  list.foldl(fn(ok, x) { ok && str.length(x) > 0 }, true, xs)
+}
+
+// TUI 只读这五个键（subcommand/run/tui/event_parser.go:667-699），类型错了会
+// 静默丢事件，所以逐个校验类型而不是"有键即可"。
+fn retry_meta_tui_ok(e) {
+  match e {
+    types.LlmRetry(meta) ->
+      json.is_int(json.object_get(meta, "attempt")) &&
+      json.is_int(json.object_get(meta, "maxRetries")) &&
+      json.is_int(json.object_get(meta, "delay")) &&
+      json.is_string(json.object_get(meta, "errorType")) &&
+      json.is_string(json.object_get(meta, "error"))
+    _ -> true
+  }
+}
+
+fn retry_event_delay(e) {
+  match e {
+    types.LlmRetry(meta) -> str.from_int(ji(meta, "delay", 0))
+    _ -> ""
+  }
+}
+
+fn instant_delay_ns(f) {
+  str.from_int(str.to_int(list.nth(f, 5)) * 1000000)
+}
+
+fn check_retry_trace(v, path, events, traces) {
+  let visible = list.length(list.filter(is_retry_event, events))
+  let shown = list.map(retry_instant_fields,
+    list.filter(fn(e) { trace.name(e) == "llm_retry" }, traces))
+  let scheduled = list.filter(fn(f) {
+    list.nth(f, 2) == "scheduled" && list.nth(f, 1) == "I"
+  }, shown)
+  let complete = list.filter(fn(f) {
+    (list.nth(f, 2) == "scheduled" || list.nth(f, 2) == "exhausted") &&
+      non_empty([list.nth(f, 0), list.nth(f, 7), list.nth(f, 8),
+        list.nth(f, 9), list.nth(f, 10), list.nth(f, 11), list.nth(f, 12)])
+  }, shown)
+  vec_int(v, path, "llm_retry: visible events == scheduled instants",
+    visible, list.length(scheduled)) +
+    vec_int(v, path, "llm_retry: every instant carries full fields",
+      list.length(complete), list.length(shown)) +
+    vec_int(v, path, "llm_retry: _meta carries TUI-typed keys",
+      list.length(list.filter(retry_meta_tui_ok, list.filter(is_retry_event, events))),
+      visible) +
+    vec_list(v, path, "llm_retry: ACP delay (ns) == trace backoff_ms * 1e6",
+      list.map(retry_event_delay, list.filter(is_retry_event, events)),
+      list.map(instant_delay_ns, scheduled))
 }
 
 fn split_lines(text, acc) {
@@ -368,7 +451,9 @@ fn scenario_deps(ff, agent_input, port) {
           str.concat("http://127.0.0.1:", str.from_int(port)), api,
           cw, mt, reasoning, minput, name)
                 let llmDeps = llm.LLMDeps(scenario_connect, scenario_read, scenario_write,
-          scenario_close, fn(_ms) { 0 }, fn() { time.now_ms() }, "sk-scenario", 0, 0, 0)
+          // base delay 50ms: the sleep is a no-op here, but a non-zero backoff makes
+          // the ACP "delay" (ns) field observable end to end (issue #514).
+          scenario_close, fn(_ms) { 0 }, fn() { time.now_ms() }, "sk-scenario", 50, 0, 0)
 
         let stream = fn(req, target) { client.stream(req, target, llmDeps) }
         types.Deps(stream, toolExec, fn(_system, messages) { messages },
@@ -535,6 +620,7 @@ fn run_scenario(path) {
         } else { 0 }) +
         check_forbidden(vec, path, e, requests) +
         vec_int(vec, path, "llm_calls", list.length(records), ji(e, "llm_calls", 0)) +
+        check_retry_trace(vec, path, events, fake_agent.trace_events(ff)) +
         cleanup
     }
   }

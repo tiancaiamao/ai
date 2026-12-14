@@ -2130,6 +2130,11 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
         started, now(), chunk_timeout, total_timeout, with_reason)
       llm.ToolCallDelta(_, _, _, _) -> llm_collect(pid, text, thinking, now,
         started, now(), chunk_timeout, total_timeout, with_reason)
+      // Retry：重试决策点（issue #514）。collector 只关心最终文本，重试不结束
+      // 收集；重置 chunk 计时锚点，避免退避 sleep 吃掉上限被误判超时。
+      // 必须显式成臂：落到 catch-all 会被当成协议错误并取消 stream。
+      llm.Retry(_) -> llm_collect(pid, text, thinking, now, started, now(),
+        chunk_timeout, total_timeout, with_reason)
       llm.Done(_) -> {
         let _ = llm_cancel(pid)
         if str.length(str.trim(text)) > 0 {

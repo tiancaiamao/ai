@@ -36,6 +36,39 @@ fn strings(v) {
   list.map(json.string_value, json.array_items(v))
 }
 
+fn bool_str(b) { if b { "true" } else { "false" } }
+
+// retry_event_text：整流重试事件的紧凑文本（issue #514）。
+//   retry:<outcome>/<attempt>/<maxRetries>/<errorType>/<phase>/<emitted>/<backoffMs>
+// url 含 fake server 的临时端口，不放进向量文本；完整字段（含 url）由
+// run_retry_info_fields 逐项断言。
+fn retry_event_text(info) {
+  match info {
+    types.RetryInfo(attempt, maxRetries, backoffMs, emitted, outcome, errorType,
+        _, phase, _, _, _, _) ->
+      str.concat("retry:", str.join([outcome, str.from_int(attempt),
+        str.from_int(maxRetries), errorType, phase, bool_str(emitted),
+        str.from_int(backoffMs)], "/"))
+  }
+}
+
+// retry_fields：RetryInfo 的全部字段按声明序展开，供完整字段断言使用。
+fn retry_fields(info) {
+  match info {
+    types.RetryInfo(attempt, maxRetries, backoffMs, emitted, outcome, errorType,
+        errorMessage, phase, provider, model, api, url) ->
+      [str.from_int(attempt), str.from_int(maxRetries), str.from_int(backoffMs),
+        bool_str(emitted), outcome, errorType, errorMessage, phase, provider, model,
+        api, url]
+  }
+}
+
+fn is_retry_text(s) { str.index_of(s, "retry:") == 0 }
+
+fn drop_retries(xs) {
+  list.filter(fn(x) { is_retry_text(x) == false }, xs)
+}
+
 fn event_text(e) {
   match e {
     types.Start -> "start"
@@ -43,6 +76,7 @@ fn event_text(e) {
     types.ThinkingDelta(s) -> str.concat("thinking_delta:", s)
     types.ToolCallDelta(_, id, name, args) ->
       str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args)))))
+    types.Retry(info) -> retry_event_text(info)
     types.Done(_) -> "done"
     types.Error(kind, msg) -> str.concat("error:", str.concat(kind, str.concat("|", msg)))
   }
@@ -534,6 +568,8 @@ fn collect(events, delays, closed, wait_ms) {
     types.ToolCallDelta(_, id, name, args) -> collect(list.append(events, cons(
       str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args))))), nil)),
       delays, closed, wait_ms)
+    types.Retry(info) -> collect(list.append(events, cons(retry_event_text(info), nil)),
+      delays, closed, wait_ms)
     types.Done(_) -> Run(list.append(events, cons("done", nil)), delays, closed, false)
     types.Error(kind, _) -> Run(list.append(events, cons(str.concat("error:", kind), nil)), delays, closed, false)
     _ -> collect(events, delays, closed, wait_ms)
@@ -553,6 +589,8 @@ fn observe(run, ticks) {
         types.TextDelta(s) -> observe(Run(list.append(events, cons(str.concat("text_delta:", s), nil)),
           delays, closed, timed_out), ticks - 1)
         types.Start -> observe(Run(list.append(events, cons("start", nil)), delays, closed, timed_out), ticks - 1)
+        types.Retry(info) -> observe(Run(list.append(events, cons(retry_event_text(info), nil)),
+          delays, closed, timed_out), ticks - 1)
         types.Done(_) -> observe(Run(list.append(events, cons("done", nil)), delays, closed, timed_out), ticks - 1)
         types.Error(kind, _) -> observe(Run(list.append(events, cons(str.concat("error:", kind), nil)),
           delays, closed, timed_out), ticks - 1)
@@ -765,15 +803,75 @@ fn run_error_integration(path) {
           } else {
             cons(want_terminal, nil)
           }
-          let a = harness.expect_list_str(str.concat(label, " integration events"), run_events(run),
-            cons("start", want_tail))
+          // 重试决策点（issue #514）在 actor 流里是独立事件，单独断言：
+          // 主序列只比较 start + delta + 终态，重试事件按向量 retry_events 逐项比对。
+          let a = harness.expect_list_str(str.concat(label, " integration events"),
+            drop_retries(run_events(run)), cons("start", want_tail))
+          let a2 = harness.expect_list_str(str.concat(label, " retry events"),
+            list.filter(is_retry_text, run_events(run)), retry_wants(expect))
           let b = harness.expect_list_str(str.concat(label, " backoff delays"),
             ints_text(delays), int_strs(json.object_get(expect, "delays")))
           let c = check_requests(label, key, jint(expect, "requests"), records_from_log(log))
-          a + b + c + check_invariants(label, expect, run)
+          a + a2 + b + c + check_invariants(label, expect, run)
         }
       }
     }
+  }
+}
+
+// retry_wants：向量 retry_events（缺省 = 不产生重试事件）。
+fn retry_wants(expect) {
+  let v = json.object_get(expect, "retry_events")
+  if null?(v) { nil } else { strings(v) }
+}
+
+// run_retry_info_fields：整流重试事件的完整字段（issue #514）。
+// 用注入的 connect 直接失败（无 socket、无 fake server），因此 url 里的端口是
+// 固定的 18080，可以逐字断言——这正是"重试打的是哪个端点"的证据。
+// baseDelayMs=1000 让 backoff 走 providers.backoff_ms，同时用 delay 探针证明
+// 事件先于真实 sleep、且 sleep 值与 backoffMs 一致。
+fn run_retry_info_fields() {
+  let label = "llm/retry-info-fields"
+  let model = config.Model("test-model", "openai", "http://127.0.0.1:18080/v1",
+    "openai-completions", 8192, 128, false, nil, "")
+  let req = types.LLMRequest(model, "", nil, nil, "", "sess-retry")
+  let owner = self()
+  let probe = spawn(fn { delay_probe(owner, nil) })
+  let deps = types.LLMDeps(
+    fn(_scheme, _host, _port, _ms) { result.Err("connect refused") },
+    plain_read, plain_write, plain_close,
+    fn(ms) { send(probe, ms); 0 }, fn() { time.now_ms() }, "sk-retry", 1000, 0, 0)
+  let _ = client.stream(req, self(), deps)
+  let infos = collect_retries(nil, 5000)
+  send(probe, 'flush)
+  let delays = match recv() {
+    DelayList(xs) -> xs
+    _ -> nil
+  }
+  let url = "http://127.0.0.1:18080/v1/chat/completions"
+  let a = harness.expect_list_str(str.concat(label, " retry fields"),
+    list.map(fn(i) { str.join(retry_fields(i), "|") }, infos),
+    [str.join([ "1", "1", "1000", "false", "scheduled", "transport",
+        "connect refused", "connect", "openai", "test-model",
+        "openai-completions", url], "|"),
+     str.join([ "1", "1", "0", "false", "exhausted", "transport",
+        "connect refused", "connect", "openai", "test-model",
+        "openai-completions", url], "|")])
+  // 只 sleep 一次（scheduled 的那次），exhausted 不再等待。
+  let b = harness.expect_list_str(str.concat(label, " backoff delays"),
+    ints_text(delays), ["1000"])
+  a + b
+}
+
+// collect_retries：收集 RetryInfo 直到终态；其余事件丢弃（字段断言专用）。
+fn collect_retries(acc, wait_ms) {
+  match recv_after(wait_ms) {
+    nil -> list.reverse(acc)
+    'closed -> collect_retries(acc, wait_ms)
+    types.Retry(info) -> collect_retries(cons(info, acc), wait_ms)
+    types.Done(_) -> list.reverse(acc)
+    types.Error(_, _) -> list.reverse(acc)
+    _ -> collect_retries(acc, wait_ms)
   }
 }
 
@@ -1389,14 +1487,15 @@ fn main() {
   let f16 = f15 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry.json")
   let f17 = f16 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
   let f18 = f17 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
-  if f18 == 0 {
-    print("PASS (37 llm vectors)")
+  let f19 = f18 + run_retry_info_fields()
+  if f19 == 0 {
+    print("PASS (37 llm vectors + 1 retry event field case)")
   } else {
     // f18 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
-        print(str.concat("FAILURES: ", str.from_int(f18)))
-    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f18），
+        print(str.concat("FAILURES: ", str.from_int(f19)))
+    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f19），
     // 否则只有最后一项失败时进程仍退出 0，CI 不会变红。
-    harness.finish("llm", f18)
+    harness.finish("llm", f19)
   }
 }

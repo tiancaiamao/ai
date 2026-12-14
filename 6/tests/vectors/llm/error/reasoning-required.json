@@ -31,6 +31,9 @@
     ],
     "delays": [
       1000
+    ],
+    "retry_events": [
+      "retry:scheduled/1/2/reasoning_required/head/false/1000"
     ]
   }
 }
