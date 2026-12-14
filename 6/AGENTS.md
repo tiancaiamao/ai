@@ -8,16 +8,17 @@
 - 目标：用 TinyActor（`ta`）重写 Go 版 `ai`，交付 tmux 下日常可用的
   `serve` / `watch` / `send` / `kill` / `ls` / `acp` / `history`，带 skills、tools、
   subagent、上下文压缩、session WAL 与 trace。
-- 代码位置：**当前检出的 `6/`**（例如 `/Users/genius/project/ai/.worktrees/sync/6`）。
-  文档里出现的 `/Users/genius/project/ai6` 是独立/历史检出的路径；以你脚下这个 `6/` 为准。
-- 参考实现：`/Users/genius/project/ai`（Go 版）——**只读锚点，不修改**。
+- 代码位置：**当前检出的 `6/`**（本仓库根下的 `6/` 子树，用相对路径即可）。
+  历史文档里出现的独立检出路径（如 `~/project/ai6`）已过时；以你脚下这个 `6/` 为准。
+- 参考实现：本仓库根 `../`（Go 版）——**只读锚点，不修改**。
 - 设计状态：`docs/design.md` 已 **APPROVED**（2026-11-21「开工！」，brainstorm hard gate 已通过），
   11 篇主题契约已逐条确认；当前施工单是 `docs/design/GAPS.md`（W1–W9）。实现与门禁持续推进中。
 - 工具链：TinyActor；依赖 pin 在 `tinyactor.deps` / `tinyactor.lock`，`vendor/` 是生成物不入库。
   CLI 是 `bin/ai` wrapper → `build/ai6.tabc` + `tavm`；`tavm` 解析顺序：
   `TINYACTOR_HOME` → PATH → `vendor/tinyactor`。
-- 遇到 TinyActor 语言摩擦，记到 `/Users/genius/project/tinyactor/docs/ux-log.md`，
-  不在 ai6 里堆 workaround；通用基础库上移 TinyActor 标准库，单项目专用模块留在本目录。
+- 遇到 TinyActor 语言摩擦，记到 TinyActor 仓库（`tiancaiamao/tinyactor`）的
+  `docs/ux-log.md`（本地检出路径因机器而异），不在 ai6 里堆 workaround；
+  通用基础库上移 TinyActor 标准库，单项目专用模块留在本目录。
 
 ## 与 Go 版的过渡期规则
 
@@ -38,7 +39,7 @@
 6. `tests/ORIGIN.md` — 向量来源与归一化；改行为前先看有没有对应向量。
 7. `docs/analysis-acp-context-loss-and-architecture-deviation.md` — 正在修的架构偏差交接。
 
-原版 `/Users/genius/project/ai` 源码只在需要锚点时只读查阅。
+Go 版（本仓库根 `../`）源码只在需要锚点时只读查阅。
 
 ## 现行架构纪律（旧稿已作废，别按旧方案实现）
 
@@ -66,7 +67,7 @@
 
 ## 默认取舍
 
-- 用户未明确指定且拿不准时，**以原版 ai 的既有行为为准**，以 `/Users/genius/project/ai`
+- 用户未明确指定且拿不准时，**以原版 ai 的既有行为为准**，以本仓库根（`../`）的
   源码与文档为锚点。
 - 任何有意偏离必须写进 `tests/ORIGIN.md`，注明来源与理由；不得把偏离当成「与原版等价」。
 
