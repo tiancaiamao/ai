@@ -3571,7 +3571,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let llm_stream = fn(req, target) {
                 llm_client.stream(req, target, llm.LLMDeps(
                   llm_connect, llm_read, llm_write, llm_close,
-                  fn(ms) { time.sleep(ms) }, fn() { time.now_ms() },
+                                    fn(ms) { time.sleep(ms) }, fn() { time.uptime_ms() },
                   api_key_get(key_holder), 0, 120000, 600000))
               }
               let ask_ctx = ask_ctx_new()
