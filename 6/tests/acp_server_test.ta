@@ -490,6 +490,30 @@ fn run_cancel() {
   f1 + f2 + f3
 }
 
+fn run_abort_turn_end() {
+  let id = "acp/abort-turn-end"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(1, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  let agent = option.unwrap(agent_now(fx))
+  // /abort 走 slash 分支：只调 rt_cancel，不设置 State.cancelled。
+  feed(fx, prompt_line(2, "sess-1", "/abort"))
+  let _ = msgs(fx, 4)
+  let f1 = harness.expect_bool(lab(id, "abort called runtime cancel"),
+    list.member("cancel:", calls_now(fx)), true)
+  let _ = send(agent, Emit([types.TurnEnd("cancelled")]))
+  // /abort 的 slash 回复占一帧，所以 _turn_end/response 在索引 4/5。
+  let done = msgs(fx, 6)
+  let turn_end = list.nth(done, 4)
+  let f2 = harness.expect_str(lab(id, "_turn_end reason"),
+    jstr(jobj(update(turn_end), "_meta"), "reason", ""), acp.STOP_CANCELLED)
+  let f3 = harness.expect_bool(lab(id, "cancelled stopReason after /abort"),
+    is_response(list.nth(done, 5)) &&
+    js(result(list.nth(done, 5)), "stopReason", "") == acp.STOP_CANCELLED, true)
+  f1 + f2 + f3
+}
+
 fn run_load() {
   let id = "acp/session-load"
   let fx = fixture()
@@ -708,7 +732,7 @@ fn run_context_usage_update() {
 }
 
 pub fn run_all() {
-  run_methods() + run_deferred() + run_cancel() + run_load() + run_new_busy() +
+  run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }
@@ -716,7 +740,7 @@ pub fn run_all() {
 fn main() {
   let failures = run_all()
   if failures == 0 {
-    print("acp server: PASS (9 actor scenarios)")
+    print("acp server: PASS (10 actor scenarios)")
 
     0
   } else {

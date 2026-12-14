@@ -52,16 +52,6 @@ fn jb(v, key, default) {
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
 
-fn extension_update(success, reason, error) {
-  let base = [dict.Entry("success", json.JBool(success)),
-    dict.Entry("reason", json.JStr(reason))]
-  let meta = obj(if error == "" { base } else { cons(dict.Entry("error", json.JStr(error)), base) })
-  obj([
-    dict.Entry("sessionUpdate", json.JStr("_turn_end")),
-    dict.Entry("_meta", meta)
-  ])
-}
-
 fn dummy_conn() {
   conn.Conn("fake", fn(_) { 0 }, fn(_) { 0 }, fn() { 0 })
 }
@@ -580,8 +570,8 @@ fn case_send_wait_turn_end(path) {
   let lines_early = harness.wait_call("send wait early output", 1000, "out", "<none>",
     nil, fn() { fetch_out(out) })
   let turn_end = acp.frame(acp.update_notification(js(input, "session_id", "sid"),
-    extension_update(jb(input, "turn_end_success", true),
-      js(input, "turn_end_reason", "done"), js(input, "turn_end_error", ""))))
+    acp.turn_end_update_ex(jb(input, "turn_end_success", true),
+      js(input, "turn_end_reason", "end_turn"), js(input, "turn_end_error", ""))))
   let _ = send(pid, conn.Line(turn_end))
   let done = harness.wait_call("send wait done after turn_end", 3000, "pid", "<none>",
     false, fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })

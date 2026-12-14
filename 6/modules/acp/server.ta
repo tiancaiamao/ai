@@ -438,11 +438,12 @@ fn emit_turn_end(conn, state, reason) {
     State(sid, _, _, current_id, cancelled, error, _, _, _) -> {
       // 原版 protocol.go:760-789：清 pending → _turn_end → 延迟 response。
       // P1-1：agent 的 TurnEnd(reason) 不再被吞成 AgentEnd("")，失败原文进 _meta.error。
+      // /abort 只调 rt_cancel、不置 State.cancelled；此时终态 reason 才是取消事实来源。
       let end_error = if reason == "error" || reason == "failed" {
         if error == "" { reason } else { error }
       } else { "" }
       let result = protocol.map_events(sid, [protocol.AgentEnd(end_error)],
-        cancelled, current_id)
+        cancelled || reason == "cancelled", current_id)
       write_messages(conn, protocol.emit_messages(result))
     }
   }
