@@ -94,7 +94,8 @@ when a live prompt has finished. Its live `_meta.reason` is `cancelled` for a ca
 turn, and `end_turn` for normal completion (TinyActor extension; Go carries
 `success` only). Replayed `_turn_end` entries use `done`/`error`. Local
 `send --wait` treats `cancelled` and any `error` as non-zero exits; normal
-completion is zero.
+completion is zero. This exit-code behaviour is a TinyActor extension: Go's
+`send --wait` returns 0 on any `_turn_end`; the two trees are not equivalent here.
 
 ## Session recovery
 

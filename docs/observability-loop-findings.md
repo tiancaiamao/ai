@@ -6,7 +6,9 @@ tests, not here.
 
 ## Scope and tree boundary
 
-- Go `cancel` behaviour was checked and judged correct. **No Go fix** was made.
+- Go `cancel` behaviour was checked in the earlier observation round and was left untouched; this
+  round makes **no Go changes** by explicit scope decision. The TA-only protocol extension below
+  should not be read as a claim that Go `send --wait` has the same exit-code semantics.
 - Dead ctl subscriber pruning is a **TinyActor-only** fix. Go hub was not changed.
 - `watch --session` is a TA/Go interface divergence: TA exposes a flag that Go does not and TA's ACP
   watch path did not honour it. It is recorded here as a divergence, not added to Go. Shared skills and
@@ -21,7 +23,8 @@ tests, not here.
   `done` and only treated `error:` as failure.
 - Fix: TA ACP protocol propagates `_turn_end._meta.reason`; CLI maps `cancelled`/`error` to exit 1.
 - Evidence: `tests/vectors/acp/send-wait-cancelled.json`, `tests/acp_client_test.ta`,
-  `tests/acp_test.ta`; red and green gates recorded in commit `4b8ba0f`. Go untouched.
+  `tests/acp_test.ta`, `tests/acp_server_test.ta#run_abort_turn_end`; red and green gates recorded in
+  commit `4b8ba0f` and the `/abort` follow-up. Go untouched.
 
 ### Dead ctl subscribers were never pruned (TA, fixed)
 
