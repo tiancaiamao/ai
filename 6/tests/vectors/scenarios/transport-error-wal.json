@@ -34,7 +34,7 @@
   "event_details": [
    "TurnStart",
    "LlmRetry:1/1/50000000/transport/head/false",
-   "Error:unexpected eof before head [phase=head attempt=2/2 type=transport provider=fake model=fake-model api=openai-completions url=http://127.0.0.1:<PORT>/chat/completions]|transport",
+   "Error:unexpected eof before head [phase=head attempt=2/2 type=transport provider=fake model=fake-model api=openai-completions url=http://127.0.0.1:<PORT>/chat/completions]",
    "TurnEnd:error"
   ],
   "turn_boundaries": [

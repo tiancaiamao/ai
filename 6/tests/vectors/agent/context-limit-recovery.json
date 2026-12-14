@@ -175,7 +175,7 @@
      "TurnStart",
      "CompactionStart",
      "CompactionEnd:SUMMARY-ONCE",
-     "Error:still too long|context_length",
+     "Error:still too long",
      "TurnEnd:error"
     ],
     "trace_events": [
@@ -235,7 +235,7 @@
     ],
     "event_details": [
      "TurnStart",
-     "Error:rate limit exceeded|rate_limit",
+     "Error:rate limit exceeded",
      "TurnEnd:error"
     ],
     "trace_events": [

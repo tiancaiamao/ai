@@ -2794,3 +2794,21 @@ LLM 调用、错误是什么、耗时多少，正是该缺口。
 | `llm/retry-info-fields`（inline） | 规格推导 + 原源码 `pkg/agent/event.go` `LLMRetryInfo` 字段名 | `RetryInfo` 的 12 个字段按声明序逐字相同；`scheduled` 先于 sleep、`exhausted` 先于终态 `Error`；`emitted=false`（R2.9b 零 delta 政策） | 无（内联逐字断言） | 两条事件的字段拼接分别含 `1\|1\|1000\|false\|scheduled\|transport\|connect refused\|connect\|openai\|test-model\|openai-completions\|http://127.0.0.1:18080/v1/chat/completions` 与同形但 `backoffMs=0`+`exhausted` 的一条；注入探针只记录到 1 次 sleep(1000) | `tests/llm_test.ta#run_retry_info_fields` |
 | `llm/terminal-error`（inline） | issue #514 事故（`errno 54`）+ 设计推导（`docs/modules/02-llm.md` §6） | 终态文案 = 原始原因 + `(errno N: SYMBOL)` + `[phase/attempt/type/provider/model/api/url]`；多个出口（`retry()` 放弃点与 `end_body` 流中 EOF）共用同一拼装点；`context_length`/`cancelled` 不加富文本 | 无（端口固定 18080 的注入 connect，url 可逐字断言） | errno 54 与 104 都出 `ECONNRESET`；未登记 99 保持裸 `(errno 99)`；`head` 期耗尽的 `attempt=2/2`；`timeout` 类用自身上限；`context_length`/`cancelled` 原文不变 | `tests/llm_test.ta#run_terminal_error_context` |
 | `acp/llm-retry-update`（inline） | 规格推导 + 原版 `pkg/protocol/acp.go` 的 `_llm_retry` 扩展 + TUI 消费者键名（`subcommand/run/tui/event_parser.go:667-699`） | 真 server actor 链路上 `TurnEvent.LlmRetry` → `session/update:_llm_retry`，`_meta` 逐字节透传；重试是非终态刷新，随后的 chunk 与 `_turn_end` 照常到达 | 无（fake Conn/Recorder） | 帧序 user echo → `_llm_retry` → `agent_message_chunk` → `_turn_end`；TUI 键 `attempt=1`/`maxRetries=1`/`delay=50000000`(ns)/`errorType=transport`/`error`；扩展变体表含 `_llm_retry` 且不在标准变体表；prompt 仍回 `end_turn` | `tests/acp_test.ta#run_llm_retry_update` |
+
+## llm-error-stack — `llm.Error` 增栈槽 + 源头抓栈（2026-12，有意偏离）
+
+来源：Go `error` 接口允许错误可选携带栈（`Errorf`/`Wrap` 在发生处埋栈），而 ai6 的 `llm.Error` 原先只有 `(kind, message)`，栈信息在跨 actor 边界后无法还原。本次让错误**可选**带栈：`llm.Error` 扩为 `(kind, message, stack)`，`stack` 由上游 TA `vm.backtrace()` 内建（返回当前 proc 的 TA 源码栈，leaf→root，`"at <fn>\n"` 逐帧，上限 64 帧/4KiB，跳过匿名帧）在 **send 点**抓取。
+
+**有意偏离**：原版 Go 无对应字段（Go 用 `errors.WithStack` 由上下文决定是否埋栈）。ai6 在 llm 层本地失败的 send 点统一用 `mkerr` 辅助函数抓栈；provider 直接下发的 SSE error 帧（`frame_to_events` 解出）视为**远端**报错，`stack=""`。捕获只发生在源头 actor，消费方（agent）原样透传，不重抓——跨 actor 栈不同，消费点重抓会指错位置。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `stack-capture`（inline） | 本次特性；Go `errors` 可选带栈语义 | 真实 client 在 mid-stream EOF 终态 transport 错误的 `types.Error` 第三槽非空且形如 `at <fn>` | 无 | `str.length(stack) > 0` 且 `str.index_of(stack,"at ") >= 0` | `tests/llm_test.ta#run_stack_capture` |
+| `llm/error/*`、`llm/transport/*` 既有向量 | 原源码 + 规格推导（02-llm.md §5-§7） | 事件序列与请求体不变 | `drop:ts` 等 | 事件 detail 不再拼 `\|stack`（栈非确定性），向量层因此不断言栈内容，真实栈只由 `tests/llm_test.ta#run_stack_capture` 直读原始事件断言 | `tests/vectors/llm/**` |
+| `agent/llm-error`、`scenarios/*` 既有向量 | 原源码 + 06-agent.md R6.7 | fake 驱动的 `llm_script` `error:...` 走 `types.Error(message, "")`（脚本无源码栈） | 同上 | detail 渲染 `Error:<msg>`（去 `\|stack`） | `tests/vectors/agent/**`、`tests/vectors/scenarios/**` |
+
+**代码改动**：上游 `vendor/tinyactor` 新增 `vm.backtrace()`（`src/api.c` 注册 + `vm_backtrace_fn`；`src/vm.c do_ccall` 在调 cfunc 前 publish `p->pc/p->base/p->cbase`，否则 walker 读陈旧帧只得到 `at ?`；`lib/vm.ta` 声明）；`modules/llm/types.ta` `Error` 三维；`modules/llm/sse.ta` SSE error 帧 `stack=""`；`modules/llm/client.ta` 引入 `vm`、`mkerr` 封装 + 各本地 send 点改 `mkerr(...)`，HTTP 状态体经 `retry` 耗尽仍本地发出故走 `mkerr`；`modules/agent/loop.ta` `recover_context` 增 `stack` 形参、`llm.Error(kind,message,stack)`→`types.Error(message,stack)` 透传。
+
+**仍借 `stack` 槽承载诊断的两条路径（形状未改，向量锁定）**：`agent/loop.ta` 的 invalid-tool-args（槽里是原始 tool args，`agent/trace-event-catalog.json` 锁定为 `not-json`）与 compact-llm-failed（槽里是 `context still over hard limit after failed compaction`）不是 llm 层错误，不在本次带栈范围内，因此这两处仍把诊断文案写进 `types.Error` 的第二槽——也就是现在的 `stack` 槽，**不是** `""`；这条文案会原样进 trace 的 `error_stack` 与 ACP `protocol.Error(msg, stack)`，把它当 backtrace 读的消费方在这两条路径上会看到诊断文本。后续若要收敛：把两处改成 `stack=""` 并把文案并进 message，同时改向量 `agent/trace-event-catalog.json`、`agent/malformed-tool-args.json`、`agent/compaction-fail-hard.json`。
+
+**依赖（已就位）**：`vm.backtrace()` 由上游 tinyactor PR #654 提供（squash 合并为 `524feec`），本 PR 的 `6/tinyactor.lock` 已钉到该 sha。

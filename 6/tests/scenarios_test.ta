@@ -182,8 +182,7 @@ fn event_detail(event) {
         str.from_int(ji(meta, "maxRetries", 0)),
         str.from_int(ji(meta, "delay", 0)), js(meta, "errorType", ""),
         js(meta, "phase", ""), bool_text(jb(meta, "emitted", false))], "/"))
-    types.Error(msg, stack) ->
-      str.concat("Error:", str.concat(mask_port(msg), str.concat("|", stack)))
+    types.Error(msg, _) -> str.concat("Error:", mask_port(msg))
   }
 }
 

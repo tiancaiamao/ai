@@ -32,7 +32,7 @@
     ],
     "event_details": [
       "TurnStart",
-      "Error:upstream boom|api",
+      "Error:upstream boom",
       "TurnEnd:error"
     ],
     "turn_end_reasons": [
@@ -87,7 +87,7 @@
       "llm_response_json|I|{\"error_type\":\"api\",\"http_error\":true,\"json\":\"upstream boom\"}"
     ],
     "error_mirror_fields": [
-      "error|I|{\"error_message\":\"upstream boom\",\"error_stack\":\"api\"}"
+      "error|I|{\"error_message\":\"upstream boom\",\"error_stack\":\"\"}"
     ],
     "llm_call_error_fields_contains": [
       "\"error\":\"upstream boom\"",

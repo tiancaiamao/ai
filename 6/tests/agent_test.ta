@@ -133,7 +133,7 @@ fn event_detail(event) {
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
     types.LlmRetry(meta) -> str.concat("LlmRetry:", json.write(meta))
-    types.Error(msg, stack) -> str.concat("Error:", str.concat(msg, str.concat("|", stack)))
+    types.Error(msg, _) -> str.concat("Error:", msg)
   }
 }
 

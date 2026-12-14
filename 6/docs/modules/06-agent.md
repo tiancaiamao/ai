@@ -99,7 +99,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **R6.4** 未知工具名直接产生 `ok:false` 的 tool_result（不调用 deps.tool_execute），继续下一轮。
 - **R6.5** `maxTurns` 默认 **0 = 不限**（与原版 `LoopConfig.MaxTurns` 一致）：每次 LLM `Done` 后内层 `stepIndex+1`；**仅当 `maxTurns>0` 且达到上限且仍有 tool_call** 时才退出内层并返回 `LoopResult{reason=max_turns}`，由外层写截断说明并发 `TurnEnd(reason=max_turns)`。默认路径不会因轮数截断；仍可被 cancel / LLM error 结束。
 - **R6.6** 每次新的 LLM 请求前调用 `ctx_decide`；若 `Ask` 发 `CompactionAsk`，若 `Force`/问LLM同意则 `CompactionStart → ctx_compact → CompactionEnd → wal_append(compact entry)`。
-- **R6.7** `LLMEvent.Error`：除 `context_length`（按 R6.14 恢复）外不再内部重试（重试由 llm 层负责），发 `Error(kind,message)` + `TurnEnd(reason=error)`；WAL 中不留 assistant message。
+- **R6.7** `LLMEvent.Error`：除 `context_length`（按 R6.14 恢复）外不再内部重试（重试由 llm 层负责），发 `Error(msg, stack)` + `TurnEnd(reason=error)`；WAL 中不留 assistant message。**`stack` 由 llm 层在源头抓取（见 02-llm.md），agent 原样透传进 `types.Error(msg, stack)`，不重抓**——跨 actor 栈不同，消费点重抓会指错位置。`msg` 取 `llm.Error.message`（原 `kind` 诊断仅少数路径仍借第二槽承载，见 `tests/ORIGIN.md`）。
 - **R6.8** `TextDelta`/`ThinkingDelta` 直接转发到 sink；`Done` 时发 `TokenUsage` 并把完整 assistant message（含 toolCalls 或文本）写 WAL；内层不把 `Done` 变成 `TurnEnd`。
 - **R6.9** cancel：外层向 LLM actor 与所有在途工具发 cancel；等待内层返回后由外层发 `TurnEnd(reason=cancelled)`；不写 assistant/tool message，user message 保留。
 - **R6.10** `send --wait` 入队的 prompt 在**外层**当前 TurnEnd 后启动新 turn，使用同一 session 的上下文（因此能看到上一轮结果）。
