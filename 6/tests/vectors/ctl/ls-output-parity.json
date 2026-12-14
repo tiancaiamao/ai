@@ -1,7 +1,7 @@
 {
   "id": "ctl/ls-output-parity",
   "module": "ctl",
-  "source": "实测（2026-12-10）：/Users/genius/project/ai/bin/ai ls（原版 subcommand/ls/ls.go:15-178 + subcommand/run/tui/meta.go:141-173, agent_end.go:129-167, event_parser.go:14-20）在隔离 HOME 的 5 个 run 上分别记录 --json / --all / 表格输出；原版 JSON 字段 RunMeta+age+status+end 的顺序与 2 空格缩进逐字记录，表格列头/列宽/ANSI 颜色/truncateStr/formatAge 逐字记录；ai6 既有 G8.3 的 session 末列在此输出面按实测移除（tests/ORIGIN.md 的 ls 增列条目改列为本向量为权威）。",
+  "source": "实测（2026-12-10；2026-12-16 追加长 ID 行）：原版二进制 ls 输出面采集（subcommand/ls/ls.go:122-158 emitTable/emitJSON + tui/meta.go:141-173 + tui/agent_end.go:129-167 FindLastAgentEndFast + pkg/truncate truncateStr）。2026-12-16 有意偏离：ID 列不再截 6 位，改完整展示（见 tests/ORIGIN.md `ctl/ls-id-column`）；金文件的短 ID 行保留作兼容回归。",
   "normalize": [
     "drop:age",
     "trim:trailing"
@@ -11,7 +11,7 @@
     "now": "1796901750",
     "note": "run.json / events.jsonl 用真实临时 HOME 生成，PID 49101 在采集时存活；RUN_META 中 status=running、name 缺省回退 cwd、session 字段存在但原版 ls 不输出。 now 校正（2026-12-10 复核）：原记 1796901740 早于 golden 采集窗口（5 个期望 age 的公共交集为 [1796901744,1796901764)，run-idle 在旧 now 下推得 9m 与 golden 10m 矛盾），改取 1796901750 使五条 age 全部复现。 json_statuses 第 3 位按 /tmp/ls-golden-default.json 实测校正为 error（表格无 error 词，JSON 有）。",
     "runs": {
-      "run-idle": {
+      "a1797243536717-10419-1": {
         "pid": 49101,
         "cwd": "/tmp/ai6-cwd",
         "status": "running",
@@ -21,7 +21,7 @@
         "session": "sess-idle",
         "events": "{\"error\":\"\",\"success\":true,\"timestamp\":1,\"type\":\"agent_end\"}\n"
       },
-      "run-busy": {
+      "a1797243270246-77259-1": {
         "pid": 49101,
         "cwd": "/tmp/ai6-cwd",
         "status": "running",
@@ -31,7 +31,7 @@
         "session": "sess-busy",
         "events": ""
       },
-      "run-error": {
+      "a1797241108316-36611-1": {
         "pid": 49101,
         "cwd": "/tmp/ai6-cwd",
         "status": "running",
@@ -65,27 +65,27 @@
   },
   "expect": {
     "default_table": [
-      "ID          STATUS        NAME                            AGE",
-      "run-id      \u001b[36midle\u001b[0m  idle-run                        10m",
-      "run-bu      \u001b[32mrunning\u001b[0m  busy-run                        11m",
-      "run-er      \u001b[32mrunning\u001b[0m  error-run                       13m",
-      "dead-r      \u001b[36midle\u001b[0m  dead-run                        16m",
-      "old-do      \u001b[32mrunning\u001b[0m  done-run                        28m"
+      "ID                        STATUS        NAME                            AGE",
+      "a1797243536717-10419-1    \u001b[36midle\u001b[0m  idle-run                        10m",
+      "a1797243270246-77259-1    \u001b[32mrunning\u001b[0m  busy-run                        11m",
+      "a1797241108316-36611-1    \u001b[32mrunning\u001b[0m  error-run                       13m",
+      "dead-run                  \u001b[36midle\u001b[0m  dead-run                        16m",
+      "old-done                  \u001b[32mrunning\u001b[0m  done-run                        28m"
     ],
     "all_table": [
-      "ID          STATUS        NAME                            AGE",
-      "run-id      \u001b[36midle\u001b[0m  idle-run                        10m",
-      "run-bu      \u001b[32mrunning\u001b[0m  busy-run                        11m",
-      "run-er      \u001b[32mrunning\u001b[0m  error-run                       13m",
-      "dead-r      \u001b[36midle\u001b[0m  dead-run                        16m",
-      "old-do      \u001b[32mrunning\u001b[0m  done-run                        28m"
+      "ID                        STATUS        NAME                            AGE",
+      "a1797243536717-10419-1    \u001b[36midle\u001b[0m  idle-run                        10m",
+      "a1797243270246-77259-1    \u001b[32mrunning\u001b[0m  busy-run                        11m",
+      "a1797241108316-36611-1    \u001b[32mrunning\u001b[0m  error-run                       13m",
+      "dead-run                  \u001b[36midle\u001b[0m  dead-run                        16m",
+      "old-done                  \u001b[32mrunning\u001b[0m  done-run                        28m"
     ],
     "json_file": "tests/vectors/ctl/ls-output-parity.json",
     "all_json_file": "tests/vectors/ctl/ls-output-parity.json",
     "json_ids": [
-      "run-idle",
-      "run-busy",
-      "run-error",
+      "a1797243536717-10419-1",
+      "a1797243270246-77259-1",
+      "a1797241108316-36611-1",
       "dead-run",
       "old-done"
     ],

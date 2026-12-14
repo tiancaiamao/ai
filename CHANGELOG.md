@@ -3,7 +3,12 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
-## WAL compaction anchoring and crash damage control (2026-12)
+## `ai ls` ID 列宽与可寻址性（2026-12）
+
+**What changed**: 表格 ID 列不再把 run ID 截成前 6 字符；Go 与 TinyActor 两侧都改为完整展示，列宽从 10 增加到 24。`--json`、run ID 生成和 `run.json` 落盘字段均未改变。
+
+**Why**: TA run ID 形如 `a<毫秒>-<pid>-<n>`，同批 run 共享时间戳前段；前 6 字符截断会把不同 run 显示成同一个 `a17972`，使得表格里看到的 ID 无法传给 `ai history --id`、`ai watch`、`ai send` 或 `ai kill` 定位目标。列宽 24 覆盖当前 ID 形制并保留短 ID 的原有显示。
+
 
 **What changed**: Compaction can now be triggered by WAL pressure independently of
 the context-token estimate: at 512 KiB with no compaction anchor yet, a pending

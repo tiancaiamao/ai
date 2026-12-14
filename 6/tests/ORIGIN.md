@@ -2759,3 +2759,13 @@ LLM 调用、错误是什么、耗时多少，正是该缺口。
 | `acp/actor-reap/crash-reap` | run a1796906 `on_crash` + 本次 `crash:oom` 后孤儿 agent 继续跑约 34 分钟 | watchdog 崩溃回调 fire-and-forget reap 全部 per-sid agent，不等回执 | 无 | monitor 观察 Down(Normal)；GetAgent 返回 None（registry 已清）；对话先正常收敛 | `tests/acp_wiring_test.ta#run_crash_reap` |
 
 **代码改动**：`modules/agent/hydrate.ta` 的 `decode_history` 从 `list.append` 改 `cons`+`reverse`；`modules/session/actor.ta` 新增 `SizeMsg`/`wal_size`（owner 内选择性接收，不吞 `InnerCancel`）；`src/deps.ta` 新增 `WAL_COMPACT_BYTES=524288`/`wal_pressure_pending`，在非 compaction 的 `wal_append` 分支复用 `manual_compact_flag`，并用一次性 latch 保证摘要失败后不重复置位（下一工具步边界由 `ctx_decide` 触发一次 Force）；`modules/acp/protocol.ta` 新增 `busy_new_error`，`modules/acp/server.ta#handle_new` 加 busy 守卫；`src/main.ta` 把 `acp_runtime` 拆出 `acp_runtime_with_registry`，`core_on_crash` 调用 `acp_agent_reap_no_wait`，registry 共用 `stop_agents`。
+
+## ls-id-column — `ai ls` 表格 ID 列不截断（显示层有意偏离）
+
+来源：真实 `ai run6` 会话中 `ai ls` 把不同 run 显示为同一个 `a17972`；`ai history list --id a17972` 随后报 `run ID prefix "a17972" is ambiguous`。根因是 `subcommand/ls/ls.go:132` 与 `6/modules/ctl/ls.ta:171` 把 ID 截成前 6 字符，而 TA 的 `make_run_id` 形如 `a<毫秒>-<pid>-<n>`，同批 run 共享毫秒时间戳前段。`run.json` 保留完整 ID，`--json` 输出未受影响。
+
+| 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `ctl/ls-output-parity`（期望更新） | 原版输出面实测 + 2026-12-16 显示层修复；原版 `bin/ai ls` 在隔离 HOME 的 5-run fixture 上采集，长 ID 行取自真实 TA run ID `a1797243536717-10419-1` / `a1797243270246-77259-1` / `a1797241108316-36611-1` | ID 列宽 10→24，三条长 ID 完整显示且互不混淆；两条短 ID 行保留（旧 run 兼容）；`--json` 的 id 列表仍为完整 ID | `drop:age`, `trim:trailing` | 表格逐字断言新列宽与三条长 ID 行；JSON id 列表断言长 ID 未变 | `tests/vectors/ctl/ls-output-parity.json`；`tests/ls_output_test.ta#main` |
+
+**代码改动**：Go `subcommand/ls/ls.go` 去掉 `id[:6]` 截断，表头与行 `%-10s`→`%-24s`；`subcommand/ls/ls_test.go` 的 `TestEmitTable` 加两条共享前缀的长 ID 断言。TA `modules/ctl/ls.ta` 去掉 `str.substr(id,0,6)`，`str.pad_end("ID"/id, 10→24)`。两边运行期只改显示，不改 ID 生成、`run.json` 落盘形制、`--json` 字段、`--id` 解析或状态派生。原版前 6 字符截断属于历史实现选择，这里是**有意偏离**，因为按原样显示会让表格输出无法定位 run。R7.22 登记在 `docs/modules/07-ctl-subagent.md`。
