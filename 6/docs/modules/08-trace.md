@@ -84,7 +84,9 @@ pub fn flush() -> Int                                         // 仅测试/关�
   工具 span 的 `duration_ms` 由 E 事件补（#469 由 X 改回 B/E）。
 - **R8.4**（修订）delta 为 `I`、category=`llm`：`text_delta`/`thinking_delta`
   带 `chars` + 逐字 `delta`，`tool_call_delta` 带 `content_index`/`tool_call_id`/
-  `tool_name`，默认关闭。曾用的 `C` 相位会让 Perfetto 报 `json_parser_failure`，
+      `tool_name`，默认关闭（`thinking_delta`/`tool_call_delta` 出厂关，
+  `text_delta` 仍默认开，见 ORIGIN W11-3a/W11-3b）。需要时用
+  `/set trace-events enable thinking_delta` 显式开启。曾用的 `C` 相位会让 Perfetto 报 `json_parser_failure`，
   已回退（run a1796829333808）。
 - **R8.5**（退役）旧「逐条 append `trace.jsonl` + flush 全量重建 Perfetto」
   规则删除：写盘交给 C 写者线程，导出交给离线解码器；turn 边界不再 flush，
