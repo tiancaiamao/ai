@@ -21,7 +21,7 @@ The implemented ACP surface is intentionally minimal:
 | Method | Direction | Description |
 |---|---|---|
 | `initialize` | request | Negotiate ACP protocol version and capabilities. |
-| `session/new` | request | Establish the process's active session and advertise slash commands. |
+| `session/new` | request | Establish the process's active session and advertise slash commands. Idempotent while a prompt is in flight (returns the current session). |
 | `session/load` | request | Load a persisted session and replay its history as `session/update` notifications. |
 | `session/prompt` | request | Submit a text prompt and wait for its `stopReason`. |
 | `session/cancel` | notification | Cancel the active turn. |
