@@ -83,7 +83,7 @@
    "ToolEnd:t1|true|FILE",
    "TokenUsage:1|1",
    "ToolStart:t2|write",
-   "Error:invalid tool args|not-json",
+   "Error:invalid tool args",
    "ToolEnd:t2|false|invalid tool args: not-json",
    "TokenUsage:1|0",
    "ToolStart:t3|nope",

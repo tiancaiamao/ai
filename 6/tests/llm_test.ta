@@ -78,7 +78,7 @@ fn event_text(e) {
       str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args)))))
     types.Retry(info) -> retry_event_text(info)
     types.Done(_) -> "done"
-    types.Error(kind, msg) -> str.concat("error:", str.concat(kind, str.concat("|", msg)))
+    types.Error(kind, msg, _) -> str.concat("error:", str.concat(kind, str.concat("|", msg)))
   }
 }
 
@@ -571,7 +571,7 @@ fn collect(events, delays, closed, wait_ms) {
     types.Retry(info) -> collect(list.append(events, cons(retry_event_text(info), nil)),
       delays, closed, wait_ms)
     types.Done(_) -> Run(list.append(events, cons("done", nil)), delays, closed, false)
-    types.Error(kind, _) -> Run(list.append(events, cons(str.concat("error:", kind), nil)), delays, closed, false)
+    types.Error(kind, _, _) -> Run(list.append(events, cons(str.concat("error:", kind), nil)), delays, closed, false)
     _ -> collect(events, delays, closed, wait_ms)
   }
 }
@@ -592,7 +592,7 @@ fn observe(run, ticks) {
         types.Retry(info) -> observe(Run(list.append(events, cons(retry_event_text(info), nil)),
           delays, closed, timed_out), ticks - 1)
         types.Done(_) -> observe(Run(list.append(events, cons("done", nil)), delays, closed, timed_out), ticks - 1)
-        types.Error(kind, _) -> observe(Run(list.append(events, cons(str.concat("error:", kind), nil)),
+        types.Error(kind, _, _) -> observe(Run(list.append(events, cons(str.concat("error:", kind), nil)),
           delays, closed, timed_out), ticks - 1)
         _ -> observe(run, ticks - 1)
       }
@@ -1532,6 +1532,43 @@ fn run_transport_vector(path) {
   }
 }
 
+// wait_first_error_stack: 直读原始事件（不经 collect——它把事件压成字符串会丢掉
+// stack 槽），返回首个 types.Error 的 stack。直到 Error/Done 或超时。
+fn wait_first_error_stack() {
+  match recv_after(5000) {
+    types.Error(_, _, stack) -> stack
+    types.Done(_) -> ""
+    _ -> wait_first_error_stack()
+  }
+}
+
+// run_stack_capture: 源头埋栈回归。真实 client 在本地失败的 send 点用
+// vm.backtrace() 抓栈（mkerr）；mid-stream EOF（已发射若干 delta 后断开）是
+// 终态 transport 错误，其 types.Error 第三槽应是非空的 "at <fn>" 栈——直接证明
+// 「从源头抓栈」而非在消费点抓。
+fn run_stack_capture() {
+  let payload = file.read("tests/vectors/llm/responses/mid-stream-eof.sse")
+  let key = "sk-integration-secret"
+  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
+  fake.clear_log(log)
+  match fake.start([fake.Script(200, "eof", payload)], log, 1, self()) {
+    fake.FakeServer(port, pid) -> {
+      match deps_for(key, 0) {
+        WithProbe(deps, _) -> {
+          let _ = client.stream(integration_request(port), self(), deps)
+          let stack = wait_first_error_stack()
+          let _ = collect(nil, nil, false, 50)
+          fake.stop(pid)
+          harness.expect_bool("stack-capture: client error carries a source stack",
+            str.length(stack) > 0, true) +
+          harness.expect_bool("stack-capture: stack is vm.backtrace (at <fn>)",
+            str.index_of(stack, "at ") >= 0, true)
+        }
+      }
+    }
+  }
+}
+
 fn main() {
 
 
@@ -1589,14 +1626,15 @@ fn main() {
   let f18 = f17 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
   let f19 = f18 + run_retry_info_fields()
   let f20 = f19 + run_terminal_error_context()
-  if f20 == 0 {
-    print("PASS (37 llm vectors + 1 retry event field case + 1 terminal error context)")
+  let f21 = f20 + run_stack_capture()
+  if f21 == 0 {
+    print("PASS (37 llm vectors + 1 retry event field case + 1 terminal error context + 1 stack capture)")
   } else {
-    // f20 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
+    // f21 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。
-        print(str.concat("FAILURES: ", str.from_int(f20)))
-    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f20），
+        print(str.concat("FAILURES: ", str.from_int(f21)))
+    // P1 修复（review #458 / #505 review）：必须传最后一个累加器（现 f21），
     // 否则只有最后一项失败时进程仍退出 0，CI 不会变红。
-    harness.finish("llm", f20)
+    harness.finish("llm", f21)
   }
 }

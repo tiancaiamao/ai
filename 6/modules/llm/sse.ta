@@ -220,7 +220,7 @@ fn anthropic_start(j) {
 pub fn frame_to_events(frame : types.LlmFrame) -> List(types.LLMEvent) {
   match frame {
     types.DoneFrame(u) -> cons(types.Done(u), nil)
-    types.ErrorFrame(kind, message) -> cons(types.Error(kind, message), nil)
+    types.ErrorFrame(kind, message) -> cons(types.Error(kind, message, ""), nil)
     types.Data(text) -> match json.try_parse(text) {
       result.Err(_) -> nil
       result.Ok(j) -> {

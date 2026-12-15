@@ -49,7 +49,7 @@
     "event_details": [
       "TurnStart",
       "ToolStart:c1|read",
-      "Error:invalid tool args|{\"path\":",
+            "Error:invalid tool args",
       "ToolEnd:c1|false|invalid tool args: {\"path\":",
       "TokenUsage:1|0",
       "TextDelta:recovered",

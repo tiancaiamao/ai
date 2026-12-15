@@ -13,7 +13,7 @@
 | 输入 | `LLMRequest` 值 + 可注入的 `now/new_id/sleep/connect` | fake LLM 地址、脚本化 SSE |
 | 输出 | 发给 caller actor 的消息序列 | `Start, TextDelta("hel"), Done(usage)` |
 | 外部副作用 | 发给 provider 的 HTTP 请求（由 fake server 记录成 JSONL） | request body 中 `messages/tools/thinking` |
-| 错误输出 | `Error(kind, message)` 事件；kind ∈ `rate_limit/context_length/reasoning_required/api/transport` | — |
+| 错误输出 | `Error(kind, message, stack)` 事件；kind ∈ `rate_limit/context_length/reasoning_required/api/transport`；`stack` 是本地失败处用 `vm.backtrace()` 抓的源码栈 | — |
 | 重试观测 | `Retry(RetryInfo)` 事件 → agent 层翻成 `llm_retry` trace instant + ACP `_llm_retry` | `outcome=scheduled attempt=1 maxRetries=1 backoffMs=1000 phase=connect` |
 | 时间行为 | 只在退避时调用注入的 `sleep`；测试里 sleep=0 | 不依赖真实时间 |
 | 不依赖 | agent / context / tools / session / ctl | — |
@@ -36,7 +36,7 @@ type LLMEvent {
   ToolCallDelta(id: String, name: String, argsDelta: String);  // "tool_call_delta"
   Retry(info: RetryInfo);             // issue #514：重试决策点（原版无此 LLMEvent）
   Done(usage: Usage);                 // 原版 event type: "done"
-  Error(kind: String, message: String)
+  Error(kind: String, message: String, stack: String)
 }
 // RetryInfo = {attempt, maxRetries, backoffMs, emitted, outcome, errorType,
 //              errorMessage, phase, provider, model, api, url}
@@ -58,6 +58,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 **不变量**：
 - 每个 `stream` 调用最终**恰好**发出一个 `Start` 和一个终止事件（`Done` 或 `Error`）；取消除外（发 `Error("cancelled",...)`）。
 - `ToolCallDelta` 的 `argsDelta` 是片段，拼接后必须是合法 JSON；解析只由 agent 层做。
+- **`Error` 的 `stack` 槽**：本地失败（连接/读/超时/取消、重试耗尽、HTTP 状态体等由 client 自己判定的终态）在 **send 点**用 `vm.backtrace()` 抓当前 actor 的 TA 源码栈（`mkerr` 辅助函数统一封装）；provider 在 SSE 里直接下发的 error 帧（`frame_to_events` 解出）视为远端报错，`stack=""`。stack 只在源头抓一次，消费方（agent）原样透传，不重抓——跨 actor 栈不同，重抓会指错位置。对齐 Go `error` 接口「错误可选带栈、栈在被 `Errorf`/`Wrap` 处产生」的语义。
 - `sse_decode` 是增量纯函数：同样的字节流按任意分片喂入，输出帧序列相同。
 
 ## 4. 状态归属与并发

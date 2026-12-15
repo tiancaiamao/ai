@@ -1252,7 +1252,7 @@ fn f3a_collector_vector() {
     cons(f3a_done(), nil))))
   let thinking = f3a_stream(cons(llm.Start, cons(llm.ThinkingDelta("reject"),
     cons(f3a_done(), nil))))
-  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", "boom"), nil)))
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", "boom", ""), nil)))
   let no_done = f3a_stream(cons(llm.Start, cons(llm.TextDelta("confirm"), nil)))
   let tick = fn(_req, target) {
     spawn(fn { f3a_tick_stream(target, 8) })
@@ -1275,7 +1275,7 @@ fn f3a_collector_vector() {
 // 原因透传：ask/summary 的 collector 保留 llm.Error message；普通收集仍只留 kind。
 fn f3a_reason_collector_vector() {
   let reason = "tls connect failed: dns lookup failed: api.example.com"
-  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", reason), nil)))
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", reason, ""), nil)))
   let clock = fn() { time.now_ms() }
   let plain = f3a_err_kind(deps.llm_text_once(err, f3a_req(), clock, 100, 400))
   let detailed = f3a_err_kind(deps.llm_text_once_reason(err, f3a_req(), clock, 100, 400))
@@ -1310,7 +1310,7 @@ fn f3a_ask_verdict_vector() {
   let _ = f3a_probe_answer(probe, cons(llm.TextDelta("wrong\nconfirm"),
     cons(f3a_done(), nil)))
   let forced = ask()
-  let _ = f3a_probe_answer(probe, cons(llm.Error("transport", "boom"), nil))
+  let _ = f3a_probe_answer(probe, cons(llm.Error("transport", "boom", ""), nil))
   let fallback = ask()
   let req = car(f3a_probe_reqs(probe))
   harness.expect_bool("F3a ask: confirm -> compact", confirm, true) +
@@ -1726,7 +1726,7 @@ fn f3c_manual_compact_vector(success, exp) {
   let answer = if success {
     cons(llm.TextDelta("MANUAL-SUMMARY"), cons(f3a_done(), nil))
   } else {
-    cons(llm.Error("llm-error", "boom"), nil)
+    cons(llm.Error("llm-error", "boom", ""), nil)
   }
   let probe = f3a_probe_new(answer)
   let stream = f3a_probe_stream(probe)
@@ -2117,7 +2117,7 @@ fn w6g_compaction_phases(events, phase) {
 
 fn w6g_failure_trace_vector() {
 
-  let probe = f3a_probe_new(cons(llm.Error("transport", "boom"), nil))
+  let probe = f3a_probe_new(cons(llm.Error("transport", "boom", ""), nil))
   let stream = f3a_probe_stream(probe)
   let collector = w6g_trace_new()
   let m1 = f3a_model("m1", 20000, false)
@@ -2151,7 +2151,7 @@ fn w6g_failure_trace_vector() {
 // `_`→I）+B/E（StartSource/EndSource）、manual=I（manual_trace_event `_`→I）+B。
 // 任一路 "I" 变异成 "i" 时对应 expect_int 必 FAIL。
 fn w11_compaction_phase_vector() {
-  let probe = f3a_probe_new(cons(llm.Error("retryable", "boom"), nil))
+  let probe = f3a_probe_new(cons(llm.Error("retryable", "boom", ""), nil))
   let stream = f3a_probe_stream(probe)
   let m1 = f3a_model("m1", 20000, false)
   let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
@@ -2571,7 +2571,7 @@ fn w6g_auto_hidden_visibility_vector() {
 
 // W6-FINAL/F2：生产摘要返回的真实 llm.Error kind（rate_limit）也走 3 次 + 2s/4s 事件。
 fn w6g_production_retry_vector() {
-  let probe = f3a_probe_new(cons(llm.Error("rate_limit", "boom"), nil))
+  let probe = f3a_probe_new(cons(llm.Error("rate_limit", "boom", ""), nil))
   let stream = f3a_probe_stream(probe)
   let m1 = f3a_model("m1", 20000, false)
   let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
@@ -2594,7 +2594,7 @@ fn w6g_production_retry_vector() {
 // 生产 transport 原因必须进入 compact 事件；带 ":" 的原因不能破坏重试分类。
 fn w6g_transport_reason_vector() {
   let detail = "tls connect failed: dns lookup failed: api.example.com"
-  let probe = f3a_probe_new(cons(llm.Error("transport", detail), nil))
+  let probe = f3a_probe_new(cons(llm.Error("transport", detail, ""), nil))
   let stream = f3a_probe_stream(probe)
   let m1 = f3a_model("m1", 20000, false)
   let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),

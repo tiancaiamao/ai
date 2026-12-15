@@ -64,7 +64,7 @@
       "ToolEnd:c1|true|OLD-TOOL-RESULT",
       "TokenUsage:1|1",
       "CompactionStart",
-      "Error:compact-llm-failed|context still over hard limit after failed compaction",
+      "Error:compact-llm-failed",
       "TurnEnd:error"
     ],
         "wal_types": [

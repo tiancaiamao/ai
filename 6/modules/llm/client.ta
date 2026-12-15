@@ -13,6 +13,7 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/url" as url
+import "tinyactor:lib/vm" as vm
 
 // Target：URL 解析后的连接目标；scheme 决定默认端口与是否启用 TLS。
 type Target {
@@ -43,9 +44,17 @@ type ErrorBody {
 fn terminal(e) {
   match e {
     types.Done(_) -> true
-    types.Error(_, _) -> true
+    types.Error(_, _, _) -> true
     _ -> false
   }
+}
+
+// mkerr: 在**源头**（client 的发送点）抓一条 TA 调用栈挂到 error 上。栈在此处
+// 采集——错误随后经 actor 边界发给 agent，consumer 的栈已不是出事现场，故
+// agent 只透传这里抓到的 stack，不重抓。transport/timeout/cancelled 等本地
+// 失败走它；远端来源（SSE/HTTP body）用 ""（无本地源头）。
+fn mkerr(kind : String, message : String) -> types.LLMEvent {
+  types.Error(kind, message, vm.backtrace())
 }
 
 fn emit(caller, events) {
@@ -220,7 +229,7 @@ fn poll_cancel(caller, conn, deps) {
   match recv_after(0) {
     types.Cancel -> {
       let _ = socket_close(deps, conn)
-      send(caller, types.Error("cancelled", "stream cancelled"))
+      send(caller, mkerr("cancelled", "stream cancelled"))
       true
     }
     _ -> false
@@ -491,7 +500,7 @@ pub fn terminal_error(kind, body, phase, attempt, req) {
 // terminal_send：发出终态 Error 并返回 true——文本统一经 terminal_error
 // 加上下文，调用点不再各自拼装（issue #514 的唯一出口）。
 fn terminal_send(kind, body, phase, attempt, req, caller) {
-  send(caller, types.Error(kind, terminal_error(kind, body, phase, attempt, req)))
+  send(caller, mkerr(kind, terminal_error(kind, body, phase, attempt, req)))
   true
 }
 
