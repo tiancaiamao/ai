@@ -26,6 +26,7 @@ pub fn known_events() {
     "tool_execution_start", "tool_execution_end", "tool.cancel",
     "tool_call_invalid_args", "tool_call_unresolved", "error", "compaction",
     "compaction_start", "compaction_end", "llm_call", "llm_prefix_cache_check",
+    "llm_retry",
     "text_delta", "thinking_delta", "tool_call_delta", "llm_request_json",
     "llm_response_json", "log:info", "log:warn", "log:error"
   ])
@@ -36,7 +37,7 @@ pub fn known_events() {
 fn group_members(group) {
   if group == "llm" {
     ["llm_call", "llm_request_json", "llm_prefix_cache_check", "llm_response_json",
-      "text_delta", "thinking_delta", "tool_call_delta"]
+      "llm_retry", "text_delta", "thinking_delta", "tool_call_delta"]
   } else {
     if group == "tool" {
       ["tool_execution", "tool_start", "tool_end", "tool.cancel",

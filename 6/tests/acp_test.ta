@@ -5,6 +5,7 @@
 
 import "ai6:modules/acp/protocol" as acp
 import "ai6:modules/acp/server" as acp_server_mod
+import "ai6:modules/agent/types" as types
 import "ai6:modules/commands" as commands
 import "ai6:modules/tools/env" as env_lib
 import "ai6:modules/tools/types" as tools_types
@@ -1006,6 +1007,69 @@ fn drop_frames(n, xs) {
   }
 }
 
+// ---- #514：agent TurnEvent.LlmRetry → ACP _llm_retry（真 server actor 链路）----
+// 生产者在 6/modules/agent/loop.ta emit_llm_retry_event；这里断言三件事：
+//   1) adapt_event 把它翻成 session/update:_llm_retry，_meta 原样透传；
+//   2) _meta 用 TUI 已解析的键名（subcommand/run/tui/event_parser.go:667-699）：
+//      attempt / maxRetries / delay(ns) / errorType / error；
+//   3) 重试是非终态刷新：turn 继续忙，随后的 chunk 与 turn_end 照常到达。
+fn run_llm_retry_update() {
+  let id = "acp/llm-retry-update"
+  let rec = spawn(fn { s4_rec(nil, nil) })
+  let conn = spawn(fn { s4_conn(option.None, nil, false) })
+  let read = fn(target) { let _ = send(conn, S4ReadReq(target)); 0 }
+  let write = fn(line) { let _ = send(rec, S4Write(line)); 0 }
+  let meta = jparse("{\"attempt\":1,\"maxRetries\":1,\"delay\":50000000,\"errorType\":\"transport\",\"error\":\"connection reset by peer\",\"provider\":\"opencode\",\"model\":\"hy4-flash\",\"api\":\"openai-completions\",\"url\":\"http://127.0.0.1:18080/v1/chat/completions\",\"phase\":\"head\",\"emitted\":false}")
+  let start_turn = fn(_sid, text, sink) {
+    let _ = send(rec, S4Call("start_turn", text))
+    list.each(fn(ev) { let _ = send(sink, types.TurnEventValue(ev)); 0 },
+      [types.LlmRetry(meta), types.TextDelta("after retry"), types.TurnEnd("end_turn")])
+    spawn(fn { receive { _ -> 0 } })
+  }
+  let rt = acp_server_mod.Runtime(fn() { "sess-1" }, fn() { nil },
+    fn() { [acp.Command("help", "Show help")] }, fn(sid) { sid == "sess-1" },
+    fn(_sid) { nil }, fn(_sid, _sink) { true }, start_turn, fn(_a) { 0 },
+    fn(_a, _t, _s) { 0 }, fn(_i, v) { v }, fn(_n, _a) { acp.CommandOk("", json.JNull) },
+    fn() { 0 }, fn(_k, d) { d })
+  let _ = acp_server_mod.start(rt, transport.Conn("acp-retry-test", read, write, fn() { 0 }))
+  let _ = send(conn, S4Feed(s4_request(1, "session/new", json.JObj(dict.str_new()))))
+  let _ = send(conn, S4Feed(s4_request(2, "session/prompt",
+    s4_prompt_params("sess-1", "do work"))))
+  // 帧序：new result / available_commands_update / user echo /
+  //       _llm_retry / chunk / _turn_end / result
+  let frames = list.map(s4_msg_of, s4_wait(rec, "writes", 7, 30))
+  let updates = list.map(update_of,
+    [list.nth(frames, 3), list.nth(frames, 4), list.nth(frames, 5)])
+  let retry = list.nth(frames, 3)
+  let f0 = e_int(id, "exactly one retry frame", list.length(frames), 7)
+  let retry_meta = jobj(update_of(retry), "_meta")
+  let f1 = f0 + e_str(id, "retry frame is _llm_retry",
+    jstr(update_of(retry), "sessionUpdate", ""), "_llm_retry") +
+    e_str(id, "retry frame keeps sessionId", jstr(jobj(retry, "params"), "sessionId", ""), "sess-1")
+  let f2 = e_int(id, "TUI _meta.attempt", jint(retry_meta, "attempt", 0), 1) +
+    e_int(id, "TUI _meta.maxRetries", jint(retry_meta, "maxRetries", 0), 1) +
+    e_int(id, "TUI _meta.delay is ns", jint(retry_meta, "delay", 0), 50000000) +
+    e_str(id, "TUI _meta.errorType", jstr(retry_meta, "errorType", ""), "transport") +
+    e_str(id, "TUI _meta.error", jstr(retry_meta, "error", ""), "connection reset by peer")
+  let f3 = e_str(id, "extra context: provider/model/api/phase",
+    str.join([jstr(retry_meta, "provider", ""), jstr(retry_meta, "model", ""),
+      jstr(retry_meta, "api", ""), jstr(retry_meta, "phase", "")], "|"),
+    "opencode|hy4-flash|openai-completions|head") +
+    e_bool(id, "_meta passthrough is byte-exact",
+      json.write(retry_meta) == json.write(meta), true)
+  let f4 = e_bool(id, "retry is an extension update, not standard",
+    acp.is_extension_update(update_of(retry)) &&
+      list.member("_llm_retry", acp.extension_variants()) &&
+      list.member("_llm_retry", acp.standard_variants()) == false, true)
+  let f5 = e_str(id, "turn continues after retry (chunk then turn_end)",
+    str.join(list.map(fn(u) { jstr(u, "sessionUpdate", "") }, updates), "|"),
+    "_llm_retry|agent_message_chunk|_turn_end") +
+    e_str(id, "prompt result still end_turn",
+      jstr(msg_result_of(list.nth(frames, 6)), "stopReason", ""), acp.STOP_END_TURN)
+  let _ = send(conn, S4FeedEof)
+  f1 + f2 + f3 + f4 + f5
+}
+
 fn main() {
   let failures =
     run_frame() + run_stdout() + run_envelope() + run_dispatch() + run_initialize() +
@@ -1014,9 +1078,9 @@ fn main() {
     run_update_standard() + run_update_extensions() + run_event_mapping() +
     run_update_order() + run_slash() + run_slash_reply_path() + run_env_command_path() + run_eof() +
     run_injected_io() + run_structured() +
-    run_origin_tests() + acp_server.run_all()
+    run_origin_tests() + run_llm_retry_update() + acp_server.run_all()
   if failures == 0 {
-                print("acp: PASS (22 vectors + 23 origin assertions + 8 server scenarios)")
+                print("acp: PASS (22 vectors + 23 origin assertions + 8 server scenarios + 1 llm_retry update)")
     0
   } else {
     print(str.concat("acp: FAIL (", str.concat(str.from_int(failures), " assertions)")))

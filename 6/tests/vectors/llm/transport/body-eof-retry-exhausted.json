@@ -26,6 +26,8 @@
     "connect": "http|127.0.0.1|<PORT>",
     "events": [
       "start",
+      "retry:scheduled/1/1/transport/body/false/0",
+      "retry:exhausted/1/1/transport/body/false/0",
       "error:transport"
     ],
     "starts": 1,

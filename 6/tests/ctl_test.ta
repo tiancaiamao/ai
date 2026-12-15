@@ -1011,6 +1011,7 @@ fn event_name(e) {
     types.CompactionAsk -> "CompactionAsk"
     types.CompactionStart -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
+    types.LlmRetry(_) -> "LlmRetry"
     types.Error(_, _) -> "Error"
   }
 }

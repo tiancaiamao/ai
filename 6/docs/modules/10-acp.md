@@ -127,7 +127,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | R10.12 | `session/set_config_option` 及 3 个别名接受扁平/嵌套参数，`model` 选择后回 catalog；未知 id/value 为 `-32602` | `acp/set-config-option` |
 | R10.13 | 错误码只用 `-32600` / `-32601` / `-32602`；格式错误和坏 `jsonrpc` 归 `-32600`，不使用 `-32700` | `acp/error-codes` |
 | R10.14 | 7 种标准 `session/update`：`user_message_chunk` / `agent_message_chunk` / `agent_thought_chunk` / `tool_call` / `tool_call_update` / `available_commands_update` / `usage_update` | `acp/update-standard` |
-| R10.15 | 6 种 `_` 扩展 `session/update`：`_compaction` / `_error` / `_llm_retry` / `_loop_guard` / `_tool_call_recovery` / `_turn_end`，数据在 `_meta`；TA live `_turn_end._meta` 带 `reason`（`cancelled` / `error` / `end_turn`），Go 不带 `reason`（只有 `success` + 失败时 `error`），WAL 回放沿用 `done` / `error` | `acp/update-extensions` |
+| R10.15 | 6 种 `_` 扩展 `session/update`：`_compaction` / `_error` / `_llm_retry` / `_loop_guard` / `_tool_call_recovery` / `_turn_end`，数据在 `_meta`。`_llm_retry` 的生产者自 issue #514 起在 TA 接通（`agent.types.LlmRetry` → `adapt_event` 透传 `_meta`，只在 `outcome="scheduled"` 时发；TUI 消费端早就存在），`_meta` 键名沿用原版 `LLMRetryInfo`（`attempt`/`maxRetries`/`delay` 纳秒/`errorType`/`error`）。TA live `_turn_end._meta` 带 `reason`（`cancelled` / `error` / `end_turn`），Go 不带 `reason`（只有 `success` + 失败时 `error`），WAL 回放沿用 `done` / `error` | `acp/update-extensions`, `acp/llm-retry-update` |
 | R10.16 | 事件→update 映射：`text_delta` / `thinking_delta` / usage / tool start/end / `agent_end` 分别翻成对应变体，内部 bookkeeping 事件不外发 | `acp/event-mapping` |
 | R10.17 | 发送顺序：user text 先；同一批 tool_call 全在 tool_call_update 之前；`_turn_end` 先于 prompt 响应 | `acp/update-order` |
 | R10.18 | slash command 在协议层快速应答：有可见文本时一条 `agent_message_chunk`（真实 sessionId）+ result `{"stopReason":"end_turn"}`（handler result 非 nil 时带 `_meta.commandResult`）；失败时 `/<name> failed:` 可见 chunk 与 JSON-RPC error 都发；帧只写请求方 conn，不进 replay/WAL（S4/I8） | `acp/slash-command`, `acp/slash-reply-path` |
@@ -164,6 +164,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | `acp/error-codes` | `this is not json`、`jsonrpc:"1.0"`、未知方法、坏 params | 依次 `-32600`、`-32600`、`-32601`、`-32602`；断言从不出现 `-32700` | `sort:fields` |
 | `acp/update-standard` | fake 事件触发 7 个变体 | 每条 `method=="session/update"`；逐变体字段/类型/枚举符合原版 payload | `sort:fields`, `replace:sessionId` |
 | `acp/update-extensions` | fake compaction/error/retry/loop_guard/recovery/agent_end 事件 | 6 条 `_` 前缀 `sessionUpdate`，`_meta` 含对应字段；不被标准 conformance 校验 | `sort:fields` |
+| `acp/llm-retry-update`（inline） | `TurnEvent` 序列 `LlmRetry(_meta)` + chunk + `TurnEnd("end_turn")` 走真 server actor | 帧序 user echo → `_llm_retry` → `agent_message_chunk` → `_turn_end`；`_meta` 与输入逐字节相同（TUI 键 `attempt`/`maxRetries`/`delay` 纳秒/`errorType`/`error` + `provider`/`model`/`api`/`url`/`phase`/`emitted`）；重试是非终态刷新，prompt 仍回 `end_turn` | `sort:fields`, `replace:sessionId` |
 | `acp/event-mapping` | text_delta、thinking_delta、usage、tool start/end、agent_end 事件序列 | 依次 `agent_message_chunk`、`agent_thought_chunk`、`usage_update`、`tool_call`、`tool_call_update`、`_turn_end` | `sort:fields` |
 | `acp/update-order` | prompt 含 2 个工具调用；再跑 `/compact` 阻塞场景 | user echo 在最前；2 个 tool_call 都先于任一 tool_call_update；`_turn_end` 在响应前；`/compact` 的 echo + `_compaction(start)` 早于 handler 完成 | `sort:fields` |
 | `acp/slash-command` | `/help`；再发 `/set not-a-setting 1` | 前者 chunk notification（sessionId 非空）+ `end_turn` 且无 LLM 调用；后者 chunk 文本为 `/set failed: …` + JSON-RPC error | `sort:fields` |
@@ -191,7 +192,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | R10.12 | `acp/set-config-option` |
 | R10.13 | `acp/error-codes` |
 | R10.14 | `acp/update-standard` |
-| R10.15 | `acp/update-extensions` |
+| R10.15 | `acp/update-extensions`, `acp/llm-retry-update` |
 | R10.16 | `acp/event-mapping` |
 | R10.17 | `acp/update-order` |
 | R10.18 | `acp/slash-command`, `acp/slash-reply-path` |

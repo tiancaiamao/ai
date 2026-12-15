@@ -423,6 +423,10 @@ fn adapt_event(event, tools) {
     types.CompactionStart -> Adapted(protocol.CompactionStart(empty_obj()), tools)
     types.CompactionEnd(summary) -> Adapted(protocol.CompactionEnd(json.JStr(summary)), tools)
     types.Error(msg, stack) -> Adapted(protocol.Error(msg, stack), tools)
+    // _llm_retry（issue #514）：非终态刷新，不改变本次 turn 的状态；_meta 由
+    // agent 层按 LLMRetryInfo 形状构造，这里原样透传（TUI 解析 attempt/
+    // maxRetries/delay/errorType/error）。
+    types.LlmRetry(meta) -> Adapted(protocol.LlmRetry(meta), tools)
     // TurnEnd 由 handle_turn_end 单独处理；这里只兜住非终态事件。
     types.TurnEnd(_) -> Adapted(protocol.Internal, tools)
   }
