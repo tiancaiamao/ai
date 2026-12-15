@@ -160,9 +160,13 @@ fn tool_name(tools, id) {
 
 fn handle_new(rt, conn, state, env) {
   match state {
-    State(_, true, _, _, _, _, _, _, _) -> {
+    // busy 时 session/new 是廉价握手：回当前 sid + catalog + commands，绝不重入
+    // history/hydrate/new_session，避免把 #512 防住的 WAL scan 副作用放回来。
+    State(sid, true, _, _, _, _, _, _, _) -> {
       if protocol.is_notification(env) == false {
-        write_error(conn, protocol.envelope_id(env), protocol.busy_new_error())
+        write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
+            protocol.session_new_result(sid, catalog(rt))),
+          protocol.available_commands_update(sid, rt_commands(rt))])
       }
       state
     }

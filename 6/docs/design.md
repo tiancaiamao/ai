@@ -461,7 +461,7 @@ bin/ai send --id X --wait "fix the bug"
 1. `ai acp` 从 stdin 读 NDJSON 帧（一行一条 JSON-RPC 2.0 消息），stdout 只写 JSON-RPC 消息；日志/启动诊断走 stderr；stdin EOF 触发优雅退出。
 2. 可路由的方法恰好 6 个：`initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/set_config_option`（含 3 个原版别名）；未知方法回 `-32601`。
 3. `initialize` 固定回整数 `protocolVersion:1` + `loadSession`/`embeddedContext` 两项能力；`session/new`/`session/load`/选模型回 model catalog 三拼写并推 `available_commands_update`。
-4. `session/prompt` 在 `agent_end` 才回 `{stopReason:"end_turn"|"cancelled"}`，`_turn_end` 先于响应；`session/cancel` 是 notification、无响应；`session/load` 与 `session/new` 在 prompt 在途时回 `-32600`（`session/new` notification 静默）。
+4. `session/prompt` 在 `agent_end` 才回 `{stopReason:"end_turn"|"cancelled"}`，`_turn_end` 先于响应；`session/cancel` 是 notification、无响应；`session/load` 在 prompt 在途时回 `-32600`；`session/new` 在 prompt 在途时幂等回当前 sid + catalog + commands（不重入 WAL），其 notification 静默。
 5. 标准 7 种 + `_` 扩展 6 种 `session/update`、事件→update 映射与发送顺序见 `docs/modules/10-acp.md`；错误码只用 `-32600`/`-32601`/`-32602`（解析失败不用 `-32700`）。
 6. 范围只取原版已实现部分：不实现 `ping`/`fs/*`/`terminal/*`，也不实现 schema 声明但原版未 emit 的 `plan`/`config_option_update` 等；ACP 是**唯一**控制协议（D8），协议层不直接读文件、连 socket 或写裸 stdout，transport 由 `Conn` 注入。
 
