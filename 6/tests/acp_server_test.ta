@@ -566,28 +566,36 @@ fn run_new_busy() {
   let _ = msgs(fx, 3)
   let calls0 = calls_now(fx)
   feed(fx, request(3, "session/new", empty_obj()))
-  let rejected = msgs(fx, 4)
+  let grasp = msgs(fx, 5)
   feed(fx, notify("session/new", empty_obj()))
   let calls1 = calls_now(fx)
   let writes_after_notify = writes_now(fx)
   let agent = option.unwrap(agent_now(fx))
   let _ = send(agent, Emit([types.TurnEnd("done")]))
-  let _ = msgs(fx, 6)
+  let _ = msgs(fx, 7)
   feed(fx, request(4, "session/new", empty_obj()))
-  let after = msgs(fx, 8)
+  let after = msgs(fx, 9)
   let calls2 = calls_now(fx)
   let created = fn(calls) {
     list.length(list.filter(fn(c) { c == "new_session:" }, calls))
   }
-  harness.expect_int(lab(id, "busy session/new rejected"),
-    err_code(list.nth(rejected, 3)), -32600) +
+  let history_calls = fn(calls) {
+    list.length(list.filter(fn(c) { c == "history:sess-1" }, calls))
+  }
+  harness.expect_bool(lab(id, "busy handshake returns current sid"),
+    js(result(list.nth(grasp, 3)), "sessionId", "") == "sess-1" &&
+    current_model(list.nth(grasp, 3)) == "m1", true) +
+    harness.expect_list_str(lab(id, "busy handshake keeps commands"),
+      variants(drop_n(4, grasp)), ["available_commands_update"]) +
     harness.expect_int(lab(id, "busy notification writes nothing"),
-      list.length(writes_after_notify), 4) +
+      list.length(writes_after_notify), 5) +
     harness.expect_int(lab(id, "busy does not create a session"),
       created(calls1), created(calls0)) +
+    harness.expect_int(lab(id, "busy does not replay history"),
+      history_calls(calls1), history_calls(calls0)) +
     harness.expect_bool(lab(id, "new succeeds after turn end"),
       created(calls2) == created(calls0) + 1 &&
-      js(result(list.nth(after, 6)), "sessionId", "") == "sess-1", true)
+      js(result(list.nth(after, 7)), "sessionId", "") == "sess-1", true)
 }
 
 fn run_eof() {

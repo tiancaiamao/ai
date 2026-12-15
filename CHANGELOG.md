@@ -3,6 +3,12 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Busy ACP session/new handshake fix (2026-12)
+
+**What changed**: In TinyActor, `session/new` while a prompt is in flight now returns the current session id plus the model catalog and `available_commands_update` instead of `-32600`; notifications remain silent. The busy branch does not call `new_session`/`history`, so it cannot re-enter `switch_session`/WAL replay. `session/load` still rejects during a busy turn, and `session/prompt` behaviour is unchanged. Shared ACP contract docs and the TA origin vectors were updated accordingly.
+
+**Why**: External `ai send`/`ai kill` clients open a fresh process and must complete the `session/new` handshake before their `session/prompt`/`session/cancel` reaches the server. Rejecting that handshake made steering fail with `session/new failed: cannot create session while a prompt is in flight`. The Go implementation already treats `session/new` as an idempotent handshake; the TA fix restores that behaviour while preserving the no-re-entry guard added for the earlier busy-turn incident.
+
 ## Observability loop fixes and corrected findings (2026-12)
 
 **What changed**: Two TinyActor-only fixes came out of observing a real `ai` run. ACP
