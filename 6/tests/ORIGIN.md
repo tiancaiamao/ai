@@ -2024,12 +2024,11 @@ E7=`tool.exec`→`tool_execution`、`dur_ms`→`duration_ms`；E8 不动（登�
    `str.concat("traceevent:", name)` 直通映射，不做二次改写；原版大小写/点号
    差异（TextDelta vs text_delta、tool.exec vs tool_execution）由本次 E3/E7
    统一为目录名本身，残留差异仅 mirror 事件名 == 目录名（无偏离）。
-4. **delta 事件保持默认开（偏离原版）**：原版 `text_delta` 默认关（高频
-   delta）；本次 E3 把 `TextDelta` 换成原版语义的细粒度
-   `text_delta`/`thinking_delta`/`tool_call_delta`（含 delta 原文），但默认
-   状态保持全开（W11-3a 偏离 5 的预告未执行）：ai6 既有 agent/场景向量把
-   delta 事件当默认可观测面断言，切默认关需要一整套按向量显式启用的基建，
-   超出本任务范围；登记为待办偏离，留给后续任务（含基建后按原版默认关）。
+4. **delta 默认集（部分对齐原版）**：原版 `text_delta`/`thinking_delta`/
+   `tool_call_delta` 均默认关（高频 delta，`pkg/traceevent/config.go:257-260`）。
+   `thinking_delta` 与 `tool_call_delta` 现已按原版默认关（用户反馈 + R8.4
+   「默认关闭」），需 `/set trace-events enable thinking_delta` 显式开启；
+   `text_delta` 仍默认开（W11-3a 偏离 5 的既有 agent/场景向量依赖，暂不改）。
 5. **error 镜像去重**：原版 error 镜像在 sink Error 事件处（agent.go:277）；
    ai6 dispatch_tool 的 invalid-args 路径同时发 sink Error 事件与
    `tool_call_invalid_args` 诊断事件，error 镜像只挂 sink（不重复挂诊断），

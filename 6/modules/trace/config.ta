@@ -67,11 +67,12 @@ pub fn is_dynamic(name) {
   str.length(name) >= 4 && str.substr(name, 0, 4) == "log:"
 }
 
-// 开关状态：canonical/dynamic 名 -> Bool。原版默认集不含 tool_call_delta
-// （pkg/traceevent/config.go:252-255 注释掉），ai6 与之对齐；text_delta 仍默认开。
+// 开关状态：canonical/dynamic 名 -> Bool。原版默认集注释掉三个高频 delta
+// （pkg/traceevent/config.go:257-260）；ai6 排除 thinking_delta/tool_call_delta，
+// text_delta 仍默认开（既有向量依赖，登记在 tests/ORIGIN.md W11-3a/W11-3b）。
 pub fn default_state() {
   list.foldl(fn(acc, n) {
-    if n == "tool_call_delta" { acc } else { dict.insert(acc, n, json.JBool(true)) }
+    if n == "tool_call_delta" || n == "thinking_delta" { acc } else { dict.insert(acc, n, json.JBool(true)) }
   }, dict.str_new(), known_events())
 }
 
