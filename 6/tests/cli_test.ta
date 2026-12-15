@@ -708,11 +708,21 @@ fn test_delivery_failure_visible() {
         match msg { WarnLine(text) -> option.Some(text); _ -> option.None }
       })
     let warn_text = harness.value(wwarn)
+    // 第二次广播：若死订阅者 A 已从订阅集合摘除，不应再产生写失败/WARN，B 仍收到。
+    let acked2 = emit_server_event(srv, types.TextDelta("wf-line2"))
+    let wbseen2 = observer_has(b_obs, "wf-line2", 20)
+    let b_seen2 = harness.value(wbseen2)
+    let wafter2 = bounded_write_failures(t)
+    let after2 = harness.value(wafter2)
+    // 反向等待：断言第二次广播没有 WARN；用 xfail 表达“预期超时”，补偿其失败计数。
+    let wwarn2 = harness.wait_call_xfail("cli/delivery-failure second warn", 300, self(),
+      "second WarnLine seen", 0, fn { receive { WarnLine(_) -> 1 } })
     let wstop = bounded_stop(t)
     base + harness.failed(wa) + harness.failed(was) + harness.failed(waready) +
     harness.failed(wbc) + harness.failed(wbs) + harness.failed(wbread) +
     harness.failed(wprobe) + harness.failed(wbefore) + harness.failed(wbseen) +
     harness.failed(waseen) + harness.failed(wafter) + harness.failed(wwarn) +
+    harness.failed(wafter2) + harness.failed(wbseen2) +
     harness.failed(wstop) +
     expect_int("delivery-failure listen", bound, 0) +
     expect_bool("delivery-failure A subscribed", a_ready, true) +
@@ -727,7 +737,11 @@ fn test_delivery_failure_visible() {
     expect_bool("delivery-failure warn session",
       str.index_of(warn_text, "session=wf-session") >= 0, true) +
     expect_bool("delivery-failure warn failed count",
-      str.index_of(warn_text, "failed_now=1") >= 0, true)
+      str.index_of(warn_text, "failed_now=1") >= 0, true) +
+    expect_bool("delivery-failure second broadcast acked", acked2, true) +
+    expect_bool("delivery-failure B served second line", b_seen2, true) +
+    expect_bool("delivery-failure dead subscriber pruned", after2 == after, true) +
+    expect_bool("delivery-failure no second warn", harness.failed(wwarn2) == 1, true)
   }
 }
 fn main() {

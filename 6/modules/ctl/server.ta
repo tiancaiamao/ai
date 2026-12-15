@@ -8,6 +8,7 @@ import "ai6:modules/ctl/types" as ctl
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
+import "tinyactor:lib/pair" as pair
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
@@ -81,16 +82,32 @@ fn warn_broadcast_failure(deps, session_id, failed_now, failed_total) {
   0
 }
 
-// 返回本轮失败数，并累加进 state.write_failures；失败订阅者不阻断其他订阅者。
+// 返回本轮失败数与仍可投递的订阅者；失败订阅者会被摘除，不阻断其他订阅者。
+type BroadcastResult {
+  BroadcastResult(failures : Int, subscribers : List(ctl.Socket))
+}
+
+fn broadcast_failures(r) {
+  match r { BroadcastResult(failures, _) -> failures }
+}
+
+fn broadcast_subscribers(r) {
+  match r { BroadcastResult(_, subscribers) -> subscribers }
+}
+
 fn broadcast(deps, session_id, subscribers, entry, failures) {
   let line = protocol.update_json(protocol.entry_seq(entry), protocol.entry_event(entry))
-  let failed = list.foldl(fn(acc, socket) {
+  let sent = list.foldl(fn(acc, socket) {
     let n = reply_line(deps, socket, line)
-    if n < 0 { acc + 1 } else { acc }
-  }, 0, subscribers)
+    let live = pair.fst(acc)
+    let failed = pair.snd(acc)
+    if n < 0 { pair.Pair(live, failed + 1) } else { pair.Pair(cons(socket, live), failed) }
+  }, pair.Pair(nil, 0), subscribers)
+  let live = list.reverse(pair.fst(sent))
+  let failed = pair.snd(sent)
   let total = failures + failed
   if failed > 0 { warn_broadcast_failure(deps, session_id, failed, total) } else { 0 }
-  total
+  BroadcastResult(total, live)
 }
 
 fn turn_end_reason(event) {
@@ -283,12 +300,25 @@ fn handle_line(agent, deps, entries, subscribers, busy, pending, pendingSteer,
               ServerState(entries, cons(socket, subscribers), busy, pending, pendingSteer, session_id, write_failures)
             }
             result.Ok(replay) -> {
-              let replay_failures = list.foldl(fn(acc, entry) {
-                broadcast(deps, session_id, cons(socket, nil), entry, acc)
-              }, write_failures, replay)
-              let value = obj([dict.Entry("replayDone", json.JBool(true))])
-              reply_line(deps, socket, protocol.result_json(id, value))
-              ServerState(entries, cons(socket, subscribers), busy, pending, pendingSteer, session_id, replay_failures)
+              let replay_state = list.foldl(fn(acc, entry) {
+                match acc {
+                  ServerState(es, subs, b, p, st, sid, fails) -> {
+                    let sent = broadcast(deps, session_id, cons(socket, nil), entry, fails)
+                    match sent {
+                      BroadcastResult(next_fails, _) ->
+                        ServerState(es, subs, b, p, st, sid, next_fails)
+                    }
+                  }
+                }
+              }, ServerState(entries, nil, false, nil, false, session_id, write_failures), replay)
+              match replay_state {
+                ServerState(_, _, _, _, _, _, replay_failures) -> {
+                  let value = obj([dict.Entry("replayDone", json.JBool(true))])
+                  reply_line(deps, socket, protocol.result_json(id, value))
+                  ServerState(entries, cons(socket, subscribers), busy, pending,
+                    pendingSteer, session_id, replay_failures)
+                }
+              }
             }
           }
         }
@@ -335,14 +365,16 @@ fn loop(agent, deps, entries, subscribers, busy, pending, pendingSteer,
     }
     ServerEvent(event, reply) -> {
       let next = protocol.append_event(entries, event)
-      let event_failures = broadcast(deps, session_id, subscribers,
+      let sent = broadcast(deps, session_id, subscribers,
         protocol.last_entry(next), write_failures)
+      let event_failures = broadcast_failures(sent)
+      let live_subscribers = broadcast_subscribers(sent)
       let _ = send(reply, ServerAck(list.length(next)))
       match event {
         types.TurnStart -> {
           // busy 与 agent 真实运行态同源：外部入口（serve --input-file）起始 prompt
           // 不经过本 server，但 agent 的 TurnStart 事件仍会送达这里。
-          loop(agent, deps, next, subscribers, true, pending, pendingSteer, shutdown,
+          loop(agent, deps, next, live_subscribers, true, pending, pendingSteer, shutdown,
             shutdown_socket, session_id, event_failures)
         }
         types.TurnEnd(reason) -> {
@@ -356,21 +388,21 @@ fn loop(agent, deps, entries, subscribers, busy, pending, pendingSteer,
           // 新的 steer turn。此时仍是 busy，且 one-at-a-time 的 pendingSteer 不能被清掉，
           // 否则第二个 steer 会被误当成空闲 prompt 放行（R5 真机剧本 D）。
           if reason == "cancelled" && pendingSteer {
-            loop(agent, deps, next, subscribers, true, pending, true, shutdown,
+            loop(agent, deps, next, live_subscribers, true, pending, true, shutdown,
               shutdown_socket, session_id, event_failures)
           } else {
             match pending {
-              nil -> loop(agent, deps, next, subscribers, false, nil, false, shutdown,
+              nil -> loop(agent, deps, next, live_subscribers, false, nil, false, shutdown,
                 shutdown_socket, session_id, event_failures)
               rest -> {
                 list.each(fn(p) { enqueue_prompt(agent, deps, p); 0 }, rest)
-                loop(agent, deps, next, subscribers, true, nil, false, shutdown,
+                loop(agent, deps, next, live_subscribers, true, nil, false, shutdown,
                   shutdown_socket, session_id, event_failures)
               }
             }
           }
         }
-        _ -> loop(agent, deps, next, subscribers, busy, pending, pendingSteer, shutdown,
+        _ -> loop(agent, deps, next, live_subscribers, busy, pending, pendingSteer, shutdown,
           shutdown_socket, session_id, event_failures)
       }
     }

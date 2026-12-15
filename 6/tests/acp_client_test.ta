@@ -570,7 +570,8 @@ fn case_send_wait_turn_end(path) {
   let lines_early = harness.wait_call("send wait early output", 1000, "out", "<none>",
     nil, fn() { fetch_out(out) })
   let turn_end = acp.frame(acp.update_notification(js(input, "session_id", "sid"),
-    acp.turn_end_update(true, "")))
+    acp.turn_end_update_ex(jb(input, "turn_end_success", true),
+      js(input, "turn_end_reason", "end_turn"), js(input, "turn_end_error", ""))))
   let _ = send(pid, conn.Line(turn_end))
   let done = harness.wait_call("send wait done after turn_end", 3000, "pid", "<none>",
     false, fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })
@@ -816,6 +817,7 @@ fn main() {
     case_watch_seq("tests/vectors/acp/watch-seq.json") +
     case_send_actor("tests/vectors/acp/client-frames.json") +
     case_send_wait_turn_end("tests/vectors/acp/send-wait-turn-end.json") +
+    case_send_wait_turn_end("tests/vectors/acp/send-wait-cancelled.json") +
     case_send_streaming("tests/vectors/acp/client-frames.json") +
     case_send_nonwait_fire_and_forget("tests/vectors/acp/send-nonwait-fire-and-forget.json") +
     case_send_write_failure("tests/vectors/acp/send-write-failure.json") +

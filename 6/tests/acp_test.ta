@@ -319,9 +319,12 @@ fn run_cancel() {
   let f1 = e_bool(id, "cancel: notification", acp.is_notification(cancel), true)
   let f2 = e_int(id, "cancel: no response frame for cancel itself", list.length(acp.eof_messages()), 0)
   let f3 = e_str(id, "cancel: stop reason", acp.emit_stop_reason(out), acp.STOP_CANCELLED)
+  let f3b = e_str(id, "cancel: _turn_end reason",
+    jstr(jobj(update_of(list.nth(msgs, 0)), "_meta"), "reason", ""),
+    acp.STOP_CANCELLED)
   let f4 = e_bool(id, "cancel: turn end still emitted", variant_of(list.nth(msgs, 0)) == "_turn_end", true)
   let f5 = e_bool(id, "cancel: pending response still emitted", has(list.nth(msgs, 1), "result"), true)
-  f1 + f2 + f3 + f4 + f5
+  f1 + f2 + f3 + f3b + f4 + f5
 }
 
 fn run_set_config() {
