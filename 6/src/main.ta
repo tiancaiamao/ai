@@ -2419,10 +2419,10 @@ pub fn acp_runtime_with_registry(rd, owner) {
     let _ = send(sids, SetSid(sid))
     // D8：UI replay 仍读磁盘全量；先切 deps 的 sid_box，避免新进程里读到空会话。
     let _ = deps.set_session_id(rd, sid)
-    match deps.command_deps_of(rd) {
-      commands.Deps(commands.Read(_, _, _, read_messages, _, _), _) ->
-        acp_history_bounded(read_messages)
-    }
+    // ACP 回放仍需 WAL payload（history 消费 content/metadata），不能拿
+    // commands.Read.messages 的 MessageInfo 行，故从 session store 直接取。
+    let store = deps.session_store_of(rd)
+    acp_history_bounded(fn() { deps.cmd_full_messages(store) })
   }
   let hydrate_session = fn(load_sid, sink) {
     // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。

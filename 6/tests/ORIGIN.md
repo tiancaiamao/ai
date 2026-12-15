@@ -2813,3 +2813,15 @@ LLM 调用、错误是什么、耗时多少，正是该缺口。
 **仍借 `stack` 槽承载诊断的两条路径（形状未改，向量锁定）**：`agent/loop.ta` 的 invalid-tool-args（槽里是原始 tool args，`agent/trace-event-catalog.json` 锁定为 `not-json`）与 compact-llm-failed（槽里是 `context still over hard limit after failed compaction`）不是 llm 层错误，不在本次带栈范围内，因此这两处仍把诊断文案写进 `types.Error` 的第二槽——也就是现在的 `stack` 槽，**不是** `""`；这条文案会原样进 trace 的 `error_stack` 与 ACP `protocol.Error(msg, stack)`，把它当 backtrace 读的消费方在这两条路径上会看到诊断文本。后续若要收敛：把两处改成 `stack=""` 并把文案并进 message，同时改向量 `agent/trace-event-catalog.json`、`agent/malformed-tool-args.json`、`agent/compaction-fail-hard.json`。
 
 **依赖（已就位）**：`vm.backtrace()` 由上游 tinyactor PR #654 提供（squash 合并为 `524feec`），本 PR 的 `6/tinyactor.lock` 已钉到该 sha。
+
+## fix/ta-messages-output — `/messages` 生产装配 payload→MessageInfo 适配（TA-only bug fix）
+
+用户实测：TA 版 `/messages` 只显示 `Messages (N):` 头部，逐条摘要全丢。根因在 `src/deps.ta#command_deps`：`commands.Read.messages` 的契约是 `List(commands.MessageInfo)`（`modules/commands.ta:25-26`），渲染器 `render_messages`（`modules/commands.ta:281-292`）对 payload 的 `dict.Entry` 构造名 pattern-match 失败，只剩头部计数；生产装配却把 `cmd_full_messages` 的原始 WAL payload 直接注入。既有 `commands/discovery-readonly` 向量用的是 fake `MessageInfo`，从未覆盖真实装配路径。
+
+Go 版 `pkg/app/rpc_messages.go:10-62` + `pkg/app/rpc_message_handlers.go:123-136` + `pkg/app/render.go:706-737` 的行为是契约锚点；Go 侧行为正确，本次零改动。TA 修复是在生产装配边界补 `cmd_message_infos`：payload → `MessageInfo(index, role, preview)`（复用既有 `cmd_preview`：text block 拼接、取首行、trim），并让 `/session`、`/context` 继续吃 raw payload（各自语义不同）。ACP 回放也从 `commands.Read.messages` 解绑，改从 session store 直接取 `deps.cmd_full_messages`（history 消费 `content`/`metadata`，不能用摘要行）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `messages output`（inline） | 原源码 + 用户实测 bug | 生产装配经真 session fake FS + `commands.run("/messages")` 后输出 `Messages (N):` + 每条 `[index] role: preview`，多行 content 只展示首行 | 无（内联逐字断言） | 4 条断言：头部 `Messages (2):`、`[0] user: first line`、`[1] user: second line`、不存在 `third line`；临时关闭适配后前两条逐条摘要断言 FAIL（实测），证明回归向量非自洽 | `tests/deps_test.ta#messages_output_vector` |
+
+有意偏离（沿用既有登记，不在本次扩大）：TA 的 `/messages` 仍无 Go 的 `Messages (last x of y)` 尾部窗口（Go 默认 20 条 / preview 200 + 渲染再截 120，见 `pkg/app/render.go:706-737`），TA 当前 `cmd_full_messages` 全量载入并渲染全部消息；摘要取首行而不截断到 120 字符。保持既有渲染口径，仅修「只报条数」的回归；如需逐字 parity 另开任务。

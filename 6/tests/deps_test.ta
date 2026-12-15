@@ -2857,10 +2857,51 @@ fn session_ai_cwd_vector(path) {
   fails + harness.expect_str(str.concat(id, ": cwd after workspace change"), after, resumed_cwd)
 }
 
+// 回归向量：/messages 必须列出每条消息的 index/role/preview，而不是只报条数。
+// 生产装配 src/deps.ta 的 read_messages 把 WAL payload 映射成 MessageInfo；
+// commands.render_messages 消费该形状（Go 锚点 pkg/app/rpc_messages.go:10-62，
+// renderFormattedMessages pkg/app/render.go:706-737）。
+fn messages_output_vector() {
+  let home = "/tmp/ai6-messages-output"
+  let sid = "messages-output"
+  let wal = session_actor.messages_path(home, home, sid)
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, str.concat(switch_wal_header(sid), str.concat(
+      switch_wal_line("m1", "first line"), str.concat(
+        switch_wal_line("m2", "second line\nthird line"), "")))),
+  ]), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, fn() { "entry" }, fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let model = config.Model("m1", "p1", "", "api", 200000, 1000, false, nil, "m1")
+  let compactor = config.Compactor(1000, 20000, 16384, 0, "", 0, true)
+  let role = config.Role("default", "", "", dict.str_new(), nil, nil, "")
+  let cfg = config.Config(model, "medium", compactor,
+    config.Concurrency(4, 60), config.ToolOutput(1000), config.Log("", ""),
+    cons(model, nil), nil, role, "", "", nil)
+  let sink = spawn(fn { receive { _ -> 0 } })
+  let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
+    deps.sid_box_new(sid), sink, sink, sink, nil, "", nil, fn() { false },
+    nil, fn(_) { false }, fn(_) { false },
+    fn(_cwd) { 0 }, fn() { home },
+    env_lib.box_new(), nil, fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
+  let text = outcome_text_of(commands.run(cdeps, "/messages"))
+  harness.expect_str("messages output: header count",
+    if str.index_of(text, "Messages (2):") >= 0 { "ok" } else { text }, "ok") +
+  harness.expect_str("messages output: user first line",
+    if str.index_of(text, "[0] user: first line") >= 0 { "ok" } else { text }, "ok") +
+  harness.expect_str("messages output: second message first line only",
+    if str.index_of(text, "[1] user: second line") >= 0 { "ok" } else { text }, "ok") +
+  harness.expect_str("messages output: no second line leaked",
+    if str.index_of(text, "third line") < 0 { "ok" } else { text }, "ok")
+}
+
 pub fn main() {
 
 
-  let n = w16_tagged_recv_vector() +
+  let n = messages_output_vector() +
+    w16_tagged_recv_vector() +
     session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
     run_vector("tests/vectors/deps/bash-timeout-no-output.json") +

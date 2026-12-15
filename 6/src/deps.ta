@@ -2398,9 +2398,21 @@ fn cmd_preview(payload) {
 }
 
 // /messages 的 index→entryId 解析与历史/统计走同一入口：显式升级为全量加载。
-fn cmd_full_messages(store) {
+pub fn cmd_full_messages(store) {
   let state = session_actor.ensure_fully_loaded(store)
   arr_of(state, "messages")
+}
+
+// commands.Read.messages 契约要求 List(MessageInfo)：WAL payload 不能在渲染器里
+// 直接显示（会变成 header JSON 只看到 "N 条消息"），必须先在这里做 payload→行适配。
+fn cmd_message_infos(payloads) {
+  let indexed = list.zip(list.range(0, list.length(payloads)), payloads)
+  list.map(fn(pair) {
+    match pair {
+      list.Zip(index, payload) ->
+        commands.MessageInfo(index, cmd_js(payload, "role", ""), cmd_preview(payload))
+    }
+  }, indexed)
 }
 
 // /context 的真实统计：token 估算复用 context/budget，工具调用/结果来自消息，
@@ -3309,9 +3321,10 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
     })
   }
   let skills = cmd_skills(cfg)
-  let read_messages = fn() { cmd_full_messages(store) }
-    let read_session = fn() {
-    let msgs = read_messages()
+  let read_payloads = fn() { cmd_full_messages(store) }
+  let read_messages = fn() { cmd_message_infos(read_payloads()) }
+  let read_session = fn() {
+    let msgs = read_payloads()
     let sid = once_get(sid_box)
     match cfg {
       config.Config(model, thinking, compactor, _, _, _, _, _, role, _, _, _) ->
@@ -3333,7 +3346,7 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
     }
   }
   let read_stats = fn() {
-    let msgs = read_messages()
+    let msgs = read_payloads()
     let window = match cmd_model_get(model_box) {
       config.Model(_, _, _, _, w, _, _, _, _) -> w
     }
