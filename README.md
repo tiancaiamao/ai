@@ -89,6 +89,7 @@ ai history read --entry <entry-id>
 **`ls`:**
 - `--all` — Include finished runs
 - `--json` — JSON output
+- Table ID column shows the full run ID (never truncated), so the displayed ID can be passed to `--id` flags on other subcommands
 
 ## Environment Variables
 

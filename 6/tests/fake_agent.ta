@@ -173,11 +173,11 @@ fn parse_event(s) {
     llm.Done(llm.Usage(str.to_int(part(f, 1)), str.to_int(part(f, 2)), cached))
   } else if str.substr(s, 0, 6) == "error:" {
     let f = str.split(after("error:", s), "|")
-    llm.Error(part(f, 0), part(f, 1))
+    llm.Error(part(f, 0), part(f, 1), "")
   } else if s == "gate" {
-    llm.Error("__gate__", "")
+    llm.Error("__gate__", "", "")
   } else {
-    llm.Error("bad_script", s)
+    llm.Error("bad_script", s, "")
   }
 }
 
@@ -330,7 +330,7 @@ fn observer(observations, tokens, decisions, askYes, result, identities, identit
 // gate 让脚本停在指定位置：测试观察到前序事件后再放流或取消，避免墙钟/sleep。
 fn is_gate(e) {
   match e {
-    llm.Error("__gate__", _) -> true
+    llm.Error("__gate__", _, _) -> true
     _ -> false
   }
 }

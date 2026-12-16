@@ -11,7 +11,7 @@
   },
   "expect": {
     "events": ["TurnStart", "Error", "TurnEnd(error)"],
-    "event_details": ["TurnStart", "Error:rate limit exceeded|rate_limit", "TurnEnd:error"],
+    "event_details": ["TurnStart", "Error:rate limit exceeded", "TurnEnd:error"],
         "wal_messages": ["user", "assistant"],
     "wal_details": ["user|question||", "assistant|rate limit exceeded||"],
     "llm_calls": 1,

@@ -15,6 +15,7 @@ import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
 const GUARD_WARNING = "\n\n⚠️ WARNING: Destructive command detected in output. Please verify before proceeding."
+const TMUX_KILL_BLOCKED = "⛔ Blocked: `tmux kill-server` is forbidden. It destroys the ENTIRE tmux server, killing all sessions including your own.\n\nYou may only kill sessions you created yourself:\n  ✅ tmux kill-session -t <your-session-name>\n  ❌ tmux kill-server\n  ❌ looping over all sessions and killing them\n\nIf you need to clean up, kill only the specific named sessions you spawned."
 const DEFAULT_TIMEOUT = 120
 const MAX_TIMEOUT = 14400
 const STDERR_MAX = 500
@@ -78,6 +79,56 @@ fn collapse_spaces(s) {
   } else {
     compact3
   }
+}
+
+// 前置阻断锚点：原版 pkg/tools/bash.go:136-149、:704-707 的
+// `\btmux\s+kill-server\b`。原版在执行前返回 (content, nil)，
+// 因此 ai6 也返回 ok:true + 说明文本，且不产生 ProcCall；
+// 与 R3.2 的 AfterTool「只追加警告、不阻止执行」是两条独立路径。
+fn is_word_byte(c) {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) || c == 95
+}
+
+// Go regexp \s = [\t\n\f\r ]（RE2 口径，不含 \v）。
+fn is_regex_space(c) {
+  c == 9 || c == 10 || c == 12 || c == 13 || c == 32
+}
+
+fn skip_regex_spaces(command, i) {
+  if i >= str.length(command) || is_regex_space(str.char_at(command, i)) == false {
+    i
+  } else {
+    skip_regex_spaces(command, i + 1)
+  }
+}
+
+fn tmux_kill_server_at(command, from) {
+  let n = str.length(command)
+  let at = str.index_of(str.substr(command, from, n - from), "tmux")
+  if at < 0 {
+    false
+  } else {
+    let i = from + at
+    if i > 0 && is_word_byte(str.char_at(command, i - 1)) {
+      tmux_kill_server_at(command, i + 1)
+    } else {
+      let after = skip_regex_spaces(command, i + 4)
+      if after == i + 4 || after + 11 > n {
+        tmux_kill_server_at(command, i + 1)
+      } else if str.substr(command, after, 11) != "kill-server" {
+        tmux_kill_server_at(command, i + 1)
+      } else if after + 11 < n && is_word_byte(str.char_at(command, after + 11)) {
+        tmux_kill_server_at(command, i + 1)
+      } else {
+        true
+      }
+    }
+  }
+}
+
+pub fn is_dangerous_tmux_kill(command) {
+  tmux_kill_server_at(command, 0)
 }
 
 fn guard_patterns() {
@@ -191,6 +242,10 @@ pub fn bash(args, ctx, proc) {
     result(false, "invalid command argument", 0)
   } else if str.length(str.trim(json.string_value(command))) == 0 {
     result(false, "invalid command argument: command cannot be empty", 0)
+  } else if is_dangerous_tmux_kill(json.string_value(command)) {
+    // 与 Go 同点拦截：raw command（env 前缀 / sudo rewrite 之前），
+    // 命中即返回说明文本，不调用 Proc。
+    result(true, TMUX_KILL_BLOCKED, 0)
   } else {
     let timeout_sec = timeout_value(args, ctx)
     match ctx {

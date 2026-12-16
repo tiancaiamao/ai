@@ -35,6 +35,7 @@
     "requests": 0,
     "events": [
       "start",
+      "retry:scheduled/1/1/timeout/write/false/0",
       "error:timeout"
     ]
   }

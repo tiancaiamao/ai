@@ -41,11 +41,11 @@
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s","prompt":[{"type":"text","text":"go"}]}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"_turn_end","_meta":{"success":true}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"_turn_end","_meta":{"success":true,"reason":"end_turn"}}}}
 {"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}
 ```
 
-> 注意 `_turn_end` 是 `session/update` 的 `update` 判别值，`_meta` 是它的兄弟字段，不是 `params` 的兄弟字段（`pkg/protocol/acp.go:105-132`、`pkg/protocol/acp.go:786-788`）。
+> 注意 `_turn_end` 是 `session/update` 的 `update` 判别值，`_meta` 是它的兄弟字段，不是 `params` 的兄弟字段（`pkg/protocol/acp.go:105-132`、`pkg/protocol/acp.go:786-788`）。上面的 `reason` 是 ai6 live 帧的 TA 扩展；原版 `acp.go:776-780` 只发 `success` + 失败时 `error`。
 
 ---
 
@@ -138,7 +138,7 @@ catalog 是**一个 select 类型的 config option**，不是裸字符串列表�
 | `_llm_retry` | LLM 重试 | 事件负载 | `pkg/protocol/acp.go:742-745` |
 | `_loop_guard` | loop guard 触发 | 事件负载 | `pkg/protocol/acp.go:747-750` |
 | `_tool_call_recovery` | tool call 恢复 | 事件负载 | `pkg/protocol/acp.go:752-755` |
-| `_turn_end` | `EventAgentEnd`，**每个 turn 恰一次，先于 prompt response** | `success`；失败时附 `error` | `pkg/protocol/acp.go:757-790` |
+| `_turn_end` | `EventAgentEnd`，**每个 turn 恰一次，先于 prompt response** | 原版：`success` + 失败时 `error`；ai6 live 额外带 `reason`（`cancelled`/`error`/`end_turn`），回放沿用 `done`/`error` | `pkg/protocol/acp.go:757-790`、`modules/acp/protocol.ta#turn_end_update_ex` |
 
 ### 4.4 客户端内部标记（不上线）
 
@@ -234,6 +234,7 @@ Q2 已拍板：ctl JSONL 私有协议删除，`ls/send/watch/kill` 收敛到 ACP
 | A4 | ctl JSONL 私有协议退场，`send/watch/kill` 改说 ACP、`ls` 变 ACP-aware；旧 run 只读兼容 | Q2 已拍板；兼容期上限见 §7（**默认值，待确认**） |
 | A5 | 不新增「并发第二个 prompt → busy 错误」 | 原版协议层只有一个 pending 槽位但不拒绝第二个 prompt；避免自造语义 |
 | A6 | 不实现全量 JSON Schema validator，结构化断言以原版 emit 为准 | 原版无 validator；schema 声明但未 emit 的变体不得当契约 |
+| A7 | ai6 live `_turn_end._meta` 新增 `reason`（`cancelled`/`error`/`end_turn`），回放仍为 `done`/`error` | 让 `send --wait` 区分取消与完成；Go 不带 `reason`，退出码语义不等价，见 `docs/rpc-protocol.md` |
 
 ---
 

@@ -13,6 +13,7 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/url" as url
+import "tinyactor:lib/vm" as vm
 
 // Target：URL 解析后的连接目标；scheme 决定默认端口与是否启用 TLS。
 type Target {
@@ -43,9 +44,17 @@ type ErrorBody {
 fn terminal(e) {
   match e {
     types.Done(_) -> true
-    types.Error(_, _) -> true
+    types.Error(_, _, _) -> true
     _ -> false
   }
+}
+
+// mkerr: 在**源头**（client 的发送点）抓一条 TA 调用栈挂到 error 上。栈在此处
+// 采集——错误随后经 actor 边界发给 agent，consumer 的栈已不是出事现场，故
+// agent 只透传这里抓到的 stack，不重抓。transport/timeout/cancelled 等本地
+// 失败走它；远端来源（SSE/HTTP body）用 ""（无本地源头）。
+fn mkerr(kind : String, message : String) -> types.LLMEvent {
+  types.Error(kind, message, vm.backtrace())
 }
 
 fn emit(caller, events) {
@@ -220,7 +229,7 @@ fn poll_cancel(caller, conn, deps) {
   match recv_after(0) {
     types.Cancel -> {
       let _ = socket_close(deps, conn)
-      send(caller, types.Error("cancelled", "stream cancelled"))
+      send(caller, mkerr("cancelled", "stream cancelled"))
       true
     }
     _ -> false
@@ -297,19 +306,17 @@ fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
               true
             } else if str.length(chunked.error(cst2)) > 0 {
               if em {
-                send(caller, types.Error("transport", chunked.error(cst2)))
-                true
+                terminal_send("transport", chunked.error(cst2), "body", attempt, req, caller)
               } else {
-                retry("transport", 0, chunked.error(cst2), deps, req, caller, attempt, start)
+                retry("transport", 0, chunked.error(cst2), "body", em, deps, req, caller, attempt, start)
               }
             } else {
               match finish_sse(caller, sst2, em) {
                 Finished(true, _) -> true
                 Finished(false, em2) -> if em2 {
-                  send(caller, types.Error("transport", "unexpected eof"))
-                  true
+                  terminal_send("transport", "unexpected eof", "body", attempt, req, caller)
                 } else {
-                  retry("transport", 0, "unexpected eof", deps, req, caller, attempt, start)
+                  retry("transport", 0, "unexpected eof", "body", em, deps, req, caller, attempt, start)
                 }
               }
             }
@@ -325,10 +332,9 @@ fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
         Finished(false, em) -> {
           let _ = socket_close(deps, conn)
           if em {
-            send(caller, types.Error("transport", "unexpected eof"))
-            true
+            terminal_send("transport", "unexpected eof", "body", attempt, req, caller)
           } else {
-            retry("transport", 0, "unexpected eof", deps, req, caller, attempt, start)
+            retry("transport", 0, "unexpected eof", "body", em, deps, req, caller, attempt, start)
           }
         }
       }
@@ -381,15 +387,14 @@ fn sse_loop(caller, conn, deps, req, attempt, body, start, emitted) {
       let _ = socket_close(deps, conn)
       if emitted {
         if msg == "timeout" || msg == "total timeout" {
-          send(caller, types.Error("timeout", msg))
+          terminal_send("timeout", msg, "stream", attempt, req, caller)
         } else {
-          send(caller, types.Error("transport", read_err(msg)))
+          terminal_send("transport", read_err(msg), "stream", attempt, req, caller)
         }
-        true
       } else if msg == "timeout" || msg == "total timeout" {
-        retry("timeout", 0, msg, deps, req, caller, attempt, start)
+        retry("timeout", 0, msg, "stream", emitted, deps, req, caller, attempt, start)
       } else {
-        retry("transport", 0, read_err(msg), deps, req, caller, attempt, start)
+        retry("transport", 0, read_err(msg), "stream", emitted, deps, req, caller, attempt, start)
       }
     }
     result.Ok(option.None) -> end_body(caller, deps, conn, req, attempt, start, body, emitted)
@@ -412,23 +417,24 @@ fn sse_loop(caller, conn, deps, req, attempt, body, start, emitted) {
     _ -> {
       let _ = socket_close(deps, conn)
       if emitted {
-        send(caller, types.Error("transport", "transport read failed"))
-        true
+        terminal_send("transport", "transport read failed", "stream", attempt, req, caller)
       } else {
-        retry("transport", 0, "transport read failed", deps, req, caller, attempt, start)
+        retry("transport", 0, "transport read failed", "stream", emitted, deps, req, caller, attempt, start)
       }
     }
   }
 }
 
-fn error_loop(caller, conn, deps, acc, start) {
+// error_loop：读非 2xx 响应体，直到对端关闭或超时。req/attempt 仅为终态
+// Error 的上下文诊断用（issue #514），不参与控制流。
+fn error_loop(caller, conn, deps, req, attempt, acc, start) {
   match socket_read(deps, conn, 4096, start) {
     result.Err(msg) -> {
       let _ = socket_close(deps, conn)
       if msg == "timeout" || msg == "total timeout" {
-        send(caller, types.Error("timeout", msg))
+        terminal_send("timeout", msg, "body", attempt, req, caller)
       } else {
-        send(caller, types.Error("transport", read_err(msg)))
+        terminal_send("transport", read_err(msg), "body", attempt, req, caller)
       }
       ErrorBody(true, "")
     }
@@ -440,22 +446,101 @@ fn error_loop(caller, conn, deps, acc, start) {
       if poll_cancel(caller, conn, deps) {
         ErrorBody(true, "")
       } else {
-        error_loop(caller, conn, deps, str.concat(acc, chunk), start)
+        error_loop(caller, conn, deps, req, attempt, str.concat(acc, chunk), start)
       }
     }
-    _ -> error_loop(caller, conn, deps, acc, start)
+    _ -> error_loop(caller, conn, deps, req, attempt, acc, start)
   }
 }
 
-fn retry(kind, status, body, deps, req, caller, attempt, start) {
-  if providers.is_retryable(kind, status) == false ||
-     attempt >= providers.max_retries(kind) {
-    send(caller, types.Error(kind, body))
-    true
+// request_url：本次请求真正打到的端点 scheme://host:port/path（含端口），
+// 让重试事件能指出失败目标而不只是模型名。只做字符串拼接，不发请求。
+fn request_url(base, api) {
+  match connect_target(base) {
+    Target(scheme, host, port, _) ->
+      str.concat(scheme, str.concat("://", str.concat(host, str.concat(":",
+        str.concat(str.from_int(port), request_path(base, api))))))
+  }
+}
+
+// max_attempts：某错误类别允许的总尝试次数（重试上限 + 首次尝试）。
+fn max_attempts(kind) { providers.max_retries(kind) + 1 }
+
+// terminal_error：终态 Error 的可诊断文本（issue #514）。socket 面
+//（transport/timeout）在原消息后追加失败请求的上下文——phase、已用/可用
+// 尝试次数、错误类别与 provider/model/api/url；取消、context_length 以及
+// 非 2xx 分类出的 api/rate_limit 等保持原文（各有自己的上报语义）。
+// 这是唯一的拼装点：llm_call E span 的 error 字段、ACP _error/_turn_end
+// 与 WAL assistant 消息都由这条 terminal 消息派生，因此只在这里加上下文。
+// pub：tests/llm_test.ta 用它断言"哪些类别被改写、哪些保持原文"。
+pub fn terminal_error(kind, body, phase, attempt, req) {
+  if kind != "transport" && kind != "timeout" {
+    body
+  } else {
+    match req {
+      types.LLMRequest(model, _, _, _, _, _) -> match model {
+        config.Model(name, provider, base, api, _, _, _, _, _) -> {
+          let parts = [
+            str.concat("phase=", phase),
+            str.concat("attempt=", str.concat(str.from_int(attempt + 1),
+              str.concat("/", str.from_int(max_attempts(kind))))),
+            str.concat("type=", kind),
+            str.concat("provider=", provider),
+            str.concat("model=", name),
+            str.concat("api=", api),
+            str.concat("url=", request_url(base, api))
+          ]
+          str.concat(body, str.concat(" [", str.concat(str.join(parts, " "), "]")))
+        }
+      }
+    }
+  }
+}
+
+// terminal_send：发出终态 Error 并返回 true——文本统一经 terminal_error
+// 加上下文，调用点不再各自拼装（issue #514 的唯一出口）。
+fn terminal_send(kind, body, phase, attempt, req, caller) {
+  send(caller, mkerr(kind, terminal_error(kind, body, phase, attempt, req)))
+  true
+}
+
+// retry_info：把决策点已在作用域内的数据装配成 RetryInfo（issue #514）。
+// llm 层不能写 trace/ACP，所以这里一次性带全 attempt/max/backoff/emitted/
+// outcome/error*/phase 与请求目标，由 agent 层分发给两条观察面。
+// outcome="scheduled" 时 attempt 是即将进行的第几次重试（1 起），
+// outcome="exhausted" 时 attempt 是已用尽的最后一次重试序号。
+fn retry_info(req, kind, message, phase, emitted, attempt, backoff_ms, outcome) {
+  match req {
+    types.LLMRequest(model, _, _, _, _, _) -> match model {
+      config.Model(name, provider, base, api, _, _, _, _, _) ->
+        types.RetryInfo(attempt, providers.max_retries(kind), backoff_ms, emitted,
+          outcome, kind, message, phase, provider, name, api, request_url(base, api))
+    }
+  }
+}
+
+// retry：整流重试的唯一决策点。两条终态（不可重试 / 预算耗尽）都会发出
+// terminal Error；可重试时先发 Retry(outcome="scheduled") 再 sleep，
+// 因此重试次数、退避与零 delta 政策（R2.9b）完全不变，只是决策点可见了。
+// phase 标明失败的 socket 阶段（connect/write/head/body/stream）；
+// emitted 是本次 attempt 已发射给 caller 的 delta 标志（重试分支恒为 false）。
+fn retry(kind, status, body, phase, emitted, deps, req, caller, attempt, start) {
+  if providers.is_retryable(kind, status) == false {
+    // 不可重试的终态（如 4xx/参数错误）：不存在重试决策，不发 Retry 事件。
+    terminal_send(kind, body, phase, attempt, req, caller)
+  } else if attempt >= providers.max_retries(kind) {
+    // 预算耗尽：先在放弃点发 Retry(outcome="exhausted")，再发 terminal Error，
+    // 观察面才能区分"从未重试"与"重试到上限仍失败"。
+    send(caller, types.Retry(retry_info(req, kind, body, phase, emitted, attempt, 0,
+      "exhausted")))
+    terminal_send(kind, body, phase, attempt, req, caller)
   } else {
     match deps {
       types.LLMDeps(_, _, _, _, sleep_fn, _, _, base, _, _) -> {
-        let _ = sleep_fn(providers.backoff_ms(base, attempt))
+        let delay = providers.backoff_ms(base, attempt)
+        send(caller, types.Retry(retry_info(req, kind, body, phase, emitted,
+          attempt + 1, delay, "scheduled")))
+        let _ = sleep_fn(delay)
         attempt_request(req, caller, deps, attempt + 1, start)
       }
     }
@@ -476,14 +561,14 @@ fn handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start
     }
   } else {
     // TA 的 match 臂里 `true`/`false` 是变量而非字面量，必须用 guard 分支。
-    match error_loop(caller, conn, deps, tail, start) {
+    match error_loop(caller, conn, deps, req, attempt, tail, start) {
       ErrorBody(cancelled, body) -> {
         if cancelled {
           // 取消或传输错误（含超时）已经在 error_loop 中发出终端事件。
           true
         } else {
           let kind = providers.classify_error(status, body)
-          retry(kind, status, body, deps, req, caller, attempt, start)
+          retry(kind, status, body, "head", false, deps, req, caller, attempt, start)
         }
       }
     }
@@ -509,8 +594,9 @@ fn attempt_request(req, caller, deps, attempt, start) {
   match deps {
     types.LLMDeps(_, _, _, _, _, _, _, _, _, total) ->
     if total > 0 && budget == 0 {
-      send(caller, types.Error("timeout", "total timeout"))
-      true
+      // 预算在本次 attempt 开始前已耗尽（跨重试共享总时限）：没有可重试的
+      // socket 阶段，phase 记为 request。
+      terminal_send("timeout", "total timeout", "request", attempt, req, caller)
     } else {
             // 连接上限 3s（与原实现一致），但不得超过总时限剩余。
       let connect_ms = if budget <= 0 { 0 } else if budget < 3000 { budget } else { 3000 }
@@ -521,19 +607,18 @@ fn attempt_request(req, caller, deps, attempt, start) {
           // 对瞬态连接故障的容错：单次 connect 失败不再杀死整个 turn。
           // 重试耗尽后 Error("transport", reason) 带适配层给出的具体原因
           //（dns/refused/timeout/errno，见 deps.ta connect_reason）。
-          retry("transport", 0, reason, deps, req, caller, attempt, start)
+          retry("transport", 0, reason, "connect", false, deps, req, caller, attempt, start)
         }
         result.Ok(conn) -> {
           match socket_write(deps, conn, http_request(req, deps), budget) {
             result.Err("timeout") -> {
               let _ = socket_close(deps, conn)
               // 写出计入整段总时限；此时尚未发射任何 delta，可整流重试。
-              retry("timeout", 0, "timeout", deps, req, caller, attempt, start)
+              retry("timeout", 0, "timeout", "write", false, deps, req, caller, attempt, start)
             }
             result.Err(_) -> {
               let _ = socket_close(deps, conn)
-              send(caller, types.Error("transport", "write failed"))
-              true
+              terminal_send("transport", "write failed", "write", attempt, req, caller)
             }
             result.Ok(_) -> match read_head(caller, conn, deps, "", start) {
               result.Err(msg) -> {
@@ -541,12 +626,12 @@ fn attempt_request(req, caller, deps, attempt, start) {
                                 if msg == "timeout" || msg == "total timeout" {
                   // R2.11：头阶段超时尚无事件发射给 caller，可整流重试
                   //（timeout 在 providers 记为可重试，上限 1）。
-                  retry("timeout", 0, msg, deps, req, caller, attempt, start)
+                  retry("timeout", 0, msg, "head", false, deps, req, caller, attempt, start)
                 } else {
                   // 其余头阶段读错误（含对端提前 EOF/连接重置）同样发生在任何
                   // delta 发射之前，可整流重试——与 connect 失败路径同理；
                   // transport 记为可重试且此路径零 delta，不产生重复输出。
-                  retry("transport", 0, msg, deps, req, caller, attempt, start)
+                  retry("transport", 0, msg, "head", false, deps, req, caller, attempt, start)
                 }
               }
               result.Ok(option.None) -> true
@@ -554,8 +639,7 @@ fn attempt_request(req, caller, deps, attempt, start) {
                 handle_head(caller, conn, status, is_chunked, tail, deps, req, attempt, start)
               _ -> {
                 let _ = socket_close(deps, conn)
-                send(caller, types.Error("transport", "unexpected message"))
-                true
+                terminal_send("transport", "unexpected message", "head", attempt, req, caller)
               }
             }
           }

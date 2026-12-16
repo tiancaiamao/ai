@@ -1252,7 +1252,7 @@ fn f3a_collector_vector() {
     cons(f3a_done(), nil))))
   let thinking = f3a_stream(cons(llm.Start, cons(llm.ThinkingDelta("reject"),
     cons(f3a_done(), nil))))
-  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", "boom"), nil)))
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", "boom", ""), nil)))
   let no_done = f3a_stream(cons(llm.Start, cons(llm.TextDelta("confirm"), nil)))
   let tick = fn(_req, target) {
     spawn(fn { f3a_tick_stream(target, 8) })
@@ -1275,7 +1275,7 @@ fn f3a_collector_vector() {
 // 原因透传：ask/summary 的 collector 保留 llm.Error message；普通收集仍只留 kind。
 fn f3a_reason_collector_vector() {
   let reason = "tls connect failed: dns lookup failed: api.example.com"
-  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", reason), nil)))
+  let err = f3a_stream(cons(llm.Start, cons(llm.Error("transport", reason, ""), nil)))
   let clock = fn() { time.now_ms() }
   let plain = f3a_err_kind(deps.llm_text_once(err, f3a_req(), clock, 100, 400))
   let detailed = f3a_err_kind(deps.llm_text_once_reason(err, f3a_req(), clock, 100, 400))
@@ -1310,7 +1310,7 @@ fn f3a_ask_verdict_vector() {
   let _ = f3a_probe_answer(probe, cons(llm.TextDelta("wrong\nconfirm"),
     cons(f3a_done(), nil)))
   let forced = ask()
-  let _ = f3a_probe_answer(probe, cons(llm.Error("transport", "boom"), nil))
+  let _ = f3a_probe_answer(probe, cons(llm.Error("transport", "boom", ""), nil))
   let fallback = ask()
   let req = car(f3a_probe_reqs(probe))
   harness.expect_bool("F3a ask: confirm -> compact", confirm, true) +
@@ -1726,7 +1726,7 @@ fn f3c_manual_compact_vector(success, exp) {
   let answer = if success {
     cons(llm.TextDelta("MANUAL-SUMMARY"), cons(f3a_done(), nil))
   } else {
-    cons(llm.Error("llm-error", "boom"), nil)
+    cons(llm.Error("llm-error", "boom", ""), nil)
   }
   let probe = f3a_probe_new(answer)
   let stream = f3a_probe_stream(probe)
@@ -2117,7 +2117,7 @@ fn w6g_compaction_phases(events, phase) {
 
 fn w6g_failure_trace_vector() {
 
-  let probe = f3a_probe_new(cons(llm.Error("transport", "boom"), nil))
+  let probe = f3a_probe_new(cons(llm.Error("transport", "boom", ""), nil))
   let stream = f3a_probe_stream(probe)
   let collector = w6g_trace_new()
   let m1 = f3a_model("m1", 20000, false)
@@ -2151,7 +2151,7 @@ fn w6g_failure_trace_vector() {
 // `_`→I）+B/E（StartSource/EndSource）、manual=I（manual_trace_event `_`→I）+B。
 // 任一路 "I" 变异成 "i" 时对应 expect_int 必 FAIL。
 fn w11_compaction_phase_vector() {
-  let probe = f3a_probe_new(cons(llm.Error("retryable", "boom"), nil))
+  let probe = f3a_probe_new(cons(llm.Error("retryable", "boom", ""), nil))
   let stream = f3a_probe_stream(probe)
   let m1 = f3a_model("m1", 20000, false)
   let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
@@ -2571,7 +2571,7 @@ fn w6g_auto_hidden_visibility_vector() {
 
 // W6-FINAL/F2：生产摘要返回的真实 llm.Error kind（rate_limit）也走 3 次 + 2s/4s 事件。
 fn w6g_production_retry_vector() {
-  let probe = f3a_probe_new(cons(llm.Error("rate_limit", "boom"), nil))
+  let probe = f3a_probe_new(cons(llm.Error("rate_limit", "boom", ""), nil))
   let stream = f3a_probe_stream(probe)
   let m1 = f3a_model("m1", 20000, false)
   let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
@@ -2594,7 +2594,7 @@ fn w6g_production_retry_vector() {
 // 生产 transport 原因必须进入 compact 事件；带 ":" 的原因不能破坏重试分类。
 fn w6g_transport_reason_vector() {
   let detail = "tls connect failed: dns lookup failed: api.example.com"
-  let probe = f3a_probe_new(cons(llm.Error("transport", detail), nil))
+  let probe = f3a_probe_new(cons(llm.Error("transport", detail, ""), nil))
   let stream = f3a_probe_stream(probe)
   let m1 = f3a_model("m1", 20000, false)
   let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
@@ -2857,10 +2857,51 @@ fn session_ai_cwd_vector(path) {
   fails + harness.expect_str(str.concat(id, ": cwd after workspace change"), after, resumed_cwd)
 }
 
+// 回归向量：/messages 必须列出每条消息的 index/role/preview，而不是只报条数。
+// 生产装配 src/deps.ta 的 read_messages 把 WAL payload 映射成 MessageInfo；
+// commands.render_messages 消费该形状（Go 锚点 pkg/app/rpc_messages.go:10-62，
+// renderFormattedMessages pkg/app/render.go:706-737）。
+fn messages_output_vector() {
+  let home = "/tmp/ai6-messages-output"
+  let sid = "messages-output"
+  let wal = session_actor.messages_path(home, home, sid)
+  let ff = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(wal, str.concat(switch_wal_header(sid), str.concat(
+      switch_wal_line("m1", "first line"), str.concat(
+        switch_wal_line("m2", "second line\nthird line"), "")))),
+  ]), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, fn() { "entry" }, fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let model = config.Model("m1", "p1", "", "api", 200000, 1000, false, nil, "m1")
+  let compactor = config.Compactor(1000, 20000, 16384, 0, "", 0, true)
+  let role = config.Role("default", "", "", dict.str_new(), nil, nil, "")
+  let cfg = config.Config(model, "medium", compactor,
+    config.Concurrency(4, 60), config.ToolOutput(1000), config.Log("", ""),
+    cons(model, nil), nil, role, "", "", nil)
+  let sink = spawn(fn { receive { _ -> 0 } })
+  let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
+    deps.sid_box_new(sid), sink, sink, sink, nil, "", nil, fn() { false },
+    nil, fn(_) { false }, fn(_) { false },
+    fn(_cwd) { 0 }, fn() { home },
+    env_lib.box_new(), nil, fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
+  let text = outcome_text_of(commands.run(cdeps, "/messages"))
+  harness.expect_str("messages output: header count",
+    if str.index_of(text, "Messages (2):") >= 0 { "ok" } else { text }, "ok") +
+  harness.expect_str("messages output: user first line",
+    if str.index_of(text, "[0] user: first line") >= 0 { "ok" } else { text }, "ok") +
+  harness.expect_str("messages output: second message first line only",
+    if str.index_of(text, "[1] user: second line") >= 0 { "ok" } else { text }, "ok") +
+  harness.expect_str("messages output: no second line leaked",
+    if str.index_of(text, "third line") < 0 { "ok" } else { text }, "ok")
+}
+
 pub fn main() {
 
 
-  let n = w16_tagged_recv_vector() +
+  let n = messages_output_vector() +
+    w16_tagged_recv_vector() +
     session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
     run_vector("tests/vectors/deps/bash-timeout-no-output.json") +

@@ -300,6 +300,21 @@ fn fetch_writes(peer) {
   match recv() { WritesReply(lines) -> lines }
 }
 
+// NWORKERS>1 时同一 fake conn 上两次写的到达顺序不保证：prompt 若先于 watch 发出的
+// session/load 落地，watch 只看到 prompt 的帧、漏掉 load 的历史帧（old/TextDelta）。
+// 等 peer 真的收到 load 写再发 prompt，把顺序钉死。
+fn wait_load_written(peer, deadline) {
+  let ws = fetch_writes(peer)
+  let has = list.foldl(fn(ok, x) { ok || str.index_of(x, "\"method\":\"session/load\"") >= 0 },
+    false, ws)
+  if has || time.monotonic_ms() >= deadline {
+    has
+  } else {
+    let _ = time.sleep(5)
+    wait_load_written(peer, deadline)
+  }
+}
+
 fn fetch_out(rec) {
   let _ = send(rec, FetchOut(self()))
   match recv() { OutReply(lines) -> lines }
@@ -367,8 +382,9 @@ fn case_watch_actor(path) {
   let peer = spawn(fn { fake_peer(option.None, nil, nil) })
   let c = peer_conn(peer)
   let _ = conn.write_line(c, acpclient.initialize_line(1))
-    let pid = acpclient.watch(c, "sid", true, "2000ms", fake_deps(out), 0)
+        let pid = acpclient.watch(c, "sid", true, "2000ms", fake_deps(out), 0)
   // 另一个 client 发 prompt；watch 应收到同一 session 的实时 session/update。
+  let _ = wait_load_written(peer, time.monotonic_ms() + 2000)
   let _ = conn.write_line(c, acpclient.prompt_line(3, "sid", "new prompt"))
   let done = harness.wait_call("watch actor done", 3000, "pid", "<none>", false,
     fn() { wait_actor(pid, time.monotonic_ms() + 2000) })
@@ -570,7 +586,8 @@ fn case_send_wait_turn_end(path) {
   let lines_early = harness.wait_call("send wait early output", 1000, "out", "<none>",
     nil, fn() { fetch_out(out) })
   let turn_end = acp.frame(acp.update_notification(js(input, "session_id", "sid"),
-    acp.turn_end_update(true, "")))
+    acp.turn_end_update_ex(jb(input, "turn_end_success", true),
+      js(input, "turn_end_reason", "end_turn"), js(input, "turn_end_error", ""))))
   let _ = send(pid, conn.Line(turn_end))
   let done = harness.wait_call("send wait done after turn_end", 3000, "pid", "<none>",
     false, fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })
@@ -816,6 +833,7 @@ fn main() {
     case_watch_seq("tests/vectors/acp/watch-seq.json") +
     case_send_actor("tests/vectors/acp/client-frames.json") +
     case_send_wait_turn_end("tests/vectors/acp/send-wait-turn-end.json") +
+    case_send_wait_turn_end("tests/vectors/acp/send-wait-cancelled.json") +
     case_send_streaming("tests/vectors/acp/client-frames.json") +
     case_send_nonwait_fire_and_forget("tests/vectors/acp/send-nonwait-fire-and-forget.json") +
     case_send_write_failure("tests/vectors/acp/send-write-failure.json") +

@@ -160,9 +160,13 @@ fn tool_name(tools, id) {
 
 fn handle_new(rt, conn, state, env) {
   match state {
-    State(_, true, _, _, _, _, _, _, _) -> {
+    // busy 时 session/new 是廉价握手：回当前 sid + catalog + commands，绝不重入
+    // history/hydrate/new_session，避免把 #512 防住的 WAL scan 副作用放回来。
+    State(sid, true, _, _, _, _, _, _, _) -> {
       if protocol.is_notification(env) == false {
-        write_error(conn, protocol.envelope_id(env), protocol.busy_new_error())
+        write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
+            protocol.session_new_result(sid, catalog(rt))),
+          protocol.available_commands_update(sid, rt_commands(rt))])
       }
       state
     }
@@ -423,6 +427,10 @@ fn adapt_event(event, tools) {
     types.CompactionStart -> Adapted(protocol.CompactionStart(empty_obj()), tools)
     types.CompactionEnd(summary) -> Adapted(protocol.CompactionEnd(json.JStr(summary)), tools)
     types.Error(msg, stack) -> Adapted(protocol.Error(msg, stack), tools)
+    // _llm_retry（issue #514）：非终态刷新，不改变本次 turn 的状态；_meta 由
+    // agent 层按 LLMRetryInfo 形状构造，这里原样透传（TUI 解析 attempt/
+    // maxRetries/delay/errorType/error）。
+    types.LlmRetry(meta) -> Adapted(protocol.LlmRetry(meta), tools)
     // TurnEnd 由 handle_turn_end 单独处理；这里只兜住非终态事件。
     types.TurnEnd(_) -> Adapted(protocol.Internal, tools)
   }
@@ -438,11 +446,12 @@ fn emit_turn_end(conn, state, reason) {
     State(sid, _, _, current_id, cancelled, error, _, _, _) -> {
       // 原版 protocol.go:760-789：清 pending → _turn_end → 延迟 response。
       // P1-1：agent 的 TurnEnd(reason) 不再被吞成 AgentEnd("")，失败原文进 _meta.error。
+      // /abort 只调 rt_cancel、不置 State.cancelled；此时终态 reason 才是取消事实来源。
       let end_error = if reason == "error" || reason == "failed" {
         if error == "" { reason } else { error }
       } else { "" }
       let result = protocol.map_events(sid, [protocol.AgentEnd(end_error)],
-        cancelled, current_id)
+        cancelled || reason == "cancelled", current_id)
       write_messages(conn, protocol.emit_messages(result))
     }
   }

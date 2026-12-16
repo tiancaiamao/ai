@@ -354,10 +354,6 @@ pub fn busy_load_error() {
   ErrorObj(ERR_INVALID_REQUEST, "cannot load session while a prompt is in flight")
 }
 
-pub fn busy_new_error() {
-  ErrorObj(ERR_INVALID_REQUEST, "cannot create session while a prompt is in flight")
-}
-
 pub fn load_failure_error() { ErrorObj(ERR_INVALID_PARAMS, "unknown sessionId") }
 
 pub fn unknown_session_error() { ErrorObj(ERR_INVALID_PARAMS, "unknown sessionId") }
@@ -486,7 +482,12 @@ pub fn loop_guard_update(data) { extension("loop_guard", data) }
 pub fn tool_call_recovery_update(data) { extension("tool_call_recovery", data) }
 
 pub fn turn_end_update(success, error) {
-  let base = [dict.Entry("success", json.JBool(success))]
+  turn_end_update_ex(success, if success { "done" } else { "error" }, error)
+}
+
+pub fn turn_end_update_ex(success, reason, error) {
+  let base = [dict.Entry("success", json.JBool(success)),
+    dict.Entry("reason", json.JStr(reason))]
   extension("turn_end", obj(if error == "" { base } else { cons(dict.Entry("error", json.JStr(error)), base) }))
 }
 
@@ -563,13 +564,17 @@ fn has_agent_end(events, acc) {
 pub fn map_events(session_id, events, cancelled, pending_id) {
   let updates = list.flat_map(fn(ev) { map_event(session_id, ev) }, events)
   let ended = has_agent_end(events, false)
+  let reason = if cancelled {
+    STOP_CANCELLED
+  } else if end_error(events, "") != "" {
+    "error"
+  } else { STOP_END_TURN }
   let with_end = if ended {
     list.append(updates, [update_notification(session_id,
-      turn_end_update(end_error(events, "") == "", end_error(events, "")))])
+      turn_end_update_ex(reason == STOP_END_TURN, reason, end_error(events, "")))])
   } else { updates }
-  let reason = stop_reason(cancelled)
   let messages = if ended && present(pending_id) {
-    list.append(with_end, [result_message(pending_id, obj([dict.Entry("stopReason", json.JStr(reason))]))])
+    list.append(with_end, [result_message(pending_id, obj([dict.Entry("stopReason", json.JStr(stop_reason(cancelled)))]))])
   } else { with_end }
   EmitResult(messages, reason, ended)
 }

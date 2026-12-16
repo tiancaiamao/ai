@@ -48,6 +48,9 @@
     "delays": [
       1000
     ],
+    "retry_events": [
+      "retry:scheduled/1/8/rate_limit/head/false/1000"
+    ],
     "classify_kinds": [
       "rate_limit"
     ],

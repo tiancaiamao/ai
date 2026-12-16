@@ -68,13 +68,40 @@ pub type Usage {
   Usage(inputTokens : Int, outputTokens : Int, cachedTokens : Int)
 }
 
+// RetryInfo：一次整流重试决策的结构化上下文（issue #514）。llm 层不能依赖
+// trace/acp（分层 common ← config/llm ← agent ← acp），所以决策点必须把观察面
+// 需要的字段一次性带出：
+//   attempt      重试序号，1 起（与原版 LLMRetryInfo.attempt / TUI "retry 1/1" 对齐）
+//   maxRetries   本错误类型的重试上限（providers.max_retries，超限即放弃）
+//   backoffMs    下一次尝试前的等待毫秒（base * 2^n；0 = 未配置退避或已放弃）
+//   emitted      重试前是否已有 delta 到达调用方；R2.9b 规定只在 false 时重试
+//   outcome      "scheduled"（会再试一次）| "exhausted"（预算耗尽，随后 Error）
+//   errorType    错误类别（transport/timeout/rate_limit/…），与 LLMEvent.Error 的 kind 同源
+//   errorMessage 原始错误文本（如 "socket read failed"），排障时直接可读
+//   phase        失败的 socket 阶段：request | connect | write | head | body | stream
+//                （request = 总时限在本次 attempt 开始前已耗尽）
+//   provider/model/api/url  失败请求的目标；url 由 baseUrl + api 解析，含端口
+pub type RetryInfo {
+  RetryInfo(attempt : Int, maxRetries : Int, backoffMs : Int, emitted : Bool,
+    outcome : String, errorType : String, errorMessage : String, phase : String,
+    provider : String, model : String, api : String, url : String)
+}
+
 pub type LLMEvent {
   Start
   TextDelta(s : String)
   ThinkingDelta(s : String)
   ToolCallDelta(index : Int, id : String, name : String, argsDelta : String)
+  // Retry：整流重试决策点（先于 sleep 或放弃发出），由 agent 层转成 trace
+  // instant + ACP _llm_retry；不改变重试次数与零 delta 政策。
+  Retry(info : RetryInfo)
   Done(usage : Usage)
-  Error(kind : String, message : String)
+    // stack 是「源头」处抓到的 TA 调用栈（vm.backtrace，叶→根，逐行 "at <fn>"）；
+  // 本地失败（transport/timeout/cancelled）在 client 的 send 点埋栈。SSE ErrorFrame
+  // 是远端载荷、没有本地源头栈，留空串；HTTP 非 200 body 的错误经 retry 耗尽后仍由
+  // 本地 mkerr 发出，因此照常带栈。消费方（agent）原样透传到 types.Error 的 stack
+  // 槽，不在消费点重新抓。
+  Error(kind : String, message : String, stack : String)
 }
 
 // SseState：基础库状态 + 连续坏帧计数 + 终止标志 + 已见 usage。

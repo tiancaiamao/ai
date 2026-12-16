@@ -70,10 +70,19 @@ AI6_TEST_TIMEOUT ?= 300
 # 不让 shell 以 127 静默退出。可用 make TIMEOUT=/path/to/timeout 覆盖。
 TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
 
+# tinyactor #650 把 CLI worker 池默认从 1 改成机器核数：多 worker 下调度采样不再
+# 是单 worker 的 FIFO，本仓库的确定性用例按单 worker 写就（deps_test 的隐藏结果
+# 保活、acp_client 的 fake conn 写序）。确定性显式钉死——要跑并行度就覆盖：
+# `make test NWORKERS=8`（tinyactor 自身的口径：确定性显式选，并行度是默认值）。
+NWORKERS ?= 1
+
 # tests/pool.sh（test target）的 worker 契约：靠环境传达，不用命令行拼接。
 # TEST_JOBS 未定义时 pool.sh 自取核数（封顶 8）；显式 TEST_JOBS=1 退回串行。
 # 注意：export 指令会把未定义变量定格成空变量，必须放在上述定义之后。
-export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS
+export TA TIMEOUT AI6_TEST_TIMEOUT TA_TEST_HEAP TEST_JOBS NWORKERS
+
+# 默认目标显式指向构建：ta-gate 定义在前，make 否则会把裸 `make` 当成只校验工具链。
+.DEFAULT_GOAL := all
 
 
 .PHONY: all vendor toolchain trace-decode build origin-check rule-vector-check test test-module test-gate-integrity test-scenarios smoke smoke-real check-real test-acp test-e2e test-e2e-skip-gate test-corpus test-sendwait-stress

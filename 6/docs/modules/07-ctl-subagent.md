@@ -91,7 +91,9 @@ fn release_slot(reg: Registry, id: String) -> Unit
 - **R7.17** `shutdown`（`ai kill` 的优雅停止）若 agent 正在 turn 中，必须先向 agent 发 `CancelAgent`，等 `TurnEnd(cancelled)` 后再关闭连接并停止 serve；空闲时立即停止。这样 kill/SIGTERM 等价路径与 `/abort` 共用同一取消收尾，WAL 配对不丢。锚点：原版 `subcommand/run/run.go:366-378` 的 SIGTERM handler 先 `cancel()` 再退出。
 - **R7.18** `send --wait` 完成判定的时序契约：**ACP 新 run 只认 ACP `_turn_end` update；`session/prompt` 的 JSON-RPC result（即使带 `stopReason`）不算完成**（向量 `acp/send-wait-turn-end`）。legacy run 沿用下列 ctl `TurnEnd` 契约（D18 过渡期有意偏离，非等价）：同一条 TCP 连接先发 `subscribe(liveOnly=true)` 再发 `prompt`；server 串行处理行，订阅先注册、prompt 后入队，因此本次 turn 的 `TurnEnd` 不会早于订阅。客户端以收到的 prompt result 行 seq 作为 `from_seq` 并置 `armed`；只认 `seq > from_seq` 的 `TurnEnd`，更早的（上一个 turn 或订阅前回放）一律忽略。完成 = 收到这样的 `TurnEnd(reason)`（退出码按 reason 映射），或连接断开（退出 1）；没有收到就不返回（**成功判定不靠超时**）；连接断开则退出 1。CLI 默认 `--timeout 4m` 只是兜底：到期以退出码 2 失败退出，不是完成信号；`--timeout 0` 关闭该兜底，此后 `is_done` 的裸 `recv` 可能无限阻塞，因此生产调用方仍需自己设看门狗。原版锚点：`pkg/protocol/acp.go:772-788` 先 `_turn_end` 后 result，`subcommand/send/send.go:99-165`。以下窗口由设计排除而非靠缓冲兜底：订阅注册前的事件不在 Hub replay 内（G2.3）；慢订阅者的 socket 背压必须在按连接 writer actor 内消化，不得阻塞 server 广播或其他订阅者（B2 红→绿向量 `cli/backpressure*`）。B3 补充：writer 停/死后 `transport.send_line` 必须返回负值并累加 `write_failures`，不能排队后假装成功；`connect` 先等 writer 登记完成，避免首条请求撞上未登记窗口。writer mailbox 仍无界，见 `docs/modules/09-test-harness.md` 的已知限制。
 
-- **R7.19** 广播投递失败必须可观测且不得阻断其他订阅者：`server.send_line` 必须把 `deps_send_line` 的返回值向上传播；任一订阅者写失败（负值）时，server 累加累计失败数并经注入的 `ops.warn` 向 **stderr（fd 2）** 打一条 warn，内容含 run/session 标识与本次失败订阅者数。**严禁写 stdout**：`send --wait` 的 stdout 必须保持逐行可解析 NDJSON。失败订阅者不得被记为「已送达」，但广播必须继续把该行发给其余订阅者，包括 `TurnEnd`（B2 的存活性不回退）。向量：`cli/delivery-failure-observable`。
+- **R7.19** 广播投递失败必须可观测且不得阻断其他订阅者：`server.send_line` 必须把 `deps_send_line` 的返回值向上传播；任一订阅者写失败（负值）时，server 累加累计失败数并经注入的 `ops.warn` 向 **stderr（fd 2）** 打一条 warn，内容含 run/session 标识与本次失败订阅者数。**严禁写 stdout**：`send --wait` 的 stdout 必须保持逐行可解析 NDJSON。失败订阅者不得被记为「已送达」，但广播必须继续把该行发给其余订阅者，包括 `TurnEnd`（B2 的存活性不回退）；**写失败后该 socket 必须从订阅集合摘除**，后续事件不再对它重试、不再重复计数或 WARN（TA 特有行为，Go hub 不在广播写失败路径摘除）。向量：`cli/delivery-failure-observable`。
+- **R7.22** `ls` 表格 ID 列完整展示 run ID，不做截断：ai6 的 `make_run_id` 形如 `a<毫秒>-<pid>-<n>`，同批 run 共享时间戳前缀；原版按前 6 字符显示会把不同 run 显示成同一个 ID。列宽 24 足以容纳当前 ID 形制；长于列宽的 ID 不被截断（Go `%-24s`、TA `str.pad_end` 均保持整串），`--json` 仍输出完整 ID。向量：`ctl/ls-output-parity`（三条长 ID 行 + 两条短 ID 行）。
+
 - **R7.20** legacy ctl 上的斜杠命令回复遵守 S4/I8（Q10 收紧）：`Reply`/`Fail`/`Quit` 的回复**只写发起请求的那条连接**（`Reply`→result（handler 返回 JSON object 则透传，否则 `{"queued":true}`）、`Fail`→`error{code="command_failed"}`），不 append 进 `ServerState.entries` ring、不 `broadcast` 给其他订阅者；secret 明文因此不出现在可 fetch 缓存或旁落订阅者。未注册 `/xxx` 仍按普通 prompt 排队（allow-list 回退语义不变，G7.6）。向量：`tests/ctl_commands_test.ta`（entries ring 计数不变、watcher 无命令帧、失败文本只在请求方 conn）。
 - **R7.21** 健壮性补强（偏离登记 hangfix）：`modules/ctl/watchdog.ta` monitor serve 装配的关键 actor（hub / acp-server / unix-acceptor / ctl-server / agent），任何 DOWN（含 normal 退出）追加一行到 `<run_dir>/crash.log`（毫秒时间戳前缀）并写 stderr；副作用经注入 `log_line`，模块自身零 IO。向量：`ctl/watchdog-crash-log`。
 
@@ -155,7 +157,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 | R7.16 | `ctl/send-wait-output` |
 | R7.17 | `ctl/r5c-shutdown-cancel` |
 | R7.18 | `cli/backpressure-other-subscriber-still-served`, `cli/backpressure-broadcaster-not-blocked`, `cli/three-subscriber-backpressure`, `cli/writer-stop-visible`, `acp/send-wait-turn-end` |
-| R7.19 | `cli/delivery-failure-observable` |
+| R7.19 | `cli/delivery-failure-observable`（写失败后摘除死订阅者） |
 | R7.20 | `tests/ctl_commands_test.ta`（S4：entries ring 不变、watcher 无命令帧、失败文本只在请求方 conn） |
 | R7.21 | `ctl/watchdog-crash-log` |
 

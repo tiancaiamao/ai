@@ -3,7 +3,36 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
-## WAL compaction anchoring and crash damage control (2026-12)
+## Busy ACP session/new handshake fix (2026-12)
+
+**What changed**: In TinyActor, `session/new` while a prompt is in flight now returns the current session id plus the model catalog and `available_commands_update` instead of `-32600`; notifications remain silent. The busy branch does not call `new_session`/`history`, so it cannot re-enter `switch_session`/WAL replay. `session/load` still rejects during a busy turn, and `session/prompt` behaviour is unchanged. Shared ACP contract docs and the TA origin vectors were updated accordingly.
+
+**Why**: External `ai send`/`ai kill` clients open a fresh process and must complete the `session/new` handshake before their `session/prompt`/`session/cancel` reaches the server. Rejecting that handshake made steering fail with `session/new failed: cannot create session while a prompt is in flight`. The Go implementation already treats `session/new` as an idempotent handshake; the TA fix restores that behaviour while preserving the no-re-entry guard added for the earlier busy-turn incident.
+
+## Observability loop fixes and corrected findings (2026-12)
+
+**What changed**: Two TinyActor-only fixes came out of observing a real `ai` run. ACP
+live `_turn_end._meta.reason` now carries `cancelled`/`error`/`end_turn`, and `send --wait`
+exits non-zero on `cancelled` or `error`. The ctl server removes a subscriber when a broadcast write fails,
+so stopped watchers no longer accumulate WARNs and failure counts on every later event. A new
+observability appendix records the corrected flamegraph capture path, the real ai6 serve flamegraph
+artifact and hotspots, the Go/TA `watch --session` divergence, and the limits of short clean traces.
+
+**Why**: The first fix stops automation from treating a cancelled turn as a completed turn. The second
+stops a dead ctl subscriber from producing unbounded log noise and repeated writes; this is a TA-only
+behaviour because the Go tree was explicitly out of scope in this round. Go `send --wait` returns 0 on
+any `_turn_end` and Go hub does not prune dead subscribers, so the two trees are not equivalent here.
+The earlier flamegraph note was wrong about `TA_PROF=1`/`--profile`; the correct workflow
+uses `TA_PROF_REQ` plus two `SIGUSR2` signals, which produced
+`/tmp/ai6-flame/attachdir/ai6-serve-flame.svg`. The SSE/JSON hot path shown there is recorded as a
+future performance candidate, not bundled into these fixes.
+
+## `ai ls` ID 列宽与可寻址性（2026-12）
+
+**What changed**: 表格 ID 列不再把 run ID 截成前 6 字符；Go 与 TinyActor 两侧都改为完整展示，列宽从 10 增加到 24。`--json`、run ID 生成和 `run.json` 落盘字段均未改变。
+
+**Why**: TA run ID 形如 `a<毫秒>-<pid>-<n>`，同批 run 共享时间戳前段；前 6 字符截断会把不同 run 显示成同一个 `a17972`，使得表格里看到的 ID 无法传给 `ai history --id`、`ai watch`、`ai send` 或 `ai kill` 定位目标。列宽 24 覆盖当前 ID 形制并保留短 ID 的原有显示。
+
 
 **What changed**: Compaction can now be triggered by WAL pressure independently of
 the context-token estimate: at 512 KiB with no compaction anchor yet, a pending

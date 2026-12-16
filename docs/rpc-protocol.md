@@ -21,7 +21,7 @@ The implemented ACP surface is intentionally minimal:
 | Method | Direction | Description |
 |---|---|---|
 | `initialize` | request | Negotiate ACP protocol version and capabilities. |
-| `session/new` | request | Establish the process's active session and advertise slash commands. |
+| `session/new` | request | Establish the process's active session and advertise slash commands. Idempotent while a prompt is in flight (returns the current session). |
 | `session/load` | request | Load a persisted session and replay its history as `session/update` notifications. |
 | `session/prompt` | request | Submit a text prompt and wait for its `stopReason`. |
 | `session/cancel` | notification | Cancel the active turn. |
@@ -90,7 +90,12 @@ clients may ignore them.
 The five diagnostic updates carry the corresponding agent event data in
 `_meta`. `_compaction` additionally includes `status` (`start` or `end`).
 `_turn_end` carries the completed turn metadata used by local clients to know
-when a live prompt has finished.
+when a live prompt has finished. Its live `_meta.reason` is `cancelled` for a cancelled turn, `error` for a failed
+turn, and `end_turn` for normal completion (TinyActor extension; Go carries no
+`reason`: only `success` plus `error` on failure). Replayed `_turn_end` entries use `done`/`error`. Local
+`send --wait` treats `cancelled` and any `error` as non-zero exits; normal
+completion is zero. This exit-code behaviour is a TinyActor extension: Go's
+`send --wait` returns 0 on any `_turn_end`; the two trees are not equivalent here.
 
 ## Session recovery
 

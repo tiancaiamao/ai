@@ -7,15 +7,16 @@
     "session_id": "sid",
     "text": "fix it",
     "run_id": "run-1",
-    "result_stop_reason": "end_turn"
+    "result_stop_reason": "end_turn",
+    "turn_end_reason": "end_turn"
   },
   "expect": {
     "pending_after_prompt_result": true,
     "done_after_turn_end": true,
     "exit_code": 0,
-    "reason": "done",
+    "reason": "end_turn",
     "turn_end_output": [
-      "{\"method\":\"update\",\"params\":{\"event\":{\"reason\":\"done\",\"type\":\"TurnEnd\"},\"seq\":1}}"
+      "{\"method\":\"update\",\"params\":{\"event\":{\"reason\":\"end_turn\",\"type\":\"TurnEnd\"},\"seq\":1}}"
     ],
     "forbidden_ctl_methods": [
       "subscribe",

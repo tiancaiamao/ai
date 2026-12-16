@@ -1,0 +1,30 @@
+{
+  "id": "tools/bash/kill-guard-block",
+  "module": "tools",
+  "source": "原源码 /Users/genius/project/ai/pkg/tools/bash.go:136-149、:704-707（isDangerousTmuxKill，正则 \\btmux\\s+kill-server\\b），变体取自 pkg/tools/bash_timeout_test.go:167-187；docs/modules/03-tools.md §6 R3.14",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "tool": "bash",
+    "steps": [
+      {"args": {"command": "tmux kill-server"}},
+      {"args": {"command": "tmux kill-server 2>/dev/null || true"}},
+      {"args": {"command": "# Kill any remaining tmux sessions\ntmux kill-server 2>/dev/null || true"}},
+      {"args": {"command": "echo hi; tmux kill-server"}},
+      {"args": {"command": "echo hi && tmux kill-server"}},
+      {"args": {"command": "tmux\tkill-server"}}
+    ],
+    "proc": {"code": 0, "stdout": "", "stderr": "", "timedOut": false},
+    "ctx": {"cwd": "/workspace", "timeoutSec": 120, "maxChars": 10000, "roleTools": []}
+  },
+  "expect": {
+    "results": [
+      {"ok": true, "output": "⛔ Blocked: `tmux kill-server` is forbidden. It destroys the ENTIRE tmux server, killing all sessions including your own.\n\nYou may only kill sessions you created yourself:\n  ✅ tmux kill-session -t <your-session-name>\n  ❌ tmux kill-server\n  ❌ looping over all sessions and killing them\n\nIf you need to clean up, kill only the specific named sessions you spawned."},
+      {"ok": true, "output_contains": ["⛔ Blocked", "tmux kill-server"]},
+      {"ok": true, "output_contains": ["⛔ Blocked", "tmux kill-server"]},
+      {"ok": true, "output_contains": ["⛔ Blocked", "tmux kill-server"]},
+      {"ok": true, "output_contains": ["⛔ Blocked", "tmux kill-server"]},
+      {"ok": true, "output_contains": ["⛔ Blocked", "tmux kill-server"]}
+    ],
+    "proc_calls": []
+  }
+}

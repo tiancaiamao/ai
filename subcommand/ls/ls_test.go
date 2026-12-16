@@ -165,6 +165,7 @@ func TestEmitTable(t *testing.T) {
 	os.Stdout = w
 
 	now := time.Now().Unix()
+	longID := "a1797243270246-77259-1"
 	runs := []tui.RunMeta{
 		{
 			ID:        "test1",
@@ -174,7 +175,7 @@ func TestEmitTable(t *testing.T) {
 			StartedAt: now,
 		},
 		{
-			ID:        "test2",
+			ID:        longID,
 			CWD:       "/tmp/test2",
 			Name:      "another test",
 			Status:    tui.StatusDone,
@@ -197,9 +198,10 @@ func TestEmitTable(t *testing.T) {
 		t.Errorf("output should contain table header\nGot:\n%s", output)
 	}
 
-	// Verify output contains run IDs
-	if !contains(output, "test1") || !contains(output, "test2") {
-		t.Errorf("output should contain run IDs\nGot:\n%s", output)
+	// Verify output contains run IDs. Long TA IDs share a timestamp prefix;
+	// the full ID must be visible so table rows stay distinguishable.
+	if !contains(output, "test1") || !contains(output, longID) {
+		t.Errorf("output should contain full run IDs\nGot:\n%s", output)
 	}
 
 	// Empty list should produce no output
