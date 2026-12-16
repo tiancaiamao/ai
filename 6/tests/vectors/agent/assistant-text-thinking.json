@@ -1,0 +1,102 @@
+{
+  "id": "agent/assistant-text-thinking",
+  "module": "agent",
+  "source": "原源码 /Users/genius/project/ai/pkg/agent/loop.go:207-305 与 pkg/context/message.go（assistant 消息同时带 text/thinking/toolCalls）；规格推导 docs/modules/06-agent.md R6.26；tests/ORIGIN.md#pn0-1-assistant-text",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-text",
+      "text": "read a",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-12-16T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "hello"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "thinking_delta:let me look",
+        "text_delta:I will read the file",
+        "tool_call_delta:c1|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "text_delta:done",
+        "done:3:4"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ThinkingDelta",
+      "TextDelta",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ThinkingDelta:let me look",
+      "TextDelta:I will read the file",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|hello",
+      "TokenUsage:1|2",
+      "TextDelta:done",
+      "TokenUsage:3|4",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "wal_block_summaries": [
+      "text:read a",
+      "thinking:let me look,text:I will read the file",
+      "text:hello",
+      "text:done"
+    ],
+    "llm_calls": 2,
+    "llm_requests_full": [
+      [
+        "system|sys|||",
+        "user|read a|||"
+      ],
+      [
+        "system|sys|||",
+        "user|read a|||",
+        "assistant|I will read the file||c1:read:{\"path\":\"a.txt\"}|let me look",
+        "toolResult|hello|c1||"
+      ]
+    ],
+    "tool_calls": [
+      "read|{\"path\":\"a.txt\"}"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1
+  }
+}

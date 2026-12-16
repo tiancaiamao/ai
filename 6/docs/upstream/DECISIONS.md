@@ -157,3 +157,24 @@ ai6 现状：只回放 WAL 给前端（`modules/acp/server.ta:151-175`），agen
 | `ai-agent-control.md` | `watch --follow` 是 ACP stream 而非文件 poll；slash 走 `app.commands.Register` allow-list |
 | `architecture.md` | `pkg/rpc`/`pkg/run` 目录不存在；ExecutorPool 无 per-tool timeout（工具自理）；system prompt/prefix 建一次不重建；entry 无 `truncate` 类型 |
 | `rpc-protocol.md` | `config_option_update` 无 emit；catalog 在 result 里三种拼写；`send --wait` 实际等 `_turn_end` |
+---
+
+## 2026-12-16 施工单 P0-1 / P0-2（runaway turn 复盘）—— 无需拍板，按原版搬 + 偏离登记
+
+来源：`docs/design/2026-12-16-runaway-and-trace-fixes.md`。两条都属「照原版补回」，
+不需要新的取舍；下表只记录**实现时撞上的取舍点**与结论（细节与锚点在
+`tests/ORIGIN.md#fix/ta-assistant-text-guard`）。
+
+| # | 取舍点 | 结论 | 理由 |
+|---|---|---|---|
+| D1 | assistant 一步里 `thinking` / `text` / `toolCalls` 的落盘顺序 | 照原版 `buildContentBlocks`：content block = `thinking` → `text`，`toolCalls` 仍走 payload 顶层字段 | R4.12/R6.8 的 WAL 形制不变，只补回被丢掉的 text/thinking；`toolCalls` 在顶层是 TA 既有形制，改它要动 session 兼容面 |
+| D2 | tool loop guard 的签名哈希口径 | 原版 `hashAny`（`json.Marshal` 重排键序）；TA 对 raw `argumentsJson` 求 sha256 | TA 侧没有「反序列化再规范序列化」这一层；影响「哪两次算同签名」，不影响拦截策略与反馈文案。登记为偏离 |
+| D3 | 阈值（连续 6 / 反馈 2 / 模式 4）可配性 | 只保留原版默认值，常量写死 | TA 的 `types.Prompt` 无 `LoopConfig` 载体；加字段会波及 `modules/acp/server.ta` 等并行批次文件（本次禁改） |
+| D4 | 硬中断的 WAL 落盘时机 | 在 R4.12 那条 assistant 记录**写入之前**判定，直接落「去掉 toolCalls + abort 说明 + `stopReason=aborted`」的单条 | 最终持久态与 Go 一致（Go 也回写 session），且不产生"先写带 toolCalls 再撤销"的中间态 |
+| D5 | 后台阈值：`tool_loop_guard_triggered` trace 登记 | 本次只 emit，**不**登记进 `modules/trace/config.ta#known_events()` | 该文件属并行批次 P0-4 范围；生产 `prod_emit` 会过滤未登记事件名，需后续补登记才能在生产 trace 里看到 |
+| D6 | ACP `_loop_guard` producer | 本次不发（协议层 `LoopGuard`/`loop_guard_update` 已存在但无 producer） | 新增 `types.TurnEvent` 变体会破坏 `modules/acp/server.ta adapt_event` 的穷尽 match（并行批次文件）；作为后续项登记 |
+
+验收口径（施工单原文）：P0-1 = 新 run 的 session 里出现「text + toolCall」消息（离线向量
+`agent/assistant-text-thinking` 覆盖）；P0-2 = 假 LLM 向量「连续同签名 7 次触发软反馈、第 3 轮硬中断；
+输出变化时不中断；周期 2/3 各一条」（`agent/tool-loop-guard-{consecutive,polling,pattern2,pattern3}`）。
+真实 run 复跑（步数下降）需真模型，本次未跑，属 opt-in 门。

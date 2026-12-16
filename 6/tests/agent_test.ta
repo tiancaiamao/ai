@@ -345,6 +345,12 @@ fn expect_if_trace_fields(v, path, e, ff) {
       list.append(named_trace_fields(events, "message_start"),
         named_trace_fields(events, "message_end")), want_strings(e, "message_fields"))
   } else { 0 }
+  // P0-2：loop guard 命中即一条 tool_loop_guard_triggered（原版 loop_state.go:211-216）。
+  let f20 = if has(e, "loop_guard_fields") {
+    vec_list(v, path, "tool_loop_guard_triggered fields",
+      named_trace_fields(events, "tool_loop_guard_triggered"),
+      want_strings(e, "loop_guard_fields"))
+  } else { 0 }
   let f19 = if has(e, "llm_call_error_fields_contains") {
     let labels = llm_call_error_labels(events)
     let want = want_strings(e, "llm_call_error_fields_contains")
@@ -355,7 +361,7 @@ fn expect_if_trace_fields(v, path, e, ff) {
     vec_bool(v, path, "llm_call_error_fields_contains", ok, true)
   } else { 0 }
   a + b + c + d + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9 + f10 + f11 +
-    f12 + f13 + f14 + f15 + f16 + f17 + f18 + f19
+    f12 + f13 + f14 + f15 + f16 + f17 + f18 + f19 + f20
 }
 
 fn turn_invariants(v, path, events, ff, reasons) {
@@ -392,6 +398,53 @@ fn request_messages(r) {
   match r {
     llm.LLMRequest(_, _, messages, _, _, _) -> list.map(message_detail, messages)
   }
+}
+
+// P0-1：message_detail 不含 reasoning，这里补第五字段，用来钉死
+// 「有 toolCall 的那一步 assistant 的 text/thinking 也进上下文」。
+fn message_full_detail(m) {
+  match m {
+    llm.Message(role, content, toolCallId, calls, reasoning) ->
+      str.join([role, content, toolCallId,
+        str.join(list.map(call_text, calls), ","), reasoning], "|")
+  }
+}
+
+fn request_full_messages(r) {
+  match r {
+    llm.LLMRequest(_, _, messages, _, _, _) -> list.map(message_full_detail, messages)
+  }
+}
+
+fn request_full_details(requests) { list.flat_map(request_full_messages, requests) }
+
+// P0-1：WAL content 的 block 形制（type:载荷，逗号分隔），钉死 thinking → text 顺序。
+fn block_payload(b) {
+  let t = js(b, "type", "")
+  if t == "thinking" { js(b, "thinking", "") } else { js(b, "text", "") }
+}
+
+fn wal_block_summary(payload) {
+  str.join(list.map(fn(b) { str.concat(js(b, "type", ""), str.concat(":",
+    block_payload(b))) }, arr_of(payload, "content")), ",")
+}
+
+fn wal_block_summaries(entries) { list.map(wal_block_summary, entries) }
+
+// P0-2：守卫文案（软反馈 toolResult + 硬中断追加段）逐字锚点，按首次出现去重
+// （同一模板跨轮重复）。扫全部 content block，不被 thinking 在首位遮挡。
+fn dedup(items) {
+  list.foldl(fn(acc, x) { if list.member(x, acc) { acc } else {
+    list.append(acc, cons(x, nil)) } }, nil, items)
+}
+
+fn guard_notice_texts(entries) {
+  dedup(list.flat_map(fn(payload) {
+    list.flat_map(fn(b) {
+      let t = block_payload(b)
+      if str.index_of(t, "[Loop guard]") >= 0 { cons(t, nil) } else { nil }
+    }, arr_of(payload, "content"))
+  }, entries))
 }
 
 // W5-7：injection-order 的显式形状断言——prefix 必须是首条 user 消息内的一段字节。
@@ -844,11 +897,14 @@ fn run_vector(path) {
 
 
     expect_if_list(v, path, e, "wal_details", list.map(wal_detail, entries)) +
+    expect_if_list(v, path, e, "wal_block_summaries", wal_block_summaries(entries)) +
+    expect_if_list(v, path, e, "guard_notice_texts", guard_notice_texts(entries)) +
     expect_if_list(v, path, e, "wal_meta", list.map(wal_meta, entries)) +
     expect_if_list(v, path, e, "wal_kinds", wal_kinds(entries)) +
     hydrate_kind_checks(v, path, entries) +
     expect_if_int(v, path, e, "llm_calls", list.length(requests)) +
     expect_if_requests(v, path, e, "llm_requests", request_details(requests)) +
+    expect_if_requests(v, path, e, "llm_requests_full", request_full_details(requests)) +
     expect_if_list(v, path, e, "system_texts", system_texts(requests)) +
     expect_if_list(v, path, e, "decide_calls", observation_values(observations, "decide|")) +
     expect_if_list(v, path, e, "decide_cfg", observation_values(observations, "cfg|")) +
@@ -1336,9 +1392,14 @@ fn main() {
     run_vector("tests/vectors/agent/hydrate-metadata.json") +
     run_outer_state_probe("tests/vectors/agent/outer-state-accessors.json") +
     run_setter_probe("tests/vectors/agent/outer-state-setters.json") +
-    run_recovery_vector("tests/vectors/agent/context-limit-recovery.json")
+    run_recovery_vector("tests/vectors/agent/context-limit-recovery.json") +
+    run_vector("tests/vectors/agent/assistant-text-thinking.json") +
+    run_vector("tests/vectors/agent/tool-loop-guard-consecutive.json") +
+    run_vector("tests/vectors/agent/tool-loop-guard-polling.json") +
+    run_vector("tests/vectors/agent/tool-loop-guard-pattern2.json") +
+    run_vector("tests/vectors/agent/tool-loop-guard-pattern3.json")
   if failures == 0 {
-    print("agent: PASS (29 vectors)")
+    print("agent: PASS (34 vectors)")
     0
   } else {
     print(str.concat("agent: FAIL (", str.concat(str.from_int(failures), " assertions)")))

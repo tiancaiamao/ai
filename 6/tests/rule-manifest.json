@@ -1,5 +1,5 @@
 {
-  "_comment": "G9.1 反向门清单：当前承诺受 rule-vector-check 门禁保护的规则集合。范围 = 现存向量 source 字段实际引用的全部模块限定规则编号（95 条，共 9 个模块文档）；未列入的 docs/modules 规则（共 160 条中其余 65 条）如实登记为 debt，见 tests/ORIGIN.md，不造向量凑数。更新纪律：新增向量引用新规则前，必须先把规则加入本清单并补足覆盖向量；删除向量/删除 source 里的规则引用会让 make origin-check 变红。机器检查：tests/rule_vector_check.py（make rule-vector-check / make origin-check）。",
+  "_comment": "G9.1 反向门清单：当前承诺受 rule-vector-check 门禁保护的规则集合。范围 = 现存向量 source 字段实际引用的全部模块限定规则编号（97 条，共 9 个模块文档）；未列入的 docs/modules 规则（共 162 条中其余 65 条）如实登记为 debt，见 tests/ORIGIN.md，不造向量凑数。更新纪律：新增向量引用新规则前，必须先把规则加入本清单并补足覆盖向量；删除向量/删除 source 里的规则引用会让 make origin-check 变红。机器检查：tests/rule_vector_check.py（make rule-vector-check / make origin-check）。",
   "rules": [
     "01-config:R1.10",
     "01-config:R1.5",
@@ -109,6 +109,8 @@
     "08-trace:R8.23",
     "08-trace:R8.24",
     "06-agent:R6.24",
+    "06-agent:R6.25",
+    "06-agent:R6.26",
     "08-trace:R8.26"
   ]
 }

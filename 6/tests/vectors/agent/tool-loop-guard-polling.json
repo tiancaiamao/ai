@@ -1,0 +1,187 @@
+{
+  "id": "agent/tool-loop-guard-polling",
+  "module": "agent",
+  "source": "原源码 pkg/agent/tool_guard.go:96-126 outputChangedSinceBlock/notify + :234-274 trigger（outputChangedSinceBlock 抑制硬中断）；规格推导 docs/modules/06-agent.md R6.25；tests/ORIGIN.md#tool-loop-guard",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-poll",
+      "text": "poll read",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-12-16T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "same"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c2|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c3|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c4|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c5|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c6|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c7|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c8|read|{\"path\":\"a.txt\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "text_delta:settled",
+        "done:3:4"
+      ]
+    ],
+    "tool_outputs": [
+      "poll-1",
+      "poll-2",
+      "poll-3",
+      "poll-4",
+      "poll-5",
+      "poll-6",
+      "poll-7",
+      "poll-8"
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TokenUsage",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|poll-1",
+      "TokenUsage:1|2",
+      "ToolStart:c2|read",
+      "ToolEnd:c2|true|poll-2",
+      "TokenUsage:1|2",
+      "ToolStart:c3|read",
+      "ToolEnd:c3|true|poll-3",
+      "TokenUsage:1|2",
+      "ToolStart:c4|read",
+      "ToolEnd:c4|true|poll-4",
+      "TokenUsage:1|2",
+      "ToolStart:c5|read",
+      "ToolEnd:c5|true|poll-5",
+      "TokenUsage:1|2",
+      "ToolStart:c6|read",
+      "ToolEnd:c6|true|poll-6",
+      "TokenUsage:1|2",
+      "TokenUsage:1|2",
+      "TokenUsage:1|2",
+      "TextDelta:settled",
+      "TokenUsage:3|4",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant"
+    ],
+    "llm_calls": 9,
+    "tool_calls": [
+      "read|{\"path\":\"a.txt\"}",
+      "read|{\"path\":\"a.txt\"}",
+      "read|{\"path\":\"a.txt\"}",
+      "read|{\"path\":\"a.txt\"}",
+      "read|{\"path\":\"a.txt\"}",
+      "read|{\"path\":\"a.txt\"}"
+    ],
+    "loop_guard_fields": [
+      "tool_loop_guard_triggered|I|{\"call_count\":1,\"feedback_attempt\":1,\"hard_abort\":false,\"reason\":\"detected 7 consecutive identical tool calls (read) (output is changing - likely polling, not stuck)\"}",
+      "tool_loop_guard_triggered|I|{\"call_count\":1,\"feedback_attempt\":2,\"hard_abort\":false,\"reason\":\"detected 8 consecutive identical tool calls (read) (output is changing - likely polling, not stuck)\"}"
+    ],
+    "guard_notice_texts": [
+      "[Loop guard] Repeated identical tool call detected: detected 7 consecutive identical tool calls (read) (output is changing - likely polling, not stuck)\n\nYou have made the same tool call with identical arguments multiple times in a row. This suggests the tool is not producing the expected result or you are stuck in a loop.\n\nPlease try a different approach:\n- Use different arguments or parameters\n- Try a different tool entirely\n- If the tool keeps returning an error, investigate the root cause first\n- Consider whether you need this tool call at all\n\nFeedback attempt 1 of 2. If you continue with the same call, the loop will be terminated.",
+      "[Loop guard] Repeated identical tool call detected: detected 8 consecutive identical tool calls (read) (output is changing - likely polling, not stuck)\n\nYou have made the same tool call with identical arguments multiple times in a row. This suggests the tool is not producing the expected result or you are stuck in a loop.\n\nPlease try a different approach:\n- Use different arguments or parameters\n- Try a different tool entirely\n- If the tool keeps returning an error, investigate the root cause first\n- Consider whether you need this tool call at all\n\nFeedback attempt 2 of 2. If you continue with the same call, the loop will be terminated."
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "done"
+    ]
+  }
+}
