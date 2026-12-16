@@ -79,7 +79,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 - **R7.5** `prompt` → `enqueue(agent, p)`；`wait=true` 的 `send` 等到下一条 `TurnEnd(reason=done|error|max_turns)` 才返回，期间收到的事件不影响等待。
 - **R7.6** `cancel` → `cancel(agent)`；不改变已缓存事件。
 - **R7.7** `subscribe{fromSeq}`：先回放缓存中 seq ≥ fromSeq 的事件，再进入实时推送；缓存缺段时返回 `error{gap}`。
-- **R7.8** `watch --follow`：收到 `TurnEnd` 后打印剩余事件并以 0 退出；无 `--follow` 时打印当前缓存后退出。`--timeout` 是与现有 CLI 一致的 duration 字符串（如 `2m`、`1s`）到达仍未结束则以非零码退出并打印已收到事件。
+- **R7.8** `watch --follow`：收到 `TurnEnd` 后打印剩余事件并退出，退出码由 `TurnEnd.reason` 决定——对齐原版 `followWatchExitCode`（`subcommand/run/watch_model.go:577-589`）：`error`（TA 归一成 `error: <msg>`）/ 超时 2 / 流断开 1 / 其余（含 `cancelled`）0；原版把 error turn 判为 3，TA 旧实现一律 0 会把失败的 turn 报成成功（向量 `acp/watch-exit-code`）。`session/load` 失败（busy run 的 `cannot load session while a prompt is in flight`）**不是**退出码 2：stderr 打一行 `warning: session replay failed (session/load failed: <message>); showing live updates only`（逐字对齐原版 `:626-633`）后继续只收 live 更新；仅非 `--follow` 时以 1 退出（回放是唯一输出，无原版对应路径）。无 `--follow` 时打印当前缓存后退出。`--timeout` 是与现有 CLI 一致的 duration 字符串（如 `2m`、`1s`）到达仍未结束则以非零码退出并打印已收到事件。
 - **R7.9** `kill`：从 run.json 读 pid → 新 run 经 ACP `session/cancel`（legacy 发 `shutdown`）→ 等待收敛（5s）→ 仍存活则 SIGTERM → 有界等待（1s）→ 仍存活才 SIGKILL → release_slot → 标记 `killed`；`--force` 跳过 cancel/wait/TERM 直接 SIGKILL。SIGKILL 前仅在目标 PID 等于其 pgid 时补组杀，不调用 `pkill`。**只作用于该 id**；旧 id-file 残留的 `tmux` 字段被忽略，不调用 tmux、不产生 tmux 相关 stderr。
 - **R7.10** 进程意外死亡后 registry 残留：`registry.load()` 在只读视图里显示 `stale`，不写回缓存；`kill` 对 stale run 只做清理（release_slot + 标记 `killed`），不报错。
 - **R7.11** 【W12-1 已移除】~~并发 live subagent 上限 5（原版无此上限，ai6 运维超集非等价）~~：无并发 run 上限（原版行为）。`register_run` 增量写缓存——只读既有 registry.json 并 merge 本条 (id → running)，`serve` 启动路径不做 runs 目录全盘 `scan_raw`，启动耗时与历史 run 数量解耦；`scan_raw` 仍服务 `ls`/`resolve`/`--since`/`kill` 的列全与对账。
@@ -146,7 +146,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 | R7.5 | `ctl/send-wait` |
 | R7.6 | `ctl/protocol-cancel` |
 | R7.7 | `ctl/watch-replay` |
-| R7.8 | `ctl/watch-follow-exit`, `ctl/watch-timeout` |
+| R7.8 | `ctl/watch-follow-exit`, `ctl/watch-timeout`, `acp/watch-exit-code` |
 | R7.9 | `ctl/kill-target`, `ctl/no-tmux-dependency`, `ctl/kill-layers`, `ctl/kill-cancel-converged`, `ctl/kill-force`, `deps/kill-signals` |
 | R7.10 | `ctl/kill-stale`, `ctl/serve-stale-view`, `ctl/serve-unknown-pid-view` |
 | R7.11 | `ctl/limit-6`, `ctl/limit-6-live-subagent`, `ctl/limit-6-live-no-subagent`, `ctl/limit-6-stale-plus-live`, `ctl/limit-6-cache-rebuild-missing`, `ctl/limit-6-cache-rebuild-truncated`, `ctl/limit-6-after-release` |

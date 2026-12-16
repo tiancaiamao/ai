@@ -3,6 +3,26 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## TA `watch --follow` exit code and `session/load` failure (2026-12)
+
+**What changed**: TinyActor `watch --follow` now derives its exit code from the
+`TurnEnd` reason the way the Go watcher does: 3 when the turn ended in `error`,
+0 for a normal or cancelled turn, 2 on the `--timeout` deadline, 1 when the
+stream closed before the turn ended. A failing `session/load` (the server
+rejects the replay while a prompt is in flight) is no longer mapped to exit 2 —
+the client prints `warning: session replay failed (session/load failed: …);
+showing live updates only` and keeps consuming live updates; only a non-follow
+watch, whose sole output is the replay, exits 1. Shared ACP contract notes and
+the TA ctl/ACP docs and origin vectors were updated.
+
+**Why**: Watching a busy run returned exit 2 with no output within about a
+second regardless of `--timeout`, because the `session/load` error was rendered
+as the timeout exit code. Go's `followWatch` instead warns and follows live
+updates. At the same time a failed turn exited 0, so automation reading the
+exit code counted an error turn as success — the Go watcher distinguishes it
+with exit 3. Go is unchanged (its watcher already behaves this way); the two
+trees now agree apart from the documented non-follow divergence.
+
 ## Busy ACP session/new handshake fix (2026-12)
 
 **What changed**: In TinyActor, `session/new` while a prompt is in flight now returns the current session id plus the model catalog and `available_commands_update` instead of `-32600`; notifications remain silent. The busy branch does not call `new_session`/`history`, so it cannot re-enter `switch_session`/WAL replay. `session/load` still rejects during a busy turn, and `session/prompt` behaviour is unchanged. Shared ACP contract docs and the TA origin vectors were updated accordingly.

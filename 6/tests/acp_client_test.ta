@@ -204,28 +204,33 @@ fn response_for(line) {
   }
 }
 
-fn fake_peer(reader, writes, pending) {
+fn responder_peer(respond, reader, writes, pending) {
   receive {
     FakeWrite(text) -> {
       let next = list.append(writes, cons(text, nil))
-      let frames = response_for(text)
+      let frames = respond(text)
       match reader {
         option.Some(t) -> {
           let _ = send_lines(t, frames)
-          fake_peer(reader, next, nil)
+          responder_peer(respond, reader, next, nil)
         }
-        option.None -> fake_peer(reader, next, list.append(pending, frames))
+        option.None -> responder_peer(respond, reader, next,
+          list.append(pending, frames))
       }
     }
     FakeRead(t) -> {
       let _ = send_lines(t, pending)
-      fake_peer(option.Some(t), writes, nil)
+      responder_peer(respond, option.Some(t), writes, nil)
     }
     FetchWrites(reply) -> {
       let _ = send(reply, WritesReply(writes))
-      fake_peer(reader, writes, pending)
+      responder_peer(respond, reader, writes, pending)
     }
   }
+}
+
+fn fake_peer(reader, writes, pending) {
+  responder_peer(response_for, reader, writes, pending)
 }
 
 // 每次 read 只吐一帧，逼客户端逐帧续读（真实 Conn 的语义）。
@@ -821,6 +826,64 @@ fn case_error_visible(path) {
     mapped_turn_end(got_end), jb(expect, "turn_end", false))
 }
 
+// watch_exit_response：只答 initialize / session/load；load 可按 case 切成
+// error（busy run 的真实拒绝），其余帧不回，由用例自己投 _turn_end。
+fn watch_exit_response(load, line) {
+  match acp.parse_line(line) {
+    acp.Parsed(env) -> {
+      let id = acp.envelope_id(env)
+      let method = acp.envelope_method(env)
+      if method == "initialize" {
+        [acp.frame(acp.result_message(id, acp.initialize_result()))]
+      } else if method == "session/load" {
+        if load == "error" {
+          [acp.frame(acp.error_message(id, acp.busy_load_error()))]
+        } else {
+          [acp.frame(acp.result_message(id, acp.session_load_result(json.JNull)))]
+        }
+      } else { nil }
+    }
+    _ -> nil
+  }
+}
+
+// watch 退出码（R7.8 + followWatchExitCode）：error turn → 3；session/load 失败
+// 打一行 warning 后继续跟 live 更新并以 0 退出（不再映射成 exit 2）。
+fn case_watch_exit_code(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let input = json.object_get(v, "input")
+  let sid = js(input, "session_id", "sid")
+  list.foldl(fn(acc, case) {
+    let name = js(case, "name", "")
+    let load = js(case, "load", "result")
+    let follow = jb(case, "follow", true)
+    let out = spawn(fn { out_rec(nil) })
+    let respond = fn(line) { watch_exit_response(load, line) }
+    let peer = spawn(fn { responder_peer(respond, option.None, nil, nil) })
+    let pid = acpclient.watch(peer_conn(peer), sid, follow, "2000ms", fake_deps(out), 0)
+    // 等 load 帧落地再处理完它的应答，避免与用例投的 _turn_end 抢邮箱顺序。
+    let _ = wait_load_written(peer, time.monotonic_ms() + 2000)
+    let _ = time.sleep(100)
+    let turn_end = acp.frame(acp.update_notification(sid,
+      acp.turn_end_update_ex(jb(case, "turn_end_success", true),
+        js(case, "turn_end_reason", "end_turn"), js(case, "turn_end_error", ""))))
+    let _ = send(pid, conn.Line(turn_end))
+    let done = harness.wait_call(str.concat(name, " done"), 3000, "pid", "<none>",
+      false, fn() { wait_actor(pid, time.monotonic_ms() + 2000) })
+    let r = harness.value(harness.wait_call(str.concat(name, " result"), 1000,
+      "pid", "<none>", nil, fn() { fetch_watch_result(pid) }))
+    let code = match r { ctlclient.WatchResult(c, _) -> c }
+    let lines = harness.value(harness.wait_call(str.concat(name, " output"), 1000,
+      "out", "<none>", nil, fn() { fetch_out(out) }))
+    acc + harness.failed(done) +
+    harness.expect_int(str.concat(name, " watch exit code"), code,
+      ji(case, "exit_code", 0)) +
+    harness.expect_list_str(str.concat(name, " watch output"), lines,
+      list.map(fn(x) { json.string_value(x) }, arr_of(case, "lines")))
+  }, 0, arr_of(input, "cases"))
+}
+
 fn main() {
   let failures =
     case_route("tests/vectors/acp/client-route.json") +
@@ -839,7 +902,8 @@ fn main() {
     case_send_write_failure("tests/vectors/acp/send-write-failure.json") +
     case_watch_write_failure("tests/vectors/acp/send-write-failure.json") +
     case_cancel_write_failure("tests/vectors/acp/send-write-failure.json") +
-    case_cancel_actor("tests/vectors/acp/client-frames.json")
-    if failures == 0 { print("acp client: PASS (5 vectors + 9 actor cases, fire-and-forget)") }
+    case_cancel_actor("tests/vectors/acp/client-frames.json") +
+    case_watch_exit_code("tests/vectors/acp/watch-exit-code.json")
+    if failures == 0 { print("acp client: PASS (6 vectors + 9 actor cases, fire-and-forget)") }
   harness.finish("acp client", failures)
 }
