@@ -2545,7 +2545,14 @@ fn w6g_auto_hidden_visibility_vector() {
   let memory = agent_loop.messages_snapshot(agent)
   let reqs = fake_agent.llm_requests(ff)
   let reqText = w6g_request_text(reqs)
-  let walText = str.join(list.map(json.write, fake_agent.wal_entries(ff)), "\n")
+  // D-c：压缩语义现在带 kept（压缩后的可见消息，session 侧只落快照），本条守的是
+  // 「隐藏 result 不被写进归档页、也不再作为新消息重写一遍」，故 compaction 条目只取
+  // archived 字段参与比较。
+  let walText = str.join(list.map(fn(e) {
+    if js(e, "op", "") == "compaction" { json.write(json.object_get(e, "archived")) } else {
+      json.write(e)
+    }
+  }, fake_agent.wal_entries(ff)), "\n")
   let hiddenNo = if str.length(hiddenId) > 5 {
 
     str.substr(hiddenId, 5, str.length(hiddenId) - 5)
@@ -3019,6 +3026,76 @@ fn blob_sha(text) {
   }
 }
 
+// ---------- D-c · 压缩快照写「压缩后的可见消息」 ----------
+// 实测锚点：run a1797427714702-15327-1 的 compaction 快照 199 行全是压缩前的消息，
+// resume 后被压掉的 198 条旧消息整段复活（snapshot_join 在 snap_text 非空时不合成
+// 摘要消息）。kept 必须含摘要 + hint + canary，且每条都要能被 format.decode_message 读回。
+fn w6g_kept_text(m) {
+  match json.array_items(json.object_get(m, "content")) {
+    nil -> ""
+    cons(b, _) -> js(b, "text", "")
+  }
+}
+
+fn w6g_kept_count(msgs, pred) {
+  list.length(list.filter(pred, msgs))
+}
+
+fn w6g_compact_kept_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let d = w6g_prod_deps(probe, stream, 20000)
+  let sink = w6g_semantic_new()
+  let _ = deps.idle_compact_with(d, w6g_messages(60), fn(_) { 0 },
+    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 })
+  let semantics = w6g_semantics(sink)
+  let entry = if null?(semantics) { json.JNull } else { car(semantics) }
+  let keptArr = json.object_get(entry, "kept")
+  let kept = if json.is_array(keptArr) { json.array_items(keptArr) } else { nil }
+  let n = list.length(kept)
+  let first = if n == 0 { json.JNull } else { list.nth(kept, 0) }
+  let last = if n == 0 { json.JNull } else { list.nth(kept, n - 1) }
+  let firstText = text_or_empty(w6g_kept_text(first))
+  let lastText = text_or_empty(w6g_kept_text(last))
+  // 每一行都要能被会话侧读回（role 必须是 user/assistant/toolResult）。
+  let decode_fails = list.foldl(fn(bad, m) {
+    match format.decode_message(m) {
+      result.Ok(_) -> bad
+      result.Err(_) -> bad + 1
+    }
+  }, 0, kept)
+  // 隐藏消息（内存里的 hidden: role 前缀）→ 裸 role + metadata.agentVisible=false；
+  // 明文消息不带 metadata。这是 D-c 往返契约，直接钉在编码函数上。
+  let hiddenPayload = agent_loop.message_payload(
+    llm.Message("hidden:toolResult", "SECRET", "call-9", nil, ""))
+  let hiddenMsg = session_actor.message_json(hiddenPayload, "")
+  let hiddenMeta = json.object_get(hiddenMsg, "metadata")
+  let plainMsg = session_actor.message_json(agent_loop.message_payload(
+    llm.Message("user", "hi", "", nil, "")), "")
+  let hiddenOk = match format.decode_message(hiddenMsg) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+  harness.check("compact kept: semantic carries kept array", n > 0) +
+  harness.check("compact kept: summary message is first",
+    str.index_of(firstText, "The conversation history before this point was compacted") == 0) +
+  harness.check("compact kept: compaction_hint is second to last",
+    str.index_of(text_or_empty(w6g_kept_text(list.nth(kept, n - 2))), "<agent:hint>") == 0) +
+  harness.check("compact kept: canary is last",
+    str.index_of(lastText, "<agent:canary value=\"") == 0) +
+  harness.expect_int("compact kept: every kept message decodes back", decode_fails, 0) +
+  harness.expect_str("compact kept: hidden role is unhidden for the session",
+    js(hiddenPayload, "role", ""), "toolResult") +
+  harness.check("compact kept: hidden message carries agentVisible=false",
+    json.is_object(hiddenMeta) &&
+      json.bool_value(json.object_get(hiddenMeta, "agentVisible")) == false) +
+  harness.check("compact kept: plain message has no metadata",
+    json.is_object(json.object_get(plainMsg, "metadata")) == false) +
+  harness.check("compact kept: hidden message decodes back", hiddenOk) +
+  harness.expect_int("compact kept: toolResult payloads decode",
+    decode_fails, 0)
+}
+
 fn trace_blob_vector() {
   let dir = BLOB_TRACE_DIR
   let _ = fs_lib.mkdir_p(BLOB_DIR)
@@ -3108,6 +3185,7 @@ pub fn main() {
     progressive_wiring_vector("tests/vectors/deps/skill-progressive-wiring.json") +
     session_clock_vector("tests/vectors/deps/session-clock-rfc3339.json") +
     f3a_collector_vector() +
+    w6g_compact_kept_vector() +
     trace_blob_vector() +
     trace_blob_prune_vector() +
     f3a_ask_request_json_vector() +

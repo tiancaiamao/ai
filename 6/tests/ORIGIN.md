@@ -3051,3 +3051,47 @@ fields = `bytes`/`json`/`source`/`actor_pid`（`actor_pid` 与主 turn 同招：
 |---|---|---|---|---|---|
 
 | `deps/ask-request-json`（内联） | 规格推导 + 实测（压缩 span 只有一对 B/E）+ 主 turn 形制 `modules/agent/loop.ta:1933-1940` | 一次 `deps_ctx_ask` 调用 → 恰好一条 `llm_request_json`，`source=ask`、span=`auto-compaction-s1-ask`、`category=llm`、phase=`I`、`bytes` 等于 `json` 字段长度、`json` 解析后含非空 `messages`、`to_payload` ≤ `max_payload_bytes()`；随后同一条 deps 跑真压缩 → 新增的 `llm_request_json` 里 `source=summary`，span=`auto-compaction-s1-summary`，`json` 长度 >1000 | 无 | 10 条：ask 只发一条、source/span/category/phase 四元组、`bytes` 与正文一致、正文是带 messages 的请求、事件不超环安全上限、summary 有请求体、summary 的 span 对得上、summary 正文是压缩提示 | `tests/deps_test.ta#f3a_ask_request_json_vector` |
+
+### D-c · compaction 快照改存「压缩后的可见消息」（修 resume 后压缩失效）
+
+实测锚点：run `a1797427714702-15327-1`，session `session-a1797427714702-15327-1-1797427714776`：
+WAL `messages.jsonl:200` 有 compaction 条目（`snapshotRef` = `compactions/compaction_a1797434202227-15327-219.jsonl`、
+`archived` 长度 0），快照文件 199 行、`[0]` 就是会话第一条 `<agent:runtime_state/>`、**没有摘要消息** →
+`session/actor.ta:672 snapshot_join` 在 `snap_text` 非空时不合成摘要消息 → 新进程 resume 后
+被压掉的 198 条旧消息整段复活（另一份快照 `compaction_a1797434962450-39423-97.jsonl` 299 行同病）。
+
+根因：`src/deps.ta` 的 `wal_append` 闭包调 `session_actor.append_compaction(store, summary, json.JArr(nil), …)`
+——`messages` 恒为空，session 侧于是回落 `state_messages(s)`（压缩**前**的可见消息）。
+Go 传的是 post-compaction 消息（`pkg/app/rpc_app.go:186`、`pkg/app/rpc_message_handlers.go:97`），
+canary 也随快照持久化（`pkg/compact/canary.go:37-40` + `FindCanaryValue` 的注释）。
+
+改法（DECISIONS D-7/D-8）：
+1. `modules/context/compact.ta`：`CompactEntry` 加第 5 字段 `kept : List(types.Message)`；
+   `full_compact` 的 entry 构造移到 `output` 之后（传 `output`，含 hint + canary），
+   `compact` / `idle_compact` 传同作用域的 `kept`（摘要 + 保留的近期消息）。
+2. `modules/agent/loop.ta`：新增 `message_payload(m)`（`llm.Message` → 会话语义 payload，
+   与 `append_wal_payload_at` 同形）/`kept_payloads`/`llm_call_json`；
+   `append_compact_wal(st, …, archived, kept)` 语义加 `"kept"`（调用点 `:1871`）。
+3. `modules/session/actor.ta`：导出 `message_json(payload, ts)`（`message_object` 的壳，
+   Err → `JNull`）；`message_object` 的 metadata 组装改成统一收拢，新增
+   `meta.agentVisible=false` → `message.metadata.agentVisible=false`。
+4. `src/deps.ta`：`idle_wal_semantic` 加 `"kept"`（`compact_kept_json`：
+   `agent_loop.to_llm_message` → `message_payload` → `session_actor.message_json`）；
+   `wal_append` 闭包改传 `compact_kept_of(semantic)`（缺失/空仍回落 `json.JArr(nil)` = 改动前行为）。
+
+语义里的 `kept` 只被 `wal_append` 读来写快照：**不进 WAL 正文**（`actor.ta:1106` 只写
+`seq/snapshotRef/summary/timestamp/tokensBefore/type`）、**不进 trace 镜像**。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `compact-kept`（内联） | 实测 run `a1797427714702-15327-1`（快照 199 行无摘要）+ 原版 `rpc_app.go:186` | 两条旧消息 → `append_compaction(…, kept=[摘要, 保留 1 条, hint, canary], …)` → **按 resume 路径**（同一份 fake FS 新开 actor，走 `visible_from_log → snapshot_join`）可见消息 = 那 4 条（role+text 逐条相等），旧历史不复活 | 无（逐条 role+text 钉死） | 4 条：压缩前可见 2 条、resume 后 4 条、逐条等于 kept、旧消息文本不出现 | `tests/session_test.ta#check_compact_snapshot_kept` |
+
+| `compact kept`（内联） | 规格推导 + 原版 `pkg/compact/canary.go`、`compact_tools.go:59` | `deps.idle_compact_with` 的语义 entry 带 `kept`：首条是摘要（`The conversation history before this point was compacted…`）、倒数第二条是对 `<agent:hint>`、最后一条是 `<agent:canary value="…`；每条都能被 `format.decode_message` 读回；隐藏消息 encode 成裸 role + `metadata.agentVisible=false`、明文消息不带 metadata | 无 | 10 条（见下） | `tests/deps_test.ta#w6g_compact_kept_vector` |
+
+已知限制（如实登记）：**TA 还没有 `metadata.agentVisible` 的读取方**——原版在「会话消息 → LLM 消息」
+时按它过滤（`pkg/context/conversion.go:27 if !msg.IsAgentVisible() { continue }`），TA 这一步
+（新 run 的旧 session 历史回灌）尚未实现，所以隐藏的 toolResult 目前 resume 后是可见的；
+读侧过滤要和回灌一起做。另一处口径变更：`tests/deps_test.ta` 的 W6-FINAL/F1
+（「hidden result not archived」）原本把整条 compaction 语义 `json.write` 当 WAL 文本比对，
+`kept` 进语义后改成只比 `archived`（断言的意图——隐藏 result 不进归档页、也不被当新消息重写——不变）。

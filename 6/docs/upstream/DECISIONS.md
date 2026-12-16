@@ -223,3 +223,6 @@ compaction 的 ask/summary 两次 LLM 调用完全没有 `llm_request_json`、�
 `json_blob` 路径）；写盘失败不补事件（事件里就没 `json_blob`，摘要的 `body_sha256` 仍在）；
 `prune` 的 mtime 粒度是秒（`fs_lib.stat_mtime`），同一秒内落的多份 blob 裁剪顺序不定，
 唯一后果是留旧不留新、总量仍收敛到上限内。
+
+| D-7 | compaction 的 `kept`（压缩后的可见消息）怎么跨过 `Deps.walAppend` 这道只收一个语义对象的接缝 | (a) 给 `agent_types.Deps` 加一个 `sessionAppendCompaction` 字段；(b) 把 `kept` 放进 compaction 语义对象，只有 `wal_append` 闭包读它、写进 session 的 compaction 快照（WAL 正文与 trace 镜像都不含） | **(b)** | (a) 要改 `agent_types.Deps`，192 处 `Deps(...)` 构造点全部跟着崩（本轮禁改面太大）。(b) 语义对象本来就是「会话侧语义」的载体（`op`/`summary`/`archived`/`tokensBefore` 同理），多一个 `kept` 不新增接缝。代价：`tests/deps_test.ta` 的 W6-FINAL/F1 把整条语义 `json.write` 当 WAL 文本比对，改成 compaction 条目只比 `archived`（断言意图「隐藏 result 不进归档页、不被当新消息重写」原样保留） |
+| D-8 | 隐藏消息（agent loop 的 `hidden:` role 前缀）在快照里怎么表示 | (a) 照内存原样写 `role: "hidden:toolResult"`；(b) 还原裸 role + `metadata.agentVisible=false` | **(b)** | (a) 会被 `format.decode_message` 判 `unsupported message role` 整行丢弃（快照少行 = 上下文缺失）。(b) 是原版形制（`pkg/compact/compact_tools.go:59 WithVisibility(false, …)`，`pkg/context/conversion.go:27` 在转 LLM 消息时跳过）。**如实登记缺口**：TA 目前没有 `agentVisible` 的读取方（转 LLM 消息那步还没按它过滤），所以隐藏消息 resume 后重新可见——这一条要和「新 run 历史回灌」一起做，登记在 ORIGIN「D 批」已知限制 |

@@ -1343,13 +1343,28 @@ type IdlePrompt { IdlePrompt(mode : String, prompt : agent_types.Prompt) }
 
 // W6-FINAL/F5：idle/manual 与 agent loop 共用 shard_archived，归档数组不再绕过
 // 128 条 / 256KiB 上限；truncated 时把同一份 archivedShard 元数据写进 WAL。
+// D-c：kept（压缩后的可见消息）经语义 payload → message 对象，只有 sessionAppend
+// 用它写 compaction 快照；WAL 正文与 trace 镜像都不含它。
+fn compact_kept_of(semantic) {
+  let kept = json.object_get(semantic, "kept")
+  if json.is_array(kept) && json.array_size(kept) > 0 { kept } else { json.JArr(nil) }
+}
+
+fn compact_kept_json(kept) {
+  json.JArr(list.filter(fn(m) { json.is_object(m) }, list.map(fn(m) {
+    session_actor.message_json(
+      agent_loop.message_payload(agent_loop.to_llm_message(m)), "")
+  }, kept)))
+}
+
 fn idle_wal_semantic(entry, shard) {
   match entry {
-    compact.CompactEntry(summary, _, before, _) -> {
+    compact.CompactEntry(summary, _, before, _, kept) -> {
       let base = dict.str_from_list([
         dict.Entry("op", json.JStr("compaction")),
         dict.Entry("summary", json.JStr(summary)),
         dict.Entry("archived", json.JArr(agent_loop.shard_entries(shard))),
+        dict.Entry("kept", compact_kept_json(kept)),
         dict.Entry("tokensBefore", json.JInt(before))
       ])
       if json.bool_value(json.object_get(agent_loop.shard_meta(shard), "truncated")) {
@@ -3687,7 +3702,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let wal_append = fn(semantic) {
                 if semantic_str(semantic, "op", "") == "compaction" {
                   let _ = session_actor.append_compaction(store,
-                    semantic_str(semantic, "summary", ""), json.JArr(nil),
+                    semantic_str(semantic, "summary", ""), compact_kept_of(semantic),
                     json.object_get(semantic, "archived"),
                     json.int_value(json.object_get(semantic, "tokensBefore")))
                   0

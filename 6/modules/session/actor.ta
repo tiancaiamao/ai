@@ -931,18 +931,31 @@ fn message_object(payload, ts) {
   }, fields, optional)
   let meta = json.object_get(payload, "meta")
   let meta_kind = js(meta, "kind", "")
-  let f2 = if json.is_object(meta) && jb(meta, "empty_response", false) {
-    list.append(f1, cons(dict.Entry("metadata", obj([
-      dict.Entry("kind", json.JStr("canary"))
-    ])), nil))
+  // W5-11a：语义 payload 的 meta.kind 原样落盘为 message.metadata.kind。
+  let kind_entries = if json.is_object(meta) && jb(meta, "empty_response", false) {
+    cons(dict.Entry("kind", json.JStr("canary")), nil)
   } else if meta_kind != "" {
-    // W5-11a：语义 payload 的 meta.kind 原样落盘为 message.metadata.kind。
-    list.append(f1, cons(dict.Entry("metadata", obj([
-      dict.Entry("kind", json.JStr(meta_kind))
-    ])), nil))
-  } else { f1 }
+    cons(dict.Entry("kind", json.JStr(meta_kind)), nil)
+  } else { nil }
+  // D-c：压缩快照里的隐藏消息（agent loop 的 hidden: role 前缀）落成原版的
+  // metadata.agentVisible=false，否则 resume 后它们会重新进 LLM 上下文。
+  let meta_all = if json.is_object(meta) && jb(meta, "agentVisible", true) == false {
+    list.append(kind_entries, cons(dict.Entry("agentVisible", json.JBool(false)), nil))
+  } else { kind_entries }
+  let f2 = if list.length(meta_all) == 0 { f1 } else {
+    list.append(f1, cons(dict.Entry("metadata", obj(meta_all)), nil))
+  }
   let _ = ts
   format.decode_message(obj(f2))
+}
+
+// D-c：语义 payload → 会话 message 对象（message_object 的公开壳，失败回 JNull）。
+// 给压缩快照用：快照里要写的是「压缩后的可见消息」，不是 WAL 条目。
+pub fn message_json(payload, ts) {
+  match message_object(payload, ts) {
+    result.Ok(m) -> m
+    result.Err(_) -> json.JNull
+  }
 }
 
 fn make_entry(payload, id, parent, seq, ts, etype) {

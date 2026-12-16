@@ -64,8 +64,13 @@ pub type ContextEvent {
     source : String, error : String)
 }
 
+// kept: 压缩后的可见上下文（摘要 + 保留的近期消息，full_compact 还含 hint/canary）。
+// sessionAppend 把它落进 compaction 快照——快照里若是压缩前的消息，resume 会把
+// 被压掉的旧历史整段复活（实测 run a1797427714702-15327-1：198 条旧消息复活，
+// 真值源是 Go 的 rpc_app.go:186 / rpc_message_handlers.go:97 传 post-compaction 消息）。
 pub type CompactEntry {
-  CompactEntry(summary : String, snapshotRef : String, tokensBefore : Int, tokensAfter : Int)
+  CompactEntry(summary : String, snapshotRef : String, tokensBefore : Int, tokensAfter : Int,
+    kept : List(types.Message))
 }
 
 pub type CompactResult {
@@ -739,12 +744,12 @@ fn full_compact(msgs, deps, idle) {
                 let _ = emit(deps, CompactionEnd(summary, before, after))
               }
               let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
-              let _ = append_session(deps, CompactEntry(summary, ref, before, after))
               let cleaned = messages.without_canaries(kept)
               let canary = make_canary(shape_seed(shape))
               let output = list.append(
                 list.append(cleaned, cons(messages.hint_message(COMPACTION_HINT), nil)),
                 cons(canary_message(canary), nil))
+              let _ = append_session(deps, CompactEntry(summary, ref, before, after, output))
               CompactResult(summary, before, after, list.length(msgs), list.length(kept),
                 "success", output)
             }
@@ -775,7 +780,7 @@ pub fn compact(msgs, deps) {
                   let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
                   let _ = emit(deps, CompactionEnd(summary, before, after))
                   let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
-                  let _ = append_session(deps, CompactEntry(summary, ref, before, after))
+                  let _ = append_session(deps, CompactEntry(summary, ref, before, after, kept))
                   CompactResult(summary, before, after, list.length(msgs),
                     list.length(kept), "success", kept)
                 }
@@ -810,7 +815,7 @@ pub fn idle_compact(msgs, deps) {
                   let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
                   let _ = emit(deps, CompactionEndSource(summary, before, after, "idle", ""))
                   let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
-                  let _ = append_session(deps, CompactEntry(summary, ref, before, after))
+                  let _ = append_session(deps, CompactEntry(summary, ref, before, after, kept))
                   CompactResult(summary, before, after, list.length(msgs),
                     list.length(kept), "success", kept)
                 }

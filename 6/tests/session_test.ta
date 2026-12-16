@@ -651,6 +651,45 @@ fn check_default_interval() {
       })
 }
 
+// D-c：compaction 快照必须写「压缩后的可见消息」（摘要 + 保留消息 + hint + canary）。
+// 实测锚点：run a1797427714702-15327-1 的 compaction 快照 199 行全是压缩前的消息，
+// 新进程 resume（visible_from_log → snapshot_join）后 198 条被压掉的旧消息整段复活。
+// 本向量按 resume 的真实路径（新开 actor 走 lazy join）验证。
+fn check_compact_snapshot_kept() {
+  let sid = "s-compact-kept"
+  let home = "/home/compact-kept"
+  let root = "/repo/main"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop("ck-", 1) })
+  let store = actor.new(make_deps(home, root, sid, -1, test_ts(), ff, id_pid))
+  let _ = actor.append_message(store, msg_input("old-1"))
+  let _ = actor.append_message(store, msg_input("old-2"))
+  let beforeMsgs = actor.visible_messages(store)
+  let summaryText = "[Previous conversation summary]\n\nS"
+  let kept = [
+    msg_obj("user", summaryText),
+    msg_obj("assistant", "recent-1"),
+    msg_obj("user", "<agent:hint>h</agent:hint>"),
+    msg_obj("user", "<agent:canary value=\"abc\"/>")
+  ]
+  let _ = actor.append_compaction(store, "S", json.JArr(kept), json.JArr(nil), 100)
+  // resume：同一份 fake FS，新开 actor（lazy join 走快照）。
+  let resumed = lazy_store(home, root, sid, ff, "ck-res-")
+  let resMsgs = actor.visible_messages(resumed)
+  let resTexts = list.map(fn(m) {
+    str.concat(js(m, "role", ""), str.concat(":", msg_text(m)))
+  }, resMsgs)
+  let want = list.map(fn(m) {
+    str.concat(js(m, "role", ""), str.concat(":", msg_text(m)))
+  }, kept)
+  inline_int("compact-kept", "pre-compaction visible", list.length(beforeMsgs), 2) +
+    inline_int("compact-kept", "resumed message count", list.length(resMsgs), 4) +
+    inline_str("compact-kept", "resumed messages equal kept",
+      str.join(resTexts, "\n"), str.join(want, "\n")) +
+    inline_bool("compact-kept", "old history does not resurrect",
+      str.index_of(str.join(resTexts, "\n"), "old-1") < 0, true)
+}
+
 fn check_compact() {
   let input = base_input()
   let home = js(input, "home", "")
@@ -1813,7 +1852,8 @@ fn main() {
     run_vector("tests/vectors/session/wal/bad-timestamp-warn.json", run_unknown_block) +
     run_vector("tests/vectors/session/runtime-state-kind.json", run_append_order) +
     check_write_failure() + check_too_large() + check_snapshot_interval() +
-                                check_default_interval() + check_compact() + check_archive_paging() +
+                                check_default_interval() + check_compact() + check_compact_snapshot_kept() +
+    check_archive_paging() +
     check_archive_f2_shape() + check_archive_f2_cap() + check_meta() +
     check_switch_session() + check_append_io() + check_lazy_append() + check_append_crash_prefix() +
     check_concurrent_writers() + check_lock_conflict() +
