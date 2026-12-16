@@ -24,7 +24,7 @@
     "pid_count": 1,
     "cancel_records": 1,
     "next_body_has_first_user": true,
-    "next_body_has_partial": false,
+    "next_body_has_assistant_text": true,
     "tool_calls_balanced": true,
     "wire_has_actor_pid": false
   }

@@ -1,0 +1,173 @@
+{
+  "id": "agent/tool-loop-guard-pattern2",
+  "module": "agent",
+  "source": "原源码 pkg/agent/tool_guard.go:188-228 recordSignature/observePattern（period=2 看 len-3）+ :234-274 trigger；规格推导 docs/modules/06-agent.md R6.25；tests/ORIGIN.md#tool-loop-guard",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-pat2",
+      "text": "poll read",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-12-16T00:00:00Z",
+    "known_tools": [
+      "read"
+    ],
+    "tools": [
+      {
+        "name": "read",
+        "ok": true,
+        "output": "same"
+      }
+    ],
+    "expected_concurrency": 1,
+    "release_order": [
+      0
+    ],
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|read|{\"p\":\"a\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c2|read|{\"p\":\"b\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c3|read|{\"p\":\"a\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c4|read|{\"p\":\"b\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c5|read|{\"p\":\"a\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c6|read|{\"p\":\"b\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c7|read|{\"p\":\"a\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "tool_call_delta:c8|read|{\"p\":\"b\"}",
+        "done:1:2"
+      ],
+      [
+        "start",
+        "text_delta:ok",
+        "done:3:4"
+      ]
+    ]
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "ToolStart",
+      "ToolEnd",
+      "TokenUsage",
+      "TokenUsage",
+      "TokenUsage",
+      "TokenUsage",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|read",
+      "ToolEnd:c1|true|same",
+      "TokenUsage:1|2",
+      "ToolStart:c2|read",
+      "ToolEnd:c2|true|same",
+      "TokenUsage:1|2",
+      "ToolStart:c3|read",
+      "ToolEnd:c3|true|same",
+      "TokenUsage:1|2",
+      "ToolStart:c4|read",
+      "ToolEnd:c4|true|same",
+      "TokenUsage:1|2",
+      "ToolStart:c5|read",
+      "ToolEnd:c5|true|same",
+      "TokenUsage:1|2",
+      "TokenUsage:1|2",
+      "TokenUsage:1|2",
+      "TokenUsage:1|2",
+      "TextDelta:ok",
+      "TokenUsage:3|4",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "assistant",
+      "assistant"
+    ],
+    "llm_calls": 9,
+    "tool_calls": [
+      "read|{\"p\":\"a\"}",
+      "read|{\"p\":\"b\"}",
+      "read|{\"p\":\"a\"}",
+      "read|{\"p\":\"b\"}",
+      "read|{\"p\":\"a\"}"
+    ],
+    "loop_guard_fields": [
+      "tool_loop_guard_triggered|I|{\"call_count\":1,\"feedback_attempt\":1,\"hard_abort\":false,\"reason\":\"detected repeated tool-call pattern with period 2 (read)\"}",
+      "tool_loop_guard_triggered|I|{\"call_count\":1,\"feedback_attempt\":2,\"hard_abort\":false,\"reason\":\"detected repeated tool-call pattern with period 2 (read)\"}",
+      "tool_loop_guard_triggered|I|{\"call_count\":1,\"feedback_attempt\":0,\"hard_abort\":true,\"reason\":\"detected repeated tool-call pattern with period 2 (read)\"}"
+    ],
+    "guard_notice_texts": [
+      "[Loop guard] Repeated identical tool call detected: detected repeated tool-call pattern with period 2 (read)\n\nYou have made the same tool call with identical arguments multiple times in a row. This suggests the tool is not producing the expected result or you are stuck in a loop.\n\nPlease try a different approach:\n- Use different arguments or parameters\n- Try a different tool entirely\n- If the tool keeps returning an error, investigate the root cause first\n- Consider whether you need this tool call at all\n\nFeedback attempt 1 of 2. If you continue with the same call, the loop will be terminated.",
+      "[Loop guard] Repeated identical tool call detected: detected repeated tool-call pattern with period 2 (read)\n\nYou have made the same tool call with identical arguments multiple times in a row. This suggests the tool is not producing the expected result or you are stuck in a loop.\n\nPlease try a different approach:\n- Use different arguments or parameters\n- Try a different tool entirely\n- If the tool keeps returning an error, investigate the root cause first\n- Consider whether you need this tool call at all\n\nFeedback attempt 2 of 2. If you continue with the same call, the loop will be terminated.",
+      "\n\n[Loop guard] Stopped repeated tool execution to prevent an infinite loop.\nReason: detected repeated tool-call pattern with period 2 (read)"
+    ],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": [
+      "done"
+    ]
+  }
+}

@@ -1,0 +1,280 @@
+// modules/agent/tool_guard.ta — P0-2：tool loop guard 检测器（纯函数）。
+// 对齐原版 pkg/agent/tool_guard.go：两种 loop 形状都拦——
+//   1. 连续相同签名（name + 参数哈希）超过上限（默认 6，pkg/agent/loop.go:19
+//      defaultLoopMaxConsecutiveToolCalls）；
+//   2. 周期 2 / 3 的短重复模式（A,B,A,B 或 A,B,C,A,B,C），相邻签名恒不同，
+//      单靠连续计数永远不会触发（默认容忍 4 次观测，tool_guard.go:72）。
+// 策略同原版：先软反馈（ToolResult 形式回喂可自纠的建议）×2 轮
+// （tool_guard.go:66 defaultLoopGuardMaxFeedback），再硬中断；工具输出还在变
+// （outputChangedSinceBlock，合法轮询）时抑制硬中断，只发软反馈。
+// 状态由调用方（loop.ta 的内层 St）持有并透传：TA 无共享可变状态，
+// observe / notify_output 都返回新的 Guard。
+//
+// 偏离登记（tests/ORIGIN.md）：
+//   - 签名哈希：原版 hashAny(json.Marshal(map)) 会重排键序；TA 直接对模型给出的
+//     raw argumentsJson 求 sha256（同参数同字节才同签名，不做 JSON 归一化）。
+//   - 输出哈希：原版 FNV-1a 32 hex（pkg/context/message.go:172-191），TA 复用
+//     prefix_cache.hash_text（FNV-1a 64）——只用于相等比较，不进任何载荷。
+//   - 配置：原版 LoopConfig.MaxConsecutiveToolCalls / MaxLoopGuardFeedback 可调，
+//     TA 暂无 LoopConfig 承载，固定用原版默认值 6 / 2。
+
+import "ai6:modules/agent/prefix_cache" as prefix_cache
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/sha256" as sha256
+import "tinyactor:lib/str" as str
+
+// 原版默认值：loop.go:19 / tool_guard.go:66 / tool_guard.go:72 / tool_guard.go:76。
+const MAX_CONSECUTIVE_DEFAULT = 6
+const MAX_FEEDBACK_DEFAULT = 2
+const MAX_PATTERN_REPEATS = 4
+const MAX_PATTERN_HISTORY = 6
+
+// Guard 是整段守卫状态（原版 toolLoopGuard 结构体逐字段对应）。
+pub type Guard {
+  Guard(maxConsecutive : Int, lastSignature : String, consecutiveRun : Int,
+    patternHistory : List(String), patternPeriod : Int, patternRun : Int,
+    feedbackCount : Int, maxFeedback : Int, lastOutputHash : String,
+    outputChangedSinceBlock : Bool, abortRecovery : Bool)
+}
+
+// Sig 是一次 tool call 的归一化名字与签名（名字给 reason/toolName 用）。
+pub type Sig { Sig(name : String, signature : String) }
+
+// ObserveResult 三态：未拦截 / 软反馈（附带 1-based 反馈轮次）/ 硬中断。
+pub type ObserveResult {
+  NotBlocked
+  SoftBlocked(reason : String, attempt : Int)
+  HardBlocked(reason : String)
+}
+
+// Outcome 把「拦截结论」和「推进后的守卫状态」一起交回调用方。
+pub type Outcome { Outcome(guard : Guard, result : ObserveResult) }
+
+// 触发判定内部态（chained：先算结论，再由 observe 决定是否累加 feedbackCount）。
+type Trig {
+  TrigNone
+  TrigSoft(reason : String, attempt : Int)
+  TrigHard(reason : String)
+}
+
+// observe_pattern 的返回值：推进后的状态 + 是否延续已激活的模式。
+type PatOut { PatOut(guard : Guard, continued : Bool) }
+
+pub fn new() {
+  Guard(MAX_CONSECUTIVE_DEFAULT, "", 0, nil, 0, 0, 0, MAX_FEEDBACK_DEFAULT, "", false,
+    false)
+}
+
+// 硬中断后原版给 LLM 一次收尾轮（loop.go:294-298 guardAbortRecovery，每 turn 一次）。
+// 这个一次性标志随守卫状态透传，省得再往 loop.ta 的 St 上加字段。
+pub fn abort_recovered(g) {
+  match g { Guard(_, _, _, _, _, _, _, _, _, _, ar) -> ar }
+}
+
+pub fn mark_abort_recovery(g) {
+  match g {
+    Guard(mc, last, run, hist, period, prun, fc, mf, oHash, changed, _) ->
+      Guard(mc, last, run, hist, period, prun, fc, mf, oHash, changed, true)
+  }
+}
+
+pub fn sig_name(s) {
+  match s { Sig(name, _) -> name }
+}
+
+// 原版：strings.ToLower(strings.TrimSpace(name))，空名归一成 "unknown"
+// （tool_guard.go:141-144）。
+pub fn norm_name(name) {
+  let n = str.lower(str.trim(name))
+  if str.length(n) == 0 { "unknown" } else { n }
+}
+
+fn args_hash(args) {
+  match sha256.digest(args) {
+    option.Some(d) -> d
+    option.None -> ""
+  }
+}
+
+// sig：name 归一 + 参数哈希（原版 tool_guard.go:145 signature := name + ":" + hashAny(args)）。
+pub fn sig(name, args) {
+  let n = norm_name(name)
+  Sig(n, str.concat(n, str.concat(":", args_hash(args))))
+}
+
+fn at_str(lst, i) {
+  match lst {
+    nil -> ""
+    cons(s, rest) -> if i == 0 { s } else { at_str(rest, i - 1) }
+  }
+}
+
+fn drop_first(lst, n) {
+  match lst {
+    nil -> nil
+    cons(_, rest) -> if n <= 0 { lst } else { drop_first(rest, n - 1) }
+  }
+}
+
+// recordSignature：签名进滚动窗口并截到最近 6 个（tool_guard.go:188-193）。
+fn record_signature(history, signature) {
+  let h = list.append(history, cons(signature, nil))
+  let over = list.length(h) - MAX_PATTERN_HISTORY
+  if over > 0 { drop_first(h, over) } else { h }
+}
+
+
+
+fn with_output_state(g, oHash, changed) {
+  match g {
+    Guard(mc, last, run, hist, period, prun, fc, mf, _, _, ar) ->
+      Guard(mc, last, run, hist, period, prun, fc, mf, oHash, changed, ar)
+  }
+}
+
+fn with_feedback(g, fc) {
+  match g {
+    Guard(mc, last, run, hist, period, prun, _, mf, oHash, changed, ar) ->
+      Guard(mc, last, run, hist, period, prun, fc, mf, oHash, changed, ar)
+  }
+}
+
+// observePattern（tool_guard.go:200-228）：新签名入窗后，周期 2 看 len-3、
+// 周期 3 看 len-4；只有周期 2 至少三次观测（A,B,A）才谈得上「成为模式」，
+// 因此新模式把 patternRun 直接置 2。
+fn observe_pattern(g, signature) {
+  match g {
+    Guard(mc, last, run, history, period, prun, fc, mf, oHash, changed, ar) -> {
+      let h = record_signature(history, signature)
+      let n = list.length(h)
+      let p = if n >= 3 && at_str(h, n - 3) == signature {
+        2
+      } else if n >= 4 && at_str(h, n - 4) == signature { 3 }
+      else { 0 }
+      if p == 0 {
+        PatOut(Guard(mc, last, run, h, 0, 0, fc, mf, oHash, changed, ar), false)
+      } else if p == period {
+        // 延续已激活的模式：保留 feedbackCount（升级在同一个模式内完成）。
+        PatOut(Guard(mc, last, run, h, period, prun + 1, fc, mf, oHash, changed, ar),
+          true)
+      } else {
+        PatOut(Guard(mc, last, run, h, p, 2, fc, mf, oHash, changed, ar), false)
+      }
+    }
+  }
+}
+
+// step（tool_guard.go:147-178）：喂入一个签名并推进计数。
+fn step(g, signature) {
+  match g {
+    Guard(mc, last, run, history, period, prun, fc, mf, oHash, changed, ar) ->
+      if signature == last {
+        // 连续同签名不可能属于周期 2/3 的模式，作废候选并把签名记入窗口。
+        Guard(mc, last, run + 1, record_signature(history, signature), 0, 0,
+          fc, mf, oHash, changed, ar)
+      } else {
+        let base = Guard(mc, signature, 1, history, period, prun, fc, mf, oHash,
+          changed, ar)
+        match observe_pattern(base, signature) {
+          PatOut(next, continued) ->
+            // 延续模式：保留反馈升级，但重置输出轮询态（模式内相邻调用本就不同，
+            // 不能拿它们的输出互相比对推断轮询）。新模式/断链：全部归零
+            // （tool_guard.go:164-177）。
+            if continued { with_output_state(next, "", false)
+            } else { with_feedback(with_output_state(next, "", false), 0) }
+        }
+      }
+  }
+}
+
+// trigger（tool_guard.go:234-274）：两个计数器都超阈值才谈得上拦截；
+// feedbackCount 已用满且输出没有变化 → 硬中断，否则软反馈。
+fn trigger(g, name) {
+  match g {
+    Guard(mc, _, run, _, period, prun, fc, mf, _, changed, _) -> {
+      let consec = mc > 0 && run > mc
+      let pat = prun > MAX_PATTERN_REPEATS
+      if consec == false && pat == false { TrigNone
+      } else {
+        let consecPart = if consec {
+          str.concat("detected ", str.concat(str.from_int(run),
+            str.concat(" consecutive identical tool calls (", str.concat(name, ")"))))
+        } else { "" }
+        let patPart = if pat {
+          str.concat("detected repeated tool-call pattern with period ",
+            str.concat(str.from_int(period), str.concat(" (", str.concat(name, ")"))))
+        } else { "" }
+        let joined = if consec && pat {
+          str.concat(consecPart, str.concat("; ", patPart))
+        } else if consec { consecPart } else { patPart }
+        let reason = if changed {
+          str.concat(joined, " (output is changing - likely polling, not stuck)")
+        } else { joined }
+        if fc >= mf && !changed {
+          TrigHard(reason)
+        } else { TrigSoft(reason, fc + 1) }
+      }
+    }
+  }
+}
+
+// observe（tool_guard.go:139-185）：按调用顺序逐个喂签名，命中即停（后续调用的
+// 状态变更不再发生，与原版 return 一致）。
+pub fn observe(g, sigs) {
+  match sigs {
+    nil -> Outcome(g, NotBlocked)
+    cons(s, rest) -> {
+      let next = step(g, sig_field(s))
+      match trigger(next, sig_name(s)) {
+        TrigNone -> observe(next, rest)
+        TrigSoft(reason, attempt) ->
+          Outcome(with_feedback(next, attempt), SoftBlocked(reason, attempt))
+        TrigHard(reason) -> Outcome(next, HardBlocked(reason))
+      }
+    }
+  }
+}
+
+fn sig_field(s) {
+  match s { Sig(_, signature) -> signature }
+}
+
+// notify_output（tool_guard.go:121-126 + pkg/context/message.go:172-191）：
+// 空输出不参与比较（原版 OutputHash 对空文本返回 ""，调用方据此跳过）。
+pub fn notify_output(g, output) {
+  if output == "" { g } else {
+    let h = prefix_cache.hash_text(output)
+    match g {
+      Guard(mc, last, run, hist, period, prun, fc, mf, oHash, changed, ar) ->
+        Guard(mc, last, run, hist, period, prun, fc, mf, h,
+          changed || (oHash != "" && oHash != h), ar)
+    }
+  }
+}
+
+// feedback_text / abort_text 逐字对齐原版 buildLoopGuardToolResults
+// （tool_guard.go:281-294）与 sanitizeMessageForToolLoopGuard（tool_guard.go:322-325）。
+pub fn feedback_text(reason, attempt, limit) {
+  str.join([
+    "[Loop guard] Repeated identical tool call detected: ", str.trim(reason),
+    "\n\nYou have made the same tool call with identical arguments multiple times in a row. ",
+    "This suggests the tool is not producing the expected result or you are stuck in a loop.\n\n",
+    "Please try a different approach:\n",
+    "- Use different arguments or parameters\n",
+    "- Try a different tool entirely\n",
+    "- If the tool keeps returning an error, investigate the root cause first\n",
+    "- Consider whether you need this tool call at all\n\n",
+    "Feedback attempt ", str.from_int(attempt), " of ", str.from_int(limit),
+    ". If you continue with the same call, the loop will be terminated."
+  ], "")
+}
+
+pub fn abort_text(reason) {
+  str.join(["\n\n[Loop guard] Stopped repeated tool execution to prevent an infinite loop.\nReason: ",
+    str.trim(reason)], "")
+}
+
+pub fn feedback_limit(g) {
+  match g { Guard(_, _, _, _, _, _, _, mf, _, _, _) -> mf }
+}

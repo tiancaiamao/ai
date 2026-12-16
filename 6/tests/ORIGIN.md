@@ -1126,7 +1126,7 @@ B2 附属断言调整（同一撤销）：
 | 向量 ID | 来源类型 | 来源 | 归一化规则 | 对应向量文件 / 断言位置 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | `acp/queued-actor-continuity` | 用户验收场景 + 规格推导 | `.pge/tasks/task-W4-4-switch.md` AC1（三次 prompt 含一次排队 → pid 全同、第三次含第一次 user/assistant、各一个 TurnEnd）；`.pge/w4-decisions.md` D5/D7 | `drop:ts`, `sort:fields` | `tests/vectors/acp/queued-actor-continuity.json`；`tests/acp_wiring_test.ta#run_queued_actor_continuity` | 第二条在上一 turn 未结束前发出，走 server pending 队列；出队也经复用入口，不新建 actor。 |
-| `acp/cancel-same-actor` | 用户验收场景 + 规格推导 | 任务书 AC1「cancel 中断后紧接一次 prompt → 仍同一 actor、无半截助手、工具调用不孤立」；`.pge/w4-decisions.md` D3/D5 | `drop:ts`, `sort:fields` | `tests/vectors/acp/cancel-same-actor.json`；`tests/acp_wiring_test.ta#run_cancel_same_actor` | 工具回合中途 cancel，合成 toolResult 与原 user 延续到下一条请求。 |
+| `acp/cancel-same-actor` | 用户验收场景 + 规格推导（**2026-12-16 期望更新：`next_body_has_partial:false` → `next_body_has_assistant_text:true`**） | 任务书 AC1「cancel 中断后紧接一次 prompt → 仍同一 actor、无半截助手、工具调用不孤立」；`.pge/w4-decisions.md` D3/D5；**期望更新依据** `pkg/agent/loop.go:246-247`（assistant 消息在 `processToolCalls` **之前**就进 `RecentMessages`，cancel 只是让循环停下）+ `docs/modules/06-agent.md` R6.26（P0-1）。原断言写的是「下一条请求体不含该段文本」，它之所以长期为绿是因为 ta 的 P0-1 bug 恒把 calls 分支的 assistant text 写成 `""`；P0-1 修好后该文本必须留在历史里，故改为断言它**在**请求体里 | `drop:ts`, `sort:fields` | `tests/vectors/acp/cancel-same-actor.json`；`tests/acp_wiring_test.ta#run_cancel_same_actor` | 工具回合中途 cancel（LLM 流已 `done`，不是流被砍），已完成一步的 assistant text 与原 user 延续到下一条请求，toolCall/toolResult 仍成对。 |
 | `acp/steer-sid-isolation` | 用户验收场景 + 规格推导 | 任务书 AC1「两 sid 交替 4 次，含一条 steer，pid 各自稳定互不串」；`.pge/w4-decisions.md` D5 | `drop:ts`, `sort:fields` | `tests/vectors/acp/steer-sid-isolation.json`；`tests/acp_wiring_test.ta#run_steer_sid_isolation` | steer = cancel 当前 turn 并把新文本排到**同一个** sid actor；不跨 sid 借用。 |
 | `acp/actor-reap` | 规格推导 + 用户验收场景 | 任务书 AC2「10 次 prompt 活 actor 数不增长；reap 后 pid 不再出现」；`docs/modules/10-acp.md` §11 生命周期表；`.pge/w4-decisions.md` D7 | `drop:ts`, `sort:fields` | `tests/vectors/acp/actor-reap.json`；`tests/acp_wiring_test.ta#run_actor_reap` | registry 每 sid 只留一条 Pid；`acp_agent_reap_all` 停 actor 并清条目，monitor 观察 Down(Normal)。 |
 | `agent/outer-state-setters` | 规格推导 + `.pge/eval-W4-2.md` Risk 2 | 任务书附录 1(a)：原 `agent/outer-state-accessors` 只看最终 14 字段值，`os_set_queue` 漏传 `seq` 仍绿；本向量逐 setter 构造 base 并快照全字段 | 无 | `tests/vectors/agent/outer-state-setters.json`；`tests/agent_test.ta#run_setter_probe` | 任一 setter 漏改/漏透传都会改变固定顺序快照；把 10.2 的「漏改任一必红」表述降级为有条件的准确描述。 |
@@ -2825,3 +2825,68 @@ Go 版 `pkg/app/rpc_messages.go:10-62` + `pkg/app/rpc_message_handlers.go:123-13
 | `messages output`（inline） | 原源码 + 用户实测 bug | 生产装配经真 session fake FS + `commands.run("/messages")` 后输出 `Messages (N):` + 每条 `[index] role: preview`，多行 content 只展示首行 | 无（内联逐字断言） | 4 条断言：头部 `Messages (2):`、`[0] user: first line`、`[1] user: second line`、不存在 `third line`；临时关闭适配后前两条逐条摘要断言 FAIL（实测），证明回归向量非自洽 | `tests/deps_test.ta#messages_output_vector` |
 
 有意偏离（沿用既有登记，不在本次扩大）：TA 的 `/messages` 仍无 Go 的 `Messages (last x of y)` 尾部窗口（Go 默认 20 条 / preview 200 + 渲染再截 120，见 `pkg/app/render.go:706-737`），TA 当前 `cmd_full_messages` 全量载入并渲染全部消息；摘要取首行而不截断到 120 字符。保持既有渲染口径，仅修「只报条数」的回归；如需逐字 parity 另开任务。
+
+## fix/ta-assistant-text-guard — P0-1（assistant 消息丢掉 text/thinking）+ P0-2（tool loop guard 移植）
+
+来源：施工单 `docs/design/2026-12-16-runaway-and-trace-fixes.md` P0-1 / P0-2；原版锚点
+`/Users/genius/project/ai/pkg/agent/tool_guard.go`（`observe` :139-185、`step` :147-178、
+`recordSignature`/`observePattern` :188-228、`trigger` :234-274、`buildLoopGuardToolResults`
+:279-313、`sanitizeMessageForToolLoopGuard` :315-331、默认值 `loop.go:19` `defaultLoopMaxConsecutiveToolCalls=6`、
+`tool_guard.go:66/72/76` 反馈上限 2 / 模式容忍 4 / 窗口 6）与 `pkg/agent/loop_state.go:205-240`
+（`tool_loop_guard_triggered` trace + 软反馈/硬中断两分支）、`pkg/agent/loop.go:266-298`
+（硬中断后的一次收尾轮）；P0-1 锚点 `pkg/agent/loop.go:207-305`（assistant 消息同时带
+text/thinking/toolCalls，下一轮请求原样回灌）。规格：`docs/modules/06-agent.md` R6.25 / R6.26。
+
+| 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `agent/assistant-text-thinking` | 原源码 `pkg/agent/loop.go:207-305` + 规格推导 R6.26 | 一步里同时有 thinking/text/toolCall 时，WAL assistant 的 `content` 按 `thinking` → `text` 落两块且 `toolCalls` 仍在顶层字段；下一轮请求的 assistant 消息同时带 `content` 与 `reasoning` | `drop:ts`, `sort:fields` | `wal_block_summaries`（`thinking:…,text:…`）、`llm_requests_full`（第 2 轮 assistant 行 `assistant|I will read the file||c1:read:{…}|let me look`） | `tests/vectors/agent/assistant-text-thinking.json`；`tests/agent_test.ta#run_vector` |
+| `agent/tool-loop-guard-consecutive` | 原源码 `tool_guard.go:139-185/234-274/279-331` + `loop_state.go:205-240` | 连续同签名第 7/8 次各一条软反馈（`Feedback attempt 1/2 of 2`，不发 ToolStart/ToolEnd、工具不执行），第 9 次硬中断（去掉 toolCalls、追加 abort 段、`stopReason=aborted`），收尾轮正常结束 | `drop:ts`, `sort:fields` | `loop_guard_fields`（3 条 `tool_loop_guard_triggered`，`feedback_attempt` 1/2/0、`hard_abort` false/false/true）、`guard_notice_texts`（两条反馈文案 + 一条 abort 文案逐字）、`tool_calls` 仅 6 次、`llm_calls` 10 | `tests/vectors/agent/tool-loop-guard-consecutive.json` |
+| `agent/tool-loop-guard-polling` | 原源码 `tool_guard.go:96-126`（`outputChangedSinceBlock`）+ `:234-274` | 输出每轮变化时只软反馈、不硬中断，reason 追加 ` (output is changing - likely polling, not stuck)` | 同上 | `loop_guard_fields` 只有 2 条且 `hard_abort=false`；`guard_notice_texts` 无 abort 文案；第 9 轮文本正常 `TurnEnd(done)` | `tests/vectors/agent/tool-loop-guard-polling.json` |
+| `agent/tool-loop-guard-pattern2` | 原源码 `tool_guard.go:188-228`（period=2 看窗口 `len-3`） | `A,B` 交替：第 6/7 次软反馈、第 8 次硬中断，reason `detected repeated tool-call pattern with period 2 (read)` | 同上 | `loop_guard_fields` 三条同 reason；`tool_calls` 5 次；`llm_calls` 9 | `tests/vectors/agent/tool-loop-guard-pattern2.json` |
+| `agent/tool-loop-guard-pattern3` | 原源码 `tool_guard.go:188-228`（period=3 看窗口 `len-4`） | `A,B,C` 循环：第 7/8 次软反馈、第 9 次硬中断，reason `… with period 3 (read)` | 同上 | 同上（`tool_calls` 6 次、`llm_calls` 10） | `tests/vectors/agent/tool-loop-guard-pattern3.json` |
+
+训练臂（fake LLM 脚本）说明：守卫判定发生在 `Done` 之后，被拦下的一轮不执行工具，
+因此「连续/周期」必须跨 LLM 轮次摆成脚本；`tests/fake_agent.ta` 新增输入键
+`tool_outputs`（第 n 次工具调用的输出，缺省回落 `tools[i].output`），用于制造「输出持续变化」；
+`tests/agent_test.ta` 新增 `llm_requests_full` / `wal_block_summaries` / `guard_notice_texts` /
+`loop_guard_fields` 四个断言键（都在向量 `expect` 里出现才生效）。
+
+**代码改动**：TA 新增 `modules/agent/tool_guard.ta`（纯函数：`sig`/`norm_name`/`new`/`observe`/
+`notify_output`/`feedback_text`/`abort_text`/`feedback_limit`/`abort_recovered`/`mark_abort_recovery`）；
+`modules/agent/loop.ta` 内层 `St` 末尾加 `guard` / `thinking` 两字段（16 字段，全部 `st_*` 访问器与
+`st_update` 同步），`ThinkingDelta` 累积进 `thinking`，`append_wal_*` 链加 `thinking` 参数，
+`finish` 的 `calls` 分支先 `tool_guard.observe` 再走 `tool_step` / `guard_soft` / `guard_hard`，
+`apply_tools` 每个结果 `notify_output`，换步时清空 `thinking`。**未改** Go 树（`pkg/**` 零改动）、
+`modules/trace/**`、`modules/acp/server.ta`、`modules/ctl/send.ta`、`modules/trace/config.ta`。
+
+**偏离登记（有意，非等价）**：
+
+| 偏离点 | Go 原版 | TA（本次后） | 依据 / 理由 |
+|---|---|---|---|
+| 签名哈希 | `tool_guard.go:145` `name + ":" + hashAny(args)`，`hashAny` 先 `json.Marshal` 重排键序 | `tool_guard.ta#sig` 对模型给出的 raw `argumentsJson` 求 sha256 | 同参数字节不同（如键序不同的等价 JSON）在原版算同一签名，TA 算两个。TA 侧没有「反序列化再规范序列化」这一层（`Call` 直接持 raw args），要比对就得引入 JSON 归一化器；只影响哪一次算「重复」，不改变拦截策略与反馈文案 |
+| 输出哈希 | `pkg/context/message.go:172-191` FNV-1a **32** hex | `prefix_cache.hash_text`（FNV-1a **64**） | 只用于相等比较，不进任何载荷/trace/线协议 |
+| 阈值可配 | `LoopConfig.MaxConsecutiveToolCalls` / `MaxLoopGuardFeedback` 可调（`loop.go:19`、`tool_guard.go:66` 默认 6 / 2） | 常量 `MAX_CONSECUTIVE_DEFAULT=6` / `MAX_FEEDBACK_DEFAULT=2` | TA 的 `types.Prompt` 无 `LoopConfig` 载体，加字段会波及 `modules/acp/server.ta` 等并行批次的文件；只用原版默认值，行为等价于 Go 默认配置 |
+| trace 登记 | `tool_loop_guard_triggered` 在 `pkg/traceevent/config.go` 登记，生产 emit | TA 直接 `emit_trace`，**未**登记进 `modules/trace/config.ta#known_events()` | 该文件属并行批次（P0-3/P0-4）范围，本次禁改；生产 `prod_emit` 会把它过滤掉，fake sink 不过滤，向量可断言。后续需在 `trace/config.ta` 补登记才能在生产 trace 里看到 |
+| ACP 桥接 | 原版前端从 `TurnEvent` 得到守卫提示 | TA 只发 trace，不发 `types.TurnEvent` | 新增变体会破坏 `modules/acp/server.ta adapt_event` 的穷尽 match（并行批次文件，禁改）；ACP `_loop_guard` 桥接登记为后续工作 |
+| 硬中断的 WAL 落盘时机 | 先 `appendMessage(assistant+toolCalls)` 再按 `StopReason` 走 `sanitizeMessageForToolLoopGuard` 改写并回写 | TA 在 R4.12 那条 assistant WAL 记录**写入之前**判定，直接落「修正版」单条 assistant（无 toolCalls、`stopReason=aborted`） | 最终持久态与 Go 一致（Go 也把改写后的消息回写进 session），TA 少一次「写后改」，WAL 里不出现带 toolCalls 又被撤销的中间态 |
+| 收尾轮的触发条件 | `hasMore == loopContinue`（`loop_state.go:236-244`） | 硬中断时若本 turn 尚未用过收尾轮就再请求一次 LLM，否则直接 `done` | 对齐 `loop.go:294-298` 的 `guardAbortRecovery` 一次性语义；两者在单次 turn 内结果相同 |
+| `abortRecovery` 载体 | `loop.go` 内层局部 `bool` | 放进 `Guard` 的末位字段 | TinyActor 无 record update，给 `St` 加第 17 字段要重刷 26 处位置式 pattern；语义相同（随守卫状态透传） |
+| 软反馈 toolResult 形状 | `agentctx.NewToolResultMessage(id, name, [text], true)`（`isError=true`） | `append_tool_result(st, norm_name, id, fb)`（`modules/agent/loop.ta:983-1007`） | 同形制：单 text block + 归一化 `toolName` + 原 `toolCallId`。差异仅在 TA 的 toolResult WAL payload 本来就没有 `isError` 字段（既有形制，与 R6.2 工具结果同一条 `append_tool_result`，非本次引入） |
+
+**P0-1 既有向量契约更新（非放宽断言）**：
+
+P0-1 之前 TA 的 `calls` 分支把 assistant 的 `text`/`thinking` 恒写成 `""`（`modules/agent/loop.ta`
+的 `append_wal_assistant_calls`），于是所有「text + toolCalls 同一条 assistant」的向量期望里
+assistant 的文本字段都是空的。修好后该文本必须留在消息体里（Go `pkg/agent/loop.go:246-247`：
+assistant 消息在 `processToolCalls` **之前**就进 `RecentMessages`），故下列既有向量的期望按 P0-1 契约更新，
+断言强度不变（每处仍是逐字段全等/子串命中）：
+
+- `acp/cancel-same-actor`：`next_body_has_partial:false` → `next_body_has_assistant_text:true`。
+  cancel 发生在 LLM 流已 `done` 之后（不是流被砍），那一步 text+toolCall 是完整一步，必须留在历史里。
+- `scenarios/tool-round`、`scenarios/steer-cancel`、`ctl/r5b-steer-wal-pair`、`scenarios/r5c-abort-wal`、
+  `scenarios/steer-prefix-freeze`、`scenarios/steer-queue-front`：`wal_details` 与 `request_messages`
+  里的 `assistant|||c1:…` 补回该轮 SSE 流出的文本（`PREFIX` / `WORKING`），即
+  `assistant|PREFIX||c1:…` / `assistant|WORKING||c1:…`。来源：向量自身 `input.sse_bodies` 的
+  `delta.content`，与原版 `loop.go:246-247` 的消息装配一致。
+- 未受影响（仍为空）：SSE 没有 `delta.content` 的纯工具调用向量（如 `agent/tool-loop`、
+  `agent/tool-call-fragments`、`hydrate/*`），因为它们的 assistant 文本本来就是空串。

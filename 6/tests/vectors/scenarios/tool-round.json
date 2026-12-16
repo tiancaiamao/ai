@@ -64,7 +64,7 @@
   ],
   "wal_details": [
    "user|read a.txt||",
-   "assistant|||c1:read:{\"path\":\"a.txt\"}",
+   "assistant|PREFIX||c1:read:{\"path\":\"a.txt\"}",
    "toolResult|FILE-A|c1|",
    "assistant|READ-OK||"
   ],
@@ -79,7 +79,7 @@
    [
     "system|sys-l2||",
     "user|read a.txt||",
-    "assistant|||c1:read:{\"path\":\"a.txt\"}",
+    "assistant|PREFIX||c1:read:{\"path\":\"a.txt\"}",
     "tool|FILE-A|c1|"
    ]
   ],

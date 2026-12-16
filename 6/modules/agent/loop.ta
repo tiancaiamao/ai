@@ -6,6 +6,7 @@
 import "ai6:modules/agent/types" as types
 import "ai6:modules/agent/hydrate" as hydrate
 import "ai6:modules/agent/prefix_cache" as prefix_cache
+import "ai6:modules/agent/tool_guard" as tool_guard
 import "ai6:modules/config" as config
 import "ai6:modules/context/types" as context
 import "ai6:modules/context/compact" as compact
@@ -94,13 +95,15 @@ type OuterState {
 }
 
 // St 是内层工具回合状态。seq 由外层传入：user 已用当前 seq 写 WAL。
+// thinking 是当前这一步累计的 reasoning（对齐 llm.Message 第 5 字段），guard 是
+// 本 turn 的 tool loop 守卫状态（原版 loopState.loopGuard）。
 type St {
   St(req : types.Prompt, deps : types.Deps, sink : Pid,
     messages : List(llm.Message), text : String, calls : List(Call),
     seq : Int, steps : Int, sinceCheck : Int, turnSpan : String,
     fingerprint : option.Option(prefix_cache.Fingerprint),
     verdict : prefix_cache.Verdict, pendingReset : String,
-    llmStart : String)
+    llmStart : String, guard : tool_guard.Guard, thinking : String)
 }
 
 
@@ -112,7 +115,7 @@ fn emit(st, event) {
   // W11-3b E1/A2：镜像先于 sink 转发，保证同一事件先落 trace 再进观察面。
   emit_event_mirror(st, event)
   match st {
-    St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _) -> emit_to(sink, event)
+    St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _, _, _) -> emit_to(sink, event)
   }
 }
 
@@ -571,92 +574,122 @@ fn deps_runtime_state_lookup(d) {
 }
 
 fn st_text(st) {
-  match st { St(_, _, _, _, text, _, _, _, _, _, _, _, _, _) -> text }
+  match st { St(_, _, _, _, text, _, _, _, _, _, _, _, _, _, _, _) -> text }
+}
+
+// P0-1：本步累计的 reasoning（对齐 llm.Message 第 5 字段）。
+fn st_thinking(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, thinking) -> thinking }
+}
+
+fn st_with_thinking(st, thinking) {
+  match st {
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls, g, _) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, ls, g, thinking)
+  }
+}
+
+// P0-2：本 turn 的 tool loop 守卫状态。
+fn st_guard(st) {
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, _, _, guard, _) -> guard }
+}
+
+fn st_with_guard(st, guard) {
+  match st {
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls, _, thinking) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, ls, guard, thinking)
+  }
 }
 
 fn st_calls(st) {
-  match st { St(_, _, _, _, _, calls, _, _, _, _, _, _, _, _) -> calls }
+  match st { St(_, _, _, _, _, calls, _, _, _, _, _, _, _, _, _, _) -> calls }
 }
 
 fn st_messages(st) {
-  match st { St(_, _, _, messages, _, _, _, _, _, _, _, _, _, _) -> messages }
+  match st { St(_, _, _, messages, _, _, _, _, _, _, _, _, _, _, _, _) -> messages }
 }
 
 fn st_seq(st) {
-  match st { St(_, _, _, _, _, _, seq, _, _, _, _, _, _, _) -> seq }
+  match st { St(_, _, _, _, _, _, seq, _, _, _, _, _, _, _, _, _) -> seq }
 }
 
 fn st_steps(st) {
-  match st { St(_, _, _, _, _, _, _, steps, _, _, _, _, _, _) -> steps }
+  match st { St(_, _, _, _, _, _, _, steps, _, _, _, _, _, _, _, _) -> steps }
 }
 
 fn st_since_check(st) {
-  match st { St(_, _, _, _, _, _, _, _, sinceCheck, _, _, _, _, _) -> sinceCheck }
+  match st { St(_, _, _, _, _, _, _, _, sinceCheck, _, _, _, _, _, _, _) -> sinceCheck }
 }
 
 fn st_with_check(st, sinceCheck) {
   match st {
-    St(req, deps, sink, messages, text, calls, seq, steps, _, turnSpan, fp, v, pr, ls) ->
-      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+    St(req, deps, sink, messages, text, calls, seq, steps, _, turnSpan, fp, v, pr, ls, g, th) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, ls, g, th)
   }
 }
 
 fn st_with_seq(st, seq) {
   match st {
-    St(req, deps, sink, messages, text, calls, _, steps, sinceCheck, turnSpan, fp, v, pr, ls) ->
-      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+    St(req, deps, sink, messages, text, calls, _, steps, sinceCheck, turnSpan, fp, v, pr, ls, g, th) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, ls, g, th)
   }
 }
 
 
 fn st_turn_span(st) {
-  match st { St(_, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _) -> turnSpan }
+  match st { St(_, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _, _, _) -> turnSpan }
 }
 
 fn st_deps(st) {
-  match st { St(_, deps, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
+  match st { St(_, deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
 }
 
 fn st_sink(st) {
-  match st { St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _) -> sink }
+  match st { St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
 }
 
 fn st_req(st) {
-  match st { St(req, _, _, _, _, _, _, _, _, _, _, _, _, _) -> req }
+  match st { St(req, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> req }
 }
 
 fn st_update(st, text, calls, messages, seq, steps) {
   match st {
-    St(req, deps, sink, _, _, _, _, _, sinceCheck, turnSpan, fp, v, pr, ls) ->
-      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+    St(req, deps, sink, _, _, _, _, _, sinceCheck, turnSpan, fp, v, pr, ls, g, th) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, ls, g, th)
   }
 }
 
 fn st_with_messages(st, messages) {
   match st {
-    St(req, deps, sink, _, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls) ->
-      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls)
+    St(req, deps, sink, _, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls, g, th) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
+        fp, v, pr, ls, g, th)
   }
 }
 
 fn st_fingerprint(st) {
-  match st { St(_, _, _, _, _, _, _, _, _, _, fp, _, _, _) -> fp }
+  match st { St(_, _, _, _, _, _, _, _, _, _, fp, _, _, _, _, _) -> fp }
 }
 
 fn st_verdict(st) {
-  match st { St(_, _, _, _, _, _, _, _, _, _, _, v, _, _) -> v }
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, v, _, _, _, _) -> v }
 }
 
 // O20：压缩成功后置位的「下一次请求 reset 原因」标记；消费一次后清空。
 fn st_pending_reset(st) {
-  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, pr, _) -> pr }
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, pr, _, _, _) -> pr }
 }
 
 fn st_with_pending_reset(st, pendingReset) {
   match st {
-    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, _, ls) ->
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, _, ls, g, th) ->
       St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
-        fp, v, pendingReset, ls)
+        fp, v, pendingReset, ls, g, th)
   }
 }
 
@@ -664,22 +697,22 @@ fn st_with_pending_reset(st, pendingReset) {
 // 请求发出后同时更新「下一请求比较对象」与「本请求 verdict」，供 E span 读取。
 fn st_with_request_mark(st, fp, verdict) {
   match st {
-    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, _, _, pr, ls) ->
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, _, _, pr, ls, g, th) ->
       St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
-        option.Some(fp), verdict, pr, ls)
+        option.Some(fp), verdict, pr, ls, g, th)
   }
 }
 
 // W11-3b E6/A8：llm_call E 的 duration_ms 用本请求起点（send_request 注入）。
 fn st_llm_start(st) {
-  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, _, llmStart) -> llmStart }
+  match st { St(_, _, _, _, _, _, _, _, _, _, _, _, _, llmStart, _, _) -> llmStart }
 }
 
 fn st_with_llm_start(st, llmStart) {
   match st {
-    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, _) ->
+    St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, _, g, th) ->
       St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan,
-        fp, v, pr, llmStart)
+        fp, v, pr, llmStart, g, th)
   }
 }
 
@@ -871,6 +904,25 @@ fn text_block(s) {
   ]))
 }
 
+// P0-1：thinking block 形制对齐 session/format.ta decode_block（type=thinking，
+// 载荷键 thinking），原版 buildContentBlocks 把 thinking 放在 text/toolCall 之前。
+fn thinking_block(s) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("type", json.JStr("thinking")),
+    dict.Entry("thinking", json.JStr(s))
+  ]))
+}
+
+// P0-1：assistant content blocks 顺序 thinking → text →（toolCall 在顶层 toolCalls，
+// 由 hydrate.top_level_calls 补到末尾），对齐原版 buildContentBlocks
+//（pkg/agent/llm_stream_parse.go:190-222）。空块省略。
+fn assistant_blocks(thinking, text) {
+  let thinkingPart = if thinking == "" { nil } else { cons(thinking_block(thinking), nil) }
+  let textPart = if text == "" { nil } else { cons(text_block(text), nil) }
+  list.append(thinkingPart, textPart)
+}
+
+
 fn jcall(c) {
   match c {
     Call(_, id, name, args) -> json.JObj(dict.str_from_list([
@@ -881,8 +933,10 @@ fn jcall(c) {
   }
 }
 
-fn append_wal_payload_at(deps, seq, role, text, toolCallId, calls, emptyMeta, metaKind, ts) {
-  let blocks = if text == "" { nil } else { cons(text_block(text), nil) }
+// P0-1：thinking 与 text 同属 assistant content blocks（顺序 thinking → text），
+// 其它 role 一律传 ""。
+fn append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls, emptyMeta, metaKind, ts) {
+  let blocks = assistant_blocks(thinking, text)
   let assistantStop = if role == "assistant" {
     if null?(calls) { "stop" } else { "tool_calls" }
   } else { "" }
@@ -913,14 +967,14 @@ fn append_wal_payload_at(deps, seq, role, text, toolCallId, calls, emptyMeta, me
   seq + 1
 }
 
-fn append_wal_payload(deps, seq, role, text, toolCallId, calls, emptyMeta, metaKind) {
-  append_wal_payload_at(deps, seq, role, text, toolCallId, calls,
+fn append_wal_payload(deps, seq, role, text, thinking, toolCallId, calls, emptyMeta, metaKind) {
+  append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls,
     emptyMeta, metaKind, deps_now(deps)())
 }
 
-fn append_wal_at(st: St, role: String, text, toolCallId, calls,
+fn append_wal_at(st: St, role: String, text, thinking, toolCallId, calls,
   emptyMeta: Bool, metaKind: String, ts) {
-  let nextSeq = append_wal_payload_at(st_deps(st), st_seq(st), role, text,
+  let nextSeq = append_wal_payload_at(st_deps(st), st_seq(st), role, text, thinking,
     toolCallId, calls, emptyMeta, metaKind, ts)
   st_update(st, st_text(st), st_calls(st), st_messages(st), nextSeq, st_steps(st))
 }
@@ -952,33 +1006,32 @@ fn append_tool_result(st, name, id, text) {
   append_tool_result_at(st, name, id, text, deps_now(st_deps(st))())
 }
 
-fn append_wal(st: St, role: String, text, toolCallId, calls, emptyMeta: Bool, metaKind: String) {
-  let nextSeq = append_wal_payload(st_deps(st), st_seq(st), role, text,
+fn append_wal(st: St, role: String, text, thinking, toolCallId, calls,
+  emptyMeta: Bool, metaKind: String) {
+  let nextSeq = append_wal_payload(st_deps(st), st_seq(st), role, text, thinking,
     toolCallId, calls, emptyMeta, metaKind)
   st_update(st, st_text(st), st_calls(st), st_messages(st), nextSeq, st_steps(st))
 }
 
 // LLM 流结束就写 assistant(toolCalls, stopReason=tool_calls)（R4.12）。
-fn append_wal_assistant_calls(st, calls) {
-  let payload = json.JObj(dict.str_from_list([
+// P0-1：text/thinking 一并落盘并进内存消息——原版 buildContentBlocks 把
+// thinking + text + toolCall 装进同一条 assistant 消息（llm_stream_parse.go:190-222），
+// 下一步请求照常回灌；此前 ta 恒写空串，模型每步只看见自己一串无内容的 action。
+fn append_wal_assistant_calls(st, calls, text, thinking) {
+  let blocks = assistant_blocks(thinking, text)
+  let fields = [
     dict.Entry("role", json.JStr("assistant")),
-    dict.Entry("content", json.JArr(nil)),
+    dict.Entry("content", json.JArr(blocks)),
     dict.Entry("toolCallId", json.JStr("")),
     dict.Entry("toolCalls", json.JArr(list.map(jcall, calls))),
     dict.Entry("stopReason", json.JStr("tool_calls"))
-  ]))
+  ]
   let semantic = json.JObj(dict.str_from_list(list.append([
     dict.Entry("op", json.JStr("message")),
     dict.Entry("timestamp", json.JStr(deps_now(st_deps(st))()))
-  ], [
-    dict.Entry("role", json.JStr("assistant")),
-    dict.Entry("content", json.JArr(nil)),
-    dict.Entry("toolCallId", json.JStr("")),
-    dict.Entry("toolCalls", json.JArr(list.map(jcall, calls))),
-    dict.Entry("stopReason", json.JStr("tool_calls"))
-  ])))
+  ], fields)))
   let _ = deps_wal_append(st_deps(st))(semantic)
-  let assistant = llm.Message("assistant", "", "", list.map(llm_call, calls), "")
+  let assistant = llm.Message("assistant", text, "", list.map(llm_call, calls), thinking)
   st_with_messages(st_with_seq(st, st_seq(st) + 1),
     list.append(st_messages(st), cons(assistant, nil)))
 }
@@ -1146,9 +1199,12 @@ fn apply_tools(dones, st, idxs, messages, start, calls) {
           match r {
             tools.ToolResult(id, ok, output) -> {
               let call = call_at(calls, i)
-              emit(st, types.ToolEnd(id, ok, output))
-              emit_tool_end_trace(st, call, start, ok, output)
-              let st2 = append_tool_result(st, call_name(call), id, output)
+              // P0-2：把工具输出交给守卫——输出还在变说明模型是在轮询进展，
+              // 不是死循环，此时抑制硬中断（原版 NotifyToolOutput）。
+              let guarded = st_with_guard(st, tool_guard.notify_output(st_guard(st), output))
+              emit(guarded, types.ToolEnd(id, ok, output))
+              emit_tool_end_trace(guarded, call, start, ok, output)
+              let st2 = append_tool_result(guarded, call_name(call), id, output)
               let msg = llm.Message("toolResult", output, id, nil, "")
               apply_tools(dones, st2, rest, list.append(messages, cons(msg, nil)),
                 start, calls)
@@ -1177,7 +1233,9 @@ fn run_tools(st, calls, usage, owner, synthetic) {
         ToolPhase(next, toolMessages) -> {
           emit_usage(st, usage)
           let msgs = list.append(st_messages(next), toolMessages)
-          let updated = st_update(next, "", nil, msgs, st_seq(next), st_steps(next))
+          // P0-1：工具回合结束后清掉本步 text/thinking，下一段 assistant 从空累计。
+          let updated = st_with_thinking(
+            st_update(next, "", nil, msgs, st_seq(next), st_steps(next)), "")
           let counted = st_with_check(updated, st_since_check(next) + list.length(calls))
           await_llm(counted, owner, synthetic)
         }
@@ -1199,7 +1257,7 @@ fn error_result(st, message) {
   let assistant = llm.Message("assistant", text, "", nil, "")
   let withAnswer = st_with_messages(st,
     list.append(st_messages(st), cons(assistant, nil)))
-  let next = append_wal(withAnswer, "assistant", text, "", nil,
+  let next = append_wal(withAnswer, "assistant", text, "", "", nil,
     text == "", "")
   types.LoopResult("error", assistant, false, false, st_seq(next),
     st_messages(next))
@@ -1295,10 +1353,12 @@ fn consume(st, streamer, owner, synthetic) {
       consume(st_update(st, str.concat(st_text(st), s), st_calls(st),
         st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic)
     }
-    llm.ThinkingDelta(s) -> {
+        llm.ThinkingDelta(s) -> {
       emit(st, types.ThinkingDelta(s))
       emit_thinking_delta_trace(st, s)
-      consume(st, streamer, owner, synthetic)
+      // P0-1：thinking 累积进内层状态，Done 时随 assistant 消息落盘并进下一轮请求。
+      consume(st_with_thinking(st, str.concat(st_thinking(st), s)), streamer, owner,
+        synthetic)
     }
     llm.ToolCallDelta(index, id, name, delta) -> {
       emit_tool_call_delta_trace(st, index, id, name)
@@ -1324,30 +1384,137 @@ fn finish(st, usage, owner, synthetic) {
   emit_llm_call_end(st, usage)
   let calls = st_calls(st)
   let text = st_text(st)
+  let thinking = st_thinking(st)
   let stepped = bump_step(st)
   if null?(calls) {
-    let assistant = llm.Message("assistant", text, "", nil, "")
+    let assistant = llm.Message("assistant", text, "", nil, thinking)
     let withAnswer = st_with_messages(stepped,
       list.append(st_messages(st), cons(assistant, nil)))
-    let next = append_wal(withAnswer, "assistant", text, "", nil,
+    let next = append_wal(withAnswer, "assistant", text, thinking, "", nil,
       text == "" && null?(calls), "")
     emit_usage(st, usage)
     types.LoopResult("done", assistant, false, false, st_seq(next), st_messages(next))
   } else {
-    let assistant = llm.Message("assistant", "", "", list.map(llm_call, calls), "")
-    // message_end：拿到 toolCalls 就落 assistant，不等工具结束（R4.12）。
-    let marked = append_wal_assistant_calls(stepped, calls)
-    match st_req(st) {
-      types.Prompt(_, _, _, maxTurns, _) -> {
-        if maxTurns > 0 && st_steps(stepped) >= maxTurns {
-          emit_usage(st, usage)
-          types.LoopResult("max_turns", assistant, true, false,
-            st_seq(marked), st_messages(marked))
-        } else {
-          run_tools(marked, calls, usage, owner, synthetic)
+    // P0-2：拿到 toolCalls 先过 loop guard，再决定执行 / 软反馈 / 硬中断。
+    let sigs = list.map(fn(c) { tool_guard.sig(call_name(c), call_args(c)) }, calls)
+    match tool_guard.observe(st_guard(stepped), sigs) {
+      tool_guard.Outcome(g1, ob) -> {
+        let guarded = st_with_guard(stepped, g1)
+        match ob {
+          tool_guard.NotBlocked -> tool_step(guarded, calls, usage, owner, synthetic)
+          tool_guard.SoftBlocked(reason, attempt) ->
+            guard_soft(guarded, calls, reason, attempt, usage, owner, synthetic)
+          tool_guard.HardBlocked(reason) ->
+            guard_hard(guarded, reason, list.length(calls), usage, owner, synthetic)
         }
       }
     }
+  }
+}
+
+// 未触发守卫时的正常路径：message_end 落 assistant(toolCalls, stopReason=tool_calls)（R4.12），
+// 再按 maxTurns 决定收尾还是执行工具。
+fn tool_step(st, calls, usage, owner, synthetic) {
+  let text = st_text(st)
+  let thinking = st_thinking(st)
+  let assistant = llm.Message("assistant", text, "", list.map(llm_call, calls), thinking)
+  // message_end：拿到 toolCalls 就落 assistant，不等工具结束（R4.12）。
+  let marked = append_wal_assistant_calls(st, calls, text, thinking)
+  match st_req(st) {
+    types.Prompt(_, _, _, maxTurns, _) -> {
+      if maxTurns > 0 && st_steps(st) >= maxTurns {
+        emit_usage(st, usage)
+        types.LoopResult("max_turns", assistant, true, false,
+          st_seq(marked), st_messages(marked))
+      } else {
+        run_tools(marked, calls, usage, owner, synthetic)
+      }
+    }
+  }
+}
+
+// 原版 loop_state.go:211-216：命中即一条 tool_loop_guard_triggered（两个分支都发）。
+fn emit_loop_guard_trace(st, reason, hardAbort, attempt, callCount) {
+  let fields = dict.str_from_list([
+    dict.Entry("reason", json.JStr(reason)),
+    dict.Entry("call_count", json.JInt(callCount)),
+    dict.Entry("hard_abort", json.JBool(hardAbort)),
+    dict.Entry("feedback_attempt", json.JInt(attempt))])
+  emit_trace(st_deps(st), session_id(st), "tool_loop_guard_triggered", "I", "", "",
+    "event", fields)
+}
+
+// P0-2 软反馈：对齐原版 buildLoopGuardToolResults（tool_guard.go:279-313）与
+// processToolCalls 软反馈分支（loop_state.go:227-235）——每个被拦下的 call 回一条
+// toolResult（toolName 用归一化名），不发 tool_start/tool_end、不执行工具，
+// 模型据此自纠后重新请求；hasMore 保持为真。
+fn guard_soft_messages(st, calls, fb) {
+  match calls {
+    nil -> st
+    cons(c, rest) -> {
+      let st2 = append_tool_result(st, tool_guard.norm_name(call_name(c)),
+        call_id(c), fb)
+      guard_soft_messages(st2, rest, fb)
+    }
+  }
+}
+
+fn guard_soft(st, calls, reason, attempt, usage, owner, synthetic) {
+  emit_loop_guard_trace(st, reason, false, attempt, list.length(calls))
+  // assistant 消息照 R4.12 原样落盘：模型必须看见自己刚发出的那串调用。
+  let marked = append_wal_assistant_calls(st, calls, st_text(st), st_thinking(st))
+  let fb = tool_guard.feedback_text(reason, attempt,
+    tool_guard.feedback_limit(st_guard(marked)))
+  let withResults = guard_soft_messages(marked, calls, fb)
+  let msgs = list.append(st_messages(withResults),
+    list.map(fn(c) { llm.Message("toolResult", fb, call_id(c), nil, "") }, calls))
+  let updated = st_with_thinking(st_update(withResults, "", nil, msgs,
+    st_seq(withResults), st_steps(withResults)), "")
+  let counted = st_with_check(updated,
+    st_since_check(updated) + list.length(calls))
+  emit_usage(st, usage)
+  await_llm(counted, owner, synthetic)
+}
+
+// P0-2 硬中断：对齐原版 sanitizeMessageForToolLoopGuard（tool_guard.go:315-331）——
+// 去掉全部 toolCall，追一段 abort 说明，stopReason=aborted。R4.12 的 assistant 记录
+// 此处尚未写，所以直接落「修正版」这一条，不产生重复 assistant 消息。
+fn append_wal_assistant_abort(st, text, thinking, reason) {
+  let full = str.concat(text, tool_guard.abort_text(reason))
+  let fields = [
+    dict.Entry("role", json.JStr("assistant")),
+    dict.Entry("content", json.JArr(assistant_blocks(thinking, full))),
+    dict.Entry("toolCallId", json.JStr("")),
+    dict.Entry("toolCalls", json.JArr(nil)),
+    dict.Entry("stopReason", json.JStr("aborted"))
+  ]
+  let semantic = json.JObj(dict.str_from_list(list.append([
+    dict.Entry("op", json.JStr("message")),
+    dict.Entry("timestamp", json.JStr(deps_now(st_deps(st))()))
+  ], fields)))
+  let _ = deps_wal_append(st_deps(st))(semantic)
+  let assistant = llm.Message("assistant", full, "", nil, thinking)
+  st_with_messages(st_with_seq(st, st_seq(st) + 1),
+    list.append(st_messages(st), cons(assistant, nil)))
+}
+
+fn guard_hard(st, reason, callCount, usage, owner, synthetic) {
+  emit_loop_guard_trace(st, reason, true, 0, callCount)
+  let withAbort = append_wal_assistant_abort(st, st_text(st), st_thinking(st), reason)
+  // 其后就是「!hasMore」的收尾判定（loop.go:266-298）：给模型一次收尾轮，
+  // 已用完则正常结束（stopReason=aborted，无 error）。
+  emit_usage(st, usage)
+  if tool_guard.abort_recovered(st_guard(withAbort)) {
+    let assistant = llm.Message("assistant", str.concat(st_text(st),
+      tool_guard.abort_text(reason)), "", nil, st_thinking(st))
+    types.LoopResult("done", assistant, false, false, st_seq(withAbort),
+      st_messages(withAbort))
+  } else {
+    let next = st_with_guard(withAbort,
+      tool_guard.mark_abort_recovery(st_guard(withAbort)))
+    let cleared = st_with_thinking(st_update(next, "", nil, st_messages(withAbort),
+      st_seq(withAbort), st_steps(withAbort)), "")
+    await_llm(cleared, owner, synthetic)
   }
 }
 
@@ -1792,7 +1959,8 @@ pub fn run_tool_call_loop(req, deps, sink) -> types.LoopResult {
     types.Prompt(_, text, _, _, _) -> {
       let user = llm.Message("user", text, "", nil, "")
       run_loop_state(St(req, deps, sink, cons(user, nil), "", nil, 2, 0, 0, "",
-        option.None, prefix_cache.empty_verdict(), "", ""), self(), false)
+        option.None, prefix_cache.empty_verdict(), "", "", tool_guard.new(), ""),
+        self(), false)
     }
   }
 }
@@ -1833,10 +2001,10 @@ fn outer_start(st: OuterState, p) {
   let st0 = St(p, deps, sink,
     list.append(list.append(os_messages(st), runtimeMsgs), cons(user, nil)),
     "", nil, os_seq(st), 0, 0, span,
-    os_fingerprint(st), prefix_cache.empty_verdict(), "", "")
-  let stR = if fresh { append_wal(st0, "user", snapshot, "", nil, false, "runtimeState") }
+    os_fingerprint(st), prefix_cache.empty_verdict(), "", "", tool_guard.new(), "")
+  let stR = if fresh { append_wal(st0, "user", snapshot, "", "", nil, false, "runtimeState") }
     else { st0 }
-  let st1 = append_wal(stR, "user", text, "", nil, false, "")
+  let st1 = append_wal(stR, "user", text, "", "", nil, false, "")
   emit_message_trace(deps, sessionId, promptTrace, "message_start", "user", "")
   emit_message_trace(deps, sessionId, promptTrace, "message_end", "user", "")
   emit(st1, types.TurnStart)
@@ -1969,7 +2137,7 @@ fn outer_loop(st: OuterState) {
         let reason = result_reason(result)
                 let seq = if reason == "max_turns" {
           append_wal_payload(os_deps(st), result_seq(result), "assistant",
-            "max turns reached", "", nil, false, "")
+            "max turns reached", "", "", nil, false, "")
         } else { result_seq(result) }
         // W3-2：events.jsonl 镜像——每 turn 恰一次的单点（原版 mirror 只跟 _turn_end）。
         let _ = deps_events_mirror(os_deps(st))(mirror_success(reason), mirror_error(reason))

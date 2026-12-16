@@ -437,28 +437,28 @@ fn finish_ready(ready, order) {
 
 fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
     toolCalls, pending, released, ready, outputs, releaseOrder, expected,
-        concurrent, nextId, cancels, cancelWaits, hold, lastStream) {
+        concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts) {
   receive {
     SinkEventMsg(event) -> {
       let n = list.length(events) + 1
       recorder(list.append(events, cons(event, nil)), resolve_waits(waits, n),
         requests, scripts, nextScript, wal, traces, toolCalls, pending, released,
-        ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     FetchEventsMsg(reply) -> {
       let _ = send(reply, EventsReply(events))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     WaitEventsMsg(n, reply) -> {
       if list.length(events) >= n {
         let _ = send(reply, BoolReply(true))
         recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       } else {
         recorder(events, cons(Waiter(n, reply), waits), requests, scripts, nextScript,
           wal, traces, toolCalls, pending, released, ready, outputs, releaseOrder,
-          expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+          expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       }
     }
     LlmStreamMsg(request, target, reply) -> {
@@ -473,43 +473,43 @@ fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
       }
       recorder(events, waits, list.append(requests, cons(request, nil)), scripts,
         nextScript + 1, wal, traces, toolCalls, pending, released, ready, outputs,
-        releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, slot)
+        releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, slot, toolOuts)
     }
     FetchLlmMsg(reply) -> {
       let _ = send(reply, LlmReply(requests))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     BuildIndexMsg(reply) -> {
       let _ = send(reply, IntReply(list.length(requests)))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     WalMsg(payload, reply) -> {
       let _ = send(reply, Ack)
       recorder(events, waits, requests, scripts, nextScript,
         list.append(wal, cons(payload, nil)), traces, toolCalls, pending, released,
-        ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     FetchWalMsg(reply) -> {
       let _ = send(reply, WalReply(wal))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     TraceMsg(event) -> {
       recorder(events, waits, requests, scripts, nextScript, wal,
         list.append(traces, cons(event, nil)), toolCalls, pending, released, ready,
-        outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     FetchTraceMsg(reply) -> {
       let _ = send(reply, TraceReply(traces))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     NextIdMsg(reply) -> {
       let _ = send(reply, TextReply(str.concat("id-", str.from_int(nextId))))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId + 1, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId + 1, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     ToolBeginMsg(name, args, pid) -> {
       let spec = output_for(outputs, name)
@@ -517,15 +517,18 @@ fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
       let i = list.length(pending)
       let call = str.concat(name, str.concat("|", args))
       let nextCalls = list.append(toolCalls, cons(call, nil))
+      // 脚本化输出按「全局第几次调用」取；缺省用工具 spec 的固定输出。
+      let nth = list.nth(toolOuts, list.length(toolCalls))
+      let out = if string?(nth) { nth } else { spec_output(spec) }
       let nextPending = list.append(pending,
-        cons(Pending(i, pid, spec_ok(spec), spec_output(spec)), nil))
+        cons(Pending(i, pid, spec_ok(spec), out), nil))
       if hold == false && (expected <= 0 || list.length(nextPending) >= expected) {
         release_all(nextPending, releaseOrder)
         recorder(events, waits, requests, scripts, nextScript, wal, traces, nextCalls,
-          nil, nextPending, ready, outputs, releaseOrder, expected, true, nextId, cancels, cancelWaits, hold, lastStream)
+          nil, nextPending, ready, outputs, releaseOrder, expected, true, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       } else {
         recorder(events, waits, requests, scripts, nextScript, wal, traces, nextCalls,
-          nextPending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+          nextPending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       }
     }
     ToolReadyMsg(i, pid) -> {
@@ -533,37 +536,37 @@ fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
       if list.length(released) > 0 && list.length(nextReady) >= list.length(released) {
         finish_ready(nextReady, releaseOrder)
         recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-          pending, released, nil, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+          pending, released, nil, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       } else {
         recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-          pending, released, nextReady, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+          pending, released, nextReady, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       }
     }
     FetchToolMsg(reply) -> {
       let _ = send(reply, ToolReply(toolCalls, concurrent))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     CancelRecordMsg(kind) -> {
       let n = list.length(cancels) + 1
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
         pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId,
-        list.append(cancels, cons(kind, nil)), resolve_waits(cancelWaits, n), hold, lastStream)
+        list.append(cancels, cons(kind, nil)), resolve_waits(cancelWaits, n), hold, lastStream, toolOuts)
     }
     FetchCancelMsg(reply) -> {
       let _ = send(reply, CancelReply(cancels))
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     WaitCancelMsg(n, reply) -> {
       if list.length(cancels) >= n {
         let _ = send(reply, BoolReply(true))
         recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream)
+          pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
       } else {
         recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
           pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId,
-          cancels, cons(Waiter(n, reply), cancelWaits), hold, lastStream)
+          cancels, cons(Waiter(n, reply), cancelWaits), hold, lastStream, toolOuts)
       }
     }
     ReleaseStreamMsg(reply) -> {
@@ -578,7 +581,7 @@ fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
         other -> other
       }
       recorder(events, waits, requests, scripts, nextScript, wal, traces, toolCalls,
-        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, slot)
+        pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, slot, toolOuts)
     }
   }
 }
@@ -591,9 +594,12 @@ pub fn new(input) {
   let ord = ints(json.object_get(input, "release_order"))
   let specs = tool_specs_of(input)
   let hold = jb(input, "hold_tools", false)
+  // tool_outputs：第 n 次工具调用的输出（缺口时回落到该工具 spec 的固定输出），
+  // 用于「输出持续变化 → loop guard 不硬中断」的合法轮询向量。
+  let toolOuts = strings(json.object_get(input, "tool_outputs"))
   let pid = spawn(fn {
     recorder(nil, nil, nil, scripts_of(input), 0, nil, nil, nil, nil, nil, nil,
-      specs, ord, expected, false, 1, nil, nil, hold, NoStream)
+      specs, ord, expected, false, 1, nil, nil, hold, NoStream, toolOuts)
   })
   let obs = spawn(fn {
     observer(nil, ints(json.object_get(input, "tokens_by_call")),

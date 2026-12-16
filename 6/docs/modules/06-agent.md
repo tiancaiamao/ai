@@ -110,6 +110,8 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **R6.15** 同一 session 内每个 LLM 请求的顶层 `tools` 数组集合与顺序固定：`Deps.tool_specs` 在装配期算定并逐请求复用，agent 不重排、不去重；wire 形状按 `llm_request_json` `json` 中的 `tools` 数组逐字比较（顺序变化会改变 tools hash，属缓存前缀破坏）。
 - **R6.23**（#469 对齐原版 agent.go/prompt.go）一次 prompt 的外层边界发 `prompt B/E`（args.message）、`agent_start/agent_end I`、`event_loop B/E`（turn_count）；user/assistant 消息发 `message_start/message_end I`（role/stop_reason）。三层 spanId 各由 `new_id` 分配，`parentSpanId` 串成 `prompt→agent_start→event_loop`；三层 E 在本 turn 的 `turn E` 之后、prompt 收尾时发出（对齐原版 `defer span.End()`）。jsonl 逐条落盘不丢尾部事件；perfetto 只在 `turn E` flush，故末 prompt 的尾部事件要等下一次 flush（文件切分另案）。
 - **R6.24**（#472 遗留，局部偏离 R5.9）压缩失败（`compact-llm-failed`/`failed`）且重新 decide 仍为 Force（context ≥ 硬阈值）→ 发 `Error("compact-llm-failed")` 后以 `TurnEnd(reason=error)` 终止 turn，不再循环重压；低于硬阈值保持 R5.9 no-op 继续。session WAL 完好，人工 `/compact` 或 LLM 恢复后可继续。诱因 run a1796710384673：压缩失败后带着 100k+ tokens 继续循环直至 heap 触顶。
+- **R6.25**（P0-2，对齐原版 `pkg/agent/tool_guard.go`）LLM `Done` 带回 `toolCalls` 时**先过 tool loop guard 再决定执行**。两种 loop 形状都拦：连续同签名（归一化工具名 + 参数签名）超过 6 次；周期 2 / 3 的短重复模式观测超过 4 次（相邻签名不同，单靠连续计数永不触发）。命中先**软反馈**（每 turn 最多 2 次）：被拦下的每个 call 各回一条 `role=toolResult` 的 `[Loop guard] Repeated identical tool call detected: <reason>` 自纠建议（`toolName` 用归一化名），不执行工具、不发 `tool_start`/`tool_end`，assistant 消息照 R6.8 落盘后重新请求 LLM。反馈用满且工具输出自上次拦截起**没有变化** → **硬中断**：assistant 消息去掉全部 `toolCalls`、追加 `\n\n[Loop guard] Stopped repeated tool execution to prevent an infinite loop.\nReason: <reason>`、`stopReason=aborted`，再给模型一次收尾轮（每 turn 一次），收尾轮仍命中即 `TurnEnd(done)`。工具输出还在变化（合法轮询）时只发软反馈不硬中断，reason 追加 ` (output is changing - likely polling, not stuck)`。两个分支都发一条 `tool_loop_guard_triggered` trace（`reason`/`call_count`/`hard_abort`/`feedback_attempt`）。阈值固定 6 / 2（TA 暂无 `LoopConfig` 承载，见 `tests/ORIGIN.md` 偏离登记）。
+- **R6.26**（P0-1）assistant 一步里同时有 `text` / `thinking` / `toolCalls` 时三者**都留在上下文与 WAL**：`ThinkingDelta` 累积进内层 `thinking`，`Done` 时 assistant `content` 按 `thinking` → `text` 顺序落 block（thinking 在前，某段为空则省该 block），`toolCalls` 仍走顶层字段（R6.8 / R4.12 形制不变）；下一轮 LLM 请求的 assistant 消息同时带 `content` 与 `reasoning`，不再丢成「只有 toolCalls」。换步（工具执行 / 守卫拦截 / 收尾）后清空。
 
 ## 6. 错误与边界
 
@@ -142,6 +144,11 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 | `agent/injection-order` | 首轮 + 一次工具回合后的第二轮请求 | 每轮 `messages[0]` 是同一条 user prefix：`<agent:skills>` 在前、`<agent:instructions>` 在后，`\n\n` 相连，随后才是 user 输入 / tool 结果；两轮 system 内容相等且不含 `<agent:` 标签。空块省略由 `prompt/prefix-blocks` 独立覆盖 |
 | `agent/context-limit-recovery` | 第一次 context_length，压缩后第二次成功；另一路第二次仍 context_length | 成功路：WAL 有 compact entry，第二次请求含 summary，恰好 1 个 TurnEnd(done)；失败路：TurnEnd(error)，无第二次恢复 |
 | `agent/compaction-fail-hard` | 第 2 轮 Force 压缩恒失败，且 tokens 仍 ≥ 硬阈值 | `Error(compact-llm-failed)`；唯一 `TurnEnd(error)`；恰好 1 次 llm 请求；WAL 无 compact entry |
+| `agent/assistant-text-thinking` | 第 1 轮 `thinking_delta`+`text_delta`+tool_call(read)，第 2 轮文本 | WAL assistant 的 content = `thinking` + `text` 两块（thinking 在前）；第 2 轮请求的 assistant 消息同时带 `content` 与 `reasoning`（R6.26） |
+| `agent/tool-loop-guard-consecutive` | 连续 9 轮同一个 tool_call（同 name 同 args，输出恒定），末轮文本 | 第 7/8 次各一条软反馈 toolResult（`Feedback attempt 1/2 of 2`，无 ToolStart/ToolEnd），第 9 次硬中断（补充 abort 说明、无 toolCalls、`stopReason=aborted`），收尾轮收尾 → 唯一 `TurnEnd(done)`；3 条 `tool_loop_guard_triggered` |
+| `agent/tool-loop-guard-polling` | 同样连续 8 轮同调用，但工具输出每轮不同 | 只软反馈 2 次、不硬中断（reason 带 `output is changing`），第 9 轮文本正常结束 |
+| `agent/tool-loop-guard-pattern2` | `A,B` 交替 8 轮 | 第 6/7 次软反馈、第 8 次硬中断（reason `... pattern with period 2`） |
+| `agent/tool-loop-guard-pattern3` | `A,B,C` 循环 3 遍 | 第 7/8 次软反馈、第 9 次硬中断（reason `... pattern with period 3`） |
 
 运行：`make test-module M=agent`（L1）+ `make test-scenarios`（L2，组合 fake llm/tools/session）。
 
@@ -164,6 +171,8 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 | R6.13 | `agent/injection-order` |
 | R6.14 | `agent/context-limit-recovery` |
 | R6.24 | `agent/compaction-fail-hard` |
+| R6.25 | `agent/tool-loop-guard-consecutive`, `agent/tool-loop-guard-polling`, `agent/tool-loop-guard-pattern2`, `agent/tool-loop-guard-pattern3` |
+| R6.26 | `agent/assistant-text-thinking` |
 
 ## 8. 与原版的锚点
 

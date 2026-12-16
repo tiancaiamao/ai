@@ -48,7 +48,7 @@
   ],
   "wal_details": [
    "user|abort long task||",
-   "assistant|||c1:bash:{\"command\":\"sleep 25; echo STEP1\"}",
+   "assistant|WORKING||c1:bash:{\"command\":\"sleep 25; echo STEP1\"}",
    "toolResult|Command canceled.\n\nOutput:\n|c1|"
   ],
   "wal_tool_names": [

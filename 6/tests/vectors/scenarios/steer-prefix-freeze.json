@@ -47,7 +47,7 @@
   ],
   "wal_details": [
    "user|run the tool||",
-   "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+   "assistant|WORKING||c1:bash:{\"command\":\"sleep 25\"}",
    "toolResult|Command canceled.\n\nOutput:\n|c1|",
    "user|STEER: change direction||",
    "assistant|STEERED||"
@@ -73,7 +73,7 @@
    [
     "system|sys-prefix||",
     "user|run the tool||",
-    "assistant|||c1:bash:{\"command\":\"sleep 25\"}",
+    "assistant|WORKING||c1:bash:{\"command\":\"sleep 25\"}",
     "tool|Command canceled.\n\nOutput:\n|c1|",
     "user|STEER: change direction||"
    ]
