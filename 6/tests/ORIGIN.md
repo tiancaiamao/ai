@@ -2812,7 +2812,7 @@ LLM 调用、错误是什么、耗时多少，正是该缺口。
 
 **仍借 `stack` 槽承载诊断的两条路径（形状未改，向量锁定）**：`agent/loop.ta` 的 invalid-tool-args（槽里是原始 tool args，`agent/trace-event-catalog.json` 锁定为 `not-json`）与 compact-llm-failed（槽里是 `context still over hard limit after failed compaction`）不是 llm 层错误，不在本次带栈范围内，因此这两处仍把诊断文案写进 `types.Error` 的第二槽——也就是现在的 `stack` 槽，**不是** `""`；这条文案会原样进 trace 的 `error_stack` 与 ACP `protocol.Error(msg, stack)`，把它当 backtrace 读的消费方在这两条路径上会看到诊断文本。后续若要收敛：把两处改成 `stack=""` 并把文案并进 message，同时改向量 `agent/trace-event-catalog.json`、`agent/malformed-tool-args.json`、`agent/compaction-fail-hard.json`。
 
-**依赖（已就位）**：`vm.backtrace()` 由上游 tinyactor PR #654 提供（squash 合并为 `524feec`），本 PR 的 `6/tinyactor.lock` 已钉到该 sha。
+**依赖（已就位）**：`vm.backtrace()` 由上游 tinyactor PR #654 提供（squash 合并为 `524feec`），本 PR 的 `6/tinyactor.lock` 已钉到该 sha（后续随 #662 前移至 `fcb1ee6`，`vm.backtrace()` 仍在其中）。
 
 ## fix/ta-messages-output — `/messages` 生产装配 payload→MessageInfo 适配（TA-only bug fix）
 
