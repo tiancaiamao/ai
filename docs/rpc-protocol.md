@@ -97,6 +97,13 @@ turn, and `end_turn` for normal completion (TinyActor extension; Go carries no
 completion is zero. This exit-code behaviour is a TinyActor extension: Go's
 `send --wait` returns 0 on any `_turn_end`; the two trees are not equivalent here.
 
+`ai watch --follow` reports the same distinction through its exit code: 3 when
+the turn ended in `error`, 0 for a normal or cancelled turn, 2 on the
+`--timeout` deadline, and 1 when the stream closed before the turn ended. A
+failing `session/load` (the server rejects the replay while a prompt is in
+flight) is not fatal — the client prints a warning and keeps consuming live
+updates, so only the `_turn_end` reason decides the exit code.
+
 ## Session recovery
 
 `session/load` uses the ACP session ID as the persisted session ID, restores the session, and replays its history before returning. This supports attaching to a running agent and recovering after a serve process restart without a separate attach protocol.

@@ -310,6 +310,15 @@ fn write_error_text(stage) {
   str.concat("error sending message: write ", str.concat(stage, " failed"))
 }
 
+// replay_failed_text：session/load 失败时的 warning，逐字对齐原版
+// `warning: session replay failed (%v); showing live updates only`（Go
+// subcommand/run/watch_model.go:626-633），%v = `session/load failed: <message>`，
+// 与原版 ACPClient.request 的错误文案同形（pkg/protocol/acp_client.go:278-280）。
+fn replay_failed_text(msg) {
+  str.concat("warning: session replay failed (session/load failed: ",
+    str.concat(msg, "); showing live updates only"))
+}
+
 fn prompt_write_error(write, sid, text) {
   if write(new_line(NEW_REQUEST_ID)) != 0 {
     write_error_text("session/new")
@@ -369,14 +378,25 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
           watch_finish(deps, c, timer_ms, follow, seq, 0, printed)
         }
       } else if is_error_for(line, LOAD_REQUEST_ID) {
-        watch_finish(deps, c, timer_ms, follow, seq, 2, printed)
+        // 对齐原版 followWatch（Go subcommand/run/watch_model.go:626-633）：load 失败
+        // 不是致命错误——prompt 已在飞行时 server 必然拒绝回放，此时只收 live 更新。
+        // 不再以 exit 2 结束（exit 2 只留给 --timeout 到期）。
+        let _ = ctl.ops_warn(ctl.deps_ops(deps), replay_failed_text(error_message(line)))
+        if follow {
+          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true)
+        } else {
+          // 非 follow 只有回放一种输出：回放拿不到就是没拿到状态，以 1 结束
+          // （原版 ACP 客户端无此路径，非等价，登记 tests/ORIGIN.md）。
+          watch_finish(deps, c, timer_ms, follow, seq, 1, printed)
+        }
       } else {
         match map_update(line, seq, replay_done == false) {
           Mapped(lines, turn_end) -> {
             let next = emit_lines(deps, lines, printed)
             let next_seq = seq + list.length(lines)
             if turn_end {
-              watch_finish(deps, c, timer_ms, follow, next_seq, 0, next)
+              watch_finish(deps, c, timer_ms, follow, next_seq,
+                watch_exit_code(reason_of(lines, "")), next)
             } else {
               watch_loop(deps, c, follow, timer_ms, next_seq, next, code, false, replay_done)
             }
@@ -452,6 +472,17 @@ fn reason_of(lines, fallback) {
 
 fn exit_code_of(reason) {
   if str.index_of(reason, "error:") == 0 || reason == "cancelled" { 1 } else { 0 }
+}
+
+// watch_exit_code：TurnEnd reason → watch 退出码，对齐原版 followWatchExitCode
+// （Go subcommand/run/watch_model.go:577-589：timedOut=2、!ended=1、
+// endReason=="error"→3、否则 0）。TA 的 reason 词表多一层：failed turn 在
+// map_update_value 里已归一成 `error: <msg>`，据此判 3。
+// `cancelled` 归 0：原版 ACP `_turn_end` 不带 reason（cancelled 只体现在
+// prompt result 的 stopReason 且 AgentEnd 恒 success），followWatch 对取消同样
+// 拿不到 reason 而返回 0。非等价登记见 tests/ORIGIN.md 的 ctl/watch-follow-exit。
+fn watch_exit_code(reason) {
+  if reason == "error" || str.index_of(reason, "error:") == 0 { 3 } else { 0 }
 }
 
 fn send_finish(deps, c, timer_ms, code, reason, printed, text, summary) {
