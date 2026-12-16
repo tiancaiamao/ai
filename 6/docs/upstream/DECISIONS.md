@@ -202,3 +202,24 @@ P1-1 的另一半（turn 进行中 `/abort` 是否真停）若需改 agent 侧 c
 `tests/ORIGIN.md`「B 批」节的「已知限制」。`--wait /abort` 命中成功路径后仍等不到「完成」信号（result 帧不是 turn 结束，见
 
 `acp/send-wait-turn-end` 向量）→ 仍走既有超时，本次不改。
+
+---
+
+## 增补（2026-12-17）：`llm_request_json` 全量可观测（环外旁路 + compaction 请求体）
+
+来源：实测 run `a1797427714702-15327-1`（`~/.ai/runs/.../trace-000001.bin`）。三件事：
+环的硬天花板（`max_payload_bytes()`=32752）装不下 118–357 KiB 的真实请求体、
+compaction 的 ask/summary 两次 LLM 调用完全没有 `llm_request_json`、以及
+「节点摘要只留首 8 + 尾 8 条」后中段消息无法取证。细节与锚点在 `tests/ORIGIN.md`「D 批」。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+
+| D-4 | 超预算请求体的**原文**去哪（摘要只有 sha，取不回内容） | (a) 只留 `digest` 摘要、不留原文；(b) 原文写 `<trace_dir>/blobs/req-<sha16>.json`（内容寻址），事件里补 `json_blob` 相对路径，`digest.body_sha256` 仍留在事件里互验 | **(b)** | (a) 等于放弃取证与相邻 diff 的原文回溯。(b) 的代价只有磁盘：同 body 天然去重（文件名就是 sha 前缀），单 run 总量上限 64 MiB（按 mtime 从最旧删），写入走 tmp→rename 不会留半截文件。事件本体仍然是 `digest`（~6 KiB），环安全上限一条不变 |
+| D-5 | 旁路写盘放哪一层 | (a) `modules/trace/types.ta` 的 `to_payload` 里落盘；(b) 装配层 `src/deps.ta` 的 emit 闭包（`trace_emit_prod`）包一层 `blob.enrich` | **(b)** | (a) 会让 `types.ta` 从纯函数变成有副作用（它 import 里刻意没有 fs），且 `to_payload` 在 dozens 处测试里被当成纯函数调。(b) 生产只有一个 emit 入口，副作用集中在装配层。判据 `types.over_budget(fields)` 仍由 `types.ta` 提供（与 `normalize_fields` 同源，不会出现「事件里没原文、环外也没备份」） |
+| D-6 | compaction 的 ask/summary 请求体事件名 | (a) 新造 `compaction_request_json` 事件名（要登记 `known_events` 与默认事件集）；(b) 复用既有 `llm_request_json` + `source` 字段区分 `ask`/`summary` | **(b)** | `llm_request_json` 已在默认事件集里（原版对齐），复用不必动 `trace/config.ta`；`source` 与同 span 的 `llm_call` B/E 对齐，读侧按 `source` 过滤即可。span 沿用 `auto-compaction-<sid>-<source>`，与那一对 B/E 同名 |
+
+未做/限制（如实登记）：blob 是**按 trace_dir 存**的、不在 Perfetto 里（要看原文得读 jsonl 的
+`json_blob` 路径）；写盘失败不补事件（事件里就没 `json_blob`，摘要的 `body_sha256` 仍在）；
+`prune` 的 mtime 粒度是秒（`fs_lib.stat_mtime`），同一秒内落的多份 blob 裁剪顺序不定，
+唯一后果是留旧不留新、总量仍收敛到上限内。

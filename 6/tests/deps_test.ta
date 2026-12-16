@@ -17,6 +17,7 @@ import "ai6:modules/context/messages" as ctx_messages
 import "ai6:modules/context/types" as ctx_types
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/llm/types" as llm
+import "ai6:modules/trace/blob" as trace_blob
 import "ai6:modules/trace/config" as trace_config
 
 import "ai6:modules/commands" as commands
@@ -38,6 +39,7 @@ import "tinyactor:lib/time" as time
 import "tinyactor:lib/strconv" as strconv
 import "ai6:tests/harness" as harness
 import "tinyactor:lib/result" as result
+import "tinyactor:lib/sha256" as sha256
 
 // arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
 // on non-Json input, and a missing key hands back bare nil.
@@ -2897,7 +2899,185 @@ fn messages_output_vector() {
     if str.index_of(text, "third line") < 0 { "ok" } else { text }, "ok")
 }
 
+// ---------- item 3：ask/summary 的请求体进 trace（src/deps.ta compact_request_json） ----------
+// 之前压缩的 LLM 调用只留 compact_llm_call 的一对 B/E，请求体（system prompt /
+// 消息 / 工具展开）在 trace 里完全不可见。现在 ask 与 summary 各发一条
+// llm_request_json，source 区分，span 与那两个 B/E 同名。
+fn ask_request_events(events) {
+  list.filter(fn(e) { trace_types.name(e) == "llm_request_json" }, events)
+}
+
+fn ask_request_sources(events) {
+  list.map(fn(e) { blob_field(e, "source") }, ask_request_events(events))
+}
+
+fn f3a_ask_request_json_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let col = w6g_trace_new()
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-1")
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(col, W6gTraceMsg(event)); 0 }), m1, spec)
+  let _ = deps.deps_ctx_ask(d)()
+  let askEvents = w6g_trace_events(col)
+  let askReqs = ask_request_events(askEvents)
+  let req = if null?(askReqs) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
+    else { car(askReqs) }
+  let body = blob_field(req, "json")
+  let parsed = if str.length(body) == 0 { json.JNull } else { json.parse(body) }
+  let msgs = json.array_size(json.object_get(parsed, "messages"))
+  let askOk =
+    harness.expect_list_str("ask: one llm_request_json per ask call",
+      ask_request_sources(askEvents), cons("ask", nil)) +
+    harness.expect_str("ask: span matches compact_llm_call", trace_types.span_id(req),
+      "auto-compaction-s1-ask") +
+    harness.expect_str("ask: category is llm", trace_types.category(req), "llm") +
+    harness.expect_str("ask: phase is instant I", trace_types.phase(req), "I") +
+    harness.expect_int("ask: bytes matches the encoded body",
+      json.int_value(json.object_get(json.JObj(trace_types.fields(req)), "bytes")),
+      str.length(body)) +
+    harness.check("ask: body is a request with messages", msgs > 0) +
+    harness.expect_bool("ask: event fits the ring",
+      str.length(trace_types.to_payload(req)) <= trace_types.max_payload_bytes(), true)
+    // summary：同一条 d 跑真压缩，请求体同样要进 trace。
+  let ctxMsgs = list.map(agent_loop.llm_to_ctx_message, w6g_messages(60))
+  let _ = deps.deps_ctx_compact(d)(ctxMsgs, deps.deps_compact_ctx(d))
+  let afterReqs = ask_request_events(w6g_trace_events(col))
+  let sumReqs = list.filter(fn(e) { blob_field(e, "source") == "summary" }, afterReqs)
+  let sum = if null?(sumReqs) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
+    else { car(sumReqs) }
+  askOk +
+  harness.check("summary: request body reaches trace", list.length(sumReqs) >= 1) +
+  harness.expect_str("summary: span matches compact_llm_call", trace_types.span_id(sum),
+    "auto-compaction-s1-summary") +
+  harness.expect_bool("summary: request body is the compact prompt",
+    str.length(blob_field(sum, "json")) > 1000, true)
+}
+
+
+// 环的硬天花板是 32752 字节（trace_types.max_payload_bytes），真实请求体 118–357 KiB
+// 装不进环；超预算改走 digest 又把原文换成 sha。旁路把原文写
+// <trace_dir>/blobs/req-<sha16>.json，事件里补 json_blob（相对 trace_dir）。
+const BLOB_TRACE_DIR = "/tmp/ai6-blob-vector"
+const BLOB_DIR = "/tmp/ai6-blob-vector/blobs"
+const BLOB_PRUNE_TRACE_DIR = "/tmp/ai6-blob-prune"
+const BLOB_PRUNE_DIR = "/tmp/ai6-blob-prune/blobs"
+
+fn blob_event(body) {
+  trace_types.event("2026-12-16T00:00:00Z", "llm_request_json", "I", "s1", "span-1", "",
+    "llm", dict.str_from_list([
+      dict.Entry("bytes", json.JInt(str.length(body))),
+      dict.Entry("json", json.JStr(body)),
+      dict.Entry("actor_pid", json.JStr("1"))]))
+}
+
+fn blob_body(chars) {
+  json.write(json.JObj(dict.str_from_list([
+    dict.Entry("model", json.JStr("m")),
+    dict.Entry("messages", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("role", json.JStr("user")),
+      dict.Entry("content", json.JStr(str.pad_start("", chars, 120)))])), nil)))])))
+}
+
+fn blob_field(event, key) {
+  js(json.JObj(trace_types.fields(event)), key, "")
+}
+
+fn blob_payload_fields(event) {
+  json.object_get(json.parse(trace_types.to_payload(event)), "fields")
+}
+
+fn blob_files(dir) {
+  match fs_lib.list_dir(dir) {
+    result.Ok(names) -> list.filter(fn(n) { str.index_of(n, "req-") == 0 }, names)
+    result.Err(_) -> nil
+  }
+}
+
+fn blob_total(dir) {
+  list.foldl(fn(acc, n) {
+    acc + match fs_lib.stat(str.concat(dir, str.concat("/", n))) {
+      result.Ok(st) -> fs_lib.stat_size(st)
+      result.Err(_) -> 0
+    }
+  }, 0, blob_files(dir))
+}
+
+fn blob_reset(dir) {
+  list.foldl(fn(acc, n) {
+    let _ = fs_lib.remove(str.concat(dir, str.concat("/", n)))
+    acc
+  }, 0, blob_files(dir))
+}
+
+fn blob_sha(text) {
+  match sha256.digest(text) {
+    option.Some(d) -> d
+    option.None -> ""
+  }
+}
+
+fn trace_blob_vector() {
+  let dir = BLOB_TRACE_DIR
+  let _ = fs_lib.mkdir_p(BLOB_DIR)
+  let _ = blob_reset(BLOB_DIR)
+  // 1) 装得进事件的事件不进旁路：不写 blob、不挂 json_blob、正文原样留在事件里。
+  let small = trace_blob.enrich(dir, blob_event(blob_body(200)))
+  let smallOk = blob_field(small, "json_blob") == "" &&
+    list.length(blob_files(BLOB_DIR)) == 0 && blob_field(small, "json") != ""
+  // 2) 超预算：原文落盘 + 挂 json_blob；事件侧的正文换成 digest。
+  let big = blob_body(40000)
+  let ev = trace_blob.enrich(dir, blob_event(big))
+  let blob = blob_field(ev, "json_blob")
+  let blobText = text_or_empty(file.read(str.concat(dir, str.concat("/", blob))))
+  let fields = blob_payload_fields(ev)
+  let digest = js(fields, "digest", "")
+  let ringOk = str.length(trace_types.to_payload(ev)) <= trace_types.max_payload_bytes()
+  // 3) 内容寻址：同 body 再发一次不写第二份，文件名与 body_sha256 前缀一致。
+  let ev2 = trace_blob.enrich(dir, blob_event(big))
+  let sha = blob_sha(big)
+  let wantBlob = str.concat("blobs/req-", str.concat(str.substr(sha, 0, 16), ".json"))
+  harness.expect_bool("blob: small body stays verbatim", smallOk, true) +
+  harness.expect_str("blob: json_blob is content addressed", blob, wantBlob) +
+  harness.expect_str("blob: file holds the exact body", blobText, big) +
+  harness.expect_str("blob: event body becomes digest", digest, "llm_request_v1") +
+  harness.expect_str("blob: digest body_sha256 matches blob", js(fields, "body_sha256", ""), sha) +
+  harness.expect_bool("blob: digest keeps json_blob by reference",
+    js(fields, "json_blob", "") == blob, true) +
+  harness.expect_bool("blob: digest drops the verbatim body",
+    null?(json.object_get(fields, "json")) || json.is_null(json.object_get(fields, "json")), true) +
+  harness.expect_bool("blob: enriched event fits the ring", ringOk, true) +
+  harness.expect_int("blob: same body writes one file", list.length(blob_files(BLOB_DIR)), 1) +
+  harness.expect_str("blob: same body reuses the name", blob_field(ev2, "json_blob"), blob)
+}
+
+// 裁剪：单 run blob 总量超上限按 mtime 从最旧删；cap 参数化才不必写 64 MiB。
+fn trace_blob_prune_vector() {
+  let _ = fs_lib.mkdir_p(BLOB_PRUNE_DIR)
+  let _ = blob_reset(BLOB_PRUNE_DIR)
+  // 三条 40 KiB 的请求体（各自超预算 → 各落一份 blob），总量 ~120 KiB。
+  let _ = trace_blob.enrich(BLOB_PRUNE_TRACE_DIR, blob_event(blob_body(40000)))
+  let _ = trace_blob.enrich(BLOB_PRUNE_TRACE_DIR, blob_event(blob_body(40001)))
+  let _ = trace_blob.enrich(BLOB_PRUNE_TRACE_DIR, blob_event(blob_body(40002)))
+  let before = list.length(blob_files(BLOB_PRUNE_DIR))
+  let totalBefore = blob_total(BLOB_PRUNE_DIR)
+  let _ = trace_blob.prune_to(BLOB_PRUNE_DIR, 60000)
+  let after = list.length(blob_files(BLOB_PRUNE_DIR))
+  let totalAfter = blob_total(BLOB_PRUNE_DIR)
+  harness.expect_bool("blob prune: three distinct bodies land as three files",
+    before == 3 && totalBefore > 60000, true) +
+  harness.expect_bool("blob prune: cap trims the directory under the cap",
+    totalAfter <= 60000 && after < before, true)
+}
+
+
 pub fn main() {
+
+
+
+
 
 
   let n = messages_output_vector() +
@@ -2928,6 +3108,9 @@ pub fn main() {
     progressive_wiring_vector("tests/vectors/deps/skill-progressive-wiring.json") +
     session_clock_vector("tests/vectors/deps/session-clock-rfc3339.json") +
     f3a_collector_vector() +
+    trace_blob_vector() +
+    trace_blob_prune_vector() +
+    f3a_ask_request_json_vector() +
     f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
     f3a_request_shape_vector() +

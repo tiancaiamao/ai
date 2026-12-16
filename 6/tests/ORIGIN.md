@@ -2993,3 +2993,61 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 | `acp/sid-cell-selective-recv`（内联，非 JSON 向量） | 实测（run `a1797425511300-23178-1` trace）+ 规格推导（W16 `once_get` 已登记的选择性 receive 契约） | 调用方邮箱里预塞 int + string 两条外来消息，`acp_sid_cell_get` 仍取到 cell 自身的 sid，两条外来消息按原序留在邮箱；`acp_sid_cell_set` 后再取到新值 | 无 | 4 条：sid 等值、外来 int 留在邮箱、外来 string 留在邮箱、SetSid 生效。变异（把 `acp_current_sid` 改回裸 `recv()`）实测 3 条红、exit 2（`/tmp/red_acp_wiring.log`） | `tests/acp_wiring_test.ta#run_sid_cell_steal_guard` |
 
 未在本批处理的同类疑点（裸 `recv()` 在调用方 actor 上下文里等指定应答，邮箱有排队消息时同源可踩；本轮未触发、未验证，列此备案）：`src/deps.ta:287 agent_deps_current`（同样在 ACP server actor 的 `start_turn` 闭包里被调用）、`src/deps.ta:705 api_key_get`、`src/deps.ta:1161`、`src/deps.ta:2632`、`src/deps.ta:2719`、`src/deps.ta:3013`、`src/deps.ta:3365`、`src/deps.ta:3803`、`src/main.ta:2333 acp_history_wait`（有 catch-all 自旋，形式不同）。
+
+## D 批（`fix/ta-trace-record-ceiling`）—— `llm_request_json` 全量可观测（环外旁路 + compaction 请求体）
+
+来源：实测 run `a1797427714702-15327-1`（`~/.ai/runs/.../trace-000001.bin`） +
+`docs/design/2026-12-16-runaway-and-trace-fixes.md`。取舍登记见
+`docs/upstream/DECISIONS.md`「增补（2026-12-17）」D-4/D-5/D-6。
+
+### D-a · 超预算请求体的原文走环外旁路（`6/modules/trace/blob.ta`，新文件）
+
+实测：run `a1797427714702-15327-1` 的 `llm_request_json` 只有两种形态——34–53 KiB
+的**逐字**体（3/17 被环丢掉，见上文「环安全上限」）和 ~6 KiB 的 `digest` 摘要。
+把 `max_event_bytes` 收到 32000 后逐字体必然走摘要，原文只剩 `body_sha256`，
+中段消息无法取证（`messages` 摘要只有首 8 + 尾 8 条）。
+
+改法（DECISIONS D-4 + D-5）：
+1. `types.ta` 新增 `pub fn over_budget(fields)`——判据与 `normalize_fields` 同源
+   （同一段 `normalize_raw` + `fits_budget`），回答「这份 fields 会不会被换成
+   digest/clipped」。`normalize_fields` 拆出私有的 `normalize_raw` 供两者共用。
+2. `blob.ta`：`enrich(trace_dir, event)` 只对 `llm_request_json` 且 `over_budget`
+   的事件动作——把 `fields.json` 原文写 `<trace_dir>/blobs/req-<sha256 前 16>.json`
+   （tmp → rename），给 fields 补 `json_blob`（相对 trace_dir）。同 body 内容寻址、
+   天然去重；单 run 总量上限 64 MiB（`prune_to(dir, cap)`，按 mtime 从最旧删）。
+3. `src/deps.ta` 唯一生产 emit 闭包 `trace_emit_prod` 包一层
+   `trace_blob.enrich(trace_dir, event)`（`trace_dir` 在同一作用域）。
+
+事件语义不变：`to_payload` 依旧把超预算的 `json` 换成 `digest`（`llm_request_v1`），
+`json_blob` 经 `digest_fields` 的 `dict.merge(dict.remove(norm, "json"), ...)` 保留下来。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `blob/enrich`（内联，非 JSON 向量） | 规格推导 + 实测 run `a1797427714702-15327-1` + DECISIONS D-4/D-5 | 200 字节请求体（装得进事件）→ 不写文件、不加 `json_blob`、原文留在事件里；40000 字节请求体 → 写 `blobs/req-<sha16>.json`、文件内容与原文逐字节相等、事件补 `json_blob`（与 `body_sha256` 前 16 位一致）、`to_payload` 的 fields 走 `digest:"llm_request_v1"` + `body_sha256` 相符 + `json` 字段消失；同一 body 再 enrich 不写第二份 | 无（文件名/字节/哈希逐个钉死） | 10 条：小体不进旁路、`json_blob` 内容寻址、文件逐字节等于原文、事件走 digest、`body_sha256` 与文件 sha 一致、digest 保留 `json_blob`、digest 丢掉逐字 `json`、enriched 事件 `to_payload` ≤ `max_payload_bytes()`、同 body 只写一份、同 body 复用同名 | `tests/deps_test.ta#trace_blob_vector` |
+
+| `blob/prune`（内联） | 规格推导（单 run 总量上限 64 MiB 的裁剪分支） | 三条 40 KiB 请求体 → 三个 blob（总量 >60000）；`prune_to(dir, 60000)` 后总量 ≤60000 且文件数减少 | 无 | 2 条：三份 blob 各自落盘且总量 >cap、裁剪后总量 ≤cap 且文件数下降 | `tests/deps_test.ta#trace_blob_prune_vector` |
+
+已知限制：`prune_to` 的 `cap` 参数只为让向量不必真写 64 MiB（生产只经
+`prune(dir)` 走 `max_blob_bytes`=64 MiB）；`stat_mtime` 是**秒**粒度，同一秒内的
+多份 blob 裁剪顺序不定（后果只是留旧不留新，总量仍收敛）；写盘失败不补事件
+（事件无 `json_blob`，`body_sha256` 仍在摘要里）；blob 不进 Perfetto。
+
+### D-b · compaction 的 ask/summary 也发 `llm_request_json`（`src/deps.ta`）
+
+实测：`~/.ai/runs/a1797427714702-15327-1/trace-000002.bin` 里压缩只有
+`llm_call` 的一对 B/E（span `auto-compaction-<sid>-ask|summary`），请求体
+（system prompt / 压缩指令 / 待压消息）在 trace 里完全没有——而压缩是上下文
+唯一变化点，最需要取证。
+
+改法（DECISIONS D-6）：`llm_text_once_traced` 开头调 `compact_request_json`，
+用 `providers.encode_request(api, req)`（`api` 取 `config.Model` 第 4 槽，与
+`modules/agent/loop.ta:1933-1940` 主 turn 同一编码器）编码，发
+`llm_request_json` / phase `I` / category `llm` / span `auto-compaction-<sid>-<source>`，
+fields = `bytes`/`json`/`source`/`actor_pid`（`actor_pid` 与主 turn 同招：
+`str.from_int(car(cons(self(), nil)))`）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `deps/ask-request-json`（内联） | 规格推导 + 实测（压缩 span 只有一对 B/E）+ 主 turn 形制 `modules/agent/loop.ta:1933-1940` | 一次 `deps_ctx_ask` 调用 → 恰好一条 `llm_request_json`，`source=ask`、span=`auto-compaction-s1-ask`、`category=llm`、phase=`I`、`bytes` 等于 `json` 字段长度、`json` 解析后含非空 `messages`、`to_payload` ≤ `max_payload_bytes()`；随后同一条 deps 跑真压缩 → 新增的 `llm_request_json` 里 `source=summary`，span=`auto-compaction-s1-summary`，`json` 长度 >1000 | 无 | 10 条：ask 只发一条、source/span/category/phase 四元组、`bytes` 与正文一致、正文是带 messages 的请求、事件不超环安全上限、summary 有请求体、summary 的 span 对得上、summary 正文是压缩提示 | `tests/deps_test.ta#f3a_ask_request_json_vector` |

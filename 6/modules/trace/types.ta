@@ -40,6 +40,7 @@ const max_event_bytes = 32000
 // 护栏向量 trace/ring-safe-payload 用这个值钉 to_payload。
 pub fn max_payload_bytes() { 32752 }
 
+
 // P0-3：超预算请求体的摘要窗口。10000 字节 clip 会把 messages/tools 全丢掉
 // （226 KiB 请求只剩 system prompt 头），两次相邻请求无法 diff；改成结构化摘要
 // 后单条事件落在事件级预算内，且整条请求/每条消息都有稳定 sha。
@@ -159,8 +160,7 @@ fn clip(v) {
 // 超预算且 fields 里有可解析的 `json` 请求体（顶层含 messages 数组）时改走
 // request_digest：结构化摘要替代原文，不再挂 truncated（R8.13）。
 pub fn normalize_fields(f) {
-  let norm = dict.fold(f,
-    fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())
+  let norm = normalize_raw(f)
   if fits_budget(norm) {
     norm
   } else {
@@ -170,6 +170,16 @@ pub fn normalize_fields(f) {
     }
   }
 }
+
+// normalize_raw: 归一类型（字符串 clip 前的 field_value），不判预算。
+fn normalize_raw(f) {
+  dict.fold(f, fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())
+}
+
+// over_budget: 这些 fields 会不会被 normalize_fields 换掉原文（digest 或 clipped）。
+// modules/trace/blob.ta 的旁路落盘判据必须与 to_payload 同源——否则「事件里没原文、
+// 环外也没备份」或反之。判据只看归一后的总字节，不解析 json 字段。
+pub fn over_budget(f) { fits_budget(normalize_raw(f)) == false }
 
 fn fields_bytes(d) { str.length(json.write(json.JObj(d))) }
 
