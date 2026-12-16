@@ -67,13 +67,19 @@ pub fn is_dynamic(name) {
   str.length(name) >= 4 && str.substr(name, 0, 4) == "log:"
 }
 
-// 开关状态：canonical/dynamic 名 -> Bool。原版默认集注释掉三个高频 delta
-// （pkg/traceevent/config.go:257-260）；ai6 排除 thinking_delta/tool_call_delta，
-// text_delta 仍默认开（既有向量依赖，登记在 tests/ORIGIN.md W11-3a/W11-3b）。
+// 开关状态：canonical/dynamic 名 -> Bool。默认集对齐原版 defaultEnabledEvents
+// （pkg/traceevent/config.go:241-283）：三个高频 delta 注释掉、`llm_response_json`
+// 不在默认集、`llm_request_json` 开。被排除的事件仍在 known_events()
+// 目录里，`enable`/`all` 可开（R8.4/R8.16/R8.19）。
 pub fn default_state() {
   list.foldl(fn(acc, n) {
-    if n == "tool_call_delta" || n == "thinking_delta" { acc } else { dict.insert(acc, n, json.JBool(true)) }
+    if is_default_off(n) { acc } else { dict.insert(acc, n, json.JBool(true)) }
   }, dict.str_new(), known_events())
+}
+
+fn is_default_off(n) {
+  n == "text_delta" || n == "thinking_delta" || n == "tool_call_delta" ||
+    n == "llm_response_json"
 }
 
 pub fn empty_state() { dict.str_new() }

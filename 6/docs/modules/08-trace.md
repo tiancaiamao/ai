@@ -84,10 +84,10 @@ pub fn flush() -> Int                                         // 仅测试/关�
   工具 span 的 `duration_ms` 由 E 事件补（#469 由 X 改回 B/E）。
 - **R8.4**（修订）delta 为 `I`、category=`llm`：`text_delta`/`thinking_delta`
   带 `chars` + 逐字 `delta`，`tool_call_delta` 带 `content_index`/`tool_call_id`/
-      `tool_name`，默认关闭（`thinking_delta`/`tool_call_delta` 出厂关，
-  `text_delta` 仍默认开，见 ORIGIN W11-3a/W11-3b）。需要时用
-  `/set trace-events enable thinking_delta` 显式开启。曾用的 `C` 相位会让 Perfetto 报 `json_parser_failure`，
-  已回退（run a1796829333808）。
+  `tool_name`；三者出厂**全部默认关**（对齐原版
+  `pkg/traceevent/config.go:257-260` defaultEnabledEvents 对三个 delta 的注释），
+  需要时用 `/set trace-events enable thinking_delta` 显式开启。曾用的 `C` 相位
+  会让 Perfetto 报 `json_parser_failure`，已回退（run a1796829333808）。
 - **R8.5**（退役）旧「逐条 append `trace.jsonl` + flush 全量重建 Perfetto」
   规则删除：写盘交给 C 写者线程，导出交给离线解码器；turn 边界不再 flush，
   O(n²) 重建与导出阻塞 sink 的事故路径从结构上消失。
@@ -120,17 +120,28 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - **R8.12** warn sink 镜像 `log:warn`（category=log，fields
   `level/source/message`）；`log_event` 支持 info/warn/error，任意 `log:*`
   动态名可单独开关。
-- **R8.13** `llm_request_json` 为 `I`、category=llm，fields 逐字保存请求体
+- **R8.13**（修订）`llm_request_json` 为 `I`、category=llm，fields 逐字保存请求体
   `json` 与 `bytes`（`actor_pid` 为 ai6 扩展）；仅当单条事件 fields 序列化
-  >60 KiB 才把字符串剪到 10000 字节并加 `truncated:true`（tinyactor sink 的
-  payload 上限约 64 KiB，阈值必须低于它），22KB 级请求体逐字保留
-  （run a1796829333808 的旧截断口径已回退）。
+  >60 KiB（tinyactor sink 的 payload 上限约 64 KiB，阈值必须低于它）时改写
+  fields：`json` 是**顶层含 `messages` 数组的可解析请求体**→ 换成结构化摘要
+  （`digest:"llm_request_v1"`、`body_bytes`、`body_sha256`、`model`、
+  `message_count`、`messages`（首 8 + 尾 8 条，每条
+  `{index, role, bytes, sha256, head}`：`sha256` 是 `json.write(msg)` 的 64 位
+  hex，`head` 是该串前 120 字符）、`messages_omitted`、`tool_count`、`tools`
+  （最多 64 个名字）、`head`（请求体前 1024 字符），请求体原文不进 payload、
+  **不挂 `truncated`**）——相邻两次请求逐条比 `sha256` 就能看出新增/变化的消息；
+  其余超限事件照旧把字符串剪到 10000 字节并加 `truncated:true`；摘要后仍超
+  预算也回落同一 clip 路径。22KB 级请求体逐字保留（run a1796829333808 的旧
+  截断口径已回退）。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 第三路即时事件（idle
   skip、compact 错误/ask、manual no-op）用 `I`。
-- **R8.16** ai6 业务目录 32 名（含 `actor_spawn`，`tool_call_delta` 默认关），
-  组 `llm/tool/event/log` 按生产实际 emit 裁剪；runtime 组 `sched/gc` 单独
-  登记，**不并入目录**，故 `all/default/on` 不会把 runtime 打开，只有显式
-  点名才开。
+- **R8.16** ai6 业务目录 32 名（含 `actor_spawn`），组 `llm/tool/event/log`
+  按生产实际 emit 裁剪；**出厂默认集 = 目录去掉 `text_delta`/`thinking_delta`/
+  `tool_call_delta` 与 `llm_response_json`**（对齐原版 `defaultEnabledEvents`：
+  三 delta 注释掉、`llm_request_json` 开、`llm_response_json` 不在默认集），
+  其余（含 `llm_request_json`、`log:info/warn/error`）默认开；runtime 组
+  `sched/gc` 单独登记，**不并入目录**，故 `all/default/on` 不会把 runtime
+  打开，只有显式点名才开。被默认集排除的事件仍在目录里，`enable` 可开。
 - **R8.17** 事件镜像：`turn_start`/`turn_end`/`tool_execution_start`/
   `tool_execution_end`/`error`/`compaction_start`/`compaction_end` 为 `I` +
   category=event，fields 带自有字段，`turn_end` 镜像先于本 turn 的 `turn E`。
@@ -139,7 +150,9 @@ pub fn flush() -> Int                                         // 仅测试/关�
   category=tool；失败 dispatch 仍收 `tool_execution B/E` 与 `tool_end I`。
 - **R8.19** LLM 非 200 响应发 `llm_response_json`（kind ∈ api/rate_limit/
   reasoning_required/context_length），`I` + category=llm，fields
-  `error_type`/`http_error:true`/逐字 `json`，在 recover 之前发出。
+  `error_type`/`http_error:true`/逐字 `json`，在 recover 之前发出；该事件
+  **不在出厂默认集**（原版 `llm_response_json` 默认关），需要时
+  `/set trace-events enable llm_response_json`。
 - **R8.20** `llm_call` B 带 `model`/`provider`/`api`，E 带 `input_tokens`/
   `output_tokens`/`total_tokens`/`duration_ms` 及 prefix cache 字段。
 - **R8.21**（登记）`llm_call E` 的 `stop_reason`、prompt 计时/速率字段仍未发，
@@ -165,14 +178,17 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - 事件到达序 ≠ 因果序（runtime RUN 的 ts 在 run 结束时刻）；decoder 输出
   X span 时回推起点，并把 `spawn/send` 与同一 actor 后续 RUN 连成
   `flow_ids`，读侧最终按 ts 归并，允许局部乱序；不做全局因果序断言。
-- 单条事件 fields 序列化 >60 KiB 才剪字符串（10000 字节）+ `truncated:true`；
-  否则逐字保留。超过 sink payload 上限而不截断会被整条丢弃。
+- 单条事件 fields 序列化 >60 KiB 才改写 fields：`llm_request_json` 的可解析
+  请求体（顶层含 `messages`）走结构化摘要（R8.13），其余字符串剪到
+  10000 字节 + `truncated:true`；否则逐字保留。超过 sink payload 上限而不
+  截断会被整条丢弃。
 - sink 有界队列满/超大 payload 计 `dropped()`，不回压业务路径。
 
 ## 7. 验证
 
-L1（`make test-module M=trace`，20 个向量）：payload 键/相位/字段齐全、
-span 句柄 B/E 元数据、parent 容忍、动态 selector、log 桥、截断边界。
+L1（`make test-module M=trace`，21 个向量）：payload 键/相位/字段齐全、
+span 句柄 B/E 元数据、parent 容忍、动态 selector、log 桥、截断边界、
+超预算请求体的结构化摘要（`trace/llm-request-digest`）。
 
 L2/L3：
 
@@ -193,7 +209,7 @@ L2/L3：
 |---|---|
 | R8.1 / R8.2 / R8.3 / R8.4 / R8.5 / R8.6 / R8.7 / R8.8 / R8.9 | `trace/*` payload 断言 + `daily_smoke.sh#check-trace` |
 | R8.10 / R8.17 / R8.18 / R8.19 / R8.20 / R8.21 | `trace/events-toggle`, `trace/cancel-turn-pair`, `trace/write-fail`, `tests/deps_test.ta#W11T3B` |
-| R8.11 / R8.12 / R8.13 / R8.14 / R8.16 | `trace/events-toggle`, `deps/trace-events-settings`, `trace/log-bridge`, `trace/oversize-field`, `trace/field-verbatim` |
+| R8.11 / R8.12 / R8.13 / R8.14 / R8.16 | `trace/events-toggle`, `deps/trace-events-settings`, `trace/log-bridge`, `trace/oversize-field`, `trace/field-verbatim`, `trace/llm-request-digest` |
 | R8.23 / R8.24 / R8.26 / R8.27 | 退役；历史来源仍登记在 `tests/ORIGIN.md` |
 | R8.28 | `agent/llm-response-json`（错误路径补 `llm_call E` span） |
 

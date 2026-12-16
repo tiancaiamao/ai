@@ -118,6 +118,14 @@ answers with a JSON-RPC error *and* an `agent_message_chunk` carrying the same
 reason as text, because interactive clients render chunks but drop request
 errors.
 
+Because a command always answers with exactly one of those frames, TinyActor's
+`ai send` — even without `--wait` — waits up to 2s for it when the prompt text
+is a slash command, so a command failure surfaces as a non-zero exit instead of
+a printed acknowledgement; plain prompt text is still fire-and-forget. Go's
+`ai send` exits as soon as the frames are written, so it prints the
+acknowledgement for a failed command. This is a TinyActor-only improvement
+(see `6/docs/modules/10-acp.md` R10.32); the wire frames are identical.
+
 ## Error handling
 
 Errors use standard JSON-RPC error responses. Streaming failures and diagnostics are exposed through the `_error` ACP session update.

@@ -108,6 +108,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | R10.29 | 连接、握手、请求等待均有上限，超时返回可读错误并关闭连接，不静默挂起 | `acp/client-bounded-wait` |
 | R10.30 | `run.json` 增补 `session`（D15），`serve` 写 `session-<id>-<createdAt>`，`ai acp` 写注册时的活动 sid；其余 G3.1 字段差异见 `tests/ORIGIN.md` | `ctl/run-json-session-field` |
 | R10.31 | 客户端写帧失败（`0/-1`）不得当成成功：`send` 的 `session/new` / `session/prompt` 非零退出、原版文案 `error sending message: write <stage> failed` 且不打印成功 ack；`watch` 的 `session/load` 与 `kill` 的 `session/cancel` 同样返回非零并给出可读错误 | `acp/send-write-failure`, `ctl/kill-acp-write-failure` |
+| R10.32 | 非 `--wait` 的 slash 文本（trim 后首字符 `/`）不得 fire-and-forget：开 2s 短窗读回 server 必回的那一帧——result → ack `message sent to run <id>` 一次 + exit 0；error（`CommandFail`）→ 不打印 ack、`error.message` 逐字进 stderr、exit 1；短窗无帧才回落 fire-and-forget（ack 一次 + exit 0）。非 slash 非 `--wait` 仍写完帧即收口；`--wait` 不因 result 帧收敛（见 `acp/send-wait-turn-end`） | `acp/send-slash-reply`, `acp/send-nonwait-fire-and-forget` |
 
 ## 5. 行为规则
 

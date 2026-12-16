@@ -34,6 +34,8 @@ const JSONRPC_VERSION = "2.0"
 const LOAD_REQUEST_ID = 2
 const NEW_REQUEST_ID = 2
 const PROMPT_REQUEST_ID = 1
+// P1-1：slash 命令读回帧的短窗（ms）。server 侧 slash 必回一帧，2s 足够。
+const SLASH_REPLY_WINDOW_MS = 2000
 const HANDSHAKE_REQUEST_ID = 1
 
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
@@ -446,6 +448,21 @@ pub fn watch(c, sid, follow, timeout, deps, from_seq) {
   observer
 }
 
+// ---- P1-1：slash 命令的短窗回执 ----
+
+// slash 文本（trim 后首字符 `/`）：server 侧必然回一帧——`CommandOk` → result，
+// `CommandFail` → error（modules/acp/protocol.ta slash_messages）。
+fn is_slash_text(text) {
+  let t = str.trim(text)
+  str.length(t) > 0 && str.char_at(t, 0) == 47
+}
+
+// 原版 send.go:88 的入队确认，逐字。
+fn send_ack(deps, run_id) {
+  let _ = ctl.deps_output(deps)(str.concat("message sent to run ", run_id))
+  0
+}
+
 fn summary_text(lines, text) {
   list.foldl(fn(acc, line) {
     match ctlprotocol.decode_update(line) {
@@ -506,7 +523,8 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
     AcpStart(start_sid) -> {
       // 非 --wait 的帧在 send_start 里同步写完（原版 requestAsync 写完即返回），
       // 这里只给 --wait 写帧并续读；非等待模式立即 done，不消费 prompt result。
-      if wait {
+      // P1-1 例外：非 --wait 的 slash 文本开短窗读回 result/error，读完即收口。
+      if wait || is_slash_text(text) {
         let write = fn(frame) { conn.write_line(c, frame) }
         let reason = prompt_write_error(write, start_sid, text)
         if str.length(reason) > 0 {
@@ -534,6 +552,13 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
         let _ = send_finish(deps, c, timer_ms, 1, msg, printed, text, summary)
         send_loop(deps, c, timer_ms, seq, 1, true, msg, printed, text, summary,
           sid, run_id, wait)
+      } else if is_result_for(line, PROMPT_REQUEST_ID) && wait == false {
+        // P1-1：slash 命令成功回执（CommandOk）——补打印入队确认并收口。
+        // --wait 不在此列：result 帧不是 turn 结束（tests/vectors/acp/send-wait-turn-end）。
+        let _ = send_ack(deps, run_id)
+        let _ = finish_watch(deps, c, timer_ms, 0, printed)
+        send_loop(deps, c, timer_ms, seq, 0, true, "", printed, text, summary,
+          sid, run_id, wait)
       } else {
         match map_update(line, seq, false) {
           Mapped(lines, turn_end) -> {
@@ -560,6 +585,13 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
     ctlclient.ClientTick -> {
       if done {
         send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
+          sid, run_id, wait)
+      } else if wait == false {
+        // P1-1：slash 短窗到期仍无帧（未知名 slash / server 没回）→ 回落
+        // fire-and-forget：ack 一次、退出码 0，不再报成超时。
+        let _ = send_ack(deps, run_id)
+        let _ = finish_watch(deps, c, timer_ms, 0, printed)
+        send_loop(deps, c, timer_ms, seq, 0, true, "", printed, text, summary,
           sid, run_id, wait)
       } else {
         let _ = stop_timer(deps, timer_ms)
@@ -597,9 +629,14 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
 }
 
 pub fn send_start(c, sid, text, wait, summary, run_id, deps) {
-  let timer_ms = ctlclient.timeout_ms("4m")
-  // 非 --wait 不依赖 TurnEnd / JSON-RPC result：写完帧即可收口退出。
-  let done = wait == false
+  // P1-1：非 --wait 的 slash 文本（`/abort` 等）等 2s 短窗读回 result/error，
+        // server 回的 CommandFail 才能据实非零退出，而不是打印假 ack；短窗无帧才回落
+  // fire-and-forget。非 slash 的普通 prompt 仍写完帧即收口（向量
+  // tests/vectors/acp/send-nonwait-fire-and-forget）。
+  let slash = wait == false && is_slash_text(text)
+  let timer_ms = if slash { SLASH_REPLY_WINDOW_MS } else { ctlclient.timeout_ms("4m") }
+  // 非 --wait（且非 slash）不依赖 TurnEnd / JSON-RPC result：写完帧即可收口退出。
+  let done = wait == false && slash == false
   let actor = spawn(fn {
     send_loop(deps, c, timer_ms, 1, 0, done, "", nil, text, summary, sid,
       run_id, wait)
@@ -611,7 +648,7 @@ pub fn send_start(c, sid, text, wait, summary, run_id, deps) {
       // 写失败走 actor 收口：不打印成功 ack，由 CLI 以原版文案非零退出。
       let _ = send(actor, AcpWriteFailed(reason))
     } else {
-      let _ = ctl.deps_output(deps)(str.concat("message sent to run ", run_id))
+      let _ = if slash { 0 } else { send_ack(deps, run_id) }
       let _ = send(actor, AcpStart(sid))
     }
   } else { let _ = send(actor, AcpStart(sid)); 0 }

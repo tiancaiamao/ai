@@ -1,0 +1,42 @@
+{
+  "id": "acp/send-slash-reply",
+  "module": "acp",
+  "source": "设计契约 docs/design/2026-12-16-runaway-and-trace-fixes.md P1-1（`ai send --id X /abort` 在无活动 turn 时 server 回 CommandFail，CLI 却打印 message sent to run 并 exit 0——失败被吞）+ 原版帧形 pkg/protocol/acp.go:545-575（slash 必回一帧：CommandOk → agent_message_chunk + {stopReason:end_turn}，CommandFail → /<name> failed: chunk + JSON-RPC error）+ ai6 帧源 modules/acp/protocol.ta slash_messages；契约 docs/modules/10-acp.md §17 R10.32。ai6 此前非 --wait 写完帧即 done、不读这两帧；本向量是 ACP 路径修复后的正/负向量，非与旧实现等价",
+  "normalize": [],
+  "input": {
+    "sid": "sid",
+    "run_id": "run-1",
+    "window_ms": 2000,
+    "cases": [
+      {
+        "name": "slash ok",
+        "text": "/abort",
+        "reply": "ok",
+        "chunk": "{\n  \"status\": \"aborting\"\n}",
+        "message": ""
+      },
+      {
+        "name": "slash fail",
+        "text": "/abort",
+        "reply": "error",
+        "chunk": "",
+        "message": "/abort failed: agent is not streaming"
+      },
+      {
+        "name": "slash window expired",
+        "text": "/compact",
+        "reply": "none",
+        "chunk": "",
+        "message": ""
+      }
+    ]
+  },
+  "expect": {
+    "ack": "message sent to run run-1",
+    "ok_exit_code": 0,
+    "fail_exit_code": 1,
+    "expired_exit_code": 0,
+    "pending_before_reply": true,
+    "ack_count": 1
+  }
+}
