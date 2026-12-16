@@ -1243,6 +1243,27 @@ fn run_model_slash_switch_live_deps() {
       js(e, "second_body_model", ""))
 }
 
+// run6 实测回归（tests/ORIGIN.md「C 批」条）：ACP steer 路径取 sid 不得吃掉邮箱里
+// 排队的消息。旧实现 acp_current_sid 是裸 recv()，steer 时队首 TurnEventValue 被当成
+// sid 读走 → 事件丢一条 + Prompt.sessionId 非字符串 → llm 侧不带
+// x-opencode-session → opencode MissingSessionID（run a1797425511300-23178-1）。
+fn run_sid_cell_steal_guard() {
+  let id = "acp/sid-cell-selective-recv"
+  let cell = main.acp_sid_cell_new(SID)
+  // 预塞外来消息：与 steer 时邮箱里排着 TurnEventValue / 别家投递同形。
+  let _ = send(self(), 4242)
+  let _ = send(self(), "/acp/foreign")
+  let sid = main.acp_sid_cell_get(cell)
+  let f1 = receive { n -> n }
+  let f2 = receive { s -> s }
+  let _ = main.acp_sid_cell_set(cell, "sid-rotated")
+  let sid2 = main.acp_sid_cell_get(cell)
+  e_str(id, "取到 cell 自身 sid（不吃队首外来消息）", sid, SID) +
+    e_int(id, "外来 int 仍留在邮箱", f1, 4242) +
+    e_str(id, "外来 string 仍留在邮箱", f2, "/acp/foreign") +
+    e_str(id, "SetSid 后取到新值", sid2, "sid-rotated")
+}
+
 fn main() {
     let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
     run_skill_prompt_expansion() + run_slash_last_line_conditions() +
@@ -1250,9 +1271,9 @@ fn main() {
     run_queued_actor_continuity() + run_cancel_same_actor() +
     run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
         run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
-    run_model_slash_switch_live_deps()
+    run_model_slash_switch_live_deps() + run_sid_cell_steal_guard()
   if failures == 0 {
-    print("acp wiring: PASS (18 real-agent scenarios)")
+    print("acp wiring: PASS (18 real-agent scenarios + 1 sid-cell guard)")
 
     0
   } else {

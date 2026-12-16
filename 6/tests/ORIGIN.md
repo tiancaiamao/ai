@@ -2948,3 +2948,18 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 - **非 slash 文本在忙时被 busy-mode `reject` 拒绝的 error 帧仍被吞**：fire-and-forget 契约下非 slash 写完帧即退出，读不到该帧；要修得改 `done_before_ack` 契约本身，另开任务。
 
 - 短窗是 hit 后的 2s 固定窗（不重试、不轮询）；server 真要 >2s 才回 slash 帧（当前不会）时，行为退回 fire-and-forget 并打印 ack，即回到修改前的可观测面。
+
+## C 批（`fix/ta-acp-current-sid-steal`）—— ACP steer 取 sid 不再吞邮箱里排队的消息
+
+实测锚点：run `a1797425511300-23178-1`（`ai run6`，opencode `deepseek-v4.1-flash`）。`~/project/tinyactor/tools/trace_decode ~/.ai/runs/a1797425511300-23178-1/trace-000001.bin` 解码（522 行）：第 1–3 个 `prompt` 事件的 `traceId = session-a1797425511300-23178-1-1797425511374`，第 4 个（`~/.ai/runs/...` 那条）`traceId = ""`，其 `llm_response_json` 即 `MissingSessionID`（"Request is missing x-opencode-session and cannot be routed efficiently"）。时间线：第 3 个 prompt 的 turn 在流式输出中被 `turn_end reason=cancelled`（`ts=1797425992`），同一秒第 4 个 prompt 进来 → ACP `busy → steer` 分支（`modules/acp/server.ta handle_prompt`，默认 `streamingBehavior=steer` → `steer_agent → rt_cancel + rt_enqueue`）。
+
+根因：`src/main.ta acp_current_sid` 旧实现是 `send(sids, GetSid(self()))` + 裸 `recv()`。它的调用点是 ACP server actor 的 `enqueue` 闭包（`src/main.ta acp_runtime_with_registry`），steer 时该 actor 邮箱里正排着刚 cancel 的 turn 的 `TurnEventValue`，裸 `recv()` 把队首当 sid 读走 —— 事件丢一条，且 `types.Prompt` 的 `sessionId` 成了非字符串标签值；`modules/llm/client.ta auth_headers` 判 `str.length(session_id) > 0`，而 `str_length` 对非字符串返回 0（`vendor/tinyactor/lib/str.c:127`）→ 请求不带 `x-opencode-session` → MissingSessionID（`traceId` 取同一个 `sessionId`，故同一轮 trace 里显示为空串）。空闲 prompt 走 `handle_prompt → start_prompt`（sid 取 ACP `State`），不经该路径 —— 所以前 3 条 prompt 没事。Go 版 `GetSessionID` 是闭包取变量、不经 actor 邮箱，无此缺陷（TA 独有，非偏离）。
+
+改法（与 `src/deps.ta once_get` 的 W16 同形：带标签回应 + 选择性 receive）：`GetSid` 应答改成 `SidValue(sid)`，`acp_current_sid` 用 `receive { SidValue(sid) -> sid }`；新增 `pub fn acp_sid_cell_new/set/get` 作测试入口（同 `deps.sid_box_new` 形制）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `acp/sid-cell-selective-recv`（内联，非 JSON 向量） | 实测（run `a1797425511300-23178-1` trace）+ 规格推导（W16 `once_get` 已登记的选择性 receive 契约） | 调用方邮箱里预塞 int + string 两条外来消息，`acp_sid_cell_get` 仍取到 cell 自身的 sid，两条外来消息按原序留在邮箱；`acp_sid_cell_set` 后再取到新值 | 无 | 4 条：sid 等值、外来 int 留在邮箱、外来 string 留在邮箱、SetSid 生效。变异（把 `acp_current_sid` 改回裸 `recv()`）实测 3 条红、exit 2（`/tmp/red_acp_wiring.log`） | `tests/acp_wiring_test.ta#run_sid_cell_steal_guard` |
+
+未在本批处理的同类疑点（裸 `recv()` 在调用方 actor 上下文里等指定应答，邮箱有排队消息时同源可踩；本轮未触发、未验证，列此备案）：`src/deps.ta:287 agent_deps_current`（同样在 ACP server actor 的 `start_turn` 闭包里被调用）、`src/deps.ta:705 api_key_get`、`src/deps.ta:1161`、`src/deps.ta:2632`、`src/deps.ta:2719`、`src/deps.ta:3013`、`src/deps.ta:3365`、`src/deps.ta:3803`、`src/main.ta:2333 acp_history_wait`（有 catch-all 自旋，形式不同）。

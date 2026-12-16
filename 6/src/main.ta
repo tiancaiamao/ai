@@ -2050,22 +2050,35 @@ pub fn acp_prompt_text(cmd_deps, text) {
 
 type SetSid { SetSid(sid : String) }
 type GetSid { GetSid(reply : Pid) }
+// W16 同款：GetSid 的应答必须是专用标签类型，调用方才能选择性 receive。
+type SidValue { SidValue(sid : String) }
 type Closed { Closed }
 
 fn acp_sid_loop(current) {
   receive {
     SetSid(sid) -> acp_sid_loop(sid)
     GetSid(reply) -> {
-      let _ = send(reply, current)
+      let _ = send(reply, SidValue(current))
       acp_sid_loop(current)
     }
   }
 }
 
+// W16：带标签回应 + 选择性 receive。调用点是 ACP server actor 的 enqueue 闭包
+// （steer / follow-up 路径）：旧实现裸 recv() 会把邮箱里排队的 TurnEventValue 当
+// sid 读走 —— 事件丢一条，且 Prompt.sessionId 成了非字符串；llm 侧
+// str.length(sid)==0 便不带 x-opencode-session → opencode 报 MissingSessionID
+// （run a1797425511300-23178-1 实测，见 tests/ORIGIN.md）。
 fn acp_current_sid(sids) {
   let _ = send(sids, GetSid(self()))
-  match recv() { sid -> sid }
+  receive { SidValue(sid) -> sid }
 }
+
+// 测试入口（acp_wiring_test）：与生产同款 sid cell，用来在调用方邮箱预塞外来消息
+// 验证选择性 receive。
+pub fn acp_sid_cell_new(initial) { spawn(fn { acp_sid_loop(initial) }) }
+pub fn acp_sid_cell_set(cell, sid) { let _ = send(cell, SetSid(sid)); 0 }
+pub fn acp_sid_cell_get(cell) { acp_current_sid(cell) }
 
 fn acp_models(cfg) {
   match cfg {
