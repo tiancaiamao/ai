@@ -476,6 +476,64 @@ fn run_toggle(v, path) {
   }, strs_of(e, "results"))
 }
 
+// ring-safe-payload：护栏。tinyactor 的 trace 环每 worker 64 KiB
+// （src/trace.c TRACE_QUEUE_CAP），跨环记录还要多占 `cap - off` 的 pad，只有
+// off >= total 才装得下 → total > 32768（环的一半，含 16 字节记录头）会被
+// enqueue 按概率丢弃。这里钉住 types.to_payload 的最坏情况：fields 恰好吃满
+// max_event_bytes 时 payload 不得越过 max_payload_bytes()。
+fn rep(n, unit) { str.join(list.map(fn(_) { unit }, list.range(0, n)), "") }
+
+// ring_fields：序列化恰好 n 字节的 fields。每字段 `"kNNNN":"<len 个 x>"` 加分隔
+// 逗号固定占 11 字节，加花括号 2 → 总字节 = 1 + 11k + Σlen，余数补在末字段的值上。
+// 键数收在 32：json.write 是平方级拼接，914 个小字段实测吃满 70 MB arena 直接 'oom。
+// 单字段 < max_field_chars(10000)，超预算分支剪不动值，所以那里钉的是 truncated 标记。
+fn ring_fields(n) {
+  let k = 32
+  let extra = n - (1 + 11 * k)
+  let base = extra / k
+  let rest = extra - base * k
+  dict.str_from_list(list.map(fn(i) {
+    let len = if i == k - 1 { base + rest } else { base }
+    dict.Entry(str.concat("k", str.pad_start(str.from_int(i), 4, 48)),
+      json.JStr(rep(len, "x")))
+  }, list.range(0, k)))
+}
+
+fn ring_event(input, fields) {
+  types.event(js(input, "ts", ""), js(input, "name", ""), js(input, "phase", ""),
+    js(input, "traceId", ""), js(input, "spanId", ""),
+    js(input, "parentSpanId", ""), js(input, "category", ""), fields)
+}
+
+fn run_ring_safe_payload(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let budget = ji(input, "fields_budget", 0)
+  let ev = ring_event(input, ring_fields(budget))
+  let f = json.object_get(payload(ev), "fields")
+  // f 已经是 Json（parse 出来的对象）：再包一层 JObj 会写成 "{}"（实测 2 字节）。
+  let fields_len = str.length(json.write(f))
+  let payload_len = str.length(payload_text(ev))
+  let over = json.object_get(payload(ring_event(input, ring_fields(budget + 1))),
+    "fields")
+  let tr = json.object_get(over, "truncated")
+  vec_bool(v, path, "at budget: fields verbatim", present(f, "truncated"),
+    jb(e, "truncated_at_budget", true)) +
+    vec_int(v, path, "at budget: fields bytes", fields_len,
+      ji(e, "fields_bytes", -1)) +
+    vec_int(v, path, "max_payload_bytes", types.max_payload_bytes(),
+      ji(e, "max_payload_bytes", -1)) +
+    vec_int(v, path, "ceiling + record header", types.max_payload_bytes() + 16,
+      ji(e, "ring_half_bytes", -1)) +
+    vec_bool(v, path, "at budget: payload within ceiling",
+      payload_len <= types.max_payload_bytes(), true) +
+    vec_bool(v, path, "event shell within margin",
+      payload_len - fields_len <= ji(e, "shell_bytes_max", 0), true) +
+    vec_bool(v, path, "over budget: clip path",
+      json.is_bool(tr) && json.bool_value(tr),
+      jb(e, "truncated_over_budget", false))
+}
+
 fn run_vector(path, run) {
   let v = harness.load_vector(path)
   let shape = json.is_object(json.object_get(v, "input")) &&
@@ -496,6 +554,7 @@ fn main() {
     run_vector("tests/vectors/trace/field-verbatim.json", run_field) +
     run_vector("tests/vectors/trace/near-limit-field.json", run_field) +
     run_vector("tests/vectors/trace/llm-request-digest.json", run_request_digest) +
+    run_vector("tests/vectors/trace/ring-safe-payload.json", run_ring_safe_payload) +
     run_vector("tests/vectors/trace/deterministic.json", run_deterministic) +
     run_vector("tests/vectors/trace/span-parent.json", run_ops) +
     run_vector("tests/vectors/trace/span-prune.json", run_ops) +
@@ -511,7 +570,7 @@ fn main() {
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events)
   if failures == 0 {
-    print("trace: PASS (21 vectors)")
+    print("trace: PASS (22 vectors)")
     0
   } else {
     print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))

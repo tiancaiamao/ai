@@ -21,7 +21,8 @@ R8.11/R8.12/R8.13/R8.14/R8.16/R8.17/R8.18/R8.19/R8.20 的事件语义继续有�
 
 review #501 后续修正：`types.ta` 的截断阈值从 1 MiB 下调到 60 KiB（低于
 `src/trace.c` 约 64 KiB 的 payload 上限），新增 `trace/near-limit-field`
-回归；`trace/events-toggle` 增加 runtime op，覆盖 `all/on` 不隐式开 runtime、
+回归；阈值后来再从 60 KiB 下调到 32 KiB（环的一半，见「环安全上限」一节），
+新增 `trace/ring-safe-payload` 护栏；`trace/events-toggle` 增加 runtime op，覆盖 `all/on` 不隐式开 runtime、
 显式 `enable sched` 才进 `runtime_enabled()`、`disable/off` 再关的双层门。
 
 ## W9-2：L3 E2E env 读取点契约（G9.2）
@@ -2903,15 +2904,44 @@ assistant 消息在 `processToolCalls` **之前**就进 `RecentMessages`），�
 
 实测锚点：`~/.ai/runs/a1797400602728-98482-1/trace-*.bin` 解码，每条 `llm_request_json` `bytes=125380`、`json` 长度 9932、`truncated=true` —— 10K clip 让 system prompt 之后的 messages/tools 全丢，相邻两次请求没法 diff（施工单验收要的正事）。
 
-改法（DECISIONS D-1 选 b）：`types.normalize_fields` 在 fields 序列化 >`max_event_bytes`(60000) 时，若 `json` 是可解析 JSON 且顶层有 `messages` 数组 → 换成结构化摘要（去掉 `json`，保留 `bytes`/`actor_pid` 等原字段，加 `digest:"llm_request_v1"`/`body_bytes`/`body_sha256`/`model`/`message_count`/`messages`（首 8+尾 8 条，每条 `{index, role, bytes, sha256, head}`）/`messages_omitted`/`tool_count`/`tools`（≤64 个名字）/`head`（请求体前 1024 字符）），**不挂 `truncated`**；摘要本身仍超预算、或 `json` 不是请求体（`raw` 类字段）→ 回落原 clip 路径。`head`/`messages[].head` 按 rune 切（`str.char_slice`），不切半个 UTF-8。
+改法（DECISIONS D-1 选 b）：`types.normalize_fields` 在 fields 序列化 >`max_event_bytes`（当时 60000，现 32000，见下「环安全上限」）时，若 `json` 是可解析 JSON 且顶层有 `messages` 数组 → 换成结构化摘要（去掉 `json`，保留 `bytes`/`actor_pid` 等原字段，加 `digest:"llm_request_v1"`/`body_bytes`/`body_sha256`/`model`/`message_count`/`messages`（首 8+尾 8 条，每条 `{index, role, bytes, sha256, head}`）/`messages_omitted`/`tool_count`/`tools`（≤64 个名字）/`head`（请求体前 1024 字符）），**不挂 `truncated`**；摘要本身仍超预算、或 `json` 不是请求体（`raw` 类字段）→ 回落原 clip 路径。`head`/`messages[].head` 按 rune 切（`str.char_slice`），不切半个 UTF-8。
 
 | 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 
 |---|---|---|---|---|---|
 
-| `trace/llm-request-digest` | 规格推导 + R8.13 + 实测 run `a1797400602728-98482-1`；`body_sha256` / `messages[0].sha256` / `messages[120].sha256` 由 python `hashlib` 对 `json.dumps(sort_keys=True, separators=(',',':'))` 独立算出（跨实现钉 TA `json.write` 字节口径） | 120 条 1024 字节消息 + 80 工具的请求体（129359 字节）→ 摘要字段：`messages` 16 条（index 0..7 + 112..119）、`messages_omitted`=104、`tools` 64 个、`tool_count`=80、`head` 1024 字符；追加一条 message 的相邻请求 `message_count`=121 / `body_sha256` 变 / 尾条 index=120 且 sha 变 / 首条 sha 不变（可 diff）；小请求体（2 条 240 字节消息）仍逐字保留 `json` | 无（数值/哈希逐个钉死） | 31 条断言：摘要字段全量比对、`json` 已丢弃、`truncated` 不出现、fields 序列化 ≤60000（事件预算）、追加请求可按 sha 定位新增消息、小请求体 verbatim（`json` 长度 695 + sha 相符、无 `digest`/`truncated`） | `tests/trace_test.ta#run_request_digest` |
+| `trace/llm-request-digest` | 规格推导 + R8.13 + 实测 run `a1797400602728-98482-1`；`body_sha256` / `messages[0].sha256` / `messages[120].sha256` 由 python `hashlib` 对 `json.dumps(sort_keys=True, separators=(',',':'))` 独立算出（跨实现钉 TA `json.write` 字节口径） | 120 条 1024 字节消息 + 80 工具的请求体（129359 字节）→ 摘要字段：`messages` 16 条（index 0..7 + 112..119）、`messages_omitted`=104、`tools` 64 个、`tool_count`=80、`head` 1024 字符；追加一条 message 的相邻请求 `message_count`=121 / `body_sha256` 变 / 尾条 index=120 且 sha 变 / 首条 sha 不变（可 diff）；小请求体（2 条 240 字节消息）仍逐字保留 `json` | 无（数值/哈希逐个钉死） | 31 条断言：摘要字段全量比对、`json` 已丢弃、`truncated` 不出现、fields 序列化 ≤32000（事件预算）、追加请求可按 sha 定位新增消息、小请求体 verbatim（`json` 长度 695 + sha 相符、无 `digest`/`truncated`） | `tests/trace_test.ta#run_request_digest` |
 
-有意偏离/限制：Go 的 `llm_request_snapshot` 只在 `pkg/traceevent/config.go` 声明、无 emit 点（施工单 P0-3 明令别照抄），本摘要字段是 ai6 自有契约；只保留首 8 + 尾 8 条消息摘要（2640 条全量逐条带 sha 会撑破 60 KiB 事件预算，中段消息只能靠 `body_sha256` + 相邻两次的 `messages_omitted` 差异推断）。`trace/field-verbatim`（22KB 逐字）、`trace/near-limit-field`（70KB `raw` 字段剪到 10000 + `truncated:true`）、`trace/oversize-field` 三条既有向量口径不变（它们的超限字段不是 `json` 请求体，走原 clip 路径）。
+有意偏离/限制：Go 的 `llm_request_snapshot` 只在 `pkg/traceevent/config.go` 声明、无 emit 点（施工单 P0-3 明令别照抄），本摘要字段是 ai6 自有契约；只保留首 8 + 尾 8 条消息摘要（2640 条全量逐条带 sha 会撑破事件预算，中段消息只能靠 `body_sha256` + 相邻两次的 `messages_omitted` 差异推断）。`trace/field-verbatim`（22KB 逐字）、`trace/near-limit-field`（70KB `raw` 字段剪到 10000 + `truncated:true`）、`trace/oversize-field` 三条既有向量口径不变（它们的超限字段不是 `json` 请求体，走原 clip 路径）。
+
+### 环安全上限：`max_event_bytes` 60000 → 32000（`fix/ta-trace-record-ceiling`）
+
+来源：实测 run `a1797427714702-15327-1`（`~/.ai/runs/.../trace-000001.bin` 经
+`vendor/tinyactor/tools/trace_decode` 解码）——17 条 `llm_request_json` 里丢了 3 条，
+落盘的 14 条都是摘要路径（~6 KiB），丢失的 3 条是 34/43/53 KiB 的**逐字**请求体，
+都还在 `max_payload`（65520）之下，说明 `enqueue` 的 payload 上限不是唯一关口。
+
+原源码：`vendor/tinyactor/src/trace.c` `enqueue()`（`:126-186`）/`TRACE_QUEUE_CAP`
+（`:60` = `1u<<16`，每 worker 64 KiB 字节环）/`TRACE_REC_HDR`（`:56` = 16）。
+跨环记录 `reserve = total + (cap - off)`，`h - tail + reserve > cap` 即 drop；环排空时
+`h - tail == off`，条件退化成 `total > off` —— 也就是**任何 total > 环一半的记录只有
+概率存活**（off ≥ total 才装得下），与 payload 是否超 `max_payload` 无关。
+`total = 16 + payload`，故 `payload ≤ 32752` 恒不丢。
+
+改法：`types.ta` 的 `max_event_bytes` 60000 → 32000（events 壳
+`name/phase/cat/ts/traceId/spanId/parentSpanId` 在 fields 之上实测 < 512 字节，
+`32000 + 512 + 16 < 32768`），并新增 `types.max_payload_bytes()` = 32752 作为
+payload 绝对上限的单一真源。摘要/逐字/clip 三条路径本身不变（摘要 ~6 KiB、
+22 KiB 请求体仍逐字、超大字段仍剪到 10000 + `truncated:true`）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `trace/ring-safe-payload` | 原源码 `src/trace.c:126-186`（`reserve`/drop 条件）+ 实测 run `a1797427714702-15327-1`（3/17 drop，34–53 KiB）+ 规格推导（`types.max_event_bytes` 的推导式） | fields 序列化恰好 32000 字节的多字段事件（914 个字段，走逐字路径）→ `to_payload` ≤ `max_payload_bytes()`=32752，事件壳 ≤ 512 字节；fields 32001 字节 → 已走 clip 路径（`truncated:true`） | 无（阈值/上限/壳预算逐个钉死） | 7 条断言：`max_payload_bytes()`=32752、`+16`=环一半 32768、恰好吃满预算时 fields 原样且无 `truncated`、payload ≤ 32752、壳字节 ≤ 512、超 1 字节即 `truncated:true` | `tests/trace_test.ta#run_ring_safe_payload` |
+
+限制（如实记）：`clipped` 只剪「超过 `max_field_chars` 的字符串字段」，所以一个字段多而
+小的超预算事件（每个字段都 < 10000）剪完仍可能 > 32752 —— 该兜底路径给不出硬上限。
+现网唯一会撑大 fields 的 emit 点是 `llm_request_json`（走摘要路径，~6 KiB），
+`trace/ring-safe-payload` 只钉「fields ≤ 预算 → payload ≤ 环一半」这条实证不变量。
 
 ### P0-4 · 出厂默认事件集对齐 Go（R8.4 / R8.16 / R8.19）
 

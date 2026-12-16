@@ -1,0 +1,24 @@
+{
+  "id": "trace/ring-safe-payload",
+  "module": "trace",
+  "source": "实测 + 原源码：tinyactor src/trace.c enqueue()（TRACE_QUEUE_CAP=1u<<16，TRACE_REC_HDR=16，跨环记录 reserve = total + (cap - off)，h - tail + reserve > cap 即 drop）→ total ≤ 32768 恒不丢，> 32768 按 off 概率丢；实测 run a1797427714702-15327-1 的 17 条 llm_request_json 丢了 3 条（34–53 KiB 逐字请求体）。规格推导：fields ≤ max_event_bytes(32000) 时 to_payload ≤ max_payload_bytes(32752)。",
+  "normalize": [],
+  "input": {
+    "ts": "1795219200000000",
+    "name": "llm_request_json",
+    "phase": "I",
+    "traceId": "session-a1797434727219-39423-34-999999999999",
+    "spanId": "a1797434727219-39423-34",
+    "parentSpanId": "a1797434727219-39423-33",
+    "category": "llm",
+    "fields_budget": 32000
+  },
+  "expect": {
+    "fields_bytes": 32000,
+    "max_payload_bytes": 32752,
+    "ring_half_bytes": 32768,
+    "shell_bytes_max": 512,
+    "truncated_at_budget": false,
+    "truncated_over_budget": true
+  }
+}
