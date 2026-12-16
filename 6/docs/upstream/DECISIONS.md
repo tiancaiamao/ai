@@ -178,3 +178,27 @@ ai6 现状：只回放 WAL 给前端（`modules/acp/server.ta:151-175`），agen
 `agent/assistant-text-thinking` 覆盖）；P0-2 = 假 LLM 向量「连续同签名 7 次触发软反馈、第 3 轮硬中断；
 输出变化时不中断；周期 2/3 各一条」（`agent/tool-loop-guard-{consecutive,polling,pattern2,pattern3}`）。
 真实 run 复跑（步数下降）需真模型，本次未跑，属 opt-in 门。
+
+---
+
+## 增补（2026-12-16）：run-away turn 施工单 ta 侧三项取舍（P0-3 / P0-4 / P1-1）
+
+来源：`docs/design/2026-12-16-runaway-and-trace-fixes.md`（3 个跑疯 run 的复盘）。
+
+这几条不是「原版 vs ai6 文档分歧」，是实现时必须在两种修法里选一个，故补登记。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+
+|---|---|---|---|---|
+
+| D-1 | P0-3 `llm_request_json` 被 clip 到 10K（相邻请求无法 diff） | (a) 给 `llm_request_json` 单独抬上限／按 `bytes` 写旁路文件 + trace 里记 path+sha；(b) 超限时改发**结构化摘要**（逐条 message 的 index/role/sha256/head + tools 名） | **(b)** | (a) 撞两堵硬墙：tinyactor sink payload 上限 ~64 KiB（超限整条 drop，实测请求体 125–226 KiB 装不下），且 emit 点在 `modules/agent/**`（本轮禁改，旁路写文件要在那里加）。摘要体 ~5.7 KiB，落在事件预算内，且 `sha256` 足以做「新增哪条 / 哪条变了」的 diff |
+
+| D-2 | P0-4 默认事件集与 Go 不一致 | 改 `default_state()` vs 改 emit 点 | **改 `default_state()`**，排除 `text_delta`/`thinking_delta`/`tool_call_delta` + `llm_response_json` | emit 点不动（`modules/agent/**` 只按开关过滤），被排除的事件仍在目录里、`enable` 可开；对齐 `pkg/traceevent/config.go:241-283` defaultEnabledEvents |
+
+| D-3 | P1-1 `ai send /abort` 「骗人」 | (a) 让 CLI 在收 result 帧前无限等；(b) 对 slash 文本开一个短窗（2s）读回帧，非 slash 保持 fire-and-forget | **(b)** | (a) 会让普通 prompt 也等（`send-nonwait-fire-and-forget` 向量的 `frames_before_return:2` 契约作废）。slash 命令在 server 侧必然回一帧（`CommandOk` → result，`CommandFail` → error），短窗内无帧才回落 fire-and-forget；未知名 slash 同理回落 |
+
+P1-1 的另一半（turn 进行中 `/abort` 是否真停）若需改 agent 侧 cancel 路径，超出本轮 B 批允许范围，未改，登记在
+
+`tests/ORIGIN.md`「B 批」节的「已知限制」。`--wait /abort` 命中成功路径后仍等不到「完成」信号（result 帧不是 turn 结束，见
+
+`acp/send-wait-turn-end` 向量）→ 仍走既有超时，本次不改。

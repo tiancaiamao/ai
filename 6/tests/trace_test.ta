@@ -189,6 +189,138 @@ fn run_field(v, path) {
       jb(e, "truncated", false))
 }
 
+// 请求体夹具：messages[i] 的 content = pad_end("m"+i, chars, 'x')，
+// tools[i] 的名字 = "tool_"+i（与 tests/vectors/trace/llm-request-digest.json
+// 里由 python hashlib 独立算出的 body/sha256 逐字节对账）。
+fn req_body(model, nmsgs, chars, ntools) {
+  let msgs = list.map(fn(i) {
+    json.JObj(dict.str_from_list([
+      dict.Entry("role", json.JStr("user")),
+      dict.Entry("content", json.JStr(str.pad_end(str.concat("m", str.from_int(i)), chars, 120)))
+    ]))
+  }, list.range(0, nmsgs))
+  let tools = list.map(fn(i) {
+    json.JObj(dict.str_from_list([
+      dict.Entry("name", json.JStr(str.concat("tool_", str.from_int(i)))),
+      dict.Entry("description", json.JStr("d"))
+    ]))
+  }, list.range(0, ntools))
+  json.write(json.JObj(dict.str_from_list([
+    dict.Entry("model", json.JStr(model)),
+    dict.Entry("messages", json.JArr(msgs)),
+    dict.Entry("tools", json.JArr(tools))
+  ])))
+}
+
+fn req_event(input, body) {
+  types.event(js(input, "ts", ""), js(input, "name", ""), js(input, "phase", ""),
+    js(input, "traceId", ""), js(input, "spanId", ""), js(input, "parentSpanId", ""),
+    js(input, "category", ""), dict.str_from_list([
+      dict.Entry("bytes", json.JInt(str.length(body))),
+      dict.Entry("json", json.JStr(body)),
+      dict.Entry("actor_pid", json.JInt(7))
+    ]))
+}
+
+fn present(obj, key) { null?(json.object_get(obj, key)) == false }
+
+fn starts_with(s, prefix) { str.index_of(s, prefix) == 0 }
+
+fn digest_first(msgs) {
+  if list.length(msgs) > 0 { list.nth(msgs, 0) } else { json.JObj(dict.str_new()) }
+}
+
+fn digest_last(msgs) {
+  if list.length(msgs) > 0 {
+    list.nth(msgs, list.length(msgs) - 1)
+  } else { json.JObj(dict.str_new()) }
+}
+
+fn str_sha(text) {
+  match sha256.digest(text) {
+    option.Some(d) -> d
+    option.None -> ""
+  }
+}
+
+// R8.13（修订）：超预算请求体 → 结构化摘要（无 json / 无 truncated，且落在事件预算内）；
+// 追加一条 message 的相邻请求 → 首尾摘要可按 sha 定位变化；小请求体仍逐字保存。
+fn run_request_digest(v, path) {
+  let input = input_of(v)
+  let e = expect_of(v)
+  let model = js(input, "model", "")
+  let chars = ji(input, "message_chars", 0)
+  let big = req_body(model, ji(input, "message_count", 0), chars, ji(input, "tool_count", 0))
+  let big_ev = req_event(input, big)
+  let f = json.object_get(payload(big_ev), "fields")
+  let msgs = json.array_items(json.object_get(f, "messages"))
+  let first = digest_first(msgs)
+  let last = digest_last(msgs)
+  let tools = json.array_items(json.object_get(f, "tools"))
+  let first_tool = digest_first(tools)
+  let head = js(f, "head", "")
+  let first_head = js(first, "head", "")
+  let fields_text = json.write(json.JObj(types.normalize_fields(types.fields(big_ev))))
+  let more = req_body(model, ji(input, "message_count", 0) + 1, chars, ji(input, "tool_count", 0))
+  let gf = json.object_get(payload(req_event(input, more)), "fields")
+  let gmsgs = json.array_items(json.object_get(gf, "messages"))
+  let small = req_body(model, ji(input, "small_message_count", 0),
+    ji(input, "small_message_chars", 0), ji(input, "small_tool_count", 0))
+  let sf = json.object_get(payload(req_event(input, small)), "fields")
+  let small_json = js(sf, "json", "")
+  vec_str(v, path, "digest tag", js(f, "digest", ""), js(e, "digest", "")) +
+    vec_int(v, path, "body bytes", ji(f, "body_bytes", -1), ji(e, "body_bytes", -2)) +
+    vec_str(v, path, "body sha256", js(f, "body_sha256", ""), js(e, "body_sha256", "")) +
+    vec_int(v, path, "message count", ji(f, "message_count", -1), ji(e, "message_count", -2)) +
+    vec_int(v, path, "message digests len", list.length(msgs), ji(e, "messages_len", -1)) +
+    vec_int(v, path, "messages omitted", ji(f, "messages_omitted", -1),
+      ji(e, "messages_omitted", -2)) +
+    vec_int(v, path, "first index", ji(first, "index", -1), ji(e, "first_index", -2)) +
+    vec_int(v, path, "last index", ji(last, "index", -1), ji(e, "last_index", -2)) +
+    vec_str(v, path, "first role", js(first, "role", ""), js(e, "first_role", "")) +
+    vec_int(v, path, "first bytes", ji(first, "bytes", -1), ji(e, "first_bytes", -2)) +
+    vec_str(v, path, "first sha256", js(first, "sha256", ""), js(e, "first_sha256", "")) +
+    vec_int(v, path, "first head chars", str.char_length(first_head),
+      ji(e, "first_head_chars", -1)) +
+    vec_bool(v, path, "first head prefix",
+      starts_with(first_head, js(e, "first_head_prefix", "")), true) +
+    vec_int(v, path, "head chars", str.char_length(head), ji(e, "head_chars", -1)) +
+    vec_bool(v, path, "head prefix", starts_with(head, js(e, "head_prefix", "")), true) +
+    vec_int(v, path, "tools len", list.length(tools), ji(e, "tools_len", -1)) +
+    vec_int(v, path, "tool count", ji(f, "tool_count", -1), ji(e, "tool_count", -2)) +
+    vec_str(v, path, "first tool",
+      if json.is_string(first_tool) { json.string_value(first_tool) } else { "" },
+      js(e, "first_tool", "")) +
+    vec_bool(v, path, "json dropped", present(f, "json"), jb(e, "has_json", true)) +
+    vec_bool(v, path, "truncated absent", present(f, "truncated"),
+      jb(e, "has_truncated", true)) +
+    vec_bool(v, path, "digest within event budget",
+      str.length(fields_text) <= ji(e, "fields_bytes_max", 0), true) +
+    vec_int(v, path, "append message count", ji(gf, "message_count", -1),
+      ji(e, "append_message_count", -2)) +
+    vec_int(v, path, "append body bytes", ji(gf, "body_bytes", -1),
+      ji(e, "append_body_bytes", -2)) +
+    vec_str(v, path, "append body sha256", js(gf, "body_sha256", ""),
+      js(e, "append_body_sha256", "")) +
+    vec_int(v, path, "append last index", ji(digest_last(gmsgs), "index", -1),
+      ji(e, "append_last_index", -2)) +
+    vec_str(v, path, "append last sha256", js(digest_last(gmsgs), "sha256", ""),
+      js(e, "append_last_sha256", "")) +
+    vec_str(v, path, "append first sha256", js(digest_first(gmsgs), "sha256", ""),
+      js(e, "append_first_sha256", "")) +
+    vec_int(v, path, "append messages omitted", ji(gf, "messages_omitted", -1),
+      ji(e, "append_messages_omitted", -2)) +
+    vec_int(v, path, "small body bytes kept verbatim", str.length(small_json),
+      ji(e, "small_body_bytes", -1)) +
+    vec_str(v, path, "small body sha256", str_sha(small_json),
+      js(e, "small_body_sha256", "")) +
+    vec_bool(v, path, "small keeps json", present(sf, "json"), jb(e, "small_has_json", true)) +
+    vec_bool(v, path, "small has no digest", present(sf, "digest"),
+      jb(e, "small_has_digest", true)) +
+    vec_bool(v, path, "small not truncated", present(sf, "truncated"),
+      jb(e, "small_truncated", true))
+}
+
 fn run_deterministic(v, path) {
   let e = expect_of(v)
   let events = list.map(types.from_json, arr_of(input_of(v), "events"))
@@ -363,6 +495,7 @@ fn main() {
     run_vector("tests/vectors/trace/oversize-field.json", run_field) +
     run_vector("tests/vectors/trace/field-verbatim.json", run_field) +
     run_vector("tests/vectors/trace/near-limit-field.json", run_field) +
+    run_vector("tests/vectors/trace/llm-request-digest.json", run_request_digest) +
     run_vector("tests/vectors/trace/deterministic.json", run_deterministic) +
     run_vector("tests/vectors/trace/span-parent.json", run_ops) +
     run_vector("tests/vectors/trace/span-prune.json", run_ops) +
@@ -378,7 +511,7 @@ fn main() {
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events)
   if failures == 0 {
-    print("trace: PASS (20 vectors)")
+    print("trace: PASS (21 vectors)")
     0
   } else {
     print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))

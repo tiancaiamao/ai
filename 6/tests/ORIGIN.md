@@ -1968,9 +1968,11 @@ W11-3a 任务书修复核心层 5 项；emit 点层（A3-A8、B4）留给 W11-3b
    llm_request_json、log:info/warn/error）；selector 组 llm/tool/event/log
    保留组名，成员按 ai6 事件集；**不做 lower-case 归一化**（ai6 事件名含大写与
    点号，trim 后精确匹配；`on/off/all/...` 命令字仍大小写不敏感）。
-5. **TextDelta 默认启用**：原版 `text_delta` 默认关（高频 delta）；ai6 的
-   `TextDelta` 是粗粒度 C 事件（R8.4 自有契约），保持默认启用以不改变既有
-   默认可观测行为。W11-3b 若引入原版语义的 `text_delta`，再按原版默认关。
+5. **TextDelta 默认启用（已收敛，见「B 批」节 P0-4）**：原版 `text_delta` 默认关
+   （高频 delta）；ai6 的 `TextDelta` 当时是粗粒度 C 事件（R8.4 自有契约），
+   保持默认启用以不改变既有默认可观测行为。W11-3b 引入原版语义的 `text_delta`
+   后仍未改；2026-12-16 B 批（P0-4）已按原版默认关，
+   `text_delta`/`thinking_delta`/`tool_call_delta` 三者出厂全关。
 6. **log 桥范围**：生产只镜像 warn sink → `log:warn`（fields level/source/message；
    source 固定 `warn_sink`；traceId/spanId 为空；ts 用 epoch-ms 字符串——
    ORIGIN:104 已登记 trace 用 epoch-ms 的偏离）。`log:info`/`log:error` 在目录
@@ -2025,11 +2027,13 @@ E7=`tool.exec`→`tool_execution`、`dur_ms`→`duration_ms`；E8 不动（登�
    `str.concat("traceevent:", name)` 直通映射，不做二次改写；原版大小写/点号
    差异（TextDelta vs text_delta、tool.exec vs tool_execution）由本次 E3/E7
    统一为目录名本身，残留差异仅 mirror 事件名 == 目录名（无偏离）。
-4. **delta 默认集（部分对齐原版）**：原版 `text_delta`/`thinking_delta`/
-   `tool_call_delta` 均默认关（高频 delta，`pkg/traceevent/config.go:257-260`）。
-   `thinking_delta` 与 `tool_call_delta` 现已按原版默认关（用户反馈 + R8.4
-   「默认关闭」），需 `/set trace-events enable thinking_delta` 显式开启；
-   `text_delta` 仍默认开（W11-3a 偏离 5 的既有 agent/场景向量依赖，暂不改）。
+4. **delta 默认集（已对齐原版，见「B 批」节 P0-4）**：原版 `text_delta`/
+   `thinking_delta`/`tool_call_delta` 均默认关（高频 delta，
+   `pkg/traceevent/config.go:257-260`）。`thinking_delta` 与 `tool_call_delta`
+   先按原版默认关（用户反馈 + R8.4「默认关闭」）；`text_delta` 曾因
+   W11-3a 偏离 5 的既有 agent/场景向量依赖暂留默认开，2026-12-16 B 批已一并
+   关掉，并按原版默认集把 `llm_response_json` 移出（原版关）。三者与
+   `llm_response_json` 需 `/set trace-events enable <name>` 显式开启。
 5. **error 镜像去重**：原版 error 镜像在 sink Error 事件处（agent.go:277）；
    ai6 dispatch_tool 的 invalid-args 路径同时发 sink Error 事件与
    `tool_call_invalid_args` 诊断事件，error 镜像只挂 sink（不重复挂诊断），
@@ -2890,3 +2894,57 @@ assistant 消息在 `processToolCalls` **之前**就进 `RecentMessages`），�
   `delta.content`，与原版 `loop.go:246-247` 的消息装配一致。
 - 未受影响（仍为空）：SSE 没有 `delta.content` 的纯工具调用向量（如 `agent/tool-loop`、
   `agent/tool-call-fragments`、`hydrate/*`），因为它们的 assistant 文本本来就是空串。
+
+## B 批（`fix/ta-trace-request-abort`）—— run-away 施工单 P0-3 / P0-4 / P1-1
+
+来源：`docs/design/2026-12-16-runaway-and-trace-fixes.md`（3 个跑疯 run 复盘：`a1797395073998-19230-1` 5.0h/329 步、`a1797336577107-63654-1` 21.2h/OOM、`a1797400602728-98482-1` 3h 卡死）。本批只动 `6/modules/trace/**` 与 `6/modules/acp/**`；agent loop（P0-1/P0-2）属 A 批，不动。取舍登记见 `docs/upstream/DECISIONS.md`「增补（2026-12-16）」D-1/D-2/D-3。
+
+### P0-3 · 超预算 `llm_request_json` 改发结构化摘要（R8.13 修订）
+
+实测锚点：`~/.ai/runs/a1797400602728-98482-1/trace-*.bin` 解码，每条 `llm_request_json` `bytes=125380`、`json` 长度 9932、`truncated=true` —— 10K clip 让 system prompt 之后的 messages/tools 全丢，相邻两次请求没法 diff（施工单验收要的正事）。
+
+改法（DECISIONS D-1 选 b）：`types.normalize_fields` 在 fields 序列化 >`max_event_bytes`(60000) 时，若 `json` 是可解析 JSON 且顶层有 `messages` 数组 → 换成结构化摘要（去掉 `json`，保留 `bytes`/`actor_pid` 等原字段，加 `digest:"llm_request_v1"`/`body_bytes`/`body_sha256`/`model`/`message_count`/`messages`（首 8+尾 8 条，每条 `{index, role, bytes, sha256, head}`）/`messages_omitted`/`tool_count`/`tools`（≤64 个名字）/`head`（请求体前 1024 字符）），**不挂 `truncated`**；摘要本身仍超预算、或 `json` 不是请求体（`raw` 类字段）→ 回落原 clip 路径。`head`/`messages[].head` 按 rune 切（`str.char_slice`），不切半个 UTF-8。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+
+|---|---|---|---|---|---|
+
+| `trace/llm-request-digest` | 规格推导 + R8.13 + 实测 run `a1797400602728-98482-1`；`body_sha256` / `messages[0].sha256` / `messages[120].sha256` 由 python `hashlib` 对 `json.dumps(sort_keys=True, separators=(',',':'))` 独立算出（跨实现钉 TA `json.write` 字节口径） | 120 条 1024 字节消息 + 80 工具的请求体（129359 字节）→ 摘要字段：`messages` 16 条（index 0..7 + 112..119）、`messages_omitted`=104、`tools` 64 个、`tool_count`=80、`head` 1024 字符；追加一条 message 的相邻请求 `message_count`=121 / `body_sha256` 变 / 尾条 index=120 且 sha 变 / 首条 sha 不变（可 diff）；小请求体（2 条 240 字节消息）仍逐字保留 `json` | 无（数值/哈希逐个钉死） | 31 条断言：摘要字段全量比对、`json` 已丢弃、`truncated` 不出现、fields 序列化 ≤60000（事件预算）、追加请求可按 sha 定位新增消息、小请求体 verbatim（`json` 长度 695 + sha 相符、无 `digest`/`truncated`） | `tests/trace_test.ta#run_request_digest` |
+
+有意偏离/限制：Go 的 `llm_request_snapshot` 只在 `pkg/traceevent/config.go` 声明、无 emit 点（施工单 P0-3 明令别照抄），本摘要字段是 ai6 自有契约；只保留首 8 + 尾 8 条消息摘要（2640 条全量逐条带 sha 会撑破 60 KiB 事件预算，中段消息只能靠 `body_sha256` + 相邻两次的 `messages_omitted` 差异推断）。`trace/field-verbatim`（22KB 逐字）、`trace/near-limit-field`（70KB `raw` 字段剪到 10000 + `truncated:true`）、`trace/oversize-field` 三条既有向量口径不变（它们的超限字段不是 `json` 请求体，走原 clip 路径）。
+
+### P0-4 · 出厂默认事件集对齐 Go（R8.4 / R8.16 / R8.19）
+
+Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delta`/`thinking_delta`/`tool_call_delta` 全注释掉（config.go:257-260）、`llm_request_json` 开、`llm_response_json` 不在默认集。ai6 此前只排除两个 delta，`text_delta` 默认开、`llm_response_json` 默认开（追根是 W11-3a 偏离 5 的「既有向量依赖」）。本次按原版对齐（DECISIONS D-2）：`default_state()` 排除四个名字，其余不变；被排除的事件仍在目录里，`enable`/`all` 可开。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+
+|---|---|---|---|---|---|
+
+| `trace/events-toggle`（更新期望） | 原源码 + R8.4/R8.16/R8.19 | `apply on`/`all` 后的 CSV：`on`（= default_state）不再含 `text_delta` 与 `llm_response_json`；`all` 仍含（目录没删）。`check text_delta`（`apply on` 之后）由 `on` 改 `off` | 无 | 同 ID 向量共 42 op：`check tool_call_delta`=off、`apply on` 后 `check text_delta`=off，`apply all` 的 CSV 保持全目录 | `tests/trace_test.ta#run_toggle` |
+
+| `deps/trace-events-settings`（更新期望） | 原源码 + R8.16 | `outcomes[0]`（空值查询当前集 = default_state）与 `outcomes[9]`（`on`）去掉 `text_delta`、`llm_response_json`；`enable llm tool` 组语义（`outcomes[2..4]`）不变 | `trim:trailing` | 10 个 outcome 逐个比对 | `tests/deps_test.ta` |
+
+偏离登记更新：W11-3a 偏离 5（TextDelta 默认启用）与 W11-3b 偏离 4（delta 默认集「部分对齐」）至此**收敛为对齐原版**，见上文两节的修订行。已知行为差：默认集下 `text_delta` 不再进 trace，TUI 侧文本显示不受影响（走 ACP `agent_chunk`，不经 trace）。
+
+### P1-1 · `ai send /abort` 不再骗人（ACP 客户端 slash 短窗）
+
+现状锚点（run `a1797400602728-98482-1` 实测）：`ai send --id X /abort` 打印 `message sent to run <id>`、exit 0，但 server 侧无活动 turn 时回的是 `CommandFail("agent is not streaming")`（`modules/acp/server.ta:293`，帧形 = `/<name> failed: <reason>` chunk + JSON-RPC error，见 `modules/acp/protocol.ta slash_messages`）。ACP 路径的 `send_loop` 非 `--wait` 时 `done=true`（写完帧即收口，W2-4c 的原版 fire-and-forget 语义），于是这个 error 帧被丢弃 → 失败被吞。legacy ctl 路径（`modules/ctl/send.ta`）本来就把同 id 的 error 帧报成 exit 1，只有 ACP 路径漏。
+
+改法（DECISIONS D-3 选 b，`modules/acp/client.ta`）：非 `--wait` 且文本 trim 后首字符为 `/` 时不开 fire-and-forget，而是开 2s 短窗（`SLASH_REPLY_WINDOW_MS`）读回 server 必回的那一帧：result → ack 一次 + exit 0；error → 不打印 ack、`error.message` 逐字带回、exit 1（CLI 走既有 `report_prompt_error` 写 stderr，退出码取 `SendResult.code`）；短窗到期无帧 → 回落 fire-and-forget（ack 一次 + exit 0）。非 slash 文本一字不改（`acp/send-nonwait-fire-and-forget` 的 `done_before_ack:true` / `frames_before_return:2` 仍是契约）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+
+|---|---|---|---|---|---|
+
+| `acp/send-slash-reply` | 规格推导 + 施工单 P1-1 + 原版帧形 `pkg/protocol/acp.go:545-575` + ai6 帧源 `modules/acp/protocol.ta slash_messages` | 三个 case（`slash ok` / `slash fail` / `slash window expired`）：回执到达前 actor 不能 done、stdout 不能有 ack；ok → stdout = `[TextDelta chunk 行, message sent to run run-1]`、exit 0；fail → stdout `[]`（**无假 ack**）、exit 1、reason = `/abort failed: agent is not streaming`；短窗到期 → stdout = `[ack]`、exit 0 | 无（逐行逐码钉死） | 15 条断言/case：`pending before reply`、`no output before reply`、`done`、`exit code`、`reason`、`stdout` 逐行、`ack count` | `tests/acp_client_test.ta#case_send_slash_reply` |
+
+已知限制（本批未改，如实登记）：
+
+- **turn 进行中 `/abort` 是否真停** 取决于 agent 侧 cancel 路径（`rt_cancel` → agent runtime 的 cancel），施工单 B 批禁改 `6/modules/agent/**`，故未动、未验证「1–2 步内出现 `turn_end reason=cancelled`」这条验收；server 侧 `/abort` 已与 `handle_cancel` 同源（`modules/acp/server.ta:280-300`，`State.busy` + `option.Some(pid)`）。
+
+- **`ai send --wait /abort` 命中成功路径后仍会超时**：slash 的 result 帧带 `stopReason:end_turn` 但不是 `_turn_end`，`--wait` 只认 `_turn_end`（`acp/send-wait-turn-end` 的 `pending_after_prompt_result:true`），本次不改（DECISIONS「增补（2026-12-16）」已记）。
+
+- **非 slash 文本在忙时被 busy-mode `reject` 拒绝的 error 帧仍被吞**：fire-and-forget 契约下非 slash 写完帧即退出，读不到该帧；要修得改 `done_before_ack` 契约本身，另开任务。
+
+- 短窗是 hit 后的 2s 固定窗（不重试、不轮询）；server 真要 >2s 才回 slash 帧（当前不会）时，行为退回 fire-and-forget 并打印 ack，即回到修改前的可观测面。

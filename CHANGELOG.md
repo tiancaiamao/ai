@@ -3,6 +3,60 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Trace: default event set aligned with Go, oversized `llm_request_json` becomes a structured digest (2026-12)
+
+**What changed**: Two TinyActor trace changes. (1) The factory default event set
+(`trace/config.ta#default_state`) now excludes `text_delta`, `thinking_delta`,
+`tool_call_delta` and `llm_response_json`, matching Go's `defaultEnabledEvents`
+(`pkg/traceevent/config.go:241-283`); the excluded events stay in the event
+catalogue and can still be turned on with `enable`/`all`. (2) When a trace
+event would exceed the per-event byte budget (60000), `llm_request_json` no
+longer degrades to a 10 KB clip of the request body: `trace/types.ta` now
+emits a structured digest instead — `digest:"llm_request_v1"`,
+`body_bytes`/`body_sha256`, `model`, `message_count`, first 8 + last 8 messages
+(`index`, `role`, `bytes`, `sha256`, 120-rune `head`), `messages_omitted`,
+`tool_count`, up to 64 tool names, and a 1024-rune body `head` — dropping the
+raw `json` field and *not* setting `truncated`. Fields that are not a request
+body (e.g. a `raw` payload) still take the old clip path. Contracts:
+`6/docs/modules/08-trace.md` R8.4/R8.13/R8.16/R8.19, trade-offs in
+`6/docs/upstream/DECISIONS.md` (D-1, D-2), new vector
+`tests/vectors/trace/llm-request-digest.json`, updated
+`tests/vectors/trace/events-toggle.json` and
+`tests/vectors/deps/trace-events-settings.json`.
+
+**Why**: A runaway run's trace recorded every LLM request as a 10 KB prefix
+(`bytes=125380`, `json` length 9932, `truncated=true`), so everything after the
+system prompt was lost and two adjacent requests could not be diffed at all.
+The tinyactor sink caps a payload at ~64 KiB, so raising the limit or writing
+the body to a side file could not work; per-message `sha256` digests keep the
+event inside the budget while still pinpointing which message was added or
+changed. The default set was the other half of the noise problem: the three
+high-frequency deltas and `llm_response_json` filled the ring with data Go
+never records by default.
+
+## `ai send /abort`: report the failure instead of printing a false ack (2026-12)
+
+**What changed**: In TinyActor, a non-`--wait` `ai send` whose text is a slash
+command (first non-blank character `/`) no longer returns immediately after
+writing its frames. It now waits up to 2s for the one frame the server always
+answers a command with: a JSON-RPC result prints `message sent to run <id>` and
+exits 0, a JSON-RPC error prints nothing on stdout, forwards
+`error.message` to stderr and exits 1, and a window that expires with no frame
+falls back to the previous fire-and-forget behaviour. Ordinary prompt text is
+unchanged (frame written, ack printed, exit 0). Contract: `6/docs/modules/10-acp.md`
+R10.32, trade-off in `6/docs/upstream/DECISIONS.md` (D-3), new vector
+`tests/vectors/acp/send-slash-reply.json`.
+
+**Why**: `ai send --id <run> /abort` on an idle run printed
+`message sent to run <id>` and exited 0 while the server had answered
+`CommandFail("agent is not streaming")`. The ACP send path marked itself done as
+soon as the frames were written, so the error frame was dropped — the CLI
+claimed success for a command that did nothing. The legacy ctl path already
+reported the same frame as exit 1. Known limits: whether `/abort` actually
+stops a running turn still depends on the agent-side cancel path (unchanged),
+and `--wait /abort` still hits the timeout because a command result is not a
+`_turn_end`.
+
 ## TA `watch --follow` exit code and `session/load` failure (2026-12)
 
 **What changed**: TinyActor `watch --follow` now derives its exit code from the

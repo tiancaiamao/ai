@@ -6,6 +6,10 @@
 
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/sha256" as sha256
 import "tinyactor:lib/str" as str
 
 // 字段仍是业务事件的结构化视图；落盘字节由 tinyactor sink 决定。
@@ -21,6 +25,18 @@ const max_field_chars = 10000
 // wholesale. Clip fields above 60 KiB so large request bodies are truncated
 // rather than silently lost; 22 KiB bodies still round-trip verbatim.
 const max_event_bytes = 60000
+
+// P0-3：超预算请求体的摘要窗口。10000 字节 clip 会把 messages/tools 全丢掉
+// （226 KiB 请求只剩 system prompt 头），两次相邻请求无法 diff；改成结构化摘要
+// 后单条事件落在事件级预算内，且整条请求/每条消息都有稳定 sha。
+const digest_tag = "llm_request_v1"
+const digest_head_messages = 8
+const digest_tail_messages = 8
+const digest_message_head_chars = 120
+const digest_tool_head_chars = 40
+const digest_max_tools = 64
+const digest_body_head_chars = 1024
+
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
   TraceEvent(ts: ts, name: name, phase: phase, traceId: traceId, spanId: spanId,
@@ -125,17 +141,146 @@ fn clip(v) {
 // mark truncated:true; smaller events are stored verbatim. The old per-field
 // 10000-byte rule cut 22 KiB llm_request_json bodies, and a 1 MiB threshold is
 // unreachable behind the sink's ~64 KiB payload cap.
+// 超预算且 fields 里有可解析的 `json` 请求体（顶层含 messages 数组）时改走
+// request_digest：结构化摘要替代原文，不再挂 truncated（R8.13）。
 pub fn normalize_fields(f) {
   let norm = dict.fold(f,
     fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())
-  if str.length(json.write(json.JObj(norm))) > max_event_bytes {
-    let clipped = dict.fold(f,
-      fn(acc, k, v) { dict.insert(acc, k, clip(field_value(v))) }, dict.str_new())
-    dict.insert(clipped, "truncated", json.JBool(true))
-  } else {
+  if fits_budget(norm) {
     norm
+  } else {
+    match request_digest(norm) {
+      option.Some(d) -> if fits_budget(d) { d } else { clipped(d) }
+      option.None -> clipped(norm)
+    }
   }
 }
+
+fn fields_bytes(d) { str.length(json.write(json.JObj(d))) }
+
+fn fits_budget(d) { fields_bytes(d) <= max_event_bytes }
+
+// clipped: 兜底路径——每个字符串字段剪到 max_field_chars 并挂 truncated:true。
+fn clipped(norm) {
+  let d = dict.fold(norm,
+    fn(acc, k, v) { dict.insert(acc, k, clip(v)) }, dict.str_new())
+  dict.insert(d, "truncated", json.JBool(true))
+}
+
+fn entry(k, v) { dict.Entry(k, v) }
+
+fn digest_of(text) {
+  match sha256.digest(text) {
+    option.Some(d) -> d
+    option.None -> ""
+  }
+}
+
+// head_chars: 按 rune 截断。str.substr 是字节口径，会切开 UTF-8 多字节字符，
+// 摘要文本还要能被 json.write / 解码器读回去。
+fn head_chars(text, n) {
+  if str.char_length(text) <= n { text } else { str.char_slice(text, 0, n) }
+}
+
+fn tail_list(n, lst) { list.reverse(list.take(n, list.reverse(lst))) }
+
+// message_digest: 单条消息的规范文本 = json.write(msg)（对象按键名排序，
+// 稳定可复现）。相邻两次请求同一条消息的 sha 不变 = 该条没变。
+fn message_digest(msg, index) {
+  let text = json.write(msg)
+  json.JObj(dict.str_from_list([
+    entry("index", json.JInt(index)),
+    entry("role", json.JStr(str_field(msg, "role"))),
+    entry("bytes", json.JInt(str.length(text))),
+    entry("sha256", json.JStr(digest_of(text))),
+    entry("head", json.JStr(head_chars(text, digest_message_head_chars)))
+  ]))
+}
+
+fn indexed_digests(msgs, first_index) {
+  list.map(fn(pair) {
+    match pair { list.Zip(msg, i) -> message_digest(msg, first_index + i) }
+  }, list.zip(msgs, list.range(0, list.length(msgs))))
+}
+
+// message_digests: 首 8 + 尾 8 条摘要（index 是消息在 messages 数组里的序号）。
+// 全量逐条带 sha 会把 2640 条消息的摘要本身撑破事件级预算。
+fn message_digests(msgs) {
+  let total = list.length(msgs)
+  if total <= digest_head_messages + digest_tail_messages {
+    indexed_digests(msgs, 0)
+  } else {
+    list.append(indexed_digests(list.take(digest_head_messages, msgs), 0),
+      indexed_digests(tail_list(digest_tail_messages, msgs),
+        total - digest_tail_messages))
+  }
+}
+
+fn omitted_messages(msgs) {
+  let total = list.length(msgs)
+  let kept = digest_head_messages + digest_tail_messages
+  if total > kept { total - kept } else { 0 }
+}
+
+fn tool_name_of(t) {
+  let n = json.object_get(t, "name")
+  if json.is_string(n) {
+    json.string_value(n)
+  } else {
+    let f = json.object_get(t, "function")
+    if json.is_object(f) { str_field(f, "name") } else { "" }
+  }
+}
+
+// tool_names: 只留名字（排序后的键名无关，顺序与请求一致），够做「本轮工具集变了吗」的 diff。
+fn tool_names(parsed) {
+  let tools = json.object_get(parsed, "tools")
+  if json.is_array(tools) {
+    json.JArr(list.map(fn(t) { json.JStr(head_chars(tool_name_of(t), digest_tool_head_chars)) },
+      list.take(digest_max_tools, json.array_items(tools))))
+  } else { json.JArr(nil) }
+}
+
+fn tool_count(parsed) {
+  let tools = json.object_get(parsed, "tools")
+  if json.is_array(tools) { json.array_size(tools) } else { 0 }
+}
+
+fn digest_fields(norm, body, parsed) {
+  let msgs = json.array_items(json.object_get(parsed, "messages"))
+  dict.merge(dict.remove(norm, "json"), dict.str_from_list([
+    entry("digest", json.JStr(digest_tag)),
+    entry("body_bytes", json.JInt(str.length(body))),
+    entry("body_sha256", json.JStr(digest_of(body))),
+    entry("model", json.JStr(str_field(parsed, "model"))),
+    entry("message_count", json.JInt(list.length(msgs))),
+    entry("messages", json.JArr(message_digests(msgs))),
+    entry("messages_omitted", json.JInt(omitted_messages(msgs))),
+    entry("tool_count", json.JInt(tool_count(parsed))),
+    entry("tools", tool_names(parsed)),
+    entry("head", json.JStr(head_chars(body, digest_body_head_chars)))
+  ]))
+}
+
+// request_digest: 只有「fields 里有可解析 json 请求体且顶层含 messages 数组」
+// 才走摘要（当前即 llm_request_json）；其余超限事件原样走 clipped。
+fn request_digest(norm) {
+  let raw = json.object_get(json.JObj(norm), "json")
+  if json.is_string(raw) == false {
+    option.None
+  } else {
+    let body = json.string_value(raw)
+    match json.try_parse(body) {
+      result.Err(_) -> option.None
+      result.Ok(parsed) -> {
+        if json.is_object(parsed) && json.is_array(json.object_get(parsed, "messages")) {
+          option.Some(digest_fields(norm, body, parsed))
+        } else { option.None }
+      }
+    }
+  }
+}
+
 
 // to_payload: 序列化为 tinyactor sink 的不透明业务 payload。解码器读 name/phase/cat
 // 生成 perfetto 包装，jsonl 模式把整个对象放进 payload；trace/span 元数据保留在
