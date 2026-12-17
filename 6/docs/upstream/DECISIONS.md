@@ -508,3 +508,40 @@ r8 的第一次请求 `cache_read=118144` 就是反例。`prefix_*` 是我们的
 未做/限制：① 预览宽度是字符数不是显示宽度（CJK 一行可能占两倍像素）；② `content` 块数组里
 非文本块（`tool_result`/`image`）只留类型名，不回显其内容；③ 预览被截断时没有省略号标记，
 只按字符数硬截。
+
+---
+
+## 增补（2026-12-17，第六轮）：全文**只在读侧**展开（D-18）
+
+用户问：「64 KiB 环 / 单条 32768 B 这些约束哪来的，上游么？为什么是物理限制？perfetto.json
+也应该能切片才合理，不然不是可以无限涨大？」——约束确实来自上游 tinyactor，但它是**预算
+设计**不是物理定律：
+
+| 约束 | 出处（`vendor/tinyactor/src/trace.c`） | 实际规则 |
+|---|---|---|
+| 每 worker 64 KiB 环 | `:60` `TRACE_QUEUE_CAP (1u<<16)` | 每 worker 一条 SPSC 字节环（生产=该 worker，消费=唯一写线程），不是全进程一个 |
+| 单条 payload 上限 | `:568-571` `max_payload = min(size-80, 65520)` | **硬上限 65520**（环容量 − 16 B 记录头），不是 32768 |
+| ai6 用 32000 | `6/modules/trace/types.ta:25-36` | 可靠阈值：跨环边界要预留 pad，超半环就**看写指针位置**决定能不能装下——实测 34–53 KiB 时 17 条丢 3 条 |
+| 总量上限 | `:269 rotate_file` + 默认 `count=4, size=1 MiB` | 4 × 1 MiB 循环覆盖（`wb` 截断），老事件**被丢**；只有 span 走不轮转的 `trace-spans.bin` ledger |
+| 溢出行为 | `enqueue()`：`len>max_payload` / `n+reserve>budget` / `h-tail+reserve>cap` → `dropped++` | 丢，不阻塞。热路径不持锁、不等、不放大块分配 |
+
+所以「一条事件 = 整个 trace 的 0.8%」是稀缺资源，正文这类东西**本来就不该进事件**。
+四层分工：写侧（常量）→ 事件（指针 + 判定）→ 内容（内容寻址存储）→ 视图（读侧物化 + 切片）。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-18a | 展开放哪 | (a) 改 tinyactor `trace_decode` 加 `--inline-dir`；(b) ai 侧后处理脚本 | **(b)** | vendor 对我们只读；形态未定（逐条 args / 整段文本 / 切片口径都是产品决策）；`trace_decode` 里零 `blob` 字样，它只把 fields 原样倒出。通用的那半（按引用展开内容寻址 sidecar）等形态稳定再提上游 |
+| D-18b | 展开成什么形态 | (a) 一整段 `transcript_full` 字符串；(b) **每条消息一个 arg** | **(b)** | 用户明确要在 ui.perfetto.dev 里逐条读。键 `msg[012] assistant`，值是该条可读全文（`[thinking]` / `content` / `->name(args)`）；事件原有的摘要 args 一个不动、排在后面 |
+| D-18c | 要不要切片 | (a) 不切，全量展开；(b) `--request N[,N]` / `--from-ns` / `--to-ns` | **(b)** | 展开后体积由 blob store 决定，不再受 4 MiB 环约束：r9（6 请求）130 KB → 2.19 MB，33 请求的 run 会到几十 MB；perfetto UI 一次读整个文件。实测单请求切片 516 KB |
+| D-18d | 顺手把事件预算放宽到 65520？ | (a) 放宽；(b) 不动 | **(b)** | 65520 是环的硬上限、不是可靠上限（超半环概率性丢事件）；而且整个 trace 才 4 MiB，一条大事件挤掉几十条小事件，得不偿失。方向相反：事件更瘦，内容放到读侧展开 |
+| D-18e | blob 存储去重（消息级寻址 + manifest） | (a) 现在做；(b) 记为下一步 | **(b)** | 现在是请求级 `blobs/req-<sha16>.json`，213 条消息的 30 个请求各存一份。改成 `msgs/<msg_sha16>.json` + 请求 = 有序 sha 列表，能把长 run 的 blob 体积降到 O(新增内容)——但它只影响磁盘，不影响本轮要的「能读」，单独一轮做 |
+
+实现要点（`6/tools/perfetto_view.py`，展示层工具，不入 `make build`/`make test`）：
+- 输入 `trace_decode --perfetto` 的输出；`--run <run>` 解析事件里的 `json_blob` 相对路径
+  （也吃逐字 `json` 字段的小请求体）；每条消息 → `msg[%03d] <role>` arg。
+- 断言（r9，真实模型）：6 个 `llm_request_json` 的 `msg[...]` 条数 == `message_count`
+  （213/215/217/219/155/155，0 mismatch）、`transcript`/`prefix_shared` 等原字段一个不少。
+
+未做/限制：① arg 值里的换行原样保留，perfetto UI 的 args 表会不会把它们折成一行未实测
+（折了也只是显示，不影响文件内容）；② 不做脱敏，`.bin` 与 blob 本来就同权限同目录；
+③ 展开后单文件可能几十 MB，切片是使用者的责任（脚本只提供旋钮）。

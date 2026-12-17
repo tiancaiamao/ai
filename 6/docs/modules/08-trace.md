@@ -21,6 +21,7 @@ trace sink；维护 span 句柄、事件目录与双层开关（业务组在 TA 
 | 输入 | `TraceEvent` 值 + 调用方注入的 `now()` / `new_id()` | `event(now(), "turn", "B", sid, span, "", "event", fields)` |
 | 业务输出 | 进程级文件环中的业务记录 + `trace-spans.bin` span ledger | `~/.ai/runs/<id>/trace-000000.bin …`、`trace-spans.bin`；非 serve 装配落到 `~/.ai/traces/` |
 | 解码输出 | `tools/trace_decode [--perfetto] <trace-*.bin>` | jsonl：`{"ts_ns", "file", "kind":"business", "payload":{…}}`；Perfetto：`{"traceEvents":[…]}`，事件含 `name/cat/ph/ts/pid/tid/args`，span 带 `dur`，instant 带 `s:"t"` |
+| 读侧全文展开 | `tools/perfetto_view.py --run <run> raw.perfetto.json view.perfetto.json` | `llm_request_json` 的每条消息一个 arg（`msg[012] assistant` = 该条可读全文）；`--request N[,N]` / `--from-ns` / `--to-ns` 切片 |
 | 开关输出 | `/set trace-events` 回显 + settings CSV | `events: turn,llm_call,…,sched` |
 | 副作用 | 只写本进程的 sink 目录；不写 stdout | 业务 emit 入 C 队列即返回 |
 | 不依赖 | llm / tools / agent / context / session / ctl | 只 import `tinyactor:lib/trace` 与基础库 |
@@ -185,6 +186,18 @@ pub fn flush() -> Int                                         // 仅测试/关�
     口径澄清：`cold_start` 只表示本进程还没有上一请求指纹，**不等于** provider 没缓存
     （r8 第一次请求 `cache_read=118144`）；`prefix_*` 是我们的判定，`cache_read`
     是 provider 的事实。
+- **R8.13c**（第六轮）**全文只在读侧展开**（`tools/perfetto_view.py`）。写侧永不为
+  「可能想看全文」付内存和事件预算（这是前几轮 128 MB 贴边 `oom` 的根因）：事件
+  只放指针（`body_sha256`/`json_blob`）+ 10 KB 摘要（R8.13/R8.13b）。想看全量就
+  `trace_decode --perfetto` 之后跑本脚本，把 `json_blob`（或逐字 `json`）里的
+  `messages[i]` 摊成 **每条一个 arg**：键 `msg[序号] role`，值是
+  `[thinking] …` / `content` / `->name(args)` 按序拼接的可读全文（Anthropic 块数组
+  取 `text` 块，非文本块记 `type:name`）。perfetto 里点中该 slice 就能在 args 表
+  逐条读，不必回查 blob、不必 grep。切片（`--request N`/`--from-ns`/`--to-ns`）
+  是必须的：展开后体积由 blob store 决定而非 4 MiB 环，长 run 会到几十 MB。
+  实测（run a1797507696099-3712-1，真实模型）：6 个 `llm_request_json` 展开 1174 个
+  arg，`r9.perfetto.json` 130 KB → 2.19 MB；单个请求切片 516 KB；最大单条 arg
+  9996 字符（`msg[054] tool`）。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 第三路即时事件（idle
   skip、compact 错误/ask、manual no-op）用 `I`。
 - **R8.16** ai6 业务目录 32 名（含 `actor_spawn`），组 `llm/tool/event/log`
@@ -264,6 +277,7 @@ L2/L3：
 |---|---|---|
 | L2 | `make test-module M=deps` | `prod_emit_step` 的 `ProdEmitOutcome(allowed, emitted)`；默认过滤与显式 disable；环外 blob 旁路（内联向量 `blob/enrich`：只对 `llm_request_json` + 超预算写 `blobs/req-<sha16>.json`、事件补 `json_blob`、内容寻址不写第二份；`blob/prune`：mtime 从最旧删到 cap 内；`deps/ask-request-json`：compaction 的 ask/summary 也带请求体） |
 | L3 | `tests/daily_smoke.sh` | `tools/trace_decode` 解码 run 目录 `trace-*.bin`（含 `trace-spans.bin`）：业务 payload 键齐全、`turn B/E` 配平且无孤儿/交叉、`prompt/event_loop/turn/llm_call/tool_execution` 五层 span 齐全、Perfetto `traceEvents` 合法；smoke 显式 `/set trace-events enable sched gc` 后断言 runtime `run` 为整数 `dur` 的 `X` 且有 `flow_ids`；`AI6_SMOKE_EXTRA_TURNS>0` 时强制默认 4 文件环轮转，并断言 ledger 保留全部 turn 与完整层级 |
+| L3 | `tools/perfetto_view.py`（手工，见 R8.13c） | 展开后对每个 `llm_request_json` 断言 `msg[...]` 条数 == `message_count`、原摘要字段一个不少；`--request N` 只展开第 N 个请求 |
 | L3 | `tests/sudo_env_smoke.sh` | 独立 HOME 的 `trace-*.bin` 存在且非空，secret 不进禁入信道 |
 | L3 | `tests/e2e/run_cases.py` | 解码前后快照按新行隔离；按 payload `ts` + `llm_request_json` 哨兵对账 traceId，断言 `turn E`/cancel 数 |
 
