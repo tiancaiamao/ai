@@ -50,7 +50,7 @@ fn event_text(event) {
 
 fn entry_text(entry) {
   match entry {
-    compact.CompactEntry(summary, ref, before, after) ->
+    compact.CompactEntry(summary, ref, before, after, _) ->
       str.concat("Compact|", str.concat(summary, str.concat("|", str.concat(ref,
         str.concat("|", str.concat(str.from_int(before), str.concat("|", str.from_int(after))))))))
   }

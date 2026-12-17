@@ -92,8 +92,11 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 - 事件到达序 ≠ 因果序（RUN 的 ts 记在 run 结束时刻）；decoder 输出 X span
   时回推起点，并把 `spawn/send` 与同一 actor 后续 RUN 连成 `flow_ids`，
   读侧最终按 ts 归并，诊断允许局部乱序。
-- tinyactor sink 的 payload 上限约 64 KiB；`types.ta` 在 60 KiB 处先剪字段，
-  让大请求体以 `truncated:true` 留痕而不是被整条丢弃；关停报告 `dropped()`。
+- 事件体积天花板是 trace 环的一半（每 worker 64 KiB，跨环记录还要预留
+  `cap - off` pad），不是 sink 的 payload 上限：`types.ta` 把事件预算压到
+  32000 字节（`max_payload_bytes()` = 32752），超预算的可解析请求体换成结构化
+  摘要（不挂 `truncated`），原文落到环外 `<trace_dir>/blobs/`（内容寻址，总量
+  64 MiB 上限按 mtime 裁）；关停报告 `dropped()`。
 
 ## 7. 迁移（已落地）
 

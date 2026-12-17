@@ -23,6 +23,7 @@ import "ai6:modules/ctl/types" as ctl
 
 import "ai6:modules/commands" as commands
 import "ai6:modules/llm/client" as llm_client
+import "ai6:modules/llm/providers" as providers
 import "ai6:modules/llm/types" as llm
 import "ai6:modules/prompt" as prompt
 import "ai6:modules/session/actor" as session_actor
@@ -37,6 +38,7 @@ import "ai6:modules/tools/registry" as tools_registry
 import "ai6:modules/tools/types" as tools
 import "ai6:modules/tools/skills" as skills
 import "ai6:modules/tools/skill_stats" as skill_stats
+import "ai6:modules/trace/blob" as trace_blob
 import "ai6:modules/trace/config" as trace_config
 import "ai6:modules/trace/sink" as trace_sink
 import "ai6:modules/trace/types" as trace_types
@@ -1341,13 +1343,28 @@ type IdlePrompt { IdlePrompt(mode : String, prompt : agent_types.Prompt) }
 
 // W6-FINAL/F5：idle/manual 与 agent loop 共用 shard_archived，归档数组不再绕过
 // 128 条 / 256KiB 上限；truncated 时把同一份 archivedShard 元数据写进 WAL。
+// D-c：kept（压缩后的可见消息）经语义 payload → message 对象，只有 sessionAppend
+// 用它写 compaction 快照；WAL 正文与 trace 镜像都不含它。
+fn compact_kept_of(semantic) {
+  let kept = json.object_get(semantic, "kept")
+  if json.is_array(kept) && json.array_size(kept) > 0 { kept } else { json.JArr(nil) }
+}
+
+fn compact_kept_json(kept) {
+  json.JArr(list.filter(fn(m) { json.is_object(m) }, list.map(fn(m) {
+    session_actor.message_json(
+      agent_loop.message_payload(agent_loop.to_llm_message(m)), "")
+  }, kept)))
+}
+
 fn idle_wal_semantic(entry, shard) {
   match entry {
-    compact.CompactEntry(summary, _, before, _) -> {
+    compact.CompactEntry(summary, _, before, _, kept) -> {
       let base = dict.str_from_list([
         dict.Entry("op", json.JStr("compaction")),
         dict.Entry("summary", json.JStr(summary)),
         dict.Entry("archived", json.JArr(agent_loop.shard_entries(shard))),
+        dict.Entry("kept", compact_kept_json(kept)),
         dict.Entry("tokensBefore", json.JInt(before))
       ])
       if json.bool_value(json.object_get(agent_loop.shard_meta(shard), "truncated")) {
@@ -2100,7 +2117,34 @@ fn compact_llm_call(emit, now, shape, source, phase, fields) {
   0
 }
 
+// pid_text: 主 turn 的 llm_request_json 把 actor_pid 写成字符串（loop.ta pid_text）；
+// Pid 与 Int 在 TA 的 typechecker 里不直接统一，过一道 cons/car 与 loop.ta 同招。
+fn pid_text(p) { str.from_int(car(cons(p, nil))) }
+
+// ask/summary 的请求体以前完全不可见（trace 里只有 compact_llm_call 的一对 B/E）。
+// 复用主 turn 的 llm_request_json 事件名（默认事件集已开），source 区分 ask/summary，
+// span 与 compact_llm_call 同名 → 同一个压缩 span 下的请求体/回复可对齐。
+// 超预算的请求体由 trace_blob.enrich 落 blobs/，事件里只留 digest + json_blob。
+fn compact_request_json(emit, now, shape, source, model, req) {
+  let sid = compact.shape_session_id(shape)
+  let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
+    match model {
+    config.Model(_, _, _, api, _, _, _, _, _) -> {
+      let body = providers.encode_request(api, req)
+      let fields = dict.str_from_list([
+        dict.Entry("bytes", json.JInt(str.length(body))),
+        dict.Entry("json", json.JStr(body)),
+        dict.Entry("source", json.JStr(source)),
+        dict.Entry("actor_pid", json.JStr(pid_text(self())))])
+      let _ = emit(trace_types.event(now(), "llm_request_json", "I", sid, span, "",
+        "llm", fields))
+      0
+    }
+  }
+}
+
 fn llm_text_once_traced(emit, now, shape, source, model, stream, req, chunk, total) {
+  let _ = compact_request_json(emit, now, shape, source, model, req)
   let _ = compact_llm_call(emit, now, shape, source, "B",
     compact_llm_fields(model, source, ""))
   let value = llm_text_once_reason(stream, req, now, chunk, total)
@@ -3556,7 +3600,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let trace_filter = spawn(fn { trace_filter_loop(trace_config.default_state()) })
           // 生产 emit 闭包：TA 侧业务 selector 过滤后交 sink；turn E 不再 flush。
           let trace_emit_prod = fn(event) {
-            let _ = prod_emit_step(trace_filter, event)
+            let _ = prod_emit_step(trace_filter, trace_blob.enrich(trace_dir, event))
             0
           }
           let _ = trace_spawn(trace_emit_prod, timers, "timers")
@@ -3658,7 +3702,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let wal_append = fn(semantic) {
                 if semantic_str(semantic, "op", "") == "compaction" {
                   let _ = session_actor.append_compaction(store,
-                    semantic_str(semantic, "summary", ""), json.JArr(nil),
+                    semantic_str(semantic, "summary", ""), compact_kept_of(semantic),
                     json.object_get(semantic, "archived"),
                     json.int_value(json.object_get(semantic, "tokensBefore")))
                   0

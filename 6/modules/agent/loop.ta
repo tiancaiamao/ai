@@ -1048,6 +1048,46 @@ fn llm_call(c) {
   match c { Call(_, id, name, args) -> llm.ToolCall(id, name, args) }
 }
 
+// jcall 的 llm 侧孪生：llm.ToolCall → 会话语义里的 toolCalls 条目。
+fn llm_call_json(c) {
+  match c {
+    llm.ToolCall(id, name, args) -> json.JObj(dict.str_from_list([
+      dict.Entry("id", json.JStr(id)),
+      dict.Entry("name", json.JStr(name)),
+      dict.Entry("argumentsJson", json.JStr(args))
+    ]))
+  }
+}
+
+// D-c：内存里的 llm.Message 编回会话 message 语义 payload（与 append_wal_payload_at
+// 同形，供 session_actor.message_json 再包成 message 对象）。压缩快照要写「压缩后的
+// 可见消息」时用；隐藏消息（role 前缀）还原成裸 role + metadata.agentVisible=false，
+// 否则 format.decode_message 会因 unsupported message role 整行丢弃。
+pub fn message_payload(m) {
+  match m {
+    llm.Message(role, content, toolCallId, calls, reasoning) -> {
+      let hidden = role_is_hidden(role)
+      let raw = role_unhidden(role)
+      let blocks = assistant_blocks(if raw == "assistant" { reasoning } else { "" }, content)
+      let fields = [
+        dict.Entry("role", json.JStr(raw)),
+        dict.Entry("content", json.JArr(blocks)),
+        dict.Entry("toolCallId", json.JStr(toolCallId)),
+        dict.Entry("toolCalls", json.JArr(list.map(llm_call_json, calls)))
+      ]
+      if hidden {
+        json.JObj(dict.str_from_list(list.append(fields, cons(dict.Entry("meta",
+          json.JObj(dict.str_from_list([dict.Entry("agentVisible", json.JBool(false))]))),
+          nil))))
+      } else {
+        json.JObj(dict.str_from_list(fields))
+      }
+    }
+  }
+}
+
+pub fn kept_payloads(msgs) { list.map(message_payload, msgs) }
+
 fn call_id(c) {
   match c { Call(_, id, _, _) -> id }
 }
@@ -1786,13 +1826,16 @@ pub fn shard_meta(shard) {
   match shard { ArchivedShard(_, meta) -> meta }
 }
 
-fn append_compact_wal(st, summary, tokensBefore, tokensAfter, archived) {
+// kept（D-c）：压缩后的可见消息，只有 sessionAppend 落快照用；不进 WAL 正文、
+// 不镜像 trace（语义字段里带它只是为了跨过只收一个语义对象的 sessionAppend 接缝）。
+fn append_compact_wal(st, summary, tokensBefore, tokensAfter, archived, kept) {
   let deps = st_deps(st)
   let seq = st_seq(st)
   let now = deps_now(deps)()
   let shard = shard_archived(archived_json_all(archived, 0, now))
   let fields = dict.str_from_list([
     dict.Entry("archived", json.JArr(shard_entries(shard))),
+    dict.Entry("kept", json.JArr(kept_payloads(kept))),
     dict.Entry("op", json.JStr("compaction")),
     dict.Entry("snapshot", json.JStr(str.concat("snapshot-", str.from_int(tokensBefore)))),
     dict.Entry("summary", json.JStr(summary)),
@@ -1868,7 +1911,7 @@ fn compact_history(st, owner, source, synthetic) {
           list.member(llm_message_key(m), keptKeys) == false
         }, st_messages(st))
 
-        let withWal = append_compact_wal(replaced, summary, before, after, archived)
+        let withWal = append_compact_wal(replaced, summary, before, after, archived, kept)
         let marked = st_with_pending_reset(withWal, compact_reset_reason(source))
         send_request(st_with_check(marked, 0), owner, synthetic)
       }

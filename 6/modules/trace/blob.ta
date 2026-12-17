@@ -1,0 +1,175 @@
+// modules/trace/blob.ta — llm_request_json 的完整请求体旁路落盘。
+//
+// 为什么必须旁路：tinyactor trace 环每 worker 64 KiB（src/trace.c
+// TRACE_QUEUE_CAP），跨环记录还要预留 pad，事件 payload 的硬天花板是 32752
+// （types.max_payload_bytes()）。真实请求体 118–357 KiB，verbatim 物理上进不去：
+// types.normalize_fields 只能把它换成 digest（结构化摘要 + body_sha256），原文
+// 就此丢失，diff 只能看到 sha。要留原文只能写到环外面。
+//
+// 落点：<trace_dir>/blobs/req-<sha256 前 16 位>.json —— 内容寻址，同一请求体
+// 重复发出不会写第二份；事件里挂 json_blob（相对 trace_dir 的路径），digest
+// 原有的 body_sha256 仍留在事件里，可回读校验（sha256(blob) == body_sha256）。
+// 写盘 tmp → rename，崩溃不会留下「文件名说是这个 sha、内容是半截」的 blob。
+//
+// 超预算事件改成 digest 是 types.normalize_fields 在 to_payload 里做的，这里
+// 只负责「原文去哪了」，不动 trace 语义：enrich 只加一个字段。
+
+import "ai6:modules/trace/types" as types
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/fs" as fs_lib
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/sha256" as sha256
+import "tinyactor:lib/str" as str
+
+const blob_subdir = "blobs"
+// 单目录 blob 总量上限 64 MiB（约 300 条 200 KiB 请求）；超了按 mtime 从最旧的删。
+// 一次 58 次请求的 session 约 10 MiB，正常跑不到上限，长 session 才会被裁。
+const max_blob_bytes = 67108864
+
+fn sha_hex(text) {
+  match sha256.digest(text) {
+    option.Some(d) -> d
+    option.None -> ""
+  }
+}
+
+fn blob_name(body) {
+  let h = sha_hex(body)
+  if str.length(h) == 0 { "" } else { str.concat("req-", str.concat(str.substr(h, 0, 16), ".json")) }
+}
+
+// request_body: 只有 llm_request_json 且原文注定装不进事件（types.over_budget，
+// 与 to_payload 同源的判据）才值得旁路。
+pub fn request_body(event) {
+  if types.name(event) != "llm_request_json" {
+    option.None
+  } else {
+    let fields = types.fields(event)
+    if types.over_budget(fields) == false {
+      option.None
+    } else {
+      let raw = json.object_get(json.JObj(fields), "json")
+      if json.is_string(raw) {
+        option.Some(json.string_value(raw))
+      } else { option.None }
+    }
+  }
+}
+
+fn blob_path(dir, n) { str.concat(dir, str.concat("/", n)) }
+
+fn blob_size(dir, n) {
+  match fs_lib.stat(blob_path(dir, n)) {
+    result.Ok(st) -> fs_lib.stat_size(st)
+    result.Err(_) -> 0
+  }
+}
+
+fn blob_mtime(dir, n) {
+  match fs_lib.stat(blob_path(dir, n)) {
+    result.Ok(st) -> fs_lib.stat_mtime(st)
+    result.Err(_) -> 0
+  }
+}
+
+// prune: 单 run 的 blob 目录总量超上限时按 mtime 从最旧删到回到上限内。
+fn prune(dir) { prune_to(dir, max_blob_bytes) }
+
+// prune_to: cap 参数化只为一件事——让向量能用几百字节验证裁剪逻辑，
+// 不必真写 64 MiB。生产只经 prune 走 max_blob_bytes。
+pub fn prune_to(dir, cap) {
+  match fs_lib.list_dir(dir) {
+    result.Err(_) -> 0
+    result.Ok(names) -> {
+      let blobs = list.filter(fn(n) { str.index_of(n, "req-") == 0 }, names)
+      let total = list.foldl(fn(acc, n) { acc + blob_size(dir, n) }, 0, blobs)
+      if total <= cap {
+        0
+      } else {
+        let oldest_first = list.keysort(fn(a, b) { a - b },
+          fn(n) { blob_mtime(dir, n) }, blobs)
+        drop_oldest(dir, oldest_first, total, cap)
+      }
+    }
+  }
+}
+
+// drop_oldest: 从最旧的开始删到总量 ≤ cap（acc = 当前累计）。
+fn drop_oldest(dir, entries, acc, cap) {
+  if acc <= cap {
+    0
+  } else {
+    if null?(entries) {
+      0
+    } else {
+      let n = car(entries)
+      let size = blob_size(dir, n)
+      let _ = fs_lib.remove(blob_path(dir, n))
+      drop_oldest(dir, cdr(entries), acc - size, cap)
+    }
+  }
+}
+
+// blob_exists: fs 没有 exists，stat 成功即存在。
+fn blob_exists(full) {
+  match fs_lib.stat(full) {
+    result.Ok(_) -> true
+    result.Err(_) -> false
+  }
+}
+
+// write_blob: 返回写入（或已存在）的 blob 文件名；失败返回空串。
+fn write_blob(dir, body) {
+  let name = blob_name(body)
+  if str.length(name) == 0 {
+    ""
+  } else {
+    let full = str.concat(dir, str.concat("/", name))
+    if blob_exists(full) {
+      name
+    } else {
+      let _ = fs_lib.mkdir_p(dir)
+      let tmp = str.concat(full, ".tmp")
+      match fs_lib.write_sync(tmp, body) {
+        result.Err(_) -> ""
+        result.Ok(_) -> match fs_lib.rename(tmp, full) {
+          result.Err(_) -> ""
+          result.Ok(_) -> {
+            let _ = prune(dir)
+            name
+          }
+        }
+      }
+    }
+  }
+}
+
+fn with_fields(event, fields) {
+  types.event(types.ts(event), types.name(event), types.phase(event),
+    types.trace_id(event), types.span_id(event), types.parent_span_id(event),
+    types.category(event), fields)
+}
+
+// enrich: 把装不进事件的完整请求体落到 <trace_dir>/blobs/，事件里补 json_blob。
+// 其它事件原样返回（一次 name 比较的开销）。
+pub fn enrich(trace_dir, event) {
+  if str.length(trace_dir) == 0 {
+    event
+  } else {
+    match request_body(event) {
+      option.None -> event
+      option.Some(body) -> {
+        let name = write_blob(str.concat(trace_dir, str.concat("/", blob_subdir)), body)
+        if str.length(name) == 0 {
+          event
+        } else {
+          with_fields(event, dict.insert(types.fields(event), "json_blob",
+            json.JStr(str.concat(blob_subdir, str.concat("/", name)))))
+        }
+      }
+    }
+  }
+}

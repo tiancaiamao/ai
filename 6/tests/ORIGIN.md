@@ -21,7 +21,8 @@ R8.11/R8.12/R8.13/R8.14/R8.16/R8.17/R8.18/R8.19/R8.20 的事件语义继续有�
 
 review #501 后续修正：`types.ta` 的截断阈值从 1 MiB 下调到 60 KiB（低于
 `src/trace.c` 约 64 KiB 的 payload 上限），新增 `trace/near-limit-field`
-回归；`trace/events-toggle` 增加 runtime op，覆盖 `all/on` 不隐式开 runtime、
+回归；阈值后来再从 60 KiB 下调到 32 KiB（环的一半，见「环安全上限」一节），
+新增 `trace/ring-safe-payload` 护栏；`trace/events-toggle` 增加 runtime op，覆盖 `all/on` 不隐式开 runtime、
 显式 `enable sched` 才进 `runtime_enabled()`、`disable/off` 再关的双层门。
 
 ## W9-2：L3 E2E env 读取点契约（G9.2）
@@ -2903,15 +2904,44 @@ assistant 消息在 `processToolCalls` **之前**就进 `RecentMessages`），�
 
 实测锚点：`~/.ai/runs/a1797400602728-98482-1/trace-*.bin` 解码，每条 `llm_request_json` `bytes=125380`、`json` 长度 9932、`truncated=true` —— 10K clip 让 system prompt 之后的 messages/tools 全丢，相邻两次请求没法 diff（施工单验收要的正事）。
 
-改法（DECISIONS D-1 选 b）：`types.normalize_fields` 在 fields 序列化 >`max_event_bytes`(60000) 时，若 `json` 是可解析 JSON 且顶层有 `messages` 数组 → 换成结构化摘要（去掉 `json`，保留 `bytes`/`actor_pid` 等原字段，加 `digest:"llm_request_v1"`/`body_bytes`/`body_sha256`/`model`/`message_count`/`messages`（首 8+尾 8 条，每条 `{index, role, bytes, sha256, head}`）/`messages_omitted`/`tool_count`/`tools`（≤64 个名字）/`head`（请求体前 1024 字符）），**不挂 `truncated`**；摘要本身仍超预算、或 `json` 不是请求体（`raw` 类字段）→ 回落原 clip 路径。`head`/`messages[].head` 按 rune 切（`str.char_slice`），不切半个 UTF-8。
+改法（DECISIONS D-1 选 b）：`types.normalize_fields` 在 fields 序列化 >`max_event_bytes`（当时 60000，现 32000，见下「环安全上限」）时，若 `json` 是可解析 JSON 且顶层有 `messages` 数组 → 换成结构化摘要（去掉 `json`，保留 `bytes`/`actor_pid` 等原字段，加 `digest:"llm_request_v1"`/`body_bytes`/`body_sha256`/`model`/`message_count`/`messages`（首 8+尾 8 条，每条 `{index, role, bytes, sha256, head}`）/`messages_omitted`/`tool_count`/`tools`（≤64 个名字）/`head`（请求体前 1024 字符）），**不挂 `truncated`**；摘要本身仍超预算、或 `json` 不是请求体（`raw` 类字段）→ 回落原 clip 路径。`head`/`messages[].head` 按 rune 切（`str.char_slice`），不切半个 UTF-8。
 
 | 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 
 |---|---|---|---|---|---|
 
-| `trace/llm-request-digest` | 规格推导 + R8.13 + 实测 run `a1797400602728-98482-1`；`body_sha256` / `messages[0].sha256` / `messages[120].sha256` 由 python `hashlib` 对 `json.dumps(sort_keys=True, separators=(',',':'))` 独立算出（跨实现钉 TA `json.write` 字节口径） | 120 条 1024 字节消息 + 80 工具的请求体（129359 字节）→ 摘要字段：`messages` 16 条（index 0..7 + 112..119）、`messages_omitted`=104、`tools` 64 个、`tool_count`=80、`head` 1024 字符；追加一条 message 的相邻请求 `message_count`=121 / `body_sha256` 变 / 尾条 index=120 且 sha 变 / 首条 sha 不变（可 diff）；小请求体（2 条 240 字节消息）仍逐字保留 `json` | 无（数值/哈希逐个钉死） | 31 条断言：摘要字段全量比对、`json` 已丢弃、`truncated` 不出现、fields 序列化 ≤60000（事件预算）、追加请求可按 sha 定位新增消息、小请求体 verbatim（`json` 长度 695 + sha 相符、无 `digest`/`truncated`） | `tests/trace_test.ta#run_request_digest` |
+| `trace/llm-request-digest` | 规格推导 + R8.13 + 实测 run `a1797400602728-98482-1`；`body_sha256` / `messages[0].sha256` / `messages[120].sha256` 由 python `hashlib` 对 `json.dumps(sort_keys=True, separators=(',',':'))` 独立算出（跨实现钉 TA `json.write` 字节口径） | 120 条 1024 字节消息 + 80 工具的请求体（129359 字节）→ 摘要字段：`messages` 16 条（index 0..7 + 112..119）、`messages_omitted`=104、`tools` 64 个、`tool_count`=80、`head` 1024 字符；追加一条 message 的相邻请求 `message_count`=121 / `body_sha256` 变 / 尾条 index=120 且 sha 变 / 首条 sha 不变（可 diff）；小请求体（2 条 240 字节消息）仍逐字保留 `json` | 无（数值/哈希逐个钉死） | 31 条断言：摘要字段全量比对、`json` 已丢弃、`truncated` 不出现、fields 序列化 ≤32000（事件预算）、追加请求可按 sha 定位新增消息、小请求体 verbatim（`json` 长度 695 + sha 相符、无 `digest`/`truncated`） | `tests/trace_test.ta#run_request_digest` |
 
-有意偏离/限制：Go 的 `llm_request_snapshot` 只在 `pkg/traceevent/config.go` 声明、无 emit 点（施工单 P0-3 明令别照抄），本摘要字段是 ai6 自有契约；只保留首 8 + 尾 8 条消息摘要（2640 条全量逐条带 sha 会撑破 60 KiB 事件预算，中段消息只能靠 `body_sha256` + 相邻两次的 `messages_omitted` 差异推断）。`trace/field-verbatim`（22KB 逐字）、`trace/near-limit-field`（70KB `raw` 字段剪到 10000 + `truncated:true`）、`trace/oversize-field` 三条既有向量口径不变（它们的超限字段不是 `json` 请求体，走原 clip 路径）。
+有意偏离/限制：Go 的 `llm_request_snapshot` 只在 `pkg/traceevent/config.go` 声明、无 emit 点（施工单 P0-3 明令别照抄），本摘要字段是 ai6 自有契约；只保留首 8 + 尾 8 条消息摘要（2640 条全量逐条带 sha 会撑破事件预算，中段消息只能靠 `body_sha256` + 相邻两次的 `messages_omitted` 差异推断）。`trace/field-verbatim`（22KB 逐字）、`trace/near-limit-field`（70KB `raw` 字段剪到 10000 + `truncated:true`）、`trace/oversize-field` 三条既有向量口径不变（它们的超限字段不是 `json` 请求体，走原 clip 路径）。
+
+### 环安全上限：`max_event_bytes` 60000 → 32000（`fix/ta-trace-record-ceiling`）
+
+来源：实测 run `a1797427714702-15327-1`（`~/.ai/runs/.../trace-000001.bin` 经
+`vendor/tinyactor/tools/trace_decode` 解码）——17 条 `llm_request_json` 里丢了 3 条，
+落盘的 14 条都是摘要路径（~6 KiB），丢失的 3 条是 34/43/53 KiB 的**逐字**请求体，
+都还在 `max_payload`（65520）之下，说明 `enqueue` 的 payload 上限不是唯一关口。
+
+原源码：`vendor/tinyactor/src/trace.c` `enqueue()`（`:126-186`）/`TRACE_QUEUE_CAP`
+（`:60` = `1u<<16`，每 worker 64 KiB 字节环）/`TRACE_REC_HDR`（`:56` = 16）。
+跨环记录 `reserve = total + (cap - off)`，`h - tail + reserve > cap` 即 drop；环排空时
+`h - tail == off`，条件退化成 `total > off` —— 也就是**任何 total > 环一半的记录只有
+概率存活**（off ≥ total 才装得下），与 payload 是否超 `max_payload` 无关。
+`total = 16 + payload`，故 `payload ≤ 32752` 恒不丢。
+
+改法：`types.ta` 的 `max_event_bytes` 60000 → 32000（events 壳
+`name/phase/cat/ts/traceId/spanId/parentSpanId` 在 fields 之上实测 < 512 字节，
+`32000 + 512 + 16 < 32768`），并新增 `types.max_payload_bytes()` = 32752 作为
+payload 绝对上限的单一真源。摘要/逐字/clip 三条路径本身不变（摘要 ~6 KiB、
+22 KiB 请求体仍逐字、超大字段仍剪到 10000 + `truncated:true`）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+| `trace/ring-safe-payload` | 原源码 `src/trace.c:126-186`（`reserve`/drop 条件）+ 实测 run `a1797427714702-15327-1`（3/17 drop，34–53 KiB）+ 规格推导（`types.max_event_bytes` 的推导式） | fields 序列化恰好 32000 字节的多字段事件（914 个字段，走逐字路径）→ `to_payload` ≤ `max_payload_bytes()`=32752，事件壳 ≤ 512 字节；fields 32001 字节 → 已走 clip 路径（`truncated:true`） | 无（阈值/上限/壳预算逐个钉死） | 7 条断言：`max_payload_bytes()`=32752、`+16`=环一半 32768、恰好吃满预算时 fields 原样且无 `truncated`、payload ≤ 32752、壳字节 ≤ 512、超 1 字节即 `truncated:true` | `tests/trace_test.ta#run_ring_safe_payload` |
+
+限制（如实记）：`clipped` 只剪「超过 `max_field_chars` 的字符串字段」，所以一个字段多而
+小的超预算事件（每个字段都 < 10000）剪完仍可能 > 32752 —— 该兜底路径给不出硬上限。
+现网唯一会撑大 fields 的 emit 点是 `llm_request_json`（走摘要路径，~6 KiB），
+`trace/ring-safe-payload` 只钉「fields ≤ 预算 → payload ≤ 环一半」这条实证不变量。
 
 ### P0-4 · 出厂默认事件集对齐 Go（R8.4 / R8.16 / R8.19）
 
@@ -2963,3 +2993,127 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 | `acp/sid-cell-selective-recv`（内联，非 JSON 向量） | 实测（run `a1797425511300-23178-1` trace）+ 规格推导（W16 `once_get` 已登记的选择性 receive 契约） | 调用方邮箱里预塞 int + string 两条外来消息，`acp_sid_cell_get` 仍取到 cell 自身的 sid，两条外来消息按原序留在邮箱；`acp_sid_cell_set` 后再取到新值 | 无 | 4 条：sid 等值、外来 int 留在邮箱、外来 string 留在邮箱、SetSid 生效。变异（把 `acp_current_sid` 改回裸 `recv()`）实测 3 条红、exit 2（`/tmp/red_acp_wiring.log`） | `tests/acp_wiring_test.ta#run_sid_cell_steal_guard` |
 
 未在本批处理的同类疑点（裸 `recv()` 在调用方 actor 上下文里等指定应答，邮箱有排队消息时同源可踩；本轮未触发、未验证，列此备案）：`src/deps.ta:287 agent_deps_current`（同样在 ACP server actor 的 `start_turn` 闭包里被调用）、`src/deps.ta:705 api_key_get`、`src/deps.ta:1161`、`src/deps.ta:2632`、`src/deps.ta:2719`、`src/deps.ta:3013`、`src/deps.ta:3365`、`src/deps.ta:3803`、`src/main.ta:2333 acp_history_wait`（有 catch-all 自旋，形式不同）。
+
+## D 批（`fix/ta-trace-record-ceiling`）—— `llm_request_json` 全量可观测（环外旁路 + compaction 请求体）
+
+来源：实测 run `a1797427714702-15327-1`（`~/.ai/runs/.../trace-000001.bin`） +
+`docs/design/2026-12-16-runaway-and-trace-fixes.md`。取舍登记见
+`docs/upstream/DECISIONS.md`「增补（2026-12-17）」D-4/D-5/D-6。
+
+### D-a · 超预算请求体的原文走环外旁路（`6/modules/trace/blob.ta`，新文件）
+
+实测：run `a1797427714702-15327-1` 的 `llm_request_json` 只有两种形态——34–53 KiB
+的**逐字**体（3/17 被环丢掉，见上文「环安全上限」）和 ~6 KiB 的 `digest` 摘要。
+把 `max_event_bytes` 收到 32000 后逐字体必然走摘要，原文只剩 `body_sha256`，
+中段消息无法取证（`messages` 摘要只有首 8 + 尾 8 条）。
+
+改法（DECISIONS D-4 + D-5）：
+1. `types.ta` 新增 `pub fn over_budget(fields)`——判据与 `normalize_fields` 同源
+   （同一段 `normalize_raw` + `fits_budget`），回答「这份 fields 会不会被换成
+   digest/clipped」。`normalize_fields` 拆出私有的 `normalize_raw` 供两者共用。
+2. `blob.ta`：`enrich(trace_dir, event)` 只对 `llm_request_json` 且 `over_budget`
+   的事件动作——把 `fields.json` 原文写 `<trace_dir>/blobs/req-<sha256 前 16>.json`
+   （tmp → rename），给 fields 补 `json_blob`（相对 trace_dir）。同 body 内容寻址、
+   天然去重；单 run 总量上限 64 MiB（`prune_to(dir, cap)`，按 mtime 从最旧删）。
+3. `src/deps.ta` 唯一生产 emit 闭包 `trace_emit_prod` 包一层
+   `trace_blob.enrich(trace_dir, event)`（`trace_dir` 在同一作用域）。
+
+事件语义不变：`to_payload` 依旧把超预算的 `json` 换成 `digest`（`llm_request_v1`），
+`json_blob` 经 `digest_fields` 的 `dict.merge(dict.remove(norm, "json"), ...)` 保留下来。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `blob/enrich`（内联，非 JSON 向量） | 规格推导 + 实测 run `a1797427714702-15327-1` + DECISIONS D-4/D-5 | 200 字节请求体（装得进事件）→ 不写文件、不加 `json_blob`、原文留在事件里；40000 字节请求体 → 写 `blobs/req-<sha16>.json`、文件内容与原文逐字节相等、事件补 `json_blob`（与 `body_sha256` 前 16 位一致）、`to_payload` 的 fields 走 `digest:"llm_request_v1"` + `body_sha256` 相符 + `json` 字段消失；同一 body 再 enrich 不写第二份 | 无（文件名/字节/哈希逐个钉死） | 10 条：小体不进旁路、`json_blob` 内容寻址、文件逐字节等于原文、事件走 digest、`body_sha256` 与文件 sha 一致、digest 保留 `json_blob`、digest 丢掉逐字 `json`、enriched 事件 `to_payload` ≤ `max_payload_bytes()`、同 body 只写一份、同 body 复用同名 | `tests/deps_test.ta#trace_blob_vector` |
+
+| `blob/prune`（内联） | 规格推导（单 run 总量上限 64 MiB 的裁剪分支） | 三条 40 KiB 请求体 → 三个 blob（总量 >60000）；`prune_to(dir, 60000)` 后总量 ≤60000 且文件数减少 | 无 | 2 条：三份 blob 各自落盘且总量 >cap、裁剪后总量 ≤cap 且文件数下降 | `tests/deps_test.ta#trace_blob_prune_vector` |
+
+已知限制：`prune_to` 的 `cap` 参数只为让向量不必真写 64 MiB（生产只经
+`prune(dir)` 走 `max_blob_bytes`=64 MiB）；`stat_mtime` 是**秒**粒度，同一秒内的
+多份 blob 裁剪顺序不定（后果只是留旧不留新，总量仍收敛）；写盘失败不补事件
+（事件无 `json_blob`，`body_sha256` 仍在摘要里）；blob 不进 Perfetto。
+
+### D-b · compaction 的 ask/summary 也发 `llm_request_json`（`src/deps.ta`）
+
+实测：`~/.ai/runs/a1797427714702-15327-1/trace-000002.bin` 里压缩只有
+`llm_call` 的一对 B/E（span `auto-compaction-<sid>-ask|summary`），请求体
+（system prompt / 压缩指令 / 待压消息）在 trace 里完全没有——而压缩是上下文
+唯一变化点，最需要取证。
+
+改法（DECISIONS D-6）：`llm_text_once_traced` 开头调 `compact_request_json`，
+用 `providers.encode_request(api, req)`（`api` 取 `config.Model` 第 4 槽，与
+`modules/agent/loop.ta:1933-1940` 主 turn 同一编码器）编码，发
+`llm_request_json` / phase `I` / category `llm` / span `auto-compaction-<sid>-<source>`，
+fields = `bytes`/`json`/`source`/`actor_pid`（`actor_pid` 与主 turn 同招：
+`str.from_int(car(cons(self(), nil)))`）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `deps/ask-request-json`（内联） | 规格推导 + 实测（压缩 span 只有一对 B/E）+ 主 turn 形制 `modules/agent/loop.ta:1933-1940` | 一次 `deps_ctx_ask` 调用 → 恰好一条 `llm_request_json`，`source=ask`、span=`auto-compaction-s1-ask`、`category=llm`、phase=`I`、`bytes` 等于 `json` 字段长度、`json` 解析后含非空 `messages`、`to_payload` ≤ `max_payload_bytes()`；随后同一条 deps 跑真压缩 → 新增的 `llm_request_json` 里 `source=summary`，span=`auto-compaction-s1-summary`，`json` 长度 >1000 | 无 | 10 条：ask 只发一条、source/span/category/phase 四元组、`bytes` 与正文一致、正文是带 messages 的请求、事件不超环安全上限、summary 有请求体、summary 的 span 对得上、summary 正文是压缩提示 | `tests/deps_test.ta#f3a_ask_request_json_vector` |
+
+### D-c · compaction 快照改存「压缩后的可见消息」（修 resume 后压缩失效）
+
+实测锚点：run `a1797427714702-15327-1`，session `session-a1797427714702-15327-1-1797427714776`：
+WAL `messages.jsonl:200` 有 compaction 条目（`snapshotRef` = `compactions/compaction_a1797434202227-15327-219.jsonl`、
+`archived` 长度 0），快照文件 199 行、`[0]` 就是会话第一条 `<agent:runtime_state/>`、**没有摘要消息** →
+`session/actor.ta:672 snapshot_join` 在 `snap_text` 非空时不合成摘要消息 → 新进程 resume 后
+被压掉的 198 条旧消息整段复活（另一份快照 `compaction_a1797434962450-39423-97.jsonl` 299 行同病）。
+
+根因：`src/deps.ta` 的 `wal_append` 闭包调 `session_actor.append_compaction(store, summary, json.JArr(nil), …)`
+——`messages` 恒为空，session 侧于是回落 `state_messages(s)`（压缩**前**的可见消息）。
+Go 传的是 post-compaction 消息（`pkg/app/rpc_app.go:186`、`pkg/app/rpc_message_handlers.go:97`），
+canary 也随快照持久化（`pkg/compact/canary.go:37-40` + `FindCanaryValue` 的注释）。
+
+改法（DECISIONS D-7/D-8）：
+1. `modules/context/compact.ta`：`CompactEntry` 加第 5 字段 `kept : List(types.Message)`；
+   `full_compact` 的 entry 构造移到 `output` 之后（传 `output`，含 hint + canary），
+   `compact` / `idle_compact` 传同作用域的 `kept`（摘要 + 保留的近期消息）。
+2. `modules/agent/loop.ta`：新增 `message_payload(m)`（`llm.Message` → 会话语义 payload，
+   与 `append_wal_payload_at` 同形）/`kept_payloads`/`llm_call_json`；
+   `append_compact_wal(st, …, archived, kept)` 语义加 `"kept"`（调用点 `:1871`）。
+3. `modules/session/actor.ta`：导出 `message_json(payload, ts)`（`message_object` 的壳，
+   Err → `JNull`）；`message_object` 的 metadata 组装改成统一收拢，新增
+   `meta.agentVisible=false` → `message.metadata.agentVisible=false`。
+4. `src/deps.ta`：`idle_wal_semantic` 加 `"kept"`（`compact_kept_json`：
+   `agent_loop.to_llm_message` → `message_payload` → `session_actor.message_json`）；
+   `wal_append` 闭包改传 `compact_kept_of(semantic)`（缺失/空仍回落 `json.JArr(nil)` = 改动前行为）。
+
+语义里的 `kept` 只被 `wal_append` 读来写快照：**不进 WAL 正文**（`actor.ta:1106` 只写
+`seq/snapshotRef/summary/timestamp/tokensBefore/type`）、**不进 trace 镜像**。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `compact-kept`（内联） | 实测 run `a1797427714702-15327-1`（快照 199 行无摘要）+ 原版 `rpc_app.go:186` | 两条旧消息 → `append_compaction(…, kept=[摘要, 保留 1 条, hint, canary], …)` → **按 resume 路径**（同一份 fake FS 新开 actor，走 `visible_from_log → snapshot_join`）可见消息 = 那 4 条（role+text 逐条相等），旧历史不复活 | 无（逐条 role+text 钉死） | 4 条：压缩前可见 2 条、resume 后 4 条、逐条等于 kept、旧消息文本不出现 | `tests/session_test.ta#check_compact_snapshot_kept` |
+
+| `compact kept`（内联） | 规格推导 + 原版 `pkg/compact/canary.go`、`compact_tools.go:59` | `deps.idle_compact_with` 的语义 entry 带 `kept`：首条是摘要（`The conversation history before this point was compacted…`）、倒数第二条是对 `<agent:hint>`、最后一条是 `<agent:canary value="…`；每条都能被 `format.decode_message` 读回；隐藏消息 encode 成裸 role + `metadata.agentVisible=false`、明文消息不带 metadata | 无 | 10 条（见下） | `tests/deps_test.ta#w6g_compact_kept_vector` |
+
+已知限制（如实登记）：**TA 还没有 `metadata.agentVisible` 的读取方**——原版在「会话消息 → LLM 消息」
+时按它过滤（`pkg/context/conversion.go:27 if !msg.IsAgentVisible() { continue }`），TA 这一步
+（新 run 的旧 session 历史回灌）尚未实现，所以隐藏的 toolResult 目前 resume 后是可见的；
+读侧过滤要和回灌一起做。另一处口径变更：`tests/deps_test.ta` 的 W6-FINAL/F1
+（「hidden result not archived」）原本把整条 compaction 语义 `json.write` 当 WAL 文本比对，
+`kept` 进语义后改成只比 `archived`（断言的意图——隐藏 result 不进归档页、也不被当新消息重写——不变）。
+
+### D-d · serve / acp 的 stderr 落盘 `<run>/stderr.log`（`6/bin/ai`）
+
+来源：实测（现场 run 的 OOM 复盘 + `TA_ACTOR_HEAP=65536` 探针）。tinyactor 的现场
+报告是 `write(2, …)` 直出进程 stderr 的（`vendor/tinyactor/src/scheduler.c`
+`crash_report_write` / `gc_heap_report`，pin `49ca8c6`）：`** CRASH pid N: 'oom` + 调用栈、
+`tavm: actor heap arena exhausted …`（含 `mailbox N msgs / N KiB`）、`arena walk` 类型直方图与
+`largest:` 对象。`ai serve` 多为后台启动，stderr 丢失即第一现场永久丢失（watchdog 只在
+`crash.log` 留一行 `actor OOM` 摘要）。改法见 DECISIONS D-9。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `cli_stderr`（内联） | 规格推导 + 实测（DECISIONS D-9） | 假 tavm（`TINYACTOR_HOME` 指向临时目录）往 stderr 打两行（仿启动行 + 仿 `** CRASH …`）、把 stdin 搬 stdout、用**自己的 pid** 写 `run.json`、退出码 3。三次驱动 `bin/ai`：`serve`（run id 形制 `a1-<pid>-1`，走 pid 快路认领）、`acp`（run id `probe-run`，走 `grep run.json` 兜底认领）、`ls`（非拦截子命令） | 无（逐字比 stderr 文本、stdout 文本、退出码） | 13 条：三个子命令退出码都原样传回 `3`；`serve`/`acp` 的 stdout 逐字等于 stdin 的 JSON-RPC 请求（stdin→stdout 协议流未被劫持）；终端 stderr 仍收到那两行；`<run>/stderr.log` 逐字等于 stderr；`runs/` 下只有 run 目录、无 `.ai-stderr-*` 残留；`acp` 的 run 目录是 `probe-run`（与 pid 无关）；`ls` 不建 `runs/`（仍是 exec 直通，没有 tee） | `tests/cli_stderr_test.ta` |
+
+变异验证（反空过）：把 `bin/ai` 换回 `git checkout` 版（无 stderr 捕获）重跑，2 条
+`<run>/stderr.log` 断言 FAIL（其余 11 条仍 PASS，说明它们钉的是「不该变的行为」）。
+
+已知限制（见 DECISIONS D-9）：进程**存活期**日志在 `<home>/.ai/runs/.ai-stderr-<run.json pid>.log`，
+退出后才搬到 `<run>/stderr.log`（run 目录名是 run id，`bin/ai` 事前不知道，而 TA 侧无
+`symlink`/`dup2` 可建软链或重定向）；子进程若留下攥着 stderr 的孙进程，FIFO 不 EOF，
+`bin/ai` 等 2s 强制收尾。

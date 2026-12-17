@@ -21,10 +21,25 @@ pub type TraceEvent {
 }
 
 const max_field_chars = 10000
-// The tinyactor sink caps each payload at ~64 KiB and drops oversized records
-// wholesale. Clip fields above 60 KiB so large request bodies are truncated
-// rather than silently lost; 22 KiB bodies still round-trip verbatim.
-const max_event_bytes = 60000
+// The tinyactor sink keeps one byte ring per worker, 64 KiB (src/trace.c
+// TRACE_QUEUE_CAP), and a record that straddles the ring boundary reserves
+// `cap - off` pad bytes on top of itself. Such a record fits only when
+// `off >= total`, so anything above half the ring is dropped probabilistically
+// -- not only the >64 KiB ones the payload cap rejects outright. Measured on
+// run a1797427714702-15327-1: 3 of 17 llm_request_json events were dropped
+// (drop count=1 each), all of them 34-53 KiB verbatim bodies, while the
+// requests that took the digest path (~6 KiB) never dropped.
+// Safe ceiling: total <= 32768 bytes, i.e. payload <= 32752 after the 16-byte
+// record header. to_payload adds < 512 bytes of event shell on top of the
+// fields, so the fields budget must stay at 32000 (32000 + 512 + 16 < 32768).
+// 22 KiB bodies still round-trip verbatim.
+const max_event_bytes = 32000
+// 单条 payload 的绝对上限：32768（环的一半）减去 16 字节记录头。
+// 事件壳（name/phase/cat/ts/traceId/spanId/parentSpanId）在 fields 之上占
+// < 512 字节，所以 fields 预算 32000 加上壳与头仍 < 32768。
+// 护栏向量 trace/ring-safe-payload 用这个值钉 to_payload。
+pub fn max_payload_bytes() { 32752 }
+
 
 // P0-3：超预算请求体的摘要窗口。10000 字节 clip 会把 messages/tools 全丢掉
 // （226 KiB 请求只剩 system prompt 头），两次相邻请求无法 diff；改成结构化摘要
@@ -140,12 +155,12 @@ fn clip(v) {
 // normalize_fields: clip fields above max_event_bytes to max_field_chars and
 // mark truncated:true; smaller events are stored verbatim. The old per-field
 // 10000-byte rule cut 22 KiB llm_request_json bodies, and a 1 MiB threshold is
-// unreachable behind the sink's ~64 KiB payload cap.
+// unreachable: the sink drops any record above half its 64 KiB ring (see
+// max_event_bytes).
 // 超预算且 fields 里有可解析的 `json` 请求体（顶层含 messages 数组）时改走
 // request_digest：结构化摘要替代原文，不再挂 truncated（R8.13）。
 pub fn normalize_fields(f) {
-  let norm = dict.fold(f,
-    fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())
+  let norm = normalize_raw(f)
   if fits_budget(norm) {
     norm
   } else {
@@ -155,6 +170,16 @@ pub fn normalize_fields(f) {
     }
   }
 }
+
+// normalize_raw: 归一类型（字符串 clip 前的 field_value），不判预算。
+fn normalize_raw(f) {
+  dict.fold(f, fn(acc, k, v) { dict.insert(acc, k, field_value(v)) }, dict.str_new())
+}
+
+// over_budget: 这些 fields 会不会被 normalize_fields 换掉原文（digest 或 clipped）。
+// modules/trace/blob.ta 的旁路落盘判据必须与 to_payload 同源——否则「事件里没原文、
+// 环外也没备份」或反之。判据只看归一后的总字节，不解析 json 字段。
+pub fn over_budget(f) { fits_budget(normalize_raw(f)) == false }
 
 fn fields_bytes(d) { str.length(json.write(json.JObj(d))) }
 

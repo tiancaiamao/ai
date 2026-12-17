@@ -26,6 +26,67 @@ if [ -z "$ta_home" ] || [ ! -x "$ta_home/tavm" ]; then
   echo "  bootstrap: git clone https://github.com/tiancaiamao/tinyactor && make -C tinyactor" >&2
   echo "  then: export TINYACTOR_HOME=/path/to/tinyactor  (or \`make install PREFIX=...\` so tavm is on PATH," >&2
   echo "        or run \`make vendor\` in $root and use the self-hosted vendor/tinyactor tree)" >&2
-  exit 1
+    exit 1
 fi
+
+# ---- serve / acp：stderr 落盘 <run>/stderr.log --------------------------------
+# 现场报告（tinyactor C 层的 `** CRASH ...` 栈与 'oom autopsy：arena walk +
+# mailbox bytes，vendor/tinyactor/src/scheduler.c crash_report_write /
+# gc_heap_report）是 write(2) 直出进程 stderr 的；TA 侧没有 dup2，进程内改不了
+# 道。而 serve/acp 常被后台、watchdog、工具转发起来，stderr 一丢现场就没了。
+# 所以在这一层 fork：stderr → FIFO → tee（终端照旧看到 + 同时落盘）。落盘文件先
+# 用带 pid 的隐藏名放在 runs/ 下（run 目录名是 run id，只有 TA 知道），子进程收
+# 尾后按 run.json 里的 pid 认领 run 目录，搬成 <run>/stderr.log。
+serve_stderr_capture() {
+  runs="$HOME/.ai/runs"
+  # FIFO 不能放 HOME 里：任何「遍历 HOME 找密文/扫文件」的工具（如
+  # tests/sudo_env_smoke.sh:502 的 sweep）open() 一个无写端的 FIFO 会永久阻塞。
+  fifo="${TMPDIR:-/tmp}"
+  fifo="${fifo%/}/ai6-stderr-$$.fifo"
+  if ! mkdir -p "$runs" 2>/dev/null; then return 1; fi
+  if ! command -v tee >/dev/null 2>&1; then return 1; fi
+  if ! (umask 077; mkfifo "$fifo") 2>/dev/null; then return 1; fi
+  # 异步列表的 stdin 会被 sh 换成 /dev/null（dash 连 `0<&0` 都不认），acp 靠 stdin
+  # 走 JSON-RPC，所以先把真 stdin 存到 fd 3，再显式喂给子进程。
+  exec 3<&0
+  "$ta_home/tavm" -q "$root/build/ai6.tabc" "$@" 0<&3 3<&- 2>"$fifo" &
+  cpid=$!
+  log="$runs/.ai-stderr-$cpid.log"
+  tee -a "$log" < "$fifo" >&2 3<&- &
+  teepid=$!
+  trap 'kill -TERM "$cpid" 2>/dev/null' TERM
+  trap 'kill -INT "$cpid" 2>/dev/null' INT
+  trap 'kill -HUP "$cpid" 2>/dev/null' HUP
+  rc=0
+  while :; do
+    if wait "$cpid"; then rc=0; else rc=$?; fi
+    if kill -0 "$cpid" 2>/dev/null; then :; else break; fi
+  done
+  # tee 靠 FIFO 写端全关（= 没有残留子进程攥着 stderr）才 EOF；给它 2s 排空。
+  n=0
+  while [ "$n" -lt 20 ]; do
+    if kill -0 "$teepid" 2>/dev/null; then n=$((n + 1)); sleep 0.1; else break; fi
+  done
+  kill "$teepid" 2>/dev/null || true
+  wait "$teepid" 2>/dev/null || true
+  rm -f "$fifo"
+  claimed=""
+  for meta in "$runs"/a*-"$cpid"-*/run.json; do
+    if [ -f "$meta" ]; then claimed="$meta"; break; fi
+  done
+  if [ -z "$claimed" ]; then
+    claimed=$(grep -lE "\"pid\"[[:space:]]*:[[:space:]]*$cpid([^0-9]|\$)" \
+      "$runs"/*/run.json 2>/dev/null | head -1 || true)
+  fi
+  if [ -n "$claimed" ] && [ -f "$claimed" ]; then
+    mv -f "$log" "${claimed%/run.json}/stderr.log" 2>/dev/null || true
+  fi
+  if [ -s "$log" ]; then :; else rm -f "$log"; fi
+  exit "$rc"
+}
+
+case "${1:-}" in
+  serve|acp) serve_stderr_capture "$@" || true ;;
+esac
+
 exec "$ta_home/tavm" -q "$root/build/ai6.tabc" "$@"
