@@ -1406,9 +1406,49 @@ fn crash_logger(dir) {
 fn core_watches(rd, h, s, acp_pid) {
   let hub_pid = match h { hub.Hub(_, p) -> p }
   let acceptor = match s { unix.Server(_, _, _, acc) -> acc }
-  [watchdog.Watch("hub", hub_pid), watchdog.Watch("acp-server", acp_pid),
+  list.append([watchdog.Watch("hub", hub_pid), watchdog.Watch("acp-server", acp_pid),
     watchdog.Watch("unix-acceptor", acceptor), watchdog.Watch("ctl-server", deps.server_of(rd)),
-    watchdog.Watch("agent", deps.agent_of(rd))]
+    watchdog.Watch("agent", deps.agent_of(rd))], session_watch(rd))
+}
+
+// D-11（Issue 1）：session owner 也在 watch 清单里。run a1797434635841-39423-1 的
+// crash.log 只有 `acp-server exited reason=crash:oom` 一行，而三个候选内存面里
+// session owner（每次 append 都 `str.concat(log_text, line)`）根本没在 watch 清单——
+// 于是「谁 OOM」只能猜。注意匹配的是 deps 的 session store（可能为 nil：L1 假装配）。
+pub fn session_watch(rd) {
+  match deps.session_store_of(rd) {
+    session_actor.Store(pid) -> [watchdog.Watch("session", pid)]
+    _ -> nil
+  }
+}
+
+// D-11：crash.log 的 live 快照行。谁 OOM 有了名字之后，还差「当时多大」——
+// 三个数对应 run a1797434635841-39423-1 的三个内存候选面：session WAL 字节数
+// （124 次 append 累计 churn ≈62MB）、压缩次数（决定 replay 窗口）、活着的每 sid
+// 常驻 agent 数。逐 actor 的 arena/heap 直方图不在这里：那是 vendor 的 OOM
+// autopsy（写进程 stderr → <run>/stderr.log，见 D-9）。
+// 会在一次性 actor 里跑：session_actor.wal_size / acp_agent_count 内部是裸 recv，
+// 在 watchdog 邮箱里跑会吞掉排队的 DOWN。
+pub fn snapshot_line(rd, acp_reg, name) {
+  let store = deps.session_store_of(rd)
+  let wal = if null?(store) { -1 } else { session_actor.wal_size(store) }
+  let comps = if null?(store) { -1 } else { session_actor.compaction_count(store) }
+  str.concat("watchdog snapshot after=", str.concat(name,
+    str.concat(" wal_bytes=", str.concat(str.from_int(wal),
+      str.concat(" compactions=", str.concat(str.from_int(comps),
+        str.concat(" agents=", str.from_int(acp_agent_count(acp_reg)))))))))
+}
+
+// on_down 回调：每次 DOWN 补写一行快照（自己 spawn 一次性 actor，不等回复；
+// OOM 时 spawn 本身可能失败，那就只有退出行——不影响止损链路）。
+pub fn core_on_down(rd, acp_reg, log) {
+  fn(name, _reason, _escalate) {
+    let _ = spawn(fn {
+      let _ = log(snapshot_line(rd, acp_reg, name))
+      0
+    })
+    0
+  }
 }
 
 // watchdog escalation (run a1796906 fix): when a core actor exits non-normally,
@@ -1445,8 +1485,11 @@ fn serve_acp_socket(rd, dir, cdep, run_id) {
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start_with(core_on_crash(rd, cdep, run_id, acp_reg),
-        crash_logger(dir), core_watches(rd, h, s, acp_pid))
+      let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
+        core_on_crash(rd, cdep, run_id, acp_reg), crash_logger(dir),
+        core_watches(rd, h, s, acp_pid))
+      // D-11：每 sid 的常驻 agent actor 是运行期才建的，交给 registry 事后补挂。
+      let _ = acp_agent_registry_watch(acp_reg, wd)
       let code = deps.wait_stop(rd)
       let _ = unix.close(s)
       code
@@ -1854,31 +1897,64 @@ type AcpPutAgent { AcpPutAgent(sid : String, pid : Pid) }
 type AcpReapAgents { AcpReapAgents(reply : Pid) }
 type AcpReapAgentsNoWait { AcpReapAgentsNoWait }
 type AcpReaped { AcpReaped(count : Int) }
+// D-11：每 sid 的常驻 agent actor 是运行期才建的，静态 watch 清单拿不到它的
+// pid。注册方（serve/acp 装配）把 watchdog pid 交给 registry，AcpPutAgent 时
+// 顺手补挂（escalate=false：单个 sid 的 agent 崩掉只废掉那个 session，不该把
+// 整个 run 标 failed；但它退出会在 crash.log 里留名 → 「谁 OOM」不再是猜）。
+type AcpRegistryWatch { AcpRegistryWatch(wd : Pid) }
+type AcpAgentCount { AcpAgentCount(reply : Pid) }
+type AcpAgentCounted { AcpAgentCounted(count : Int) }
 
 fn stop_agents(agents) {
   list.each(agent_loop.stop, dict.values(agents))
   dict.str_new()
 }
 
-fn acp_agent_registry_loop(agents) {
+fn acp_agent_registry_loop(agents, wd) {
   receive {
     AcpGetAgent(sid, reply) -> {
       let _ = send(reply, AcpAgentLookup(dict.get(agents, sid)))
-      acp_agent_registry_loop(agents)
+      acp_agent_registry_loop(agents, wd)
     }
-    AcpPutAgent(sid, pid) -> acp_agent_registry_loop(dict.insert(agents, sid, pid))
+    AcpPutAgent(sid, pid) -> {
+      let _ = if null?(wd) { 0 } else {
+        watchdog.add(wd, str.concat("agent/", sid), pid, false)
+      }
+      acp_agent_registry_loop(dict.insert(agents, sid, pid), wd)
+    }
+    AcpRegistryWatch(next) -> acp_agent_registry_loop(agents, next)
+    AcpAgentCount(reply) -> {
+      let _ = send(reply, AcpAgentCounted(dict.size(agents)))
+      acp_agent_registry_loop(agents, wd)
+    }
     AcpReapAgents(reply) -> {
       let reaped = dict.size(agents)
       let next = stop_agents(agents)
       let _ = send(reply, AcpReaped(reaped))
-      acp_agent_registry_loop(next)
+      acp_agent_registry_loop(next, wd)
     }
-    AcpReapAgentsNoWait -> acp_agent_registry_loop(stop_agents(agents))
+    AcpReapAgentsNoWait -> acp_agent_registry_loop(stop_agents(agents), wd)
   }
 }
 
 pub fn acp_agent_registry_new() -> Pid {
-  spawn(fn { acp_agent_registry_loop(dict.str_new()) })
+  spawn(fn { acp_agent_registry_loop(dict.str_new(), nil) })
+}
+
+// D-11：装配方把 watchdog pid 交给 registry（在 watchdog 起来之后调）。
+pub fn acp_agent_registry_watch(registry, wd) -> Int {
+  let _ = send(registry, AcpRegistryWatch(wd))
+  0
+}
+
+// D-11：crash.log 快照用——当前活着几个每 sid 常驻 agent。
+// recv_after：registry 自己死的时候不能把调用方挂死（快照是 best-effort 旁路）。
+pub fn acp_agent_count(registry) -> Int {
+  let _ = send(registry, AcpAgentCount(self()))
+  match recv_after(1000) {
+    AcpAgentCounted(n) -> n
+    _ -> -1
+  }
 }
 
 // W4-5：session/load 的 agent 面。state 来自调用方对 session_actor.replay(store)
@@ -1908,6 +1984,51 @@ pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
   }
 }
 
+// D-10（Issue 3）：ACP turn 入口对齐 /resume 的 O5。由 broker 仅在 registry 未命中
+// （= 本进程第一次为该 sid 起 turn）时调用一次：WAL 已有历史就先水合再放 prompt，
+// 没有历史则原样返回 false（走原路径，不额外起 actor）。
+// 只靠 session/load 回灌时，绕过 load 的路径（新 run 直接在旧 sid 上 prompt、load
+// 失败被客户端忽略、legacy/ctl 入口抢跑）首请求只剩 system + 新消息：run
+// a1797434635841-39423-1 的 4 条 / 4874 token 即此，7.5 分钟 64 次 tool 全用在
+// `ai history` 重建上下文。
+pub fn acp_turn_hydrate(rd, registry, sid, sink) -> Bool {
+  // L1 装配的 RealDeps 用 nil 占位 store（无会话家目录）：没有 WAL 可读，直接跳过。
+  if null?(deps.session_store_of(rd)) {
+    false
+  } else {
+    // WAL 的读（水合）与写（append/压缩）必须落在同一 session；不等时先切
+    // （W4-6 唯一切换入口）。等值时不动，避免无谓的 session actor round-trip。
+    let _ = if deps.session_id(rd) == sid {
+      0
+    } else {
+      let _ = deps.set_session_id(rd, sid)
+      0
+    }
+    let state = session_actor.replay(deps.session_store_of(rd))
+    if wal_has_history(state) == false {
+      false
+    } else {
+      acp_load_hydrate(deps.agent_deps_current(rd), registry, sid, sink, state)
+    }
+  }
+}
+
+// 水合源是否有可回灌的历史：可见消息非空，或压缩摘要还在（后者单条就是一整段
+// 上下文，只有它时也必须水合）。
+fn wal_has_history(state) {
+  if json.is_object(state) {
+    let msgs = json.object_get(state, "messages")
+    let n = if json.is_array(msgs) { list.length(json.array_items(msgs)) } else { 0 }
+    if n > 0 {
+      true
+    } else {
+      str.length(js(json.object_get(state, "lastCompaction"), "summary", "")) > 0
+    }
+  } else {
+    false
+  }
+}
+
 // W4-4：可观测的 registry 快照（reap 前后用 monitor 验证 pid 退出）。
 pub fn acp_agent_registry_pid(registry, sid) -> option.Option(Pid) {
   let _ = send(registry, AcpGetAgent(sid, self()))
@@ -1933,14 +2054,44 @@ pub fn acp_agent_reap_no_wait(registry) -> Int {
 // W4-4：复用 broker 把每次 start_turn 收口到同一 sid 的常驻 actor。
 // 单独 actor 的好处：server actor 的邮箱不会被 AgentLookup / ProbeDone 插队。
 type AcpReuseStart {
-    AcpReuseStart(deps : agent_types.Deps, sid : String, text : String, sink : Pid, reply : Pid)
+    AcpReuseStart(deps : agent_types.Deps, sid : String, text : String, sink : Pid, reply : Pid,
+      hydrate)
 }
 type AcpReuseStarted { AcpReuseStarted(pid : Pid) }
+type AcpHydrateDone { AcpHydrateDone(ok : Bool) }
 
-fn acp_reuse_start_one(registry, agent_deps, sid, text, sink) {
+// 水合只能在一只**邮箱干净的一次性 actor** 里跑：它内部有裸 recv（session_actor.
+// switch_session 的 'ready、deps.agent_deps_current 的 AgentDepsAsk 回复、deps.
+// session_id 之外的 once 路径），在 broker 邮箱里跑会把排队的 AcpReuseStart 当头
+// 弹掉（#529 同类），对应的调用方永远等不到 AcpReuseStarted。
+fn acp_hydrate_isolated(hydrate) -> Bool {
+  let parent = self()
+  let _ = spawn(fn {
+    let ok = hydrate()
+    let _ = send(parent, AcpHydrateDone(ok))
+  })
+  receive {
+    AcpHydrateDone(ok) -> ok
+  }
+}
+
+
+fn acp_reuse_start_one(registry, agent_deps, sid, text, sink, hydrate) {
   let _ = send(registry, AcpGetAgent(sid, self()))
-  let found = receive {
+  let initial = receive {
     AcpAgentLookup(v) -> v
+  }
+    // D-10（Issue 3）：registry 未命中 = 本进程还没为这个 sid 建过 actor。这时先
+  // 让调用方水合（WAL 有历史就回灌，与 /resume 的 O5 同语义），命中后按常驻
+  // actor 复用；水合没建出 actor（空 session）则回落原路径。
+  let found = if option.is_some(initial) {
+    initial
+  } else {
+    let _ = acp_hydrate_isolated(hydrate)
+    let _ = send(registry, AcpGetAgent(sid, self()))
+    receive {
+      AcpAgentLookup(v) -> v
+    }
   }
   let prompt = agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp")
   if option.is_some(found) {
@@ -1980,8 +2131,8 @@ fn acp_reuse_start_one(registry, agent_deps, sid, text, sink) {
 
 fn acp_reuse_broker_loop(registry) {
   receive {
-    AcpReuseStart(deps, sid, text, sink, reply) -> {
-      let pid = acp_reuse_start_one(registry, deps, sid, text, sink)
+    AcpReuseStart(deps, sid, text, sink, reply, hydrate) -> {
+      let pid = acp_reuse_start_one(registry, deps, sid, text, sink, hydrate)
       let _ = send(reply, AcpReuseStarted(pid))
       acp_reuse_broker_loop(registry)
     }
@@ -1992,11 +2143,16 @@ pub fn acp_reuse_broker_new(registry) -> Pid {
   spawn(fn { acp_reuse_broker_loop(registry) })
 }
 
-pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
-  let _ = send(broker, AcpReuseStart(agent_deps, sid, text, sink, self()))
+// 生产入口：带「本进程首次为该 sid 起 turn」的水合（D-10）。
+pub fn acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, hydrate) {
+  let _ = send(broker, AcpReuseStart(agent_deps, sid, text, sink, self(), hydrate))
   receive {
     AcpReuseStarted(pid) -> pid
   }
+}
+
+pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
+  acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, fn() { false })
 }
 
 // W15-fix4：ACP 发起 turn 的事件镜像。agent loop 只向单一 sink 投递 TurnEventValue；
@@ -2446,13 +2602,16 @@ pub fn acp_runtime_with_registry(rd, owner) {
   }
   let cmd_deps = deps.command_deps_of(rd)
   let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
-  let start_turn = fn(prompt_sid, text, sink) {
+      let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
     // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
     // acp_event_mirror_loop。
     let _ = send(acp_mirror, MirrorSink(sink))
-    acp_real_start_turn_reuse_broker(acp_broker, deps.agent_deps_current(rd),
-      prompt_sid, expanded, acp_mirror)
+    // D-10：本进程首次为该 sid 起 turn 时由 broker 调用的水合入口（见
+    // acp_turn_hydrate）。放 prompt 前完成，首请求就带旧历史。
+    let hydrate = fn() { acp_turn_hydrate(rd, acp_registry, prompt_sid, acp_mirror) }
+    acp_reuse_start_hydrated(acp_broker, deps.agent_deps_current(rd),
+      prompt_sid, expanded, acp_mirror, hydrate)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {
@@ -2523,8 +2682,10 @@ fn acp_register_and_listen(rd) {
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start_with(core_on_crash(rd, cdep, id, acp_reg),
-        crash_logger(dir), core_watches(rd, h, s, acp_pid))
+      let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
+        core_on_crash(rd, cdep, id, acp_reg), crash_logger(dir),
+        core_watches(rd, h, s, acp_pid))
+      let _ = acp_agent_registry_watch(acp_reg, wd)
       option.Some(s)
     }
   }
