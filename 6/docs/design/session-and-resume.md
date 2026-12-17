@@ -138,6 +138,13 @@ load(sessionID):
 - **`EnsureFullyLoaded` 边界**：需要完整历史的操作（`/messages` 的 index→entryId 解析、`ai history` 查询、导出）在入口处显式升级为全量加载，加载后标记「已全量」避免重复扫描。
   **压缩不在其中**：压缩只针对当前可见上下文（最近快照 + 其后 entry），与原版 `buildSessionContext` / `compactNow` 语义一致；
   未被加载的早期消息不参与摘要/归档，也不会被改写（S6），原版 `ai history` 仍能读到它们。
+- **水合只吃压缩口径的上下文**：`/resume` 第 5 步与 ACP `session/load` 的历史回放，
+  取的是 `session_actor.context_state(store)`（重走一次上面的 lazy 扫描：快照/摘要 + 其后 entry，
+  等价原版 `buildSessionContext`），**不是** actor 的全量状态（`s` / `ensure_fully_loaded` / `replay`）。
+  全量状态含压缩前的全部 `message`（S6 保留的旧历史），拿它水合会让被压掉的旧历史整段复活
+  （实测 `session-a1797427714702-15327-1`：WAL 340 条 message + 1 条 compaction，resume 后
+  首个 `llm_request_json` 341 条 / 592060 B）；`/messages`、`ai history` 与 UI 的 history 回放
+  会把同一个 store 升级成全量，视图也不能因此改变。决定见 DECISIONS D-12。
 - **不得**在全量路径之外读全文：常见 resume 的 IO 必须与文件总大小基本无关。
 - 全量加载只发生在上面第 2 步失败（无 compaction entry）或 `EnsureFullyLoaded` 被调用时。
 

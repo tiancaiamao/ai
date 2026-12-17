@@ -342,3 +342,16 @@ hub / acp-server / unix-acceptor / ctl-server / agent 五个，**session owner �
 L1 测试亦同）；⑤ reap 掉的 agent 也走 `WatchAdd` 那几个 ref，字典不删条目（只加不删，与
 `AcpPutAgent` 语义一致；长 run 多 sid 时 `names` 字典随 sid 数增长）。
 向量与变异验证见 `tests/ORIGIN.md`「D 批 D-f」。
+
+---
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+
+| D-12 | 恢复水合的上下文从哪来 | (a) `/resume` 沿用 `ensure_fully_loaded` → 全量状态；(b) 水合侧在 `hydrate.decode_history` 里按 compaction entry 截断；(c) session owner 新增 `context_state`，重走一次 lazy 扫描返回压缩口径视图 | **(c)** | (a) 实测错：`session-a1797427714702-15327-1`（WAL 340 条 message + 1 条 compaction）resume 后首个 `llm_request_json` 341 条 / 592060 B，压缩前的 199 条全回来了。(b) 走不通：被压掉的旧消息只留在 WAL（S6 不改写历史），压缩后的可见消息（`kept`）只在 `compactions/compaction_<id>.jsonl` 快照里，纯函数层拿不到；按 compaction entry「取其后」还会漏掉「保留的近期消息」（那些 entry 在 WAL 里位于 compaction 之前）。(c) 天然可用：`load_lazy`（S12 尾扫 + `snapshot_join`）本来就是原版 `LoadSession`→`lazy.go`→`buildSessionContext` 的口径，与 ACP `session/load` 的 D2 路径同源；且不看 actor 的 `s`，避开两处「`s` 含全部历史」：
+
+**`s` 什么时候会不等于上下文**：① `ensure_fully_loaded` 之后（`/messages` 的 index→entryId、`ai history`、导出都会升级，UI 的 history 回放也在同一个 store 上做）；② 进程内刚压缩（`format.apply` 对 compaction 只移动指针、`messages` 原样保留）。这两种情况下 `replay(store)` 都返回整段历史，拿它水合就是复活。
+
+实现（`modules/session/actor.ta`）：`ContextMsg(reply)` 在 owner 里跑 `load_lazy(deps, id, wal_path)` 并把视图回给调用方，**不动 actor 自己的 `s`/`log_text`**（全量状态仍留给需要完整 entry 的入口）；`pub fn context_state(store)` 是对外的唯一入口。接线三处：`src/deps.ta` 的 `/resume`（S5 ③④ 原来调 `ensure_fully_loaded`）、`src/main.ta` 的 ACP `session/load`（`hydrate_session`，原来是 `replay`，同一个 store 已被 UI history 回放升级过）、`src/main.ta` 的 ACP turn 入口 `acp_turn_hydrate`（D-10 新 run 起旧 session 的路径，原来也是 `replay`）。成本：每次水合多一次尾扫（256KB 起，S12 已规定 resume 的 IO 不得与文件总大小挂钩，压缩前的旧 entry 不读）。
+
+未做/限制（如实登记）：① 水合仍**不做** `metadata.agentVisible` 过滤（见 ORIGIN「D 批 D-c」的已知限制，与 D-10 读侧配套）；② 手工构造的 legacy compaction（无 `snapshotRef`）按 `snapshot_join` 回落成「摘要 + 其后 entry」，与 `session-and-resume.md` §5 一致，但「保留的近期消息」无从恢复——原版 `FirstKeptEntryID` 分支 TA 未实现（无此字段写入方）；③ 快照本身若是旧版代码写的（压缩前消息），视图照旧复活——那是 `f2e1311` 写入侧修掉的，D-12 只管读侧。

@@ -3227,7 +3227,8 @@ pub fn main() {
     w82_resume_index_select_vector() +
     w81_resume_tool_cwd_vector() +
     w81_wrapper_hydrate_full_chain_vector() +
-    w81_wrapper_compacted_vector()
+    w81_wrapper_compacted_vector() +
+    w81_resume_compacted_vector()
 
   if n == 0 {
         print("deps: PASS (8 vectors)")
@@ -3921,6 +3922,99 @@ fn w81_compacted_state() {
     dict.Entry("lastSeq", json.JInt(2)),
     dict.Entry("messages", json.JArr(cons(summary_msg, cons(recent_msg, nil))))
   ]))
+}
+
+// R（D-12）：/resume 的可见上下文走压缩口径（原版 buildSessionContext）——最近一次
+// compaction 的快照（压缩后的可见消息，含摘要）+ 其后的 message；压缩前的旧消息仍在
+// WAL 里（S6 不许改写历史）但不进上下文。且不能因为 store 被 /messages、ai history
+// 升级成全量加载就复活（实测 session-a1797427714702-15327-1：resume 后首请求
+// 337 条 / 592060B，含压缩前的 199 条）。
+type R12Id { R12IdNext(reply : Pid) }
+
+fn r12_id_loop(n) {
+  receive {
+    R12IdNext(reply) -> {
+      let _ = send(reply, str.concat("r12-", str.from_int(n)))
+      r12_id_loop(n + 1)
+    }
+  }
+}
+
+fn r12_id_gen() {
+  let pid = spawn(fn { r12_id_loop(1) })
+  fn() {
+    let _ = send(pid, R12IdNext(self()))
+    match recv() { s -> s }
+  }
+}
+
+fn r12_store(ff, home, sid) {
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, r12_id_gen(), fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  session_actor.new(sd)
+}
+
+fn r12_texts(state) {
+  str.join(list.map(switch_msg_text, arr_of(state, "messages")), "|")
+}
+
+// 快照里的消息是规范形态（timestamp 是毫秒整数），format.decode_message 不收字符串时间。
+fn r12_msg(text) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)), dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(0))
+  ]))
+}
+
+fn w81_resume_compacted_vector() {
+  let home = w81_real_meta("compacted", w81_meta_json("", ""))
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let store = r12_store(ff, home, "w81-next")
+  let _ = session_actor.append_message(store,
+    session_actor.message(switch_payload("OLD-RESUME-SENTINEL")))
+  let _ = session_actor.append_message(store,
+    session_actor.message(switch_payload("OLD-RESUME-SENTINEL-2")))
+  let kept = json.JArr(cons(r12_msg("KEPT-RESUME"), nil))
+  let _ = session_actor.append_compaction(store, "RESUME-SUMMARY-MARK", kept,
+    json.JArr(nil), 100)
+  let _ = session_actor.append_message(store,
+    session_actor.message(switch_payload("POST-RESUME")))
+  // 恢复视图：只含快照 + 压缩后的消息。
+  let view = r12_texts(session_actor.context_state(store))
+  // 全量升级（/messages、ai history 都会这么干）后视图必须不变。
+  let _ = session_actor.ensure_fully_loaded(store)
+  let full_view = r12_texts(session_actor.context_state(store))
+  let full_state = r12_texts(session_actor.replay(store))
+  // /resume 端到端：agent 收到的水合上下文同样只有压缩口径的那些消息。
+  let box = deps.sid_box_new("w81-old")
+  let agent = w81_agent_new()
+  let sref = deps.server_ref_new(w81_server_new())
+  let res = deps.cmd_resume(home, box, store, sref, agent, fn() { false },
+    fn(_cwd) { 0 }, fn(_sid) { 0 }, "w81-next")
+  let ok = match res { result.Ok(_) -> true; result.Err(_) -> false }
+  let hydrated = match w81_agent_snap(agent) {
+    W81AgentSt(_, cons(hs, _), _) -> w81_hydrate_texts(hs)
+    _ -> ""
+  }
+  harness.expect_str("R/resume-compacted: context_state view", view,
+    "KEPT-RESUME|POST-RESUME") +
+  harness.expect_str("R/resume-compacted: view after ensure_fully_loaded", full_view,
+    "KEPT-RESUME|POST-RESUME") +
+  harness.expect_bool("R/resume-compacted: full state keeps old history (S6)",
+    str.index_of(full_state, "OLD-RESUME-SENTINEL") >= 0, true) +
+  harness.expect_bool("R/resume-compacted: resume ok", ok, true) +
+  harness.expect_bool("R/resume-compacted: hydrated has kept recent message",
+    str.index_of(hydrated, "KEPT-RESUME") >= 0, true) +
+  harness.expect_bool("R/resume-compacted: hydrated has post-compaction message",
+    str.index_of(hydrated, "POST-RESUME") >= 0, true) +
+  harness.expect_bool("R/resume-compacted: hydrated has compaction summary",
+    str.index_of(hydrated, "RESUME-SUMMARY-MARK") >= 0, true) +
+  harness.expect_bool("R/resume-compacted: hydrated drops pre-compaction history",
+    str.index_of(hydrated, "OLD-RESUME-SENTINEL") < 0, true)
 }
 
 fn w81_wrapper_compacted_vector() {

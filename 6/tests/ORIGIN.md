@@ -3224,3 +3224,28 @@ flaky；因此 `run_registry_watch` 只喂 1 条 prompt（不是 10 条）。⑥
 `ai kill`，run 目录里**没有** `crash.log`：干净停机时进程先退，watchdog 未必被调度到（改前改后
 同一行为）。快照行只在真有 DOWN 时才落；这条端到端链路目前由单测覆盖（`watchdog_test` 的假
 log + `run_session_watch` 的 `core_on_down` + `run_registry_watch` 的 registry 接线）。
+
+### D-g · 恢复水合的上下文 = 压缩口径（`context_state`，DECISIONS D-12）
+
+来源：实测 run `a1797473715452-33138-1`（把 `session-a1797427714702-15327-1` resume 后发一条
+prompt）：首个 `llm_request_json` **341 条 / 592060 B**，`head` 里第一条用户消息是压缩前的
+「你好」——压缩前的 199 条整段回来了。原版的口径是 `pkg/session/entries.go:163`
+`buildSessionContext`：取最近一次 compaction → `resolveSnapshot` 的快照消息（压缩后的可见
+消息，含摘要）→ 再追加 compaction 之后的 entry；**压缩前的 message 不进上下文**（S6 只保证
+它们留在 WAL 里可读，`ai history` 照旧读得到）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `R/resume-compacted`（内联） | 实测 run `a1797473715452-33138-1` + 原版 `buildSessionContext` / `lazy.go:102-273` | 两条旧消息 → `append_compaction(summary, kept=[KEPT-RESUME])` → 一条压缩后消息，然后：`context_state` = 「快照 + 压缩后」；再 `ensure_fully_loaded`（模拟 `/messages`、`ai history`、UI history 回放把 store 升级成全量）后视图不变、而 `replay` 仍能读到旧历史（S6 不许改写）；`deps.cmd_resume` 端到端给 agent 的水合上下文含 KEPT/POST/摘要、**不含**旧消息 | 无（`\|` 拼接后逐字比） | 8 条：视图逐字、升级后视图逐字、全量状态仍含旧历史（S6）、resume ok、水合含 KEPT、含 POST、含摘要、不含旧消息 | `tests/deps_test.ta#w81_resume_compacted_vector` |
+
+| `acp-wiring/turn-hydrate-compacted`（内联，非 JSON 向量） | 实测 run `a1797473715452-33138-1` + DECISIONS D-12/D-10 | 假 store 用 session_actor 的写 API 造 WAL：2 条旧消息 → `append_compaction(summary, kept=[用户/助手各一条])` → 1 条压缩后消息；**先 `ensure_fully_loaded`**（模拟 UI history 回放把 store 升成全量），`sid_box` 就持旧 sid（不切，所以 store 的状态就是变量），`acp_runtime` 的 `start_turn` 起 turn | 无（子串查） | 8 条：turn 收敛、1 次 LLM 请求、首请求带压缩后消息、带快照保留的用户消息、带压缩摘要、带本次 prompt、**不含**压缩前旧 user、**不含**压缩前旧 assistant | `tests/acp_wiring_test.ta#run_turn_hydrates_compacted` |
+
+变异验证（反空过）：`main.ta` 的 `acp_turn_hydrate` 换回 `session_actor.replay` 重跑
+`make test-module M=acp_wiring` → 3 条 FAIL（带快照里的保留消息、不含压缩前旧 user、
+不含压缩前旧 assistant），其余 5 条仍 PASS。deps 侧：把 `src/deps.ta` 的 `context_state` 换回 `ensure_fully_loaded` 重跑
+`make test-module M=deps` → 2 条 FAIL（`hydrated has kept recent message`、
+`hydrated drops pre-compaction history`），其余 6 条仍 PASS。
+
+已知限制（见 DECISIONS D-12）：legacy compaction（无 `snapshotRef`）只回落「摘要 + 其后」；
+旧版代码写的快照（压缩前消息）照旧复活，那是 `f2e1311` 的写入侧，本项只管读侧。

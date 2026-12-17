@@ -1404,6 +1404,89 @@ fn run_turn_hydrates_old_session() {
     e_str(id, "sid_box 已切到旧 session", deps.session_id(rd), sid)
 }
 
+// D-12：turn 入口水合的上下文必须是压缩口径（原版 buildSessionContext），且不能被
+// 「store 早已被全量升级」污染——UI 的 history 回放（cmd_full_messages）、`/messages`、
+// `ai history` 都在同一个 store 上把状态升成全量（含压缩前的旧 message）。
+// sid_box 就持旧 sid（不切），所以水合读到的 store 状态就是关键变量。
+type R13Id { R13IdNext(reply : Pid) }
+
+fn r13_id_loop(n) {
+  receive {
+    R13IdNext(reply) -> {
+      let _ = send(reply, str.concat("r13-", str.from_int(n)))
+      r13_id_loop(n + 1)
+    }
+  }
+}
+
+fn r13_id_gen() {
+  let pid = spawn(fn { r13_id_loop(1) })
+  fn() {
+    let _ = send(pid, R13IdNext(self()))
+    match recv() { s -> s }
+  }
+}
+
+// 快照与 WAL 里的消息都是规范形态（timestamp 是毫秒整数）。
+fn r13_msg(role, text) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)), dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("timestamp", json.JInt(0))
+  ]))
+}
+
+fn run_turn_hydrates_compacted() {
+  let id = "acp-wiring/turn-hydrate-compacted"
+  let home = "/home/acp-turn-compacted"
+  let sid = "session-旧-run-compacted"
+  let hfs = fake_session.new_fs(dict.str_new(), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, r13_id_gen(), fake_session.fs(hfs), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let _ = session_actor.append_message(store,
+    session_actor.message(r13_msg("user", "OLD-COMPACT-USER")))
+  let _ = session_actor.append_message(store,
+    session_actor.message(r13_msg("assistant", "OLD-COMPACT-REPLY")))
+  let kept = json.JArr(cons(r13_msg("user", "KEPT-COMPACT-USER"),
+    cons(r13_msg("assistant", "KEPT-COMPACT-REPLY"), nil)))
+  let _ = session_actor.append_compaction(store, "COMPACT-SUMMARY-MARK", kept,
+    json.JArr(nil), 100)
+  let _ = session_actor.append_message(store,
+    session_actor.message(r13_msg("user", "POST-COMPACT-USER")))
+  // 水合前先把 store 升成全量（UI 的 history 回放就会这么干）。
+  let _ = session_actor.ensure_fully_loaded(store)
+  let input = jparse("{\"llm_script\":[[\"start\",\"text_delta:COMPACT-OK\",\"done:1:1\"]],\"known_tools\":[],\"tools\":[],\"expected_concurrency\":1,\"release_order\":[],\"system\":\"sys\"}")
+  let ff = fake_agent.new(input)
+  let adeps = fake_agent.deps(ff, input)
+  let box = deps.sid_box_new(sid)
+  let wrapper = spawn(fn { fake_wrapper_current(adeps) })
+  let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, home, adeps,
+    cfg_with_models(), box, "", nil, store)
+  let rt = main.acp_runtime(rd, self())
+  let start_turn = match rt {
+    acp_server.Runtime(_, _, _, _, _, _, st, _, _, _, _, _, _) -> st
+  }
+  let _ = start_turn(sid, "NEW-QUESTION-C", fake_agent.sink(ff))
+  let ready = wait_events(ff, 4)
+  let bodies = trace_bodies(ff)
+  let first = if null?(bodies) { "" } else { list.nth(bodies, 0) }
+  let n = list.length(bodies)
+  e_bool(id, "turn 收敛", ready, true) +
+    e_bool(id, "一次 LLM 请求", n == 1, true) +
+    e_bool(id, "首请求带压缩后消息", body_has_text(first, "POST-COMPACT-USER"), true) +
+    e_bool(id, "首请求带快照里的保留消息", body_has_text(first, "KEPT-COMPACT-USER"), true) +
+    // 摘要整段是一条 message 的 content（前缀 + 换行），所以按子串查而不是整条相等。
+    e_bool(id, "首请求带压缩摘要", str.index_of(first, "COMPACT-SUMMARY-MARK") >= 0, true) +
+    e_bool(id, "首请求带本次 prompt", body_has_text(first, "NEW-QUESTION-C"), true) +
+    e_bool(id, "首请求不含压缩前的旧 user", body_has_text(first, "OLD-COMPACT-USER"), false) +
+    e_bool(id, "首请求不含压缩前的旧 assistant",
+      body_has_text(first, "OLD-COMPACT-REPLY"), false)
+}
+
 fn snap_start(snap_log, rd, reg, name) {
   let on_down = main.core_on_down(rd, reg, fn(line) {
     let _ = file.append(snap_log, str.concat(line, "\n"))
@@ -1468,9 +1551,10 @@ fn main() {
     run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
         run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
     run_model_slash_switch_live_deps() + run_sid_cell_steal_guard() +
-    run_turn_hydrates_old_session() + run_registry_watch() + run_session_watch()
+    run_turn_hydrates_old_session() + run_turn_hydrates_compacted() +
+    run_registry_watch() + run_session_watch()
   if failures == 0 {
-        print("acp wiring: PASS (21 real-agent scenarios + 1 sid-cell guard)")
+        print("acp wiring: PASS (22 real-agent scenarios + 1 sid-cell guard)")
 
     0
   } else {
