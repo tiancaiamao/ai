@@ -3095,3 +3095,25 @@ canary 也随快照持久化（`pkg/compact/canary.go:37-40` + `FindCanaryValue`
 读侧过滤要和回灌一起做。另一处口径变更：`tests/deps_test.ta` 的 W6-FINAL/F1
 （「hidden result not archived」）原本把整条 compaction 语义 `json.write` 当 WAL 文本比对，
 `kept` 进语义后改成只比 `archived`（断言的意图——隐藏 result 不进归档页、也不被当新消息重写——不变）。
+
+### D-d · serve / acp 的 stderr 落盘 `<run>/stderr.log`（`6/bin/ai`）
+
+来源：实测（现场 run 的 OOM 复盘 + `TA_ACTOR_HEAP=65536` 探针）。tinyactor 的现场
+报告是 `write(2, …)` 直出进程 stderr 的（`vendor/tinyactor/src/scheduler.c`
+`crash_report_write` / `gc_heap_report`，pin `49ca8c6`）：`** CRASH pid N: 'oom` + 调用栈、
+`tavm: actor heap arena exhausted …`（含 `mailbox N msgs / N KiB`）、`arena walk` 类型直方图与
+`largest:` 对象。`ai serve` 多为后台启动，stderr 丢失即第一现场永久丢失（watchdog 只在
+`crash.log` 留一行 `actor OOM` 摘要）。改法见 DECISIONS D-9。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `cli_stderr`（内联） | 规格推导 + 实测（DECISIONS D-9） | 假 tavm（`TINYACTOR_HOME` 指向临时目录）往 stderr 打两行（仿启动行 + 仿 `** CRASH …`）、把 stdin 搬 stdout、用**自己的 pid** 写 `run.json`、退出码 3。三次驱动 `bin/ai`：`serve`（run id 形制 `a1-<pid>-1`，走 pid 快路认领）、`acp`（run id `probe-run`，走 `grep run.json` 兜底认领）、`ls`（非拦截子命令） | 无（逐字比 stderr 文本、stdout 文本、退出码） | 13 条：三个子命令退出码都原样传回 `3`；`serve`/`acp` 的 stdout 逐字等于 stdin 的 JSON-RPC 请求（stdin→stdout 协议流未被劫持）；终端 stderr 仍收到那两行；`<run>/stderr.log` 逐字等于 stderr；`runs/` 下只有 run 目录、无 `.ai-stderr-*` 残留；`acp` 的 run 目录是 `probe-run`（与 pid 无关）；`ls` 不建 `runs/`（仍是 exec 直通，没有 tee） | `tests/cli_stderr_test.ta` |
+
+变异验证（反空过）：把 `bin/ai` 换回 `git checkout` 版（无 stderr 捕获）重跑，2 条
+`<run>/stderr.log` 断言 FAIL（其余 11 条仍 PASS，说明它们钉的是「不该变的行为」）。
+
+已知限制（见 DECISIONS D-9）：进程**存活期**日志在 `<home>/.ai/runs/.ai-stderr-<run.json pid>.log`，
+退出后才搬到 `<run>/stderr.log`（run 目录名是 run id，`bin/ai` 事前不知道，而 TA 侧无
+`symlink`/`dup2` 可建软链或重定向）；子进程若留下攥着 stderr 的孙进程，FIFO 不 EOF，
+`bin/ai` 等 2s 强制收尾。

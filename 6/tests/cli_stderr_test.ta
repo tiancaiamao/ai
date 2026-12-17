@@ -1,0 +1,177 @@
+// tests/cli_stderr_test.ta — `bin/ai` 的 serve/acp stderr 落盘契约（D 批 D-d）。
+//
+// 契约（DECISIONS D-9）：serve / acp 两个子命令的 stderr 既是**终端照旧可见**的、
+// 也落进 `<run>/stderr.log`；stdin→stdout 的协议流不被劫持（acp 的 JSON-RPC 走
+// stdin）；子进程退出码原样传回；非 serve/acp 子命令保持原来的 exec 直通
+// （不建 runs/、不起 tee）。
+//
+// 夹具用假 tavm（TINYACTOR_HOME 指向临时目录）顶替真 tinyactor：不连 LLM、不占
+// 端口、判据与本机 tinyactor 版本无关。假 tavm 用**自己的 pid** 写 run.json ——
+// bin/ai 就是按这个 pid 认领 run 目录的（run 目录名是 run id，只有 TA 知道）。
+
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/net" as net
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+// 假 tavm 的两条 stderr 行：第一条仿 serve 的启动行，第二条仿 tinyactor C 层
+// 直出 fd 2 的崩溃报告（vendor/tinyactor/src/scheduler.c crash_report_write）。
+fn stderr_text() {
+  "serving fake 127.0.0.1:1\n** CRASH pid 0: 'oom\n"
+}
+
+fn fake_tavm_text() {
+  str.concat(str.join([
+    "#!/bin/sh",
+    "echo \"serving fake 127.0.0.1:1\" >&2",
+    "echo \"** CRASH pid 0: 'oom\" >&2",
+    "cat",
+    "case \"$FAKE_RUN\" in",
+    "  pid) rid=\"a1-$$-1\" ;;",
+    "  plain) rid=\"probe-run\" ;;",
+    "  *) rid=\"\" ;;",
+    "esac",
+    "if [ -n \"$rid\" ]; then",
+    "  mkdir -p \"$HOME/.ai/runs/$rid\"",
+    "  echo \"{\\\"id\\\":\\\"$rid\\\",\\\"pid\\\":$$}\" > \"$HOME/.ai/runs/$rid/run.json\"",
+    "fi",
+    "exit 3",
+  ], "\n"), "\n")
+}
+
+fn drain(fd, acc) {
+  match net.read(fd, 4096) {
+    chunk -> if string?(chunk) {
+      drain(fd, str.concat(acc, chunk))
+    } else if str.length(acc) > 0 { acc } else { "" }
+  }
+}
+
+fn sh(cmd) {
+  match process.run("/bin/sh", ["-c", cmd]) {
+    result.Err(_) -> ""
+    result.Ok(p) -> {
+      process.close_stdin(p)
+      let out = drain(process.stdout_r(p), "")
+      let _ = process.wait(p)
+      out
+    }
+  }
+}
+
+fn read_text(path) {
+  match fs.stat(path) {
+    result.Err(_) -> "<missing>"
+    result.Ok(st) -> {
+      let size = fs.stat_size(st)
+      if size <= 0 { "" } else {
+        match fs.read_range(path, 0, size) {
+          result.Err(_) -> "<unreadable>"
+          result.Ok(t) -> t
+        }
+      }
+    }
+  }
+}
+
+fn exists(path) {
+  match fs.stat(path) {
+    result.Err(_) -> false
+    result.Ok(_) -> true
+  }
+}
+
+fn bin_ai() {
+  match fs.cwd() {
+    result.Err(_) -> "bin/ai"
+    result.Ok(d) -> str.concat(d, "/bin/ai")
+  }
+}
+
+// 起一次 bin/ai：stdin 给 req.txt，stdout/stderr 各落文件，退出码落 rc.txt。
+fn run_case(base, subcmd, fake_run) {
+  let cmd = str.join([
+    "TINYACTOR_HOME=", base, "/tahome HOME=", base, "/home FAKE_RUN=", fake_run,
+    " ", bin_ai(), " ", subcmd, " < ", base, "/req.txt > ", base, "/out.txt 2> ",
+    base, "/err.txt",
+  ], "")
+  let rc = str.concat("; echo $? > ", str.concat(base, "/rc.txt"))
+  let _ = sh(str.concat(cmd, rc))
+  str.trim(read_text(str.concat(base, "/rc.txt")))
+}
+
+fn join_names(names) {
+  match names {
+    nil -> ""
+    cons(x, rest) -> str.concat(x, str.concat(" ", join_names(rest)))
+  }
+}
+
+fn runs_entries(base) {
+  match fs.list_dir(str.concat(base, "/home/.ai/runs")) {
+    result.Err(_) -> nil
+    result.Ok(names) -> names
+  }
+}
+
+fn only_entry(names) {
+  match names {
+    cons(x, nil) -> x
+    _ -> "<not-one-entry>"
+  }
+}
+
+fn mk_home(base) {
+  let _ = sh(str.join(["mkdir -p ", base, "/tahome ", base, "/home"], ""))
+  let _ = fs.write_sync(str.concat(base, "/req.txt"), req_text())
+  let _ = fs.write_sync(str.concat(base, "/tahome/tavm"), fake_tavm_text())
+  let _ = sh(str.concat("chmod +x ", str.concat(base, "/tahome/tavm")))
+}
+
+fn req_text() {
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"
+}
+
+fn main() {
+  let base = str.concat("/tmp/ai6-cli-stderr-", str.from_int(time.now_ms()))
+  mk_home(base)
+
+  // ---- case 1: serve + run id 形如 a<ms>-<pid>-<n>（走 pid 快路认领）----
+  let rc1 = run_case(base, "serve --name probe", "pid")
+  let names1 = runs_entries(base)
+  let run1 = only_entry(names1)
+  let log1 = read_text(str.concat(base, str.concat("/home/.ai/runs/", str.concat(run1, "/stderr.log"))))
+  let f1 = harness.expect_str("serve: 退出码原样传回", rc1, "3") +
+    harness.expect_str("serve: stdin→stdout 协议流照旧", read_text(str.concat(base, "/out.txt")), req_text()) +
+    harness.expect_str("serve: 终端照旧看到 stderr", read_text(str.concat(base, "/err.txt")), stderr_text()) +
+    harness.expect_str("serve: <run>/stderr.log 逐字等于 stderr", log1, stderr_text()) +
+    harness.expect_bool("serve: runs/ 下只有 run 目录、无 .ai-stderr-* 残留",
+      str.index_of(join_names(names1), ".ai-stderr-") < 0, true)
+
+  // ---- case 2: acp + 与 pid 无关的 run id（走 grep run.json 的兜底认领）----
+  let base2 = str.concat(base, "b")
+  mk_home(base2)
+  let rc2 = run_case(base2, "acp", "plain")
+  let log2 = read_text(str.concat(base2, str.concat("/home/.ai/runs/", str.concat(only_entry(runs_entries(base2)), "/stderr.log"))))
+  let f2 = harness.expect_str("acp: 退出码原样传回", rc2, "3") +
+    harness.expect_str("acp: stdin→stdout 协议流照旧", read_text(str.concat(base2, "/out.txt")), req_text()) +
+    harness.expect_str("acp: 终端照旧看到 stderr", read_text(str.concat(base2, "/err.txt")), stderr_text()) +
+    harness.expect_str("acp: <run>/stderr.log 逐字等于 stderr", log2, stderr_text()) +
+    harness.expect_str("acp: run id 与 pid 无关", only_entry(runs_entries(base2)), "probe-run")
+
+  // ---- case 3: 非 serve/acp 子命令走原 exec 直通 ----
+  let base3 = str.concat(base, "c")
+  mk_home(base3)
+  let rc3 = run_case(base3, "ls", "none")
+  let f3 = harness.expect_str("ls: 退出码原样传回", rc3, "3") +
+    harness.expect_str("ls: 终端照旧看到 stderr", read_text(str.concat(base3, "/err.txt")), stderr_text()) +
+    harness.expect_bool("ls: 不建 runs/（仍是 exec 直通，没有 tee）",
+      exists(str.concat(base3, "/home/.ai/runs")), false)
+
+  let _ = sh(str.join(["rm -rf ", base, " ", base2, " ", base3], ""))
+  let failed = f1 + f2 + f3
+  if failed != 0 { harness.finish("cli_stderr", failed) } else { print("cli_stderr: PASS") }
+}

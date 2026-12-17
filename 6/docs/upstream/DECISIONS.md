@@ -226,3 +226,40 @@ compaction 的 ask/summary 两次 LLM 调用完全没有 `llm_request_json`、�
 
 | D-7 | compaction 的 `kept`（压缩后的可见消息）怎么跨过 `Deps.walAppend` 这道只收一个语义对象的接缝 | (a) 给 `agent_types.Deps` 加一个 `sessionAppendCompaction` 字段；(b) 把 `kept` 放进 compaction 语义对象，只有 `wal_append` 闭包读它、写进 session 的 compaction 快照（WAL 正文与 trace 镜像都不含） | **(b)** | (a) 要改 `agent_types.Deps`，192 处 `Deps(...)` 构造点全部跟着崩（本轮禁改面太大）。(b) 语义对象本来就是「会话侧语义」的载体（`op`/`summary`/`archived`/`tokensBefore` 同理），多一个 `kept` 不新增接缝。代价：`tests/deps_test.ta` 的 W6-FINAL/F1 把整条语义 `json.write` 当 WAL 文本比对，改成 compaction 条目只比 `archived`（断言意图「隐藏 result 不进归档页、不被当新消息重写」原样保留） |
 | D-8 | 隐藏消息（agent loop 的 `hidden:` role 前缀）在快照里怎么表示 | (a) 照内存原样写 `role: "hidden:toolResult"`；(b) 还原裸 role + `metadata.agentVisible=false` | **(b)** | (a) 会被 `format.decode_message` 判 `unsupported message role` 整行丢弃（快照少行 = 上下文缺失）。(b) 是原版形制（`pkg/compact/compact_tools.go:59 WithVisibility(false, …)`，`pkg/context/conversion.go:27` 在转 LLM 消息时跳过）。**如实登记缺口**：TA 目前没有 `agentVisible` 的读取方（转 LLM 消息那步还没按它过滤），所以隐藏消息 resume 后重新可见——这一条要和「新 run 历史回灌」一起做，登记在 ORIGIN「D 批」已知限制 |
+
+---
+
+## 增补（2026-12-17）：serve / acp 的 stderr 落盘 `<run>/stderr.log`（D-9）
+
+来源：现场 run `a1797427714702-15327-1` 的 OOM 复盘。tinyactor C 层的现场报告
+（`** CRASH pid N: 'oom` + 栈、`tavm: actor heap arena exhausted …`、
+`gc_heap_report` 的 arena walk 直方图）是 `write(2, …)` 直出**进程 stderr** 的
+（`vendor/tinyactor/src/scheduler.c crash_report_write`，pin `49ca8c6` 起还有
+autopsy 的 arena walk）；而 `ai serve` 多由 `ai serve --detach`、watchdog、工具转发
+拉起，stderr 一进黑洞，进程内 actor OOM 的第一现场就永久丢了（watchdog 只把
+`actor OOM` 一行摘要写进 `crash.log`）。实测探针：`TA_ACTOR_HEAP=65536` 下
+`ai serve` 直接吐 14 行 autopsy 到 stderr，一个字都不落盘。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+
+| D-9 | stderr 落盘放哪一层 | (a) TA 进程内 `dup2`/把 stderr 换成文件；(b) `bin/ai` 这一层 fork + FIFO + `tee`，收尾按 pid 认领 run 目录搬成 `<run>/stderr.log` | **(b)** | (a) 走不通：TA 标准库没有 `dup2`/fd 重定向（`src/builtin.c` 无 dup 族、`lib/file.ta` 不返回可 dup 的 fd、`io.raw_from_fd` 只接受已有 fd），`crash_report_write` 又绕过 TA 直写 fd 2。而 `bin/ai` 就在**进程外边**，且 run 目录名（run id）与 fd 2 之间只有「pid → `run.json`」这一跳可对。(b) 的 `tee` 还顺带保住了「终端照旧看到 stderr」——`tests/daily_smoke.sh:817`、`tests/real_smoke.sh:295` 等 4 个 smoke 都在 grep serve 的终端 stderr |
+
+实现要点（`6/bin/ai`，`serve_stderr_capture`）：只拦 `serve|acp` 两个子命令（其余仍是原来的
+`exec` 直通）；`stderr → FIFO → tee -a <hidden> >&2`；落盘文件先用带**子进程 pid** 的隐藏名
+`$HOME/.ai/runs/.ai-stderr-<pid>.log`（run 目录名是 run id，wrapper 事前不知道），子进程收尾后
+按 `run.json` 里的 `"pid"` 认领 run 目录（先试 run id 形制 `a*-<pid>-*` 的快路，再 `grep -lE`
+全扫兜底），`mv` 成 `<run>/stderr.log`；空文件不搬。**取材期地址**（进程还活着时）：
+`<home>/.ai/runs/.ai-stderr-<run.json pid>.log`，serve/acp 一旦退出就搬到 run 目录里。
+
+未做/限制（如实登记）：① 认领靠 pid → pid 复用（极端情况：认领前该 run 目录被
+`prune` 掉）时不搬，日志留在隐藏名处不丢；② wrapper 自己不再是 `exec` 直通，白多一层 `/bin/sh`
+进程，`ai serve --detach` 的 pid 语义不变（`run.json` 的 `pid` 仍是 tavm 子进程，`kill`/`status`
+/`ai send` 都按它）；③ 异步列表的 stdin 会被 sh 换成 `/dev/null`（dash 连 `0<&0` 都不认），
+acp 的 JSON-RPC 走 stdin，所以先 `exec 3<&0` 再让子进程 `0<&3`——不这么写 `ai acp` 直接哑；
+④ 子进程若 fork 出孙进程攥着 stderr，FIFO 不 EOF，wrapper 等 2s 强制收尾（必要时截断 tail）。
+
+补充（实测教训）：FIFO **不能**放 `~/.ai/runs/` 里——`tests/sudo_env_smoke.sh:502` 的
+`sweep`（密文清扫，遍历整个隔离 HOME）`open()` 到这个**无写端**的 FIFO 就永久阻塞，
+`make smoke` 卡死 30 分钟（实测）。改放 `${TMPDIR:-/tmp}/ai6-stderr-$$.fifo`（0700，
+`umask 077` 下 mkfifo），隐藏日志仍在 `~/.ai/runs/`（普通文件，可安全遍历），收尾删 FIFO。
