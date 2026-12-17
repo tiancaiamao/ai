@@ -288,6 +288,55 @@ fn check_runtime_state_kind() {
   f1 + f2
 }
 
+// D-10 / D-8 读侧：WAL/快照把隐藏消息落成裸 role + metadata.agentVisible=false
+//（写侧 modules/agent/loop.ta:1064 隐藏前缀、modules/session/actor.ta:940 快照），
+// 水合回 agent 内存必须还原 hidden: 前缀 —— agent loop 靠前缀过滤（loop.ta:
+// visible_llm_messages），丢了前缀隐藏消息就会重新进 LLM 请求体。
+fn visible_flag_msg(role, text, flag) {
+  let fields = [
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(text)),
+      dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr(role)),
+    dict.Entry("timestamp", json.JInt(0))
+  ]
+  let meta = if flag == "" {
+    fields
+  } else {
+    cons(dict.Entry("metadata", json.JObj(dict.str_from_list([
+            dict.Entry("agentVisible", json.JBool(flag == "true"))
+    ]))), fields)
+  }
+  json.JObj(dict.str_from_list(meta))
+}
+
+fn check_hidden_visibility() {
+  let id = "hydrate/agent-visible"
+  let hidden = visible_flag_msg("toolResult", "hidden output", "false")
+  let shown = visible_flag_msg("toolResult", "visible output", "true")
+  let plain = visible_flag_msg("user", "plain", "")
+  let f1 = match hydrate.decode_entry(hidden) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (hidden decode)"),
+      format.error_kind(err), "")
+    result.Ok(h) -> harness.expect_str(str.concat(id, " (hidden role prefix)"),
+      match hydrate.message(h) { llm.Message(role, _, _, _, _) -> role }, "hidden:toolResult")
+  }
+  let f2 = match hydrate.decode_entry(shown) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (shown decode)"),
+      format.error_kind(err), "")
+    result.Ok(h) -> harness.expect_str(str.concat(id, " (agentVisible=true stays bare)"),
+      match hydrate.message(h) { llm.Message(role, _, _, _, _) -> role }, "toolResult")
+  }
+  let f3 = match hydrate.decode_entry(plain) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (plain decode)"),
+      format.error_kind(err), "")
+    result.Ok(h) -> harness.expect_str(str.concat(id, " (no metadata stays bare)"),
+      match hydrate.message(h) { llm.Message(role, _, _, _, _) -> role }, "user")
+  }
+  f1 + f2 + f3
+}
+
 pub fn main() {
   let fails =
     run_signatures("tests/vectors/hydrate/text-roundtrip.json") +
@@ -304,7 +353,8 @@ pub fn main() {
     run_errors("tests/vectors/hydrate/bad-entry.json") +
     run_signatures("tests/vectors/hydrate/top-level-toolcalls.json") +
     run_content_types("tests/vectors/hydrate/top-level-toolcalls.json") +
-    run_real_sample("tests/vectors/hydrate/real-sample.json") +
+        run_real_sample("tests/vectors/hydrate/real-sample.json") +
+    check_hidden_visibility() +
     check_runtime_state_kind()
 
   let corpus_fails = match os.getenv("AI6_HYDRATE_CORPUS") {

@@ -3092,7 +3092,8 @@ canary 也随快照持久化（`pkg/compact/canary.go:37-40` + `FindCanaryValue`
 已知限制（如实登记）：**TA 还没有 `metadata.agentVisible` 的读取方**——原版在「会话消息 → LLM 消息」
 时按它过滤（`pkg/context/conversion.go:27 if !msg.IsAgentVisible() { continue }`），TA 这一步
 （新 run 的旧 session 历史回灌）尚未实现，所以隐藏的 toolResult 目前 resume 后是可见的；
-读侧过滤要和回灌一起做。另一处口径变更：`tests/deps_test.ta` 的 W6-FINAL/F1
+读侧过滤要和回灌一起做。（→ 已在 **D-e** 补齐：读侧 `modules/agent/hydrate.ta#role_of`
+还原 `hidden:` 前缀，回灌挂在 ACP turn 入口 `acp_turn_hydrate`。）另一处口径变更：`tests/deps_test.ta` 的 W6-FINAL/F1
 （「hidden result not archived」）原本把整条 compaction 语义 `json.write` 当 WAL 文本比对，
 `kept` 进语义后改成只比 `archived`（断言的意图——隐藏 result 不进归档页、也不被当新消息重写——不变）。
 
@@ -3117,3 +3118,53 @@ canary 也随快照持久化（`pkg/compact/canary.go:37-40` + `FindCanaryValue`
 退出后才搬到 `<run>/stderr.log`（run 目录名是 run id，`bin/ai` 事前不知道，而 TA 侧无
 `symlink`/`dup2` 可建软链或重定向）；子进程若留下攥着 stderr 的孙进程，FIFO 不 EOF，
 `bin/ai` 等 2s 强制收尾。
+
+### D-e · 新 run 起旧 session 的历史回灌 + `metadata.agentVisible` 读侧（`6/src/main.ta`、`6/modules/agent/hydrate.ta`）
+
+来源：实测（现场 run `a1797434635841-39423-1` —— `run.json` 的
+`"session": "session-a1797427714702-15327-1-1797427714776"` 是**旧 run** 的 session，
+而 trace 里首个 `llm_request_json` 只有 4 条消息 / 4874 token；该 turn 跑了 7.5 分钟、
+64 次 tool，几乎全用在 `ai history` 重建上下文）。改法见 DECISIONS D-10。
+
+根因：历史回灌此前只挂在 ACP `session/load` 上（`handle_load` → `hydrate_session` →
+`acp_load_hydrate`）。绕过 load 的路径（新 run 直接在旧 sid 上 `session/prompt` —— `ctl` 侧
+`start_after_input` 每 run 造全新的 `session-<run_id>-<ts>`，`deps.set_session_id` 又会把
+`run.json` 的 session 字段重写成旧 sid（`src/deps.ta:512 record_session_fs`），即使后续
+load 失败也已改）首请求就只剩 system + 新消息；prompt 还会写进旧 session 的 WAL。
+
+改法：
+1. `src/main.ta`：新增 `pub fn acp_turn_hydrate(rd, registry, sid, sink) -> Bool` ——
+   sid_box 与目标 sid 不等时先 `deps.set_session_id`（W4-6 唯一切换入口），再
+   `session_actor.replay(store)`；WAL 无可回灌历史（`wal_has_history`：可见消息非空
+   或 `lastCompaction.summary` 非空）返回 false 走原路径，否则 `acp_load_hydrate`
+   （与 `/resume` 的 O5 同语义）。`acp_runtime_with_registry` 的 `start_turn` 闭包把它
+   作为 hydrate 闭包传给 reuse broker。
+2. reuse broker（`acp_reuse_start_one`）：registry **未命中**（= 本进程第一次为该 sid
+   起 turn）时才调 hydrate，随后重查 registry 按常驻 actor 复用。水合在一只
+   **一次性 actor**（`acp_hydrate_isolated`）里跑：它内部的裸 recv
+   （`session_actor.switch_session` 的 `'ready`、`deps.agent_deps_current` 的
+   `AgentDepsAsk` 回复）若在 broker 邮箱里跑，会把排队的 `AcpReuseStart` 当头弹掉
+   （与 run `a1797425511300-23178-1` 的 steer 偷消息同型）。
+3. `modules/agent/hydrate.ta`：`role_of(m)` —— `metadata.agentVisible == false` 时给 role
+   还原 `hidden:` 前缀（D-8 读侧；下游 `visible_llm_messages`（`src/deps.ta:2295`、
+   `modules/agent/loop.ta:1958`）据此过滤，对齐原版
+   `pkg/context/conversion.go:27`）。`hydrate.ta` 不能 import `loop.ta`（循环），故本地
+   定义同值常量 `HIDDEN_ROLE_PREFIX` 并注释指向写侧。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `acp-wiring/turn-hydrate-old-session`（内联，非 JSON 向量） | 实测 run `a1797434635841-39423-1` + DECISIONS D-10 | 假 store（假 FS 造 WAL：user `OLD-HYDRATE-USER` / assistant `OLD-HYDRATE-REPLY` / `metadata.agentVisible=false` 的 `OLD-HIDDEN-NOTE`），`sid_box` 持**新 run** 的 sid，`acp_runtime` 的 `start_turn` 直接在旧 sid 上起 turn | 无（文本逐条钉死） | 7 条：turn 收敛、1 次真实 LLM 请求、首请求带旧 user、带旧 assistant、带本次 prompt、隐藏历史不进请求体（agentVisible=false 读侧）、`deps.session_id` 已切到旧 session | `tests/acp_wiring_test.ta#run_turn_hydrates_old_session` |
+
+| `hydrate/agent-visible`（内联） | 规格推导 + 原版 `pkg/context/conversion.go:27` + D-8 | 同一 decode 入口：`metadata.agentVisible=false` → role `hidden:toolResult`；`agentVisible=true` → 裸 `toolResult`；无 metadata → 裸 `user` | 无 | 3 条（role 逐个相等） | `tests/hydrate_test.ta#check_hidden_visibility` |
+
+变异验证（反空过）：把 `start_turn` 里的 hydrate 闭包换成 `fn() { false }` 重跑，
+3 条 FAIL（「首请求带旧 user/assistant 历史」「sid_box 已切到旧 session」），
+其余 4 条仍 PASS —— 说明那 4 条钉的是「不该变的行为」（turn 仍收敛、prompt 仍进请求、
+隐藏消息仍被滤掉）。
+
+已知限制（如实登记）：① 水合只判「本进程 registry 未命中」——同一进程里第二次为某 sid
+起 turn 不再水合（常驻 actor 已在，上下文在内存）；② hydrate 在一次性 actor 里跑，多一层
+spawn（每 sid 每进程一次）；③ `metadata.agentVisible=false` 之外，原版还有
+`userVisible`/`priority`，本仓仍无读取方（隐藏口径只按 `agentVisible`）；④ WAL 全是隐藏
+消息（可见 0 条）时 `wal_has_history` 仍为 false，走原路径（维持旧行为，不新起 actor）。

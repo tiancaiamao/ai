@@ -263,3 +263,38 @@ acp 的 JSON-RPC 走 stdin，所以先 `exec 3<&0` 再让子进程 `0<&3`——�
 `sweep`（密文清扫，遍历整个隔离 HOME）`open()` 到这个**无写端**的 FIFO 就永久阻塞，
 `make smoke` 卡死 30 分钟（实测）。改放 `${TMPDIR:-/tmp}/ai6-stderr-$$.fifo`（0700，
 `umask 077` 下 mkfifo），隐藏日志仍在 `~/.ai/runs/`（普通文件，可安全遍历），收尾删 FIFO。
+
+---
+
+## 增补（2026-12-18）：ACP turn 入口的历史回灌 + `metadata.agentVisible` 读侧（D-10）
+
+来源：现场 run `a1797434635841-39423-1`。`run.json` 的 session 是**旧 run** 的
+`session-a1797427714702-15327-1-1797427714776`，而 trace 里首个 `llm_request_json`
+只有 4 条消息 / 4874 token；该 turn 跑了 7.5 分钟、64 次 tool，几乎全花在
+`ai history` 重建上下文。历史回灌此前只挂在 ACP `session/load` 上
+（`handle_load` → `hydrate_session` → `acp_load_hydrate`）；绕过 load 的入口
+（新 run 直接在旧 sid 上 `session/prompt`）首请求就只剩 system + 新消息，且
+`deps.set_session_id` 会把 `run.json` 的 session 字段改写成旧 sid
+（`src/deps.ta:512 record_session_fs`，load 失败也已改），prompt 随后写进旧 WAL。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-10a | 历史回灌挂在哪 | (a) 继续只靠客户端发 `session/load`；(b) ACP turn 入口补一次「本进程首次为该 sid 起 turn」的水合 | **(b)** | (a) 依赖客户端（实测客户端会跳过 load / load 失败也照发 prompt），且 `session/new` 每个 run 造全新 sid，历史必然丢。(b) 与 `/resume` 的 O5（`cmd_resume` → `ensure_fully_loaded` → `decode_history` → `AgentResumeHydrated`）同语义，覆盖所有绕过 load 的入口 |
+| D-10b | 水合放哪只 actor | (a) `start_turn` 内联（acp_server actor）；(b) reuse broker 内联；(c) broker 未命中时 spawn 一只**一次性 actor** 跑水合 | **(c)** | (a)(b) 都踩裸 recv：`session_actor.switch_session` 是 `match recv() { 'ready …}`、`deps.agent_deps_current` 是 `match recv() { d -> d }`（通配，队首什么都收），在别人的邮箱里跑会把排队的消息当头弹掉——`acp_server` 邮箱里是协议消息，broker 邮箱里是 `AcpReuseStart`（调用方于是永远等不到 `AcpReuseStarted`）。这与 run `a1797425511300-23178-1` 的 steer 偷消息（#529）同型。一次性 actor 的邮箱只有自己的回包，broker 侧用带标签的 `AcpHydrateDone` 收 |
+| D-10c | `metadata.agentVisible=false` 怎么读回 | (a) `hydrate.ta` import `loop.ta` 复用 `HIDDEN_ROLE_PREFIX`；(b) 本地定义同值常量并注释指向写侧 | **(b)** | (a) 循环依赖（`loop.ta` → `hydrate.ta`）。(b) 一个常量字符串，注释里钉住写侧位置（`modules/agent/loop.ta:1064`、`modules/session/actor.ta:940`）。下游不必改：两个请求构造点都已按 `hidden:` 前缀过滤（`src/deps.ta:2295`、`modules/agent/loop.ta:1958 visible_llm_messages`） |
+
+实现要点：
+- `6/src/main.ta`：`pub fn acp_turn_hydrate(rd, registry, sid, sink) -> Bool`（sid_box 不等时
+  先 `deps.set_session_id`；`session_actor.replay` 后 `wal_has_history` 为假即返回 false 走原路径，
+  否则 `acp_load_hydrate`）；`acp_reuse_start_one` 在 registry **未命中**时才调
+  `acp_hydrate_isolated(hydrate)` 并重查 registry；`acp_runtime_with_registry` 的 `start_turn`
+  闭包把 `fn() { acp_turn_hydrate(rd, acp_registry, prompt_sid, acp_mirror) }` 传给 broker
+  （新增 `acp_reuse_start_hydrated`；旧的 5 参 `acp_real_start_turn_reuse_broker` 保留为
+  `hydrate = fn() { false }`，测试调用点不动）。
+- `6/modules/agent/hydrate.ta`：`role_of(m)` 在 `metadata.agentVisible == false` 时给 role
+  加 `hidden:` 前缀（`decode_canonical` 用它构造 `llm.Message`）。
+
+未做/限制：① 只按 registry 未命中判「首次」——同进程第二个 turn 不起水合（常驻 actor 的上下文
+已在内存）；② WAL 可见消息为 0 且无压缩摘要时仍走原路径（不起额外 actor）；③ 原版还有
+`userVisible`/`priority` 的消费方，本仓仍无；④ 水合多一层 spawn（每 sid 每进程一次）。
+向量与变异验证见 `tests/ORIGIN.md`「D 批 D-e」。
