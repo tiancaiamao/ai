@@ -31,8 +31,6 @@
     "first_role": "user",
     "first_bytes": 1052,
     "first_sha256": "6db75e5dce741d4a37a5bce206ec3003cbfe6a05feee03a537e12f52f8c4ccc6",
-    "first_head_chars": 120,
-    "first_head_prefix": "{\"content\":\"m0xxx",
     "head_chars": 1024,
     "head_prefix": "{\"messages\":[{\"content\":\"m0xxx",
     "tools_len": 64,
@@ -52,6 +50,11 @@
     "small_body_sha256": "0278b415c5d309c7eb50637ff5a62b4f18b61a85d3b48beda781e6c6f376f460",
     "small_has_json": true,
     "small_has_digest": false,
-    "small_truncated": false
+    "small_truncated": false,
+    "first_preview_chars": 120,
+    "first_preview_prefix": "m0xxx",
+    "transcript_first_line": "#0 user m0xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "transcript_last_line": "#119 user m119xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "transcript_first_prefix": "m0x"
   }
 }

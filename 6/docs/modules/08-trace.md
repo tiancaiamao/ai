@@ -126,15 +126,21 @@ pub fn flush() -> Int                                         // 仅测试/关�
   fields：`json` 是**顶层含 `messages` 数组的可解析请求体**→ 换成结构化摘要
   （`digest:"llm_request_v1"`、`body_bytes`、`body_sha256`、`model`、
   `message_count`、`messages`（首 8 + 尾 8 条，每条
-  `{index, role, bytes, sha256, head}`：`sha256` 是 `json.write(msg)` 的 64 位
-  hex，`head` 是该串前 120 字符）、`messages_omitted`、`messages_all`
-  （**I-7**：覆盖全部消息的紧凑索引，单字符串
-  `index:role:bytes:sha16,index:role:bytes:sha16,…`，单条 ≈28 B，
-  `message_count` ≤ 512 时带上、>512 退回只有首尾窗口的形态；`sha16` 是
-  单条消息自己的 `sha256` 前 16 个 hex，**与环外旁路 blob 名不同源**（blob 名是
-  整个请求体的 sha16），只能用于相邻请求逐条 diff，回查原文要按 `body_sha256`
-  找 `json_blob`——`messages_omitted` 只表示没在首 8+尾 8 窗口里带 120 字符
-  `head` 的条数，不再等于「看不到」）、`tool_count`、`tools`
+  `{index, role, bytes, sha256, preview}`：`sha256` 是 `json.write(msg)` 的 64 位
+  hex，`preview` 是该条消息的**可读文字**前 120 字符——`content`（字符串或
+  Anthropic 块数组里的 `text` 块）、`content` 为空时取 `tool_calls` 的
+  `->name(args)`、再退 `reasoning_content`/`reasoning`；换行与制表折成空格，
+  所以**一条消息永远是一行**。只有窗口内这 16 条算 `bytes`+`sha256`）、
+  `messages_omitted`（不在首 8+尾 8 窗口里的条数）、`transcript`
+  （**第五轮**：取代 I-7 的 `messages_all`（`index:role:bytes:sha16,…` 的
+  sha16 CSV 人读不了、只能做机器 diff，而 diff 已由 `sha256` 窗口 +
+  `delta`/`prefix_shared` 覆盖）。`transcript` 是覆盖**全部**消息的可读列表，
+  单字符串、一行一条 `#index role 预览`，预览长度按条数自适应
+  （`digest_transcript_min_preview` 16 … `digest_message_preview_chars` 120
+  字符，总量按 `digest_transcript_budget` 11000 字节折算）；`message_count`
+  > `digest_all_max_messages`(512) 或整条摘要会越过 `max_event_bytes` 时不带
+  该字段，退回只有窗口的形态，**不因为多给可读列表就把摘要挤进 clip 路径**）、
+  `tool_count`、`tools`
   （最多 64 个名字）、`head`（请求体前 1024 字符），请求体原文不进 payload、
   **不挂 `truncated`**）——相邻两次请求逐条比 `sha256` 就能看出新增/变化的消息；
   其余超限事件照旧把字符串剪到 10000 字节并加 `truncated:true`；摘要后仍超

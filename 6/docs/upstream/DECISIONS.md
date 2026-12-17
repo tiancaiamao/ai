@@ -478,3 +478,33 @@ r8 的第一次请求 `cache_read=118144` 就是反例。`prefix_*` 是我们的
 
 未做/限制：① r8 里 `/compact` 依然发两轮 summary 请求，第二轮被 kill 掐断所以没有 usage 事件；
 ② provider 不上报 `prompt_tokens_details` 时仍只有 `cache_read` 缺失、只剩我们算的 `prefix_*`。
+
+## 增补（2026-12-17，实测第五轮）：请求摘要对人可读——`preview` + `transcript`（D-17，取代 D-14i(b)）
+
+用户验收 §四 时驳回：`messages_all` 那串 `index:role:bytes:sha16,…` 「根本不是正常人想要的」。
+它对**机器** diff 有用，对**读 trace 的人**毫无信息量；而机器 diff 已经由窗口的 `sha256` +
+`delta`/`prefix_shared`（D-15）覆盖了，D-14i(b) 是重复建设。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-17a | `messages_all` 留不留 | (a) 留，再补一个可读字段；(b) 删掉，换成覆盖全量的**可读**列表 `transcript` | **(b)** | (a) 两个字段讲同一件事，事件预算（32000 B）不答应；sha16 CSV 的可读性补不回来——它本身就是索引不是内容。(b)：`transcript` 一行一条 `#index role 预览`，`str.split("\n")` 后就是人眼扫的对话列表 |
+| D-17b | 一条消息「可读」取什么 | (a) 继续给 `json.write(msg)` 前缀（去转义后的 JSON 片段）；(b) 按语义取内容：`content` → `tool_calls` → `reasoning` | **(b)** | (a) 去转义后仍是 `{"role":"assistant","content":"","tool_calls":[{…`，读的人要自己在大括号里找正文。(b)：`content` 是字符串就直接用，是 Anthropic 块数组就取 `text` 块（非文本块记 `type:name`）；`content` 为空时把 `tool_calls` 缩成 `->name(args…)`（args 折行截 60）；再退 `reasoning_content`/`reasoning`。换行/制表折成空格 → **一条消息恒为一行**（否则一行拆成多行，`#index` 与内容对不上） |
+| D-17c | transcript 形态与预算 | (a) 每行带字节数/sha16 便于回查；(b) 只有 `#index role 预览`，预览长度按条数自适应 | **(b)** | (a) 要逐条 `json.write`+`sha256`——120 条消息 × 1 KB 会明显抬高 arena 峰值（`make test-module M=trace` 的 128 MB 已经贴着边）；窗口 16 条已经带 `bytes`+`sha256`，全量再算一遍是重复。(b)：`transcript_preview_chars(n) = clamp((11000 - 16n)/n, 16, 120)`，120 条实测每行 75 字符、整串 ≈10 KB；`message_count > 512`（`digest_all_max_messages`）时不带该字段 |
+| D-17d | 中段消息还算不算 `bytes`/`sha256` | (a) 照旧全算（只为留给 transcript）；(b) 只在首 8+尾 8 窗口内算 | **(b)** | 字段删了就没地方用（`indexed_digests` 的中段只剩 `index/role/preview`）；省下的正是 200+ 次 `json.write`+`sha256`。这也是本轮把 trace 测试从 OOM 拉回 128 MB 以内的主要一处 |
+| D-17e | 带 transcript 后超预算怎么办 | (a) 整条摘要走 clip（正文全丢）；(b) 先试带 transcript 的形态，超预算就退回只有窗口的摘要 | **(b)** | (a) 比不改更糟：多一个字段反而让整条 `llm_request_json` 变成 `truncated:true` 的 10000 字节 blob。(b)：`fits_budget(full)` 不过就贴回 `base`，与 D-15f 的 delta 预算是同一套「超了就退回，不让可观测性字段自相残杀」 |
+
+实现要点：
+- `6/modules/trace/types.ta`：删 `compact_text`（`messages_all` 的 builder）；新增 `flat_ws`/`arg_text`/
+  `content_text`/`call_text`/`calls_text`/`preview_source`/`message_preview`/`rune_head`（先
+  `str.substr(text, 0, n*4+4)` 再按 rune 截，避免 `char_slice` 扫长串）/`transcript_preview_chars`/
+  `transcript_line`/`transcript_text`/`in_window`；`digest_window` 的每条 `head` → `preview`；
+  `digest_fields_with` 末尾 `attach_delta(if fits_budget(full) { full } else { base }, norm)`。
+- 向量/断言：`tests/trace_test.ta`（`messages_all` 4 断言 → `transcript` 4 断言 + 「`messages_all`
+  已不存在」；`first_head_*` → `first_preview_*`；新增 `run_preview_shapes` 8 断言钉四种真实形态）、
+  `tests/vectors/trace/llm-request-digest.json`（`first_preview_chars=120`、`first_preview_prefix="m0xxx"`、
+  `transcript_first_line="#0 user m0…"(75 字符)`、`transcript_last_line="#119 user m119…"`）。
+- 文档：`docs/modules/08-trace.md` R8.13、`tests/ORIGIN.md`（`trace/llm-request-digest` 行 + 有意偏离段）。
+
+未做/限制：① 预览宽度是字符数不是显示宽度（CJK 一行可能占两倍像素）；② `content` 块数组里
+非文本块（`tool_result`/`image`）只留类型名，不回显其内容；③ 预览被截断时没有省略号标记，
+只按字符数硬截。

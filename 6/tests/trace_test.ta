@@ -169,8 +169,7 @@ fn run_counter(v, path) {
 
 fn field_event(input) {
   let unit = js(input, "unit", "x")
-  let raw = str.join(list.map(fn(_) { unit },
-    list.range(0, ji(input, "length", 0))), "")
+  let raw = rep(ji(input, "length", 0), unit)
   types.event(js(input, "ts", ""), js(input, "name", ""), js(input, "phase", ""),
     js(input, "traceId", ""), js(input, "spanId", ""),
     js(input, "parentSpanId", ""), js(input, "category", ""),
@@ -259,7 +258,8 @@ fn run_request_digest(v, path) {
   let tools = json.array_items(json.object_get(f, "tools"))
   let first_tool = digest_first(tools)
   let head = js(f, "head", "")
-  let first_head = js(first, "head", "")
+  let first_preview = js(first, "preview", "")
+  let transcript = js(f, "transcript", "")
   let fields_text = json.write(json.JObj(types.normalize_fields(types.fields(big_ev))))
   let more = req_body(model, ji(input, "message_count", 0) + 1, chars, ji(input, "tool_count", 0))
   let gf = json.object_get(payload(req_event(input, more)), "fields")
@@ -280,10 +280,10 @@ fn run_request_digest(v, path) {
     vec_str(v, path, "first role", js(first, "role", ""), js(e, "first_role", "")) +
     vec_int(v, path, "first bytes", ji(first, "bytes", -1), ji(e, "first_bytes", -2)) +
     vec_str(v, path, "first sha256", js(first, "sha256", ""), js(e, "first_sha256", "")) +
-    vec_int(v, path, "first head chars", str.char_length(first_head),
-      ji(e, "first_head_chars", -1)) +
-    vec_bool(v, path, "first head prefix",
-      starts_with(first_head, js(e, "first_head_prefix", "")), true) +
+    vec_int(v, path, "first preview chars", str.char_length(first_preview),
+      ji(e, "first_preview_chars", -1)) +
+    vec_bool(v, path, "first preview prefix",
+      starts_with(first_preview, js(e, "first_preview_prefix", "")), true) +
     vec_int(v, path, "head chars", str.char_length(head), ji(e, "head_chars", -1)) +
     vec_bool(v, path, "head prefix", starts_with(head, js(e, "head_prefix", "")), true) +
     vec_int(v, path, "tools len", list.length(tools), ji(e, "tools_len", -1)) +
@@ -296,21 +296,22 @@ fn run_request_digest(v, path) {
       jb(e, "has_truncated", true)) +
     vec_bool(v, path, "digest within event budget",
       str.length(fields_text) <= ji(e, "fields_bytes_max", 0), true) +
-    // I-7：messages_all 覆盖全部消息（不只首 8+尾 8），每条 index:role:bytes:sha16。
-    vec_int(v, path, "messages_all covers every message",
-      list.length(str.split(js(f, "messages_all", ""), ",")),
-      ji(e, "message_count", -2)) +
-    vec_str(v, path, "messages_all first entry",
-      if list.length(str.split(js(f, "messages_all", ""), ",")) > 0 {
-        list.nth(str.split(js(f, "messages_all", ""), ","), 0)
-      } else { "" },
-      str.concat(str.concat(str.from_int(ji(e, "first_index", -2)), ":"),
-        str.concat(str.concat(js(e, "first_role", ""), ":"),
-          str.concat(str.concat(str.from_int(ji(e, "first_bytes", -2)), ":"),
-            str.substr(js(e, "first_sha256", ""), 0, 16))))) +
-    vec_str(v, path, "messages_all last index",
-      str.from_int(list.length(str.split(js(f, "messages_all", ""), ",")) - 1),
-      str.from_int(ji(e, "last_index", -2))) +
+    // 第五轮：transcript 覆盖全部消息（不只首 8+尾 8），一行一条可读文本
+    // `#index role bytesB 预览`；旧的 messages_all（sha16 CSV）没有了。
+    vec_int(v, path, "transcript covers every message",
+      list.length(str.split(transcript, "\n")), ji(e, "message_count", -2)) +
+    vec_str(v, path, "transcript first line",
+      if list.length(str.split(transcript, "\n")) > 0 {
+        list.nth(str.split(transcript, "\n"), 0)
+      } else { "" }, js(e, "transcript_first_line", "")) +
+    vec_str(v, path, "transcript last line",
+      if list.length(str.split(transcript, "\n")) > 0 {
+        list.nth(str.split(transcript, "\n"), list.length(str.split(transcript, "\n")) - 1)
+      } else { "" }, js(e, "transcript_last_line", "")) +
+    vec_bool(v, path, "transcript preview is plain text",
+      str.index_of(transcript, str.concat(" ", js(e, "transcript_first_prefix", ""))) > 0,
+      true) +
+    vec_bool(v, path, "messages_all is gone", present(f, "messages_all"), false) +
     vec_int(v, path, "append message count", ji(gf, "message_count", -1),
       ji(e, "append_message_count", -2)) +
     vec_int(v, path, "append body bytes", ji(gf, "body_bytes", -1),
@@ -496,7 +497,19 @@ fn run_toggle(v, path) {
 // off >= total 才装得下 → total > 32768（环的一半，含 16 字节记录头）会被
 // enqueue 按概率丢弃。这里钉住 types.to_payload 的最坏情况：fields 恰好吃满
 // max_event_bytes 时 payload 不得越过 max_payload_bytes()。
-fn rep(n, unit) { str.join(list.map(fn(_) { unit }, list.range(0, n)), "") }
+// rep 折半拼接，不用 list.range(0, n) + list.map：1 MB 的字段要建 110 万个
+// pair，还按元素递归压栈（stack_floor 单调下移，把 heap 挤到 arena 一半以下），
+// 光 oversize-field 两个向量就吃掉 50 MB；trace 测试因此一直贴着
+// TA_ACTOR_HEAP=128 MB 的边缘，摘要里多几千字节就 'oom。
+fn rep(n, unit) {
+  if n <= 0 { "" } else {
+    if n == 1 { unit } else {
+      let half = rep(n / 2, unit)
+      let twice = str.concat(half, half)
+      if n - n / 2 > n / 2 { str.concat(twice, unit) } else { twice }
+    }
+  }
+}
 
 // ring_fields：序列化恰好 n 字节的 fields。每字段 `"kNNNN":"<len 个 x>"` 加分隔
 // 逗号固定占 11 字节，加花括号 2 → 总字节 = 1 + 11k + Σlen，余数补在末字段的值上。
@@ -608,6 +621,72 @@ fn run_delta_fields() {
         types.event_bytes_budget(), true)
 }
 
+// 第五轮：digest 的 preview / transcript 必须是人能直接读的文字——不是 JSON 片段、
+// 不是 sha 索引。四种真实形态各钉一条：带换行的 user 文本、只有 tool_calls 的
+// assistant（content 为空）、只有 reasoning_content 的 assistant、块数组形态的
+// Anthropic content。行内不能残留换行/制表（会把一行拆成多行）。
+fn msg_of(pairs) { json.JObj(dict.str_from_list(pairs)) }
+
+fn preview_body() {
+  let named = [
+    msg_of([dict.Entry("role", json.JStr("user")),
+      dict.Entry("content", json.JStr("第一行\n第二行\t\t带制表"))]),
+    msg_of([dict.Entry("role", json.JStr("assistant")),
+      dict.Entry("content", json.JStr("")),
+      dict.Entry("tool_calls", json.JArr([
+        msg_of([dict.Entry("id", json.JStr("c1")),
+          dict.Entry("function", json.JObj(dict.str_from_list([
+            dict.Entry("name", json.JStr("bash")),
+            dict.Entry("arguments", json.JStr("{\"command\":\"echo r7-ok\"}"))])))])]))]),
+    msg_of([dict.Entry("role", json.JStr("assistant")),
+      dict.Entry("content", json.JStr("")),
+      dict.Entry("reasoning_content", json.JStr("I'm mid-edit, think first"))]),
+    msg_of([dict.Entry("role", json.JStr("user")),
+      dict.Entry("content", json.JArr([
+        msg_of([dict.Entry("type", json.JStr("text")),
+          dict.Entry("text", json.JStr("块一"))]),
+        msg_of([dict.Entry("type", json.JStr("tool_use")),
+          dict.Entry("name", json.JStr("grep"))])]))])
+  ]
+  let filler = list.map(fn(i) {
+    msg_of([dict.Entry("role", json.JStr("user")),
+      dict.Entry("content", json.JStr(str.pad_end(str.concat("f", str.from_int(i)), 900, 120)))])
+  }, list.range(0, 40))
+  json.write(json.JObj(dict.str_from_list([
+    dict.Entry("model", json.JStr("m1")),
+    dict.Entry("messages", json.JArr(list.append(named, filler)))])))
+}
+
+fn run_preview_shapes() {
+  let v = json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr("trace/preview-shapes"))]))
+  let path = "tests/trace_test.ta"
+  let ev = types.event("1", "llm_request_json", "I", "t", "sp", "", "llm",
+    dict.str_from_list([
+      dict.Entry("bytes", json.JInt(1)),
+      dict.Entry("json", json.JStr(preview_body())),
+      dict.Entry("actor_pid", json.JInt(7))]))
+  let f = json.object_get(payload(ev), "fields")
+  let transcript = js(f, "transcript", "")
+  let lines = str.split(transcript, "\n")
+  let win = json.array_items(json.object_get(f, "messages"))
+  vec_str(v, path, "newline/tab fold to one line", list.nth(lines, 0),
+    "#0 user 第一行 第二行 带制表") +
+    vec_str(v, path, "tool_calls only assistant", list.nth(lines, 1),
+      "#1 assistant ->bash({\"command\":\"echo r7-ok\"})") +
+    vec_str(v, path, "reasoning only assistant", list.nth(lines, 2),
+      "#2 assistant I'm mid-edit, think first") +
+    vec_str(v, path, "content block array", list.nth(lines, 3),
+      "#3 user 块一 tool_use:grep") +
+    vec_int(v, path, "transcript covers all messages", list.length(lines), 44) +
+    vec_str(v, path, "window preview matches transcript",
+      js(list.nth(win, 0), "preview", ""), "第一行 第二行 带制表") +
+    vec_bool(v, path, "window entry has no raw head",
+      present(list.nth(win, 0), "head"), false) +
+    vec_bool(v, path, "no tab left in any line",
+      list.length(list.filter(fn(l) { str.index_of(l, "\t") >= 0 }, lines)) == 0, true)
+}
+
 fn run_vector(path, run) {
   let v = harness.load_vector(path)
   let shape = json.is_object(json.object_get(v, "input")) &&
@@ -643,9 +722,10 @@ fn main() {
     run_vector("tests/vectors/trace/events-toggle.json", run_toggle) +
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events) +
-    run_delta_fields()
+    run_delta_fields() +
+    run_preview_shapes()
   if failures == 0 {
-    print("trace: PASS (22 vectors)")
+    print("trace: PASS (22 vectors + preview shapes)")
     0
   } else {
     print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))
