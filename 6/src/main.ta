@@ -1957,8 +1957,9 @@ pub fn acp_agent_count(registry) -> Int {
   }
 }
 
-// W4-5：session/load 的 agent 面。state 来自调用方对 session_actor.replay(store)
-// 的 lazy 结果；hydration 只灌入该 sid 自己的常驻 actor，不借用其它 sid。
+// W4-5：session/load 的 agent 面。state 来自调用方对
+// session_actor.context_state(store) 的压缩口径结果（D-12）；hydration 只灌入该 sid
+// 自己的常驻 actor，不借用其它 sid。
 pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
   match hydrate.decode_history(state) {
     result.Err(err) -> {
@@ -2004,7 +2005,10 @@ pub fn acp_turn_hydrate(rd, registry, sid, sink) -> Bool {
       let _ = deps.set_session_id(rd, sid)
       0
     }
-    let state = session_actor.replay(deps.session_store_of(rd))
+    // D-12：context_state 而不是 replay。replay 给的是 actor 的内部状态，一旦这个 store
+    // 被 /messages、ai history、UI history 回放升成全量（或本进程刚压缩过），它就含
+    // 压缩前的旧历史，拿去水合会把被压掉的整段复活。
+    let state = session_actor.context_state(deps.session_store_of(rd))
     if wal_has_history(state) == false {
       false
     } else {
@@ -2594,10 +2598,12 @@ pub fn acp_runtime_with_registry(rd, owner) {
     acp_history_bounded(fn() { deps.cmd_full_messages(store) })
   }
   let hydrate_session = fn(load_sid, sink) {
-    // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。
+    // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。且必须走 context_state：
+    // 同一个 store 刚被 UI 的 history 回放（cmd_full_messages）全量升级过，直接
+    // replay 拿到的是含压缩前旧历史的全量状态。
     let _ = send(sids, SetSid(load_sid))
     let _ = deps.set_session_id(rd, load_sid)
-    let state = session_actor.replay(deps.session_store_of(rd))
+    let state = session_actor.context_state(deps.session_store_of(rd))
     acp_load_hydrate(deps.agent_deps_current(rd), acp_registry, load_sid, sink, state)
   }
   let cmd_deps = deps.command_deps_of(rd)

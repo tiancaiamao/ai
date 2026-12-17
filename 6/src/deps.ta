@@ -3192,9 +3192,11 @@ pub fn cmd_resume(home, sid_box, store, sref, agent, busy, cwd_set, session_set,
         // S5 ②：恢复 CWD 到 meta_cwd cell（后续工具 cwd 与 prefix cwd 都读它）。
         let cwd = resume_meta_cwd(home, sid)
         if str.length(cwd) > 0 { cwd_set(cwd) } else { 0 }
-        // S5 ③④：wrapper 内 recompute（新 sid+cwd）+ ensure_fully_loaded →
+        // S5 ③④：wrapper 内 recompute（新 sid+cwd）+ 压缩口径的可见上下文
+        // （context_state，不是 ensure_fully_loaded：全量状态含压缩前的旧历史，
+        // 拿去水合会把被压掉的整段复活 → 首请求 337 条 / 592KB）→
         // decode_history → hydrate_full（复用 W4-5 ACP 链路）。
-        let state = session_actor.ensure_fully_loaded(store)
+        let state = session_actor.context_state(store)
         let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
         let note = match hydrate.decode_history(state) {
           result.Err(err) -> {

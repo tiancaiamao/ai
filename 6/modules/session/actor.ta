@@ -75,6 +75,8 @@ type CountReply { CountReply(count : Int) }
 type SizeMsg { SizeMsg(reply : Pid) }
 type SizeReply { SizeReply(bytes : Int) }
 type EnsureMsg { EnsureMsg(reply : Pid) }
+// R：恢复可见上下文（压缩口径）——与 actor 自己持有的状态无关。
+type ContextMsg { ContextMsg(reply : Pid) }
 type VisibleMsg { VisibleMsg(reply : Pid) }
 type VisibleReply { VisibleReply(messages : List(json.Json)) }
 
@@ -1211,6 +1213,19 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
       let _ = send(reply, VisibleReply(visible_from_log(deps, id, log_text)))
       owner(deps, id, dir, wal_path, s, header, log_text, created)
     }
+    // ContextMsg：恢复口径（原版 buildSessionContext / lazy.go）。最近一次 compaction 的
+    // 快照（压缩后的可见消息，含摘要）+ 其后的 message；压缩前的旧消息不进上下文。
+    // 不能复用 s：进程内刚压缩（apply 保留全部 messages）或 ensure_fully_loaded 升级过
+    // 的 s 都含压缩前的整段历史，拿去水合会把被压掉的旧历史复活。这里重走一次 lazy
+    // 扫描取视图，不动 actor 自己的 s（全量状态仍留给 /messages、ai history）。
+    ContextMsg(reply) -> {
+      match load_lazy(deps, id, wal_path) {
+        Loaded(view, _, _) -> {
+          let _ = send(reply, Replay(view))
+          owner(deps, id, dir, wal_path, s, header, log_text, created)
+        }
+      }
+    }
   }
 }
 
@@ -1366,6 +1381,21 @@ pub fn switch_session(store, sid) {
 
 // 需要完整历史的入口（index→entryId / history / 导出）显式升级，且只扫一次；
 // 压缩/归档只针对可见上下文，不升级全量（R4.17 / A6 D2）。
+
+// 恢复可见上下文（压缩口径）：hydrate 的唯一正确来源。replay 返回 actor 的内部状态，
+// 全量升级后含压缩前的全部历史，直接拿去水合会把被压掉的历史复活（实测
+// session-a1797427714702-15327-1：首请求 341 条 / 592060B）。
+pub fn context_state(store) -> json.Json {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, ContextMsg(self()))
+      match await_reply() {
+        Replay(s) -> s
+        _ -> json.JNull
+      }
+    }
+  }
+}
 
 pub fn ensure_fully_loaded(store) -> json.Json {
   match store {
