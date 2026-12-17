@@ -4,6 +4,7 @@
 import "tinyactor:lib/file" as file
 import "ai6:modules/agent/hydrate" as hydrate
 import "ai6:modules/agent/loop" as agent_loop
+import "ai6:modules/agent/prefix_cache" as prefix_cache
 import "ai6:modules/agent/types" as agent_types
 import "ai6:modules/auth" as auth
 import "ai6:modules/common" as common
@@ -2174,17 +2175,74 @@ fn pid_text(p) { str.from_int(car(cons(p, nil))) }
 // 复用主 turn 的 llm_request_json 事件名（默认事件集已开），source 区分 ask/summary，
 // span 与 compact_llm_call 同名 → 同一个压缩 span 下的请求体/回复可对齐。
 // 超预算的请求体由 trace_blob.enrich 落 blobs/，事件里只留 digest + json_blob。
-fn compact_request_json(emit, now, shape, source, model, req) {
+//
+// compact_delta_fields: ask/summary 没有 loop 的「上一次请求指纹」，改用会话快照的
+// 可见消息当 prev（prefix_prev_source=session_snapshot 标注来源，不冒充上一请求的
+// 实际 body）；逐条比 provider 收到的消息字节，给出共享条数 + 增量全文。
+fn compact_delta_fields(fields, api : String, req : llm.LLMRequest,
+    prevMsgs, ctx_build, system) {
+  let curr = list.filter(non_system_message, req.messages)
+  // prev 与主 turn 的 wire 同一口径：filter(non_system, ctx_build(system,
+  // visible(snapshot)))。直接用 visible 会把渲染后的 system 消息当成第 0 条，
+  // 而请求体的 system 在独立字段，逐条比对会在 index 0 就 diverge。
+  let prev = list.filter(non_system_message,
+    ctx_build(system, agent_loop.visible_llm_messages(prevMsgs)))
+  let enc = fn(m) { providers.encode_messages(api, cons(m, nil)) }
+  let prevN = list.length(prev)
+  let currN = list.length(curr)
+  let shared = encoded_lcp(list.map(enc, prev), list.map(enc, curr))
+  // prefix_shape 用自己的词，不套 loop 的 prefix_hit 语义（那是「整段前缀可复用」的
+  // 布尔，这里 151/152 共享也会是 false，写在事件里只会误导）。
+  let shape = if shared == 0 { "cold" }
+    else { if shared == prevN { "appended" }
+      else { if shared == currN { "truncated" } else { "partial" } } }
+  let tail = prefix_cache.tail_after(shared, curr)
+  let dropped = prevN - shared
+  let encoded = providers.encode_messages(api, tail)
+  let clipped = if str.char_length(encoded) <= trace_types.delta_emit_chars() { encoded }
+    else { str.concat(str.char_slice(encoded, 0, trace_types.delta_emit_chars()),
+      "…[+cut; full body in json_blob]") }
+  dict.merge(fields, dict.str_from_list([
+    dict.Entry("prefix_shape", json.JStr(shape)),
+    dict.Entry("prefix_shared", json.JInt(shared)),
+    dict.Entry("prefix_prev_source", json.JStr("session_snapshot")),
+    dict.Entry("prev_messages", json.JInt(prevN)),
+    dict.Entry("curr_messages", json.JInt(currN)),
+    dict.Entry("dropped_messages", json.JInt(if dropped > 0 { dropped } else { 0 })),
+    dict.Entry("delta_messages", json.JInt(list.length(tail))),
+    dict.Entry("delta", json.JStr(clipped))]))
+}
+
+// encoded_lcp: 逐条比「provider 实际收到的消息字节」。不用 prefix_cache.fingerprint
+// 的 message_json 哈希：那套把 assistant 顶层 id 也算进指纹，session 快照往返会
+// 给它填上 id（loop 现场构造时是 ""），字节明明一致却报 messages_diverged。
+// 前缀缓存只看 provider 收到的字节，这里就按字节比。
+fn encoded_lcp(a, b) {
+  match a {
+    nil -> 0
+    cons(x, ra) -> match b {
+      nil -> 0
+      cons(y, rb) -> if x == y { 1 + encoded_lcp(ra, rb) } else { 0 }
+    }
+  }
+}
+
+fn compact_request_json(emit, now, shape, source, model, req, prevMsgs, ctx_build, system) {
   let sid = compact.shape_session_id(shape)
   let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
     match model {
-    config.Model(_, _, _, api, _, _, _, _, _) -> {
+    config.Model(mid, _, _, api, _, _, _, _, _) -> {
       let body = providers.encode_request(api, req)
-      let fields = dict.str_from_list([
+      let plain = dict.str_from_list([
         dict.Entry("bytes", json.JInt(str.length(body))),
         dict.Entry("json", json.JStr(body)),
         dict.Entry("source", json.JStr(source)),
         dict.Entry("actor_pid", json.JStr(pid_text(self())))])
+      // 请求体装不进事件（digest 路径）时补前缀判定 + 增量全文：perfetto 里直接
+      // 能看出「153 条是 215 条的截断、共享 152 条、新增就是这条 compact 指令」。
+      let fields = if trace_types.over_budget(plain) {
+        compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
+      } else { plain }
       let _ = emit(trace_types.event(now(), "llm_request_json", "I", sid, span, "",
         "llm", fields))
       0
@@ -2192,8 +2250,10 @@ fn compact_request_json(emit, now, shape, source, model, req) {
   }
 }
 
-fn llm_text_once_traced(emit, now, shape, source, model, stream, req, chunk, total) {
-  let _ = compact_request_json(emit, now, shape, source, model, req)
+fn llm_text_once_traced(emit, now, shape, source, model, prevMsgs, ctx_build, system,
+    stream, req, chunk, total) {
+  let _ = compact_request_json(emit, now, shape, source, model, req, prevMsgs,
+    ctx_build, system)
   let _ = compact_llm_call(emit, now, shape, source, "B",
     compact_llm_fields(model, source, ""))
   let value = llm_text_once_reason(stream, req, now, chunk, total)
@@ -2286,6 +2346,10 @@ fn is_system_message(m) {
   match m { llm.Message(role, _, _, _, _) -> role == "system" }
 }
 
+fn non_system_message(m) {
+  match m { llm.Message(role, _, _, _, _) -> role != "system" }
+}
+
 // LLMRequest.system 已是同一份冻结 system；F1 渲染首条的 system 消息不再重复进 messages。
 pub fn llm_request_for_ask(shape, model, specs, built, prompt) {
   llm.LLMRequest(model, compact.shape_system(shape),
@@ -2330,8 +2394,8 @@ fn ask_answer(spec, shape, model, ctx_build, system, hard_limit, emit) {
               let req = llm_request_for_ask(shape, model, specs,
                 ctx_build(system, agent_loop.visible_llm_messages(messages)), prompt)
 
-              llm_text_once_traced(emit, clock, shape, "ask", model, stream, req,
-                F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
+              llm_text_once_traced(emit, clock, shape, "ask", model, messages, ctx_build,
+                system, stream, req, F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
             }
           }
         }
@@ -2339,13 +2403,16 @@ fn ask_answer(spec, shape, model, ctx_build, system, hard_limit, emit) {
   }
 }
 
-fn summary_answer(spec, shape, model, req, emit) {
+fn summary_answer(spec, shape, model, req, ctx_build, system, emit) {
   match spec {
-    RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, _, stream, clock) -> {
-      let llm_req = llm_request_for_summary(req, shape, model, specs)
-      llm_text_once_traced(emit, clock, shape, "summary", model, stream, llm_req,
-        F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
-    }
+    RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, ask_ctx, stream, clock) ->
+      match ask_ctx_get(ask_ctx) {
+        AskCtxSnapshot(messages, _) -> {
+          let llm_req = llm_request_for_summary(req, shape, model, specs)
+          llm_text_once_traced(emit, clock, shape, "summary", model, messages, ctx_build,
+            system, stream, llm_req, F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
+        }
+      }
   }
 }
 
@@ -2403,7 +2470,9 @@ pub fn recompute_deps(d, model, spec) {
           let ask_fn = fn(_req) {
             ask_answer(spec, shape, model, ctxBuild, system, hard_limit, traceEmit)
           }
-          let summary_fn = fn(req) { summary_answer(spec, shape, model, req, traceEmit) }
+          let summary_fn = fn(req) {
+            summary_answer(spec, shape, model, req, ctxBuild, system, traceEmit)
+          }
           let compact_ctx = compact.with_shape(
             compact.ContextDeps(system, toolDefs, budget_cfg, ask_fn, summary_fn,
               fn(event) {

@@ -131,14 +131,43 @@ pub fn flush() -> Int                                         // 仅测试/关�
   （**I-7**：覆盖全部消息的紧凑索引，单字符串
   `index:role:bytes:sha16,index:role:bytes:sha16,…`，单条 ≈28 B，
   `message_count` ≤ 512 时带上、>512 退回只有首尾窗口的形态；`sha16` 是
-  `sha256` 前 16 个 hex，与环外旁路 blob 名 `blobs/req-<sha16>.json` 同前缀，
-  可按条回查正文——`messages_omitted` 只表示没在首 8+尾 8 窗口里带 120 字符
+  单条消息自己的 `sha256` 前 16 个 hex，**与环外旁路 blob 名不同源**（blob 名是
+  整个请求体的 sha16），只能用于相邻请求逐条 diff，回查原文要按 `body_sha256`
+  找 `json_blob`——`messages_omitted` 只表示没在首 8+尾 8 窗口里带 120 字符
   `head` 的条数，不再等于「看不到」）、`tool_count`、`tools`
   （最多 64 个名字）、`head`（请求体前 1024 字符），请求体原文不进 payload、
   **不挂 `truncated`**）——相邻两次请求逐条比 `sha256` 就能看出新增/变化的消息；
   其余超限事件照旧把字符串剪到 10000 字节并加 `truncated:true`；摘要后仍超
   预算也回落同一 clip 路径。22KB 级请求体逐字保留（run a1796829333808 的旧
   截断口径已回退）。
+- **R8.13b**（第三轮）摘要路径再加**可直读的增量与前缀关系**，perfetto 里不必回查
+  blob / grep 索引：
+  - `delta`：相对上一次请求**新增**那几条消息的 wire JSON（`providers.encode_messages`，
+    与请求体同一条编码路，逐字可读）。起点由前缀判定给出：主 turn 用
+    `prefix_cache.Verdict`（`appended`→上次条数，`truncated`→本次条数，
+    `messages_diverged`→`diverge_index`，其余→0），compact ask/summary 用
+    「会话快照可见消息（`filter(non_system, ctx_build(system, visible(snapshot)))`）
+    对 `req.messages`」逐条比 **provider 收到的编码字节**（`encoded_lcp`：不用
+    `prefix_cache.fingerprint` 的 message_json 哈希，那把 assistant 顶层 id 也
+    算进指纹，快照往返会填 id、现场构造是 `""`，字节一致却报 diverge）。
+    上限 `types.delta_emit_chars()`=12000 字符（emit 侧先剪），digest 侧
+    `attach_delta` 再按剩余预算二次裁剪并加 `…[+N chars cut; full body in
+    json_blob]` 标记，放不下就整条丢成 `delta_omitted:true`——绝不因为 delta
+    把整条摘要挤进 clip 路径。
+  - 主 turn 的 `llm_request_json`（digest 路径）另带 `prefix_reason`/`prefix_hit`/
+    `prefix_shared`/`prev_messages`/`dropped_messages`/`delta_messages`，与同请求的
+    `llm_call E`、`llm_prefix_cache_check` 同一份 verdict，不必回头对齐事件。
+  - compact ask/summary 的 `llm_request_json`（`source=ask|summary`）带
+    `prefix_shape`（`cold|appended|truncated|partial`，**自己的词**，不套 loop 的
+    `prefix_hit` 语义：151/152 共享在那边也是 false）、`prefix_shared`、
+    `prefix_prev_source:"session_snapshot"`、`prev_messages`、`curr_messages`、
+    `dropped_messages`、`delta_messages`、`delta`。诚实标注：compact 侧没有 loop
+    的「上一请求指纹」，prev 只能是会话快照，不是上一请求的实际 body。
+  - 实测（run a1797502355449-74337-1，真实模型）：215 条请求 `prefix_reason=appended,
+    prefix_shared=212, delta` 就是那 2 条新消息；153 条 summary 请求
+    `prefix_shape=partial, prefix_shared=151, prev=214, dropped=63, delta_messages=1`，
+    `delta` 就是那条 `<agent:compact comment="DON'T ASK! …">` 指令全文（3579 字符，
+    一字未剪）。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 第三路即时事件（idle
   skip、compact 错误/ask、manual no-op）用 `I`。
 - **R8.16** ai6 业务目录 32 名（含 `actor_spawn`），组 `llm/tool/event/log`

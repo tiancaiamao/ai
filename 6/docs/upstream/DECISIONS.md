@@ -424,3 +424,30 @@ attach，`session/load` 被拒（`cannot load session while a prompt is in fligh
 后只跟实时更新、不补历史回放；③ `ai send --wait` 对斜杠命令会等到超时（命令回复不发 `TurnEnd`）。
 
 向量与断言见 `tests/ORIGIN.md`「fix/ta-legacy-snapshot」；实测产物见 `/tmp/ai6-facts/report/REPORT.md` §二。
+
+## 增补（2026-12-17，实测第三轮）：perfetto 直读请求内容与前缀关系（D-15）
+
+用户验收 §二 时指出：perfetto 里 `llm_request_json` 走 digest 后**看不到请求内容**
+（只有 `messages_all` 的 `index:role:bytes:sha16` 索引），compact 的 ask/summary
+请求更是连一条前缀信息都没有（215→153 的相邻两次请求，事件里看不出是不是前缀缓存），
+要回答「这 153 条是不是那 215 条的前缀」只能回查 blobs + grep。报告
+`/tmp/ai6-facts/report/REPORT.md` §三；分支 `fix/ta-legacy-snapshot`。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-15a | 请求体太大了，perfetto 里怎么「直接读」 | (a) 放宽 `max_event_bytes` / 加大环；(b) 事件里带**增量全文**，原文仍走旁路 blob | **(b)** | (a) 物理上不可能：vendor `src/trace.c` 每 worker 一条 64 KiB 环（`TRACE_QUEUE_CAP` 1<<16），记录 >半环（32768，含 16 B 头）按概率整条丢弃，`max_event_bytes`=32000 是硬天花板，而请求体 118–357 KiB。(b)：正常情况下「只看上一个请求 + 本次增量」正是读 trace 的人要的，且增量（一两轮对话）通常几 KB |
+| D-15b | 增量取哪一段 | (a) 固定取末尾 N 条；(b) 由前缀判定给出起点（共享前缀之后的全部） | **(b)** | (a) 会把已共享的重复显示、又漏掉真正的变化。(b) 主 turn 直接用 loop 的 `prefix_cache.Verdict`（`prefix_cache.shared_count`/`prev_count`/`tail_after` 三个纯函数派生，Verdict 九字段一字未改，Go 对齐向量不受影响）；`appended`→上次条数，`truncated`→本次条数，`messages_diverged`→`diverge_index`，其余→0 |
+| D-15c | compact ask/summary 的 prev 从哪来 | (a) 让 agent loop 把「上一请求指纹」暴露给 deps；(b) 用会话快照的可见消息当 prev，并在事件里标注来源 | **(b)** | (a) 要把 loop 的 `St` 穿过 Deps 暴露出来，为一处可观测性改跨层契约，不划算。(b)：`ask_answer`/`summary_answer` 手上就有 `AskCtxSnapshot(messages, tokens)` + `ctx_build` + `system`，`filter(non_system, ctx_build(system, visible(snapshot)))` 与主 turn 发出去的 wire 同一口径；事件里 `prefix_prev_source:"session_snapshot"` 明写它是快照而不是上一请求的实际 body |
+| D-15d | 前缀怎么比 | (a) 复用 `prefix_cache.fingerprint`/`compare` 的 message_json 哈希；(b) 比 provider 实际收到的**编码字节** | **(b)** | 实测 (a) 报 `shared=2`（真值 151）：`message_json` 把 assistant 顶层 `id` 也算进指纹，session 快照往返时被 `to_llm_message` 填成首个 call id，而 loop 现场构造是 `""`（loop 里 W6-REVIEWFIX2 已为归档比过这事）。前缀缓存只看 provider 收到的字节，`encoded_lcp` 逐条比 `providers.encode_messages(api, [msg])`，实测 151/152 与 blob 逐条比对一致 |
+| D-15e | compact 事件用不用 loop 的 `prefix_hit` | (a) 套 `prefix_hit`/`prefix_reason`；(b) 用 compact 自己的 `prefix_shape` | **(b)** | (a) 会把 151/152 共享的请求标成 `hit:false`/`messages_diverged`（那是 loop「整段前缀可复用」的布尔），在 perfetto 上误导读成「缓存没命中」。(b)：`prefix_shape` ∈ `cold|appended|truncated|partial` + `prefix_shared` 数字，不冒充 loop 语义 |
+| D-15f | delta 会撑爆事件怎么办 | (a) 不剪（超预算就整条事件走 clip，正文丢）；(b) emit 侧先剪到 12000 字符，digest 侧再按剩余预算二次裁剪并加显式标记 | **(b)** | (a) 大对话一次 diff 就能把整条摘要挤成 `truncated:true`（比不改更糟）。(b)：`types.delta_emit_chars()`（TA 没有 `pub const`，用函数导出，deps 用 `trace_types.delta_emit_chars()`，loop 用 `trace.delta_emit_chars()`）先蓄一次；`types.attach_delta` 在 digest 里按 `max_event_bytes - fields_bytes(base) - 128` 再剪，标记 `…[+N chars cut; full body in json_blob]`；连 1 字符都放不下就整条丢成 `delta_omitted:true`。护栏：`tests/trace_test.ta` `run_delta_fields`（13 断言） |
+
+实现要点：
+- `6/modules/trace/types.ta`：`digest_fields_with` 保留 caller 塞的 `prefix_*`/`prev_messages`/`dropped_messages`/`delta_messages`（只从 norm 里摘掉 `json` 与 `delta`），`attach_delta` + `fit_utf8` + `delta_emit_chars()`/`event_bytes_budget()`；`compact_text` 注释修正（`sha16` 与 blob 名**不同源**，不能按条回查）。
+- `6/modules/llm/providers.ta`：新增 `encode_messages(api, messages)`（只编码 messages 数组，与 `encode_request` 同一条路）。
+- `6/modules/agent/prefix_cache.ta`：新增 `shared_count`/`prev_count`/`tail_after`/`common_prefix`（`Verdict` 结构不动）。
+- `6/modules/agent/loop.ta`：`send_request` 在 digest 路径调 `request_delta_fields`（`prefix_reason`/`prefix_hit`/`prefix_shared`/`prev_messages`/`dropped_messages`/`delta_messages`/`delta`）。
+- `6/src/deps.ta`：`compact_delta_fields` + `encoded_lcp`；`compact_request_json`/`llm_text_once_traced`/`summary_answer` 增参（`prevMsgs`/`ctx_build`/`system`）。
+- 文档：`docs/modules/08-trace.md` R8.13b。
+
+未做/限制：① 增量超过 ~12 KB（例如单个 20 KB 的 tool 输出）会被剪，全文仍要看 `json_blob` 指的旁路 blob；② compact 侧的 prev 是会话快照不是上一请求的实际 body（`prefix_prev_source` 已标注）；③ 顺带观察到一次 `/compact` 触发了两轮 compaction（两次 summary 请求内容相同、同一 blob，见 `10-e2e-r3-compact.perfetto.json` 两个 `compaction B/E`），本轮未改。

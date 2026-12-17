@@ -465,6 +465,30 @@ fn emit_llm_call_error(st, kind, message) {
     dict.Entry("error_type", json.JStr(kind))]))
 }
 
+// request_delta_fields: llm_request_json 走 digest（body 装不进事件）时补的字段。
+// prefix_shared = 上一次请求与本请求共享的前 N 条（= provider 前缀缓存还能命中的
+// 那一段），prev_messages = 上一次的条数，dropped_messages = 上一次有而本次没有的
+// 条数，delta = 本次新增那几条的 wire JSON（先按 emit_delta_chars 剪，digest 里
+// 再按剩余预算二次裁剪，见 modules/trace/types.attach_delta）。
+fn request_delta_fields(plain, api, wire, verdict) {
+  let shared = prefix_cache.shared_count(verdict)
+  let prev = prefix_cache.prev_count(verdict)
+  let tail = prefix_cache.tail_after(shared, wire)
+  let dropped = if prev > shared { prev - shared } else { 0 }
+  let encoded = providers.encode_messages(api, tail)
+  let clipped = if str.char_length(encoded) <= trace.delta_emit_chars() { encoded }
+    else { str.concat(str.char_slice(encoded, 0, trace.delta_emit_chars()),
+      "…[+cut; full body in json_blob]") }
+  dict.merge(plain, dict.str_from_list([
+    dict.Entry("prefix_reason", json.JStr(prefix_cache.reason(verdict))),
+    dict.Entry("prefix_hit", json.JBool(prefix_cache.hit(verdict))),
+    dict.Entry("prefix_shared", json.JInt(shared)),
+    dict.Entry("prev_messages", json.JInt(prev)),
+    dict.Entry("dropped_messages", json.JInt(dropped)),
+    dict.Entry("delta_messages", json.JInt(list.length(tail))),
+    dict.Entry("delta", json.JStr(clipped))]))
+}
+
 // 命中是常态，只有 miss 才发一张即时事件；九个字段逐字照原版。
 fn emit_cache_check(st) {
   match st_verdict(st) {
@@ -1960,9 +1984,9 @@ fn send_request(st, owner, synthetic) {
             // W6-FINAL/F1：可见性属于内存状态；provider 请求只取可见消息。
       let messages = build(system, visible_llm_messages(st_messages(st)))
 
-      let request = llm.LLMRequest(model, system, messages, tools, "", sessionId)
-      let fp = prefix_cache.fingerprint(model_id(model), system, tools,
-        list.filter(non_system_message, messages))
+            let request = llm.LLMRequest(model, system, messages, tools, "", sessionId)
+      let wire = list.filter(non_system_message, messages)
+      let fp = prefix_cache.fingerprint(model_id(model), system, tools, wire)
       let verdict = prefix_cache.compare(st_fingerprint(st), fp, st_pending_reset(st))
       // O20：标记只消费一次；同一请求的其它判定仍读已清空的状态。
       let marked = st_with_request_mark(st_with_pending_reset(st, ""), fp, verdict)
@@ -1975,12 +1999,17 @@ fn send_request(st, owner, synthetic) {
       let api = match model {
         config.Model(_, _, _, value, _, _, _, _, _) -> value
       }
-            // #469：与原版 client.go 的 json/bytes 字段对齐；actor_pid 是 ai6 扩展。
+                        // #469：与原版 client.go 的 json/bytes 字段对齐；actor_pid 是 ai6 扩展。
       let body = providers.encode_request(api, request)
-      let fields = dict.str_from_list([
+      let plain = dict.str_from_list([
         dict.Entry("bytes", json.JInt(str.length(body))),
         dict.Entry("json", json.JStr(body)),
         dict.Entry("actor_pid", json.JStr(pid_text(owner)))])
+      // 请求体装不进事件（digest 路径）时，把「相对上一次请求新增的那几条消息」
+      // 原样给出：perfetto 里直接可读，不用回 blobs 也不用 grep 索引。
+      let fields = if trace.over_budget(plain) {
+        request_delta_fields(plain, api, wire, verdict)
+      } else { plain }
       emit_trace(deps, sessionId, "llm_request_json", "I", st_turn_span(marked),
         st_turn_span(marked), "llm", fields)
       if prefix_cache.hit(verdict) == false { emit_cache_check(beginMarked) }

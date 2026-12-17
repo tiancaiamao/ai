@@ -277,6 +277,20 @@ pub fn encode_request(api : String, req : types.LLMRequest) -> String {
   }
 }
 
+// encode_messages: 只编码 messages 数组（wire 形态，与 encode_request 内的逐条编码
+// 同一条路）。trace 的 delta 字段用它，才能把「这次请求新增的那几条消息」按实际
+// 上线的字节呈现出来。
+pub fn encode_messages(api : String, messages) {
+  if is_anthropic(api) {
+    let parts = match anthropic_msgs(messages, AnthropicParts(nil, nil)) {
+      AnthropicParts(s, ms) -> AnthropicParts(s, list.reverse(ms))
+    }
+    json.write(json.JArr(parts_msgs(parts)))
+  } else {
+    json.write(json.JArr(list.map(openai_msg, messages)))
+  }
+}
+
 // ---------- R2.7 / R2.8：错误分类与重试策略 ----------
 
 fn contains(s, needle) { str.index_of(s, needle) >= 0 }

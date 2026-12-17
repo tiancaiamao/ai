@@ -40,6 +40,9 @@ const max_event_bytes = 32000
 // 护栏向量 trace/ring-safe-payload 用这个值钉 to_payload。
 pub fn max_payload_bytes() { 32752 }
 
+// 事件 fields 的字节预算（max_event_bytes）；给测试和其它模块读。
+pub fn event_bytes_budget() { max_event_bytes }
+
 
 // P0-3：超预算请求体的摘要窗口。10000 字节 clip 会把 messages/tools 全丢掉
 // （226 KiB 请求只剩 system prompt 头），两次相邻请求无法 diff；改成结构化摘要
@@ -54,6 +57,12 @@ const digest_body_head_chars = 1024
 // 全量消息索引（messages_all）的条数上限：512 条 ≈ 14 KB，加上窗口摘要（首 8+尾 8，
 // 带 120 字符 head）与 tools/head 仍落在 max_event_bytes(32000) 内，留 ~7 KB 余量。
 const digest_all_max_messages = 512
+// delta（相对上一次请求新增的消息，wire JSON）的字符上限：emit 侧先按
+// delta_emit_chars 剪一次（别让大对话撑爆 arena），digest 侧再按剩余预算二次
+// 裁剪/丢弃（见 attach_delta）。
+// TA 没有 pub const，用函数导出。
+pub fn delta_emit_chars() { 12000 }
+const digest_delta_reserve = 128
 
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
@@ -249,7 +258,9 @@ fn digest_window(all, total) {
 // 还容易让人以为请求里就 16 条）。取单字符串不取对象数组有两个原因：
 // json.write 是平方级拼接，344 个子对象实测就把 arena 打满（见 trace/ring-safe-payload
 // 的注释）；单条 `user:1052:6db75e5dce741d4a` ≈ 28 B，512 条 ≈ 14 KB，仍在事件预算内。
-// sha16 与旁路 blob 文件名同前缀（blobs/req-<sha16>.json），可按条回查正文。
+// sha16 是单条消息的 sha256 前 16 位，与全量旁路 blob 名（整条请求体 sha256
+// 前 16 位，blobs/req-<sha16>.json）不同源：它只能用于相邻请求逐条 diff，
+// 不能当 blob 文件名回查正文（正文要读 body_sha256 对应的那个 blob）。
 // 超过 digest_all_max_messages 条时不带本字段（退回只有窗口的旧形态）。
 fn compact_text(entries) {
   str.join(list.map(fn(e) {
@@ -301,7 +312,7 @@ fn digest_fields(norm, body, parsed) {
 
 fn digest_fields_with(norm, body, parsed, all, with_all) {
   let msgs = json.array_items(json.object_get(parsed, "messages"))
-  let base = dict.merge(dict.remove(norm, "json"), dict.str_from_list([
+  let base = dict.merge(dict.remove(dict.remove(norm, "json"), "delta"), dict.str_from_list([
     entry("digest", json.JStr(digest_tag)),
     entry("body_bytes", json.JInt(str.length(body))),
     entry("body_sha256", json.JStr(digest_of(body))),
@@ -313,8 +324,43 @@ fn digest_fields_with(norm, body, parsed, all, with_all) {
     entry("tools", tool_names(parsed)),
     entry("head", json.JStr(head_chars(body, digest_body_head_chars)))
   ]))
-  if with_all { dict.insert(base, "messages_all", json.JStr(compact_text(all))) }
+    let full = if with_all { dict.insert(base, "messages_all", json.JStr(compact_text(all))) }
   else { base }
+  attach_delta(full, norm)
+}
+
+// attach_delta: 请求体装不进事件时，caller 把 delta（相对上一次请求新增的那几条
+// 消息，wire JSON）+ prefix_shared/prev_messages/dropped_messages 放进 fields。
+// 除 delta 外的字段由 base 原样带过来；delta 在这里按剩余预算重新裁剪，放不下就
+// 整条丢掉并标 delta_omitted——绝不能因为 delta 把整条 digest 挤成 clipped。
+fn attach_delta(base, norm) {
+  let raw = json.object_get(json.JObj(norm), "delta")
+  if json.is_string(raw) == false {
+    base
+  } else {
+    let text = json.string_value(raw)
+    let room = max_event_bytes - fields_bytes(base) - digest_delta_reserve
+    if room <= 0 {
+      dict.insert(base, "delta_omitted", json.JBool(true))
+    } else {
+      let kept = fit_utf8(text, room, str.char_length(text))
+      let cut = str.char_length(text) - str.char_length(kept)
+      let marker = if cut > 0 {
+        str.concat("…[+", str.concat(str.from_int(cut),
+          " chars cut; full body in json_blob]"))
+      } else { "" }
+      dict.insert(base, "delta", json.JStr(str.concat(kept, marker)))
+    }
+  }
+}
+
+// fit_utf8: 取前 n 个 rune 且字节数 ≤ room。str.length/substr 是字节口径，按 rune
+// 预算可能切出 4 倍字节，按字节切会切开 UTF-8，所以逐次收缩 rune 数。
+fn fit_utf8(text, room, n) {
+  if n <= 0 { "" } else {
+    let s = head_chars(text, n)
+    if str.length(s) <= room { s } else { fit_utf8(text, room, n - n / 4 - 1) }
+  }
 }
 
 // request_digest: 只有「fields 里有可解析 json 请求体且顶层含 messages 数组」

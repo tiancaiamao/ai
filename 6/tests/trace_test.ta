@@ -549,6 +549,65 @@ fn run_ring_safe_payload(v, path) {
       jb(e, "truncated_over_budget", false))
 }
 
+// 第三轮：delta 字段（loop 的 request_delta_fields / deps 的 compact_delta_fields）
+// 在 digest 路径里必须原样可读：放得下逐字保留，放不下裁到剩余预算并带显式标记，
+// 且整条 fields 仍落在 max_event_bytes 内（绝不把 body 挤成 clipped）。
+fn delta_event(input, body, delta, shared) {
+  types.event(js(input, "ts", ""), "llm_request_json", "I", "s-delta", "sp-delta",
+    "", "llm", dict.str_from_list([
+      dict.Entry("bytes", json.JInt(str.length(body))),
+      dict.Entry("json", json.JStr(body)),
+      dict.Entry("prefix_reason", json.JStr("truncated")),
+      dict.Entry("prefix_hit", json.JBool(true)),
+      dict.Entry("prefix_shared", json.JInt(shared)),
+      dict.Entry("prev_messages", json.JInt(215)),
+      dict.Entry("curr_messages", json.JInt(153)),
+      dict.Entry("dropped_messages", json.JInt(215 - shared)),
+      dict.Entry("delta_messages", json.JInt(1)),
+      dict.Entry("delta", json.JStr(delta))]))
+}
+
+fn run_delta_fields() {
+  let v = json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr("trace/delta-fields"))]))
+  let path = "tests/trace_test.ta"
+  let input = json.JObj(dict.str_from_list([
+    dict.Entry("ts", json.JStr("1")), dict.Entry("name", json.JStr("llm_request_json")),
+    dict.Entry("phase", json.JStr("I")), dict.Entry("traceId", json.JStr("t")),
+    dict.Entry("spanId", json.JStr("sp")), dict.Entry("parentSpanId", json.JStr("")),
+    dict.Entry("category", json.JStr("llm"))]))
+  let body = req_body("m1", 40, 900, 0)
+  let small = "{\"role\":\"user\",\"content\":\"<agent:compact comment=\\\"DON'T ASK!\\\">\"}"
+  let ev1 = delta_event(input, body, small, 152)
+  let f1 = json.object_get(payload(ev1), "fields")
+  let big = rep(60000, "Z")
+  let ev2 = delta_event(input, body, big, 152)
+  let f2 = json.object_get(payload(ev2), "fields")
+  let d2 = js(f2, "delta", "")
+  let f5 = json.object_get(payload(delta_event(input, req_body("m1", 400, 900, 0), big, 0)),
+    "fields")
+  vec_bool(v, path, "body over budget goes digest", present(f1, "digest"), true) +
+    vec_bool(v, path, "body json dropped", present(f1, "json"), false) +
+    vec_str(v, path, "delta verbatim when it fits", js(f1, "delta", ""), small) +
+    vec_int(v, path, "prefix_shared kept", ji(f1, "prefix_shared", -1), 152) +
+    vec_str(v, path, "prefix_reason kept", js(f1, "prefix_reason", ""), "truncated") +
+    vec_bool(v, path, "prefix_hit kept", jb(f1, "prefix_hit", false), true) +
+    vec_int(v, path, "prev_messages kept", ji(f1, "prev_messages", -1), 215) +
+    vec_int(v, path, "dropped_messages kept", ji(f1, "dropped_messages", -1), 63) +
+    vec_bool(v, path, "oversize delta clipped",
+      str.length(d2) < str.length(big) && str.length(d2) > 0, true) +
+    vec_bool(v, path, "oversize delta keeps head",
+      starts_with(d2, "ZZZZZZZZZZ"), true) +
+        vec_bool(v, path, "oversize delta marked",
+      str.index_of(d2, " chars cut; full body in json_blob]") > 0, true) +
+    vec_bool(v, path, "fields within event budget",
+      str.length(json.write(json.JObj(types.normalize_fields(f2)))) <=
+        types.event_bytes_budget(), true) +
+    vec_bool(v, path, "big base fields within event budget",
+      str.length(json.write(json.JObj(types.normalize_fields(f5)))) <=
+        types.event_bytes_budget(), true)
+}
+
 fn run_vector(path, run) {
   let v = harness.load_vector(path)
   let shape = json.is_object(json.object_get(v, "input")) &&
@@ -583,7 +642,8 @@ fn main() {
     run_vector("tests/vectors/trace/cancel-turn-pair.json", run_ops) +
     run_vector("tests/vectors/trace/events-toggle.json", run_toggle) +
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
-    run_vector("tests/vectors/trace/perfetto-fields.json", run_events)
+    run_vector("tests/vectors/trace/perfetto-fields.json", run_events) +
+    run_delta_fields()
   if failures == 0 {
     print("trace: PASS (22 vectors)")
     0
