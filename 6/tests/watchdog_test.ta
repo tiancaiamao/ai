@@ -85,15 +85,74 @@ fn main() {
   let _ = send(crasher2, Poison)
   let _ = time.sleep(200)
   let _ = send(crashed, FetchCrashed(self()))
-  let names = match recv() { CrashedList(xs) -> xs; _ -> nil }
+    let names = match recv() { CrashedList(xs) -> xs; _ -> nil }
     let failed = failed +
     harness.expect_list_str("watchdog: on_crash fires once on crash", names, ["c2"])
+
+  // D-11：运行期补挂（watchdog.add）+ on_down 快照回调。
+  // 每 sid 的常驻 agent actor 是跑起来才建的，静态清单拿不到它的 pid；
+  // escalate=false —— 退出要在 crash.log 留名，但不得触发止损回调（单个 sid 崩
+  // 不该把整个 run 标 failed）。静态 watch 仍是 escalate=true，且 on_down 每次
+  // DOWN 都回调（含 normal），装配方据此补写 live 快照行。
+  let crashed3 = spawn(fn { cb_loop(nil) })
+  let downs = spawn(fn { down_loop(nil) })
+  let crasher3 = spawn(fn {
+    let _ = time.sleep(200)
+    receive {
+      Poison -> {
+        let x = 1 / 0
+        x
+      }
+    }
+  })
+  let quitter3 = spawn(fn { let _ = time.sleep(50); 0 })
+  let wd = watchdog.start_with_down(
+    fn(name, _reason, escalate) {
+      let tag = if escalate { "esc" } else { "noesc" }
+      let _ = send(downs, CbDown(str.concat(name, str.concat("|", tag))))
+      0
+    },
+    fn(name) { let _ = send(crashed3, Cb(name)); 0 },
+    log,
+    [watchdog.Watch("q3", quitter3)])
+  let _ = watchdog.add(wd, "agent/sid-x", crasher3, false)
+  let _ = time.sleep(10)
+  let _ = send(crasher3, Poison)
+  let _ = time.sleep(300)
+  let _ = send(downs, FetchDowns(self()))
+  let down_log = match recv() { DownList(xs) -> xs; _ -> nil }
+  let _ = send(crashed3, FetchCrashed(self()))
+  let names3 = match recv() { CrashedList(xs) -> xs; _ -> nil }
+  let text3 = file.read_range(log_path, 0, 65536)
+  let failed = failed +
+    harness.expect_bool("watchdog: add() dynamic watch logged",
+      wait_log(log_path, "watchdog agent/sid-x exited reason=crash:", 100), true) +
+    harness.expect_bool("watchdog: add() watch appears in crash.log", contains(text3,
+      "watchdog agent/sid-x exited reason=crash:"), true) +
+    harness.expect_list_str("watchdog: on_down names + escalate flags", down_log,
+      ["q3|esc", "agent/sid-x|noesc"]) +
+    harness.expect_list_str("watchdog: non-escalating watch never calls on_crash", names3, nil)
   let _ = file.remove(log_path)
   if failed != 0 { harness.finish("watchdog", failed) } else { print("watchdog: PASS") }
 }
 
 type Cb { Cb(name : String) }
 type FetchCrashed { FetchCrashed(reply : Pid) }
+type CbDown { CbDown(entry : String) }
+type FetchDowns { FetchDowns(reply : Pid) }
+type DownList { DownList(xs : List(String)) }
+
+// on_down 收集器：每条 DOWN 记一行 "name|esc"（时间顺序，reverse 后返回）。
+fn down_loop(acc) {
+  receive {
+    CbDown(entry) -> down_loop(cons(entry, acc))
+    FetchDowns(reply) -> {
+      let _ = send(reply, DownList(list.reverse(acc)))
+      0
+    }
+    _ -> down_loop(acc)
+  }
+}
 
 fn cb_loop(acc) {
   receive {

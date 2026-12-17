@@ -13,6 +13,7 @@ import "ai6:modules/config" as config
 import "ai6:src/deps" as deps
 
 import "ai6:modules/commands" as commands
+import "ai6:modules/ctl/watchdog" as watchdog
 import "ai6:modules/llm/types" as llm
 import "ai6:modules/session/actor" as session_actor
 import "ai6:modules/trace/types" as trace
@@ -22,6 +23,7 @@ import "ai6:tests/fake_agent" as fake_agent
 import "ai6:tests/fake_session" as fake_session
 import "ai6:tests/harness" as harness
 import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/file" as file
 import "tinyactor:lib/down" as down
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -29,6 +31,7 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
 
 // arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
 // on non-Json input, and a missing key hands back bare nil.
@@ -896,6 +899,57 @@ fn run_actor_reap() {
       vbool(e, "pid_stopped", true))
 }
 
+// D-11（Issue 1）：registry 补挂 —— 每 sid 的常驻 agent actor 进 watchdog 的
+// DOWN → crash.log 通路，名字是 `agent/<sid>`。此前 run
+// a1797434635841-39423-1 的 crash.log 只有 `acp-server exited reason=crash:oom`
+// 一行，session owner 与常驻 agent 都不在 watch 清单，「谁 OOM」只能猜。
+fn log_has(path, needle, tries) {
+  if tries == 0 { false } else {
+    if list.length(str.split(file.read_range(path, 0, 65536), needle)) >= 2 {
+      true
+    } else {
+      let _ = time.sleep(10)
+      log_has(path, needle, tries - 1)
+    }
+  }
+}
+
+fn run_registry_watch() {
+  let path = "tests/vectors/acp/actor-reap.json"
+  let v = harness.load_vector(path)
+  let id = str.concat(harness.vector_id(v), "/registry-watch")
+  let input = json.object_get(v, "input")
+  let sid = js(input, "sessionId", "")
+  let prompts = strings(json.object_get(input, "prompts"))
+  let log_path = str.concat("/tmp/ai6-acp-watch-",
+    str.concat(str.from_int(time.now_ms()), ".log"))
+  let _ = file.remove(log_path)
+  // 装配顺序同 serve：先起 watchdog，再把 watchdog pid 交给 registry，然后才
+  // 有 turn（AcpPutAgent 时才补挂）。
+  let wd = watchdog.start(fn(line) {
+    let _ = file.append(log_path, str.concat(line, "\n"))
+    0
+  }, nil)
+  let reg = main.acp_agent_registry_new()
+  let _ = main.acp_agent_registry_watch(reg, wd)
+  let fx = fixture_reuse_with(reg, sid, input)
+  let ff = fake_of(fx)
+  let _ = session_new(fx)
+  // 只喂 1 条 prompt：本场景只验「agent 补挂进 watchdog」，10 条是 actor-reap 的事，
+  // 而本场景排在文件末尾，跑满 10 条会让 wait_events 的 10s 预算在机器忙时不够。
+  let ok = feed_sequential(fx, ff, sid, list.take(1, prompts), 0)
+  let counts = main.acp_agent_count(reg)
+  let holder = main.acp_agent_registry_pid(reg, sid)
+  let _ = main.acp_agent_reap_no_wait(reg)
+  let logged = log_has(log_path,
+    str.concat("watchdog agent/", str.concat(sid, " exited reason=normal")), 100)
+  let _ = file.remove(log_path)
+  e_int(id, "registry 里有 1 个常驻 agent", counts, 1) +
+    e_bool(id, "常驻 agent 已登记", option.is_some(holder), true) +
+    e_bool(id, "agent 退出经 watchdog 落 crash.log（名字带 sid）", logged, true) +
+    e_bool(id, "对话正常收敛", ok, true)
+}
+
 // Watchdog crash cleanup: fire-and-forget reap stops every resident agent.
 // No reply wait, so a registry killed by the same crash cannot block the callback.
 fn run_crash_reap() {
@@ -1350,6 +1404,61 @@ fn run_turn_hydrates_old_session() {
     e_str(id, "sid_box 已切到旧 session", deps.session_id(rd), sid)
 }
 
+fn snap_start(snap_log, rd, reg, name) {
+  let on_down = main.core_on_down(rd, reg, fn(line) {
+    let _ = file.append(snap_log, str.concat(line, "\n"))
+    0
+  })
+  let _ = on_down(name, down.Normal, true)
+  0
+}
+
+// D-11（Issue 1）：session owner 进静态 watch 清单（名字 "session"）。run
+// a1797434635841-39423-1 的 crash.log 只有 acp-server 一行，session owner
+// （每次 append 都 str.concat 全文，OOM 主要嫌疑）根本没被 monitor。
+// pid_text：同 modules/agent/loop.ta:157 的取巧——Pid 不是 Int，过一下 cons/car
+// 让类型变量跟 Int 统一，再 str.from_int。
+fn pid_text(p) { str.from_int(car(cons(p, nil))) }
+
+fn run_session_watch() {
+  let id = "acp-wiring/session-watch"
+  let home = "/home/acp-session-watch"
+  let sid = "session-watch-1"
+  let hfs = fake_session.new_fs(dict.str_new(), nil)
+  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, fn() { "e1" }, fake_session.fs(hfs), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let store_pid = match store { session_actor.Store(p) -> p }
+  let rd = deps.RealDeps(nil, nil, nil, nil, nil, home, nil, cfg_with_models(),
+    deps.sid_box_new(sid), "", nil, store)
+  let watched = list.map(fn(w) {
+    match w {
+      watchdog.Watch(name, wpid) -> str.concat(name, str.concat("@", pid_text(wpid)))
+    }
+  }, main.session_watch(rd))
+  let nil_rd = deps.RealDeps(nil, nil, nil, nil, nil, home, nil, cfg_with_models(),
+    deps.sid_box_new(sid), "", nil, nil)
+  // crash.log 的 live 快照行（D-11）：谁退出了、WAL 多大、压缩过几次、活几个 agent。
+  // wal 字节数不钉死具体数字（取决于 fake fs 的 size 口径），只钉字段在场。
+  let reg = main.acp_agent_registry_new()
+  let line = main.snapshot_line(rd, reg, "acp-server")
+  let snap_log = str.concat("/tmp/ai6-snap-", str.concat(str.from_int(time.now_ms()), ".log"))
+  let _ = file.remove(snap_log)
+  // 装配 glue（core_on_down）：每次 DOWN 都会写一行快照进注入的 log（prod 是
+  // crash_logger(dir)）。写在自己的 actor 里，所以下面要轮询等落盘。
+  let _ = snap_start(snap_log, rd, reg, "acp-server")
+  e_list(id, "session owner 在 watch 清单里（名字 session）", watched,
+    [str.concat("session@", pid_text(store_pid))]) +
+    e_int(id, "store 为 nil 时不挂空 watch", list.length(main.session_watch(nil_rd)), 0) +
+    e_bool(id, "快照行带退出者名字",
+      list.length(str.split(line, "watchdog snapshot after=acp-server wal_bytes=")) >= 2, true) +
+    e_bool(id, "快照行带压缩次数与 agent 数",
+      list.length(str.split(line, " compactions=0 agents=0")) >= 2, true) +
+    e_bool(id, "core_on_down 落一行快照到 crash.log 通道",
+      log_has(snap_log, "watchdog snapshot after=acp-server wal_bytes=", 100), true)
+}
+
 fn main() {
 
     let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
@@ -1359,9 +1468,9 @@ fn main() {
     run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
         run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
     run_model_slash_switch_live_deps() + run_sid_cell_steal_guard() +
-    run_turn_hydrates_old_session()
+    run_turn_hydrates_old_session() + run_registry_watch() + run_session_watch()
   if failures == 0 {
-        print("acp wiring: PASS (19 real-agent scenarios + 1 sid-cell guard)")
+        print("acp wiring: PASS (21 real-agent scenarios + 1 sid-cell guard)")
 
     0
   } else {

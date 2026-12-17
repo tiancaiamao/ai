@@ -3168,3 +3168,59 @@ load 失败也已改）首请求就只剩 system + 新消息；prompt 还会写�
 spawn（每 sid 每进程一次）；③ `metadata.agentVisible=false` 之外，原版还有
 `userVisible`/`priority`，本仓仍无读取方（隐藏口径只按 `agentVisible`）；④ WAL 全是隐藏
 消息（可见 0 条）时 `wal_has_history` 仍为 false，走原路径（维持旧行为，不新起 actor）。
+
+### D-f · watchdog 覆盖面（session owner + 每 sid 常驻 agent）+ 崩溃 live 快照（`6/modules/ctl/watchdog.ta`、`6/src/main.ta`）
+
+来源：实测（现场 run `a1797434635841-39423-1` 的 `crash.log` 只有一行
+`watchdog acp-server exited reason=crash:oom`）。`core_watches` 只挂五个核心 actor，
+session owner 与每 sid 的常驻 ACP agent actor 都不在 watch 清单里，而两者正是当时的内存
+嫌疑面。改法见 DECISIONS D-11。
+
+改法：
+1. `6/modules/ctl/watchdog.ta`：新增 `WatchAdd(name, pid, escalate)` + `pub fn add(...)`
+   （运行期补挂）；DOWN 时先写退出行，再 `on_down(name, reason, escalate)`（每次 DOWN 都
+   回调，含 normal），最后只在「非 normal && escalate」调 `on_crash(name)`；新增
+   `start_with_down(on_down, on_crash, log_line, watches)`；`start` / `start_with` 返回
+   看门狗自己的 pid。
+2. `6/src/main.ta`：`pub fn session_watch(rd)`（D-11a）追加进 `core_watches`；
+   `pub fn acp_agent_registry_watch(registry, wd)` + `acp_agent_count(registry)`，registry 在
+   `AcpPutAgent` 里 `watchdog.add(wd, "agent/<sid>", pid, false)`（D-11b/c）；
+   `pub fn snapshot_line(rd, acp_reg, name)` →
+   `watchdog snapshot after=<name> wal_bytes=<n> compactions=<n> agents=<n>`，由
+   `core_on_down` 在一次性 actor 里算完交给 `crash_logger(dir)`（D-11d）。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `ctl/watchdog-crash-log`（既有 JSON 向量 + 本轮新增 4 条内联断言） | 实测 run `a1797434635841-39423-1` + DECISIONS D-11 | `watchdog.add(wd, "agent/sid-x", pid, false)` 补挂的 actor 崩溃；静态 watch `q3` 正常退出 | 无（文本逐条钉死） | 4 条：补挂目标崩溃落 crash.log（`watchdog agent/sid-x exited reason=crash:`，wait_log 轮询 + 落盘复读双验）、`on_down` 收到 `["q3|esc", "agent/sid-x|noesc"]`、`escalate=false` 的目标**不**触发 `on_crash`（回调收集器为空） | `tests/watchdog_test.ta#main` |
+
+| `acp/actor-reap/registry-watch`（内联，复用 `actor-reap.json` 输入） | 同上 | 装配序同 serve：先 `watchdog.start`，再 `acp_agent_registry_watch(reg, wd)`，再喂 prompt 让 `AcpPutAgent` 注册常驻 agent，最后 `acp_agent_reap_no_wait` | 无 | 4 条：`acp_agent_count` == 1、registry 内有 agent、**agent 退出经 watchdog 落 crash.log 且名字带 sid**（`watchdog agent/<sid> exited reason=normal`）、turn 收敛 | `tests/acp_wiring_test.ta#run_registry_watch` |
+
+| `acp-wiring/session-watch`（内联） | 同上 | 真 `session_actor.Store` 的 `RealDeps`；另造一个 store 为 nil 的 `RealDeps` | 无 | 5 条：`session_watch` 给出 `Watch("session", store_pid)`、store 为 nil 时不挂空 watch（0 条）、`snapshot_line` 带 `watchdog snapshot after=acp-server wal_bytes=`、带 ` compactions=0 agents=0`、**装配 glue `core_on_down(rd, reg, log)` 被调一次后 log 通道真的多出一行快照**（落盘轮询 100×10ms） | `tests/acp_wiring_test.ta#run_session_watch` |
+
+变异验证（反空过）：
+- `watchdog.ta` 里 `_ -> if escalate { on_crash(name) } else { 0 }` 改成 `_ -> on_crash(name)`
+  → `FAIL - watchdog: non-escalating watch never calls on_crash: got agent/sid-x, want`
+  （escalate 闸门被钉住）。
+- `watchdog.ta` 里删掉 `on_down(...)` 调用 → `FAIL - watchdog: on_down names + escalate flags:
+  got , want q3|esc|agent/sid-x|noesc`（on_down 通路被钉住）。
+- `acp_agent_registry_watch` 改成空操作（不把 wd 交给 registry）→
+  `FAIL - acp/actor-reap/registry-watch (agent 退出经 watchdog 落 crash.log（名字带 sid）):
+  got false, want true`（补挂接线被钉住）。
+
+已知限制（如实登记）：① **per-actor 的 heap/live 数值拿不到**——pin `49ca8c6` 的 tinyactor
+没有把 per-actor heap 暴露给 TA（`vendor/tinyactor/src/builtin.c:240-259` 只有 9 个原语；
+`gc_heap_report(Proc*)` / `Proc.mbox_bytes` 只在 C 侧 `ta.h:336/1152`），`vendor/` 不入库、
+`make vendor` 会覆盖，所以快照只能记 TA 侧可观测量；逐 actor 的 arena/heap 直方图走 vendor
+的 OOM autopsy（写进程 stderr → `<run>/stderr.log`，D-9 已落盘）。② 快照在一次性 actor 里
+best-effort 写，真 OOM 时 `spawn` 本身可能失败，那就只剩退出行 + autopsy。③ 快照的
+`wal_bytes` 是 WAL 文件字节数（不是 messages.jsonl 条数）。④ `acp_agent_count` 用
+`recv_after(1000)`，registry 已死时 1s 内返回 -1，不重试。⑤ 本轮 `tests/acp_wiring_test.ta`
+新增的两个场景排在文件末尾，机器负载高（load > 4）时 `feed_sequential` 的 10s 预算
+（`fake_agent.wait_events(ff, n, 5000)` × 2）会不够——基线（未改代码）在同一台机器上
+8 次里也出现过 1 次同样的 `crash-reap (crash 前对话正常收敛) got false`，属既有 load 敏感
+flaky；因此 `run_registry_watch` 只喂 1 条 prompt（不是 10 条）。⑥ 手动起 `ai serve` 探活（隔离 HOME
+`/tmp/ai6-wd7`，`acpSocket` 登记成功 = `serve_acp_socket` 的 Ok 分支、watchdog 已起）后
+`ai kill`，run 目录里**没有** `crash.log`：干净停机时进程先退，watchdog 未必被调度到（改前改后
+同一行为）。快照行只在真有 DOWN 时才落；这条端到端链路目前由单测覆盖（`watchdog_test` 的假
+log + `run_session_watch` 的 `core_on_down` + `run_registry_watch` 的 registry 接线）。
