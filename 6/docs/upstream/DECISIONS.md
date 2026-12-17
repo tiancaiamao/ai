@@ -451,3 +451,30 @@ attach，`session/load` 被拒（`cannot load session while a prompt is in fligh
 - 文档：`docs/modules/08-trace.md` R8.13b。
 
 未做/限制：① 增量超过 ~12 KB（例如单个 20 KB 的 tool 输出）会被剪，全文仍要看 `json_blob` 指的旁路 blob；② compact 侧的 prev 是会话快照不是上一请求的实际 body（`prefix_prev_source` 已标注）；③ 顺带观察到一次 `/compact` 触发了两轮 compaction（两次 summary 请求内容相同、同一 blob，见 `10-e2e-r3-compact.perfetto.json` 两个 `compaction B/E`），本轮未改。
+
+## 增补（2026-12-17，实测第四轮）：压缩请求的 provider 用量（D-16）
+
+用户验收 §三 时追问：`prefix_shared=151` 是我们自己算的，**provider 真的按缓存算了吗**？
+查下来压缩路径的 `llm_call E` 只有 `{api,model,outcome,provider,source}`——`deps.llm_collect` 在
+`llm.Done(usage)` 那一臂 `result.Ok(text)` 把 `Usage` 丢了，而主 turn 的 `emit_llm_call_end`
+是写 `cache_read` 的，两条路口径不一致。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-16a | 压缩请求的 usage 从哪来 | (a) 不补，只用我们自己算的 `prefix_shared`；(b) `llm_collect` 的 Done 臂保留 `llm.Usage` 并写进 `llm_call E` | **(b)** | (a) 就是用户这次驳回的点：没有 provider 侧证据，「前缀缓存命中」只是自述。(b) `tests/deps_test.ta` `f3a_compact_usage_vector`（6 断言） |
+| D-16b | 公开 API 动不动 | (a) `llm_text_once`/`llm_text_once_reason` 改成回 `Result(F3aText, String)`；(b) 内部新增 `F3aText(text, usage)` + `llm_text_once_usage`，两个公开函数照旧回文本 | **(b)** | 公开签名被 `tests/deps_test.ta` 的 7 处向量钉着，且调用方只关心文本；usage 是 trace 专用，不值得污染公开面 |
+| D-16c | 字段名与缺省语义 | (a) 自己起一套名字（`cached`/`prompt`）；(b) 与主 turn `llm_call E` 同名同义：`input_tokens`/`output_tokens`/`total_tokens`/`cache_read`，`cached < 0`（provider 未上报）不写、显式 `0` 保留；`B` 事件用量未知一并不写 | **(b)** | 同一事件名在两条路径上必须同名，否则 perfetto 里没法横向比；`-1` 表示「没上报」是既有约定（`llm/types.ta:67`） |
+
+实测（run `a1797504188206-64995-1`，真实模型 `opencode/deepseek-v4.1-flash`）：
+`/compact` 的 summary 请求（153 条）`input_tokens=80010, cache_read=80000`（99.99% 来自缓存），
+两个 turn 请求 `118144/118289`、`118272/118347`。即 `prefix_shared=151` 不是我们编的。
+
+口径澄清（写进文档）：`cold_start` 只表示**本进程还没有上一请求的指纹**，不等于 provider 没缓存；
+r8 的第一次请求 `cache_read=118144` 就是反例。`prefix_*` 是我们的判定，`cache_read` 是 provider 的事实。
+
+实现要点：
+- `6/src/deps.ta`：`F3aText(text, usage)` + `f3a_text_of`；`llm_collect` 的 Done 臂不再丢 usage；`llm_text_once_usage`；`compact_usage_entries`（四个字段口径同 `loop.ta emit_llm_call_end`）。
+- 文档：`docs/modules/08-trace.md` R8.13b 补一句：压缩请求的 `llm_call E` 带 usage。
+
+未做/限制：① r8 里 `/compact` 依然发两轮 summary 请求，第二轮被 kill 掐断所以没有 usage 事件；
+② provider 不上报 `prompt_tokens_details` 时仍只有 `cache_read` 缺失、只剩我们算的 `prefix_*`。

@@ -166,8 +166,19 @@ pub fn flush() -> Int                                         // 仅测试/关�
   - 实测（run a1797502355449-74337-1，真实模型）：215 条请求 `prefix_reason=appended,
     prefix_shared=212, delta` 就是那 2 条新消息；153 条 summary 请求
     `prefix_shape=partial, prefix_shared=151, prev=214, dropped=63, delta_messages=1`，
-    `delta` 就是那条 `<agent:compact comment="DON'T ASK! …">` 指令全文（3579 字符，
+        `delta` 就是那条 `<agent:compact comment="DON'T ASK! …">` 指令全文（3579 字符，
     一字未剪）。
+  - **provider 侧证据**：压缩请求的 `llm_call E` 现在带用量，字段名与主 turn 的
+    `llm_call E`（`loop.emit_llm_call_end`）同名同义——`input_tokens`/`output_tokens`/
+    `total_tokens`/`cache_read`（`cached < 0` = provider 未上报则不写，显式 `0` 保留；
+    `B` 事件用量未知，一个都不写）。没有这一层时 `deps.llm_collect` 在 `llm.Done`
+    那一臂把 `Usage` 丢了，`prefix_shared` 只是我们算的判定、查不到 provider 是否真命中。
+    实测（run a1797504188206-64995-1）：153 条 summary 请求
+    `input_tokens=80010, cache_read=80000`（99.99% 来自前缀缓存）；两个 turn 请求
+    `118144/118289`、`118272/118347`。
+    口径澄清：`cold_start` 只表示本进程还没有上一请求指纹，**不等于** provider 没缓存
+    （r8 第一次请求 `cache_read=118144`）；`prefix_*` 是我们的判定，`cache_read`
+    是 provider 的事实。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 第三路即时事件（idle
   skip、compact 错误/ask、manual no-op）用 `I`。
 - **R8.16** ai6 业务目录 32 名（含 `actor_spawn`），组 `llm/tool/event/log`

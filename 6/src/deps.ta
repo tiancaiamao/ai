@@ -2131,33 +2131,75 @@ pub fn read_reason(kind, e) {
   }
 }
 
-type F3aCollectReply { F3aCollectReply(value : result.Result(String, String)) }
+// F3aText：ask/summary 的文本 + provider 上报的用量（llm.Usage，cached < 0 = 未上报）。
+// 没有这一层时压缩请求的 llm_call E 只有 outcome，provider 侧到底命中没命中前缀缓
+// 存查不到（主 turn 的 llm_call E 有 cache_read，压缩这条真空）。
+type F3aText { F3aText(text : String, usage : llm.Usage) }
+
+type F3aCollectReply { F3aCollectReply(value : result.Result(F3aText, String)) }
+
+fn f3a_text_of(v) {
+  match v {
+    result.Ok(t) -> match t {
+      F3aText(text, _) -> result.Ok(text)
+    }
+    result.Err(e) -> result.Err(e)
+  }
+}
 
 // 一次性收集到 Done：Done 缺失一律 error，空文本才回退 thinking；
 // 两档超时在每次收信后按注入时钟重算（ask 10min/2min，summary 5min/2min）。
 // 收集放在独立 actor：LLM 事件只进该 actor 邮箱，不吞调用方排队消息。
 pub fn llm_text_once(stream, req, now, chunk_timeout, total_timeout) {
-  llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, false)
+  f3a_text_of(llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, false))
 }
 
 // ask/summary 专用：Error 的 message（connect dns/refused/eof/sse 等具体原因）
 // 拼进 Err 字符串，让 compact 的 retry/failure 事件能携带真实原因。
 pub fn llm_text_once_reason(stream, req, now, chunk_timeout, total_timeout) {
+  f3a_text_of(llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, true))
+}
+
+// 压缩请求带用量版本（trace 用）：Ok 里同时给出文本与 provider usage。
+fn llm_text_once_usage(stream, req, now, chunk_timeout, total_timeout) {
   llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, true)
 }
 
 // ask/summary 也是真实的 LLM 调用，之前在主 turn 的 llm_call span 之外完全不可见。
 // 复用 llm_call 事件名（trace config 已登记），用压缩 span 区分来源。
-fn compact_llm_fields(model, source, outcome) {
+// 用量条目与主 turn 的 llm_call E（loop.ta emit_llm_call_end）同名同义：
+// cached = -1 表示 provider 未上报，显式 0 要保留；input/output 未上报（<0）整组不写。
+fn compact_usage_entries(usage) {
+  match usage {
+    llm.Usage(input, output, cached) ->
+      if input >= 0 && output >= 0 {
+        list.append(
+          [dict.Entry("input_tokens", json.JInt(input)),
+           dict.Entry("output_tokens", json.JInt(output)),
+           dict.Entry("total_tokens", json.JInt(input + output))],
+          if cached >= 0 { cons(dict.Entry("cache_read", json.JInt(cached)), nil) }
+          else { nil })
+      } else {
+        if cached >= 0 { cons(dict.Entry("cache_read", json.JInt(cached)), nil) }
+        else { nil }
+      }
+  }
+}
+
+fn compact_llm_fields(model, source, outcome, usage) {
   match model {
     config.Model(id, provider, _, api, _, _, _, _, _) ->
-      dict.str_from_list([
+      dict.str_from_list(list.append(compact_usage_entries(usage), [
         dict.Entry("api", json.JStr(api)),
         dict.Entry("model", json.JStr(id)),
         dict.Entry("outcome", json.JStr(outcome)),
         dict.Entry("provider", json.JStr(provider)),
-        dict.Entry("source", json.JStr(source))])
+        dict.Entry("source", json.JStr(source))]))
   }
+}
+
+fn compact_llm_fields_no_usage(model, source, outcome) {
+  compact_llm_fields(model, source, outcome, llm.Usage(-1, -1, -1))
 }
 
 fn compact_llm_call(emit, now, shape, source, phase, fields) {
@@ -2255,15 +2297,19 @@ fn llm_text_once_traced(emit, now, shape, source, model, prevMsgs, ctx_build, sy
   let _ = compact_request_json(emit, now, shape, source, model, req, prevMsgs,
     ctx_build, system)
   let _ = compact_llm_call(emit, now, shape, source, "B",
-    compact_llm_fields(model, source, ""))
-  let value = llm_text_once_reason(stream, req, now, chunk, total)
-  let outcome = match value {
+    compact_llm_fields_no_usage(model, source, ""))
+  let collected = llm_text_once_usage(stream, req, now, chunk, total)
+  let outcome = match collected {
     result.Ok(_) -> "ok"
     result.Err(e) -> e
   }
+  let usage = match collected {
+    result.Ok(t) -> match t { F3aText(_, u) -> u }
+    result.Err(_) -> llm.Usage(-1, -1, -1)
+  }
   let _ = compact_llm_call(emit, now, shape, source, "E",
-    compact_llm_fields(model, source, outcome))
-  value
+    compact_llm_fields(model, source, outcome, usage))
+  f3a_text_of(collected)
 }
 
 
@@ -2313,12 +2359,12 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
       // 必须显式成臂：落到 catch-all 会被当成协议错误并取消 stream。
       llm.Retry(_) -> llm_collect(pid, text, thinking, now, started, now(),
         chunk_timeout, total_timeout, with_reason)
-      llm.Done(_) -> {
+      llm.Done(usage) -> {
         let _ = llm_cancel(pid)
         if str.length(str.trim(text)) > 0 {
-          result.Ok(text)
+          result.Ok(F3aText(text, usage))
         } else if str.length(str.trim(thinking)) > 0 {
-          result.Ok(thinking)
+          result.Ok(F3aText(thinking, usage))
         } else { result.Err("empty") }
       }
       llm.Error(kind, message) -> {

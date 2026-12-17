@@ -3014,6 +3014,58 @@ fn f3a_ask_request_json_vector() {
     str.length(blob_field(sum, "json")) > 1000, true)
 }
 
+// 压缩请求的 llm_call E 要带 provider 用量（与主 turn 同名字段）：prefix_shared 只是
+// 「我们算出来的共享前缀」，cache_read 才是「provider 真的命中了缓存」的证据。
+// cached = -1（未上报）时不写 cache_read，显式 0 保留（对齐 loop.ta emit_llm_call_end）。
+fn compact_llm_events(events, source, phase) {
+  list.filter(fn(e) {
+    trace_types.name(e) == "llm_call" && trace_types.phase(e) == phase &&
+      blob_field(e, "source") == source
+  }, events)
+}
+
+fn compact_llm_end(events, source) {
+  let ends = compact_llm_events(events, source, "E")
+  if null?(ends) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
+  else { car(ends) }
+}
+
+fn f3a_compact_usage_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"),
+    cons(llm.Done(llm.Usage(1000, 20, 800)), nil)))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let col = w6g_trace_new()
+  let spec = f3a_spec(stream, fn() { "s2" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-2")
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(col, W6gTraceMsg(event)); 0 }), m1, spec)
+  let _ = deps.deps_ctx_ask(d)()
+  let _ = deps.deps_ctx_compact(d)(list.map(agent_loop.llm_to_ctx_message, w6g_messages(60)),
+    deps.deps_compact_ctx(d))
+  let events = w6g_trace_events(col)
+  let askEnd = compact_llm_end(events, "ask")
+  let askF = json.JObj(trace_types.fields(askEnd))
+  let sumEnd = compact_llm_end(events, "summary")
+  let sumF = json.JObj(trace_types.fields(sumEnd))
+  let begin = compact_llm_events(events, "ask", "B")
+  let beginF = json.JObj(trace_types.fields(
+    if null?(begin) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
+    else { car(begin) }))
+  harness.expect_int("compact usage: ask E input_tokens",
+    json.int_value(json.object_get(askF, "input_tokens")), 1000) +
+    harness.expect_int("compact usage: ask E output_tokens",
+      json.int_value(json.object_get(askF, "output_tokens")), 20) +
+    harness.expect_int("compact usage: ask E total_tokens",
+      json.int_value(json.object_get(askF, "total_tokens")), 1020) +
+    harness.expect_int("compact usage: ask E cache_read",
+      json.int_value(json.object_get(askF, "cache_read")), 800) +
+    harness.expect_int("compact usage: summary E cache_read",
+      json.int_value(json.object_get(sumF, "cache_read")), 800) +
+    harness.expect_str("compact usage: B writes no usage",
+      js(beginF, "input_tokens", "absent"), "absent")
+}
+
 
 // 环的硬天花板是 32752 字节（trace_types.max_payload_bytes），真实请求体 118–357 KiB
 // 装不进环；超预算改走 digest 又把原文换成 sha。旁路把原文写
@@ -3240,6 +3292,7 @@ pub fn main() {
     trace_blob_vector() +
     trace_blob_prune_vector() +
     f3a_ask_request_json_vector() +
+    f3a_compact_usage_vector() +
     f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
     f3a_request_shape_vector() +
