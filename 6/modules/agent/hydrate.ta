@@ -230,6 +230,26 @@ fn interleave_blocks(raw_blocks, decoded_blocks) {
 
 // ---------- 单条 entry / canonical 消息 ----------
 
+// D-8 读侧（D-10 一并落地）：写侧把隐藏消息落成裸 role + metadata.agentVisible=false
+//（modules/agent/loop.ta:1064 隐藏前缀 / modules/session/actor.ta:940 压缩快照）。
+// 水合回 agent 内存时必须还原 hidden: 前缀，agent loop 的 visible_llm_messages 才会
+// 继续把它挡在 LLM 上下文外（原版 pkg/context/conversion.go:27 转 LLM 消息时按
+// WithVisibility(false) 跳过）。缺这一步：resume/新 run 回灌后隐藏的 toolResult
+// 重新变成可见消息进请求体。前缀常量与 loop.ta 的 HIDDEN_ROLE_PREFIX 同值
+//（types.ta 反向依赖 hydrate，故不共用符号）。
+const HIDDEN_ROLE_PREFIX = "hidden:"
+
+fn role_of(m) {
+  let role = field(m, "role", "")
+  let metadata = json.object_get(m, "metadata")
+  if json.is_object(metadata) {
+    let visible = json.object_get(metadata, "agentVisible")
+    if json.is_bool(visible) && json.bool_value(visible) == false {
+      str.concat(HIDDEN_ROLE_PREFIX, role)
+    } else { role }
+  } else { role }
+}
+
 fn decode_canonical(source, entry_id) {
   match format.decode_message(source) {
     result.Err(err) -> result.Err(err)
@@ -251,8 +271,8 @@ fn decode_canonical(source, entry_id) {
           let is_err = json.object_get(m, "isError")
           let has_err = json.is_bool(is_err)
           let id = if entry_id == "" { field(m, "entryId", "") } else { entry_id }
-          result.Ok(Hydrated(
-            llm.Message(field(m, "role", ""), content, field(m, "toolCallId", ""),
+                              result.Ok(Hydrated(
+            llm.Message(role_of(m), content, field(m, "toolCallId", ""),
               calls, reasoning),
             canonical, field(m, "stopReason", ""), field(m, "toolName", ""),
             if has_err { json.bool_value(is_err) } else { false }, has_err,
