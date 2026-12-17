@@ -122,7 +122,7 @@ pub fn flush() -> Int                                         // 仅测试/关�
   动态名可单独开关。
 - **R8.13**（修订）`llm_request_json` 为 `I`、category=llm，fields 逐字保存请求体
   `json` 与 `bytes`（`actor_pid` 为 ai6 扩展）；仅当单条事件 fields 序列化
-  >60 KiB（tinyactor sink 的 payload 上限约 64 KiB，阈值必须低于它）时改写
+  >32000 字节（`types.max_event_bytes`，环安全上限，见 §6）时改写
   fields：`json` 是**顶层含 `messages` 数组的可解析请求体**→ 换成结构化摘要
   （`digest:"llm_request_v1"`、`body_bytes`、`body_sha256`、`model`、
   `message_count`、`messages`（首 8 + 尾 8 条，每条
@@ -178,23 +178,39 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - 事件到达序 ≠ 因果序（runtime RUN 的 ts 在 run 结束时刻）；decoder 输出
   X span 时回推起点，并把 `spawn/send` 与同一 actor 后续 RUN 连成
   `flow_ids`，读侧最终按 ts 归并，允许局部乱序；不做全局因果序断言。
-- 单条事件 fields 序列化 >60 KiB 才改写 fields：`llm_request_json` 的可解析
-  请求体（顶层含 `messages`）走结构化摘要（R8.13），其余字符串剪到
-  10000 字节 + `truncated:true`；否则逐字保留。超过 sink payload 上限而不
-  截断会被整条丢弃。
+- **环安全上限是环的一半，不是 sink 的 payload 上限**：tinyactor sink 每 worker
+  一个 64 KiB 字节环（`src/trace.c` `TRACE_QUEUE_CAP` = 1<<16，记录头 16 字节），
+  而 `enqueue()` 对**跨环边界**的记录还要多预留 `cap - off` 的 pad，于是
+  `total > 32768` 的记录只有 `off >= total` 时才装得下，其余按概率整条丢弃。
+  故 `types.max_event_bytes` = 32000、`max_payload_bytes()` = 32752（= 32768 − 16），
+  字段预算再留 512 字节给事件壳（name/phase/cat/ts/traceId/spanId/parentSpanId）。
+  `fields_bytes(d) > max_event_bytes` 时改写 fields：`llm_request_json` 的可解析
+  请求体（顶层含 `messages`）走结构化摘要（R8.13，不挂 `truncated`），其余字符串
+  剪到 10000 字节 + `truncated:true`；否则逐字保留（22 KiB 级请求体仍逐字进环）。
+  护栏向量 `trace/ring-safe-payload` 钉住 32000 / 32752 与「壳 < 512」。
+- 超预算请求体的**原文**走环外旁路（`modules/trace/blob.ta`）：`enrich(trace_dir, e)`
+  只对 `llm_request_json` 且 `types.over_budget(fields)`（与 `to_payload` 同源的
+  判据，避免「事件里没原文、环外也没备份」）的事件，把原文写进
+  `<trace_dir>/blobs/req-<sha256 前 16 位>.json`（内容寻址，同一请求体不写第二份；
+  tmp → rename，不留半截文件），事件补 `json_blob`（相对 trace_dir 的
+  `blobs/req-….json`）；digest 里的 `body_sha256` 仍可回读校验。每次写成功后就地
+  `prune`（按 mtime 从最旧删到总量 ≤ `max_blob_bytes` = 64 MiB）。`src/deps.ta` 的
+  `trace_emit_prod` 包了这一层；blob 写失败只是不挂 `json_blob`，不改业务返回码、
+  不丢事件。
 - sink 有界队列满/超大 payload 计 `dropped()`，不回压业务路径。
 
 ## 7. 验证
 
-L1（`make test-module M=trace`，21 个向量）：payload 键/相位/字段齐全、
+L1（`make test-module M=trace`，22 个向量）：payload 键/相位/字段齐全、
 span 句柄 B/E 元数据、parent 容忍、动态 selector、log 桥、截断边界、
-超预算请求体的结构化摘要（`trace/llm-request-digest`）。
+环安全上限（`trace/ring-safe-payload`）、超预算请求体的结构化摘要
+（`trace/llm-request-digest`）。
 
 L2/L3：
 
 | 层 | 入口 | 断言 |
 |---|---|---|
-| L2 | `make test-module M=deps` | `prod_emit_step` 的 `ProdEmitOutcome(allowed, emitted)`；默认过滤与显式 disable |
+| L2 | `make test-module M=deps` | `prod_emit_step` 的 `ProdEmitOutcome(allowed, emitted)`；默认过滤与显式 disable；环外 blob 旁路（内联向量 `blob/enrich`：只对 `llm_request_json` + 超预算写 `blobs/req-<sha16>.json`、事件补 `json_blob`、内容寻址不写第二份；`blob/prune`：mtime 从最旧删到 cap 内；`deps/ask-request-json`：compaction 的 ask/summary 也带请求体） |
 | L3 | `tests/daily_smoke.sh` | `tools/trace_decode` 解码 run 目录 `trace-*.bin`（含 `trace-spans.bin`）：业务 payload 键齐全、`turn B/E` 配平且无孤儿/交叉、`prompt/event_loop/turn/llm_call/tool_execution` 五层 span 齐全、Perfetto `traceEvents` 合法；smoke 显式 `/set trace-events enable sched gc` 后断言 runtime `run` 为整数 `dur` 的 `X` 且有 `flow_ids`；`AI6_SMOKE_EXTRA_TURNS>0` 时强制默认 4 文件环轮转，并断言 ledger 保留全部 turn 与完整层级 |
 | L3 | `tests/sudo_env_smoke.sh` | 独立 HOME 的 `trace-*.bin` 存在且非空，secret 不进禁入信道 |
 | L3 | `tests/e2e/run_cases.py` | 解码前后快照按新行隔离；按 payload `ts` + `llm_request_json` 哨兵对账 traceId，断言 `turn E`/cancel 数 |
@@ -225,7 +241,8 @@ L2/L3：
 
 ## 9. 模块 done 判据
 
-19 个 L1 trace 向量 + 8 个 deps 向量 PASS；`daily_smoke.sh` /
+22 个 L1 trace 向量 + 8 个 deps 向量 PASS；`daily_smoke.sh` /
 `sudo_env_smoke.sh` PASS；`modules/trace` 不含 actor、文件句柄或 `spans` 表；
-生产 turn 路径不调 `flush()`；run 目录只含 `trace-*.bin`（环文件 +
-`trace-spans.bin`，无 `trace.jsonl`/`trace.perfetto.json`/`state`）。
+生产 turn 路径不调 `flush()`；run 目录的 trace 产物只有 `trace-*.bin`（环文件 +
+`trace-spans.bin`，无 `trace.jsonl`/`trace.perfetto.json`/`state`），另有
+`blobs/`（仅当出现过超预算请求体时）。
