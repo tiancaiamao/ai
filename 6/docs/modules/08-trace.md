@@ -127,7 +127,13 @@ pub fn flush() -> Int                                         // 仅测试/关�
   （`digest:"llm_request_v1"`、`body_bytes`、`body_sha256`、`model`、
   `message_count`、`messages`（首 8 + 尾 8 条，每条
   `{index, role, bytes, sha256, head}`：`sha256` 是 `json.write(msg)` 的 64 位
-  hex，`head` 是该串前 120 字符）、`messages_omitted`、`tool_count`、`tools`
+  hex，`head` 是该串前 120 字符）、`messages_omitted`、`messages_all`
+  （**I-7**：覆盖全部消息的紧凑索引，单字符串
+  `index:role:bytes:sha16,index:role:bytes:sha16,…`，单条 ≈28 B，
+  `message_count` ≤ 512 时带上、>512 退回只有首尾窗口的形态；`sha16` 是
+  `sha256` 前 16 个 hex，与环外旁路 blob 名 `blobs/req-<sha16>.json` 同前缀，
+  可按条回查正文——`messages_omitted` 只表示没在首 8+尾 8 窗口里带 120 字符
+  `head` 的条数，不再等于「看不到」）、`tool_count`、`tools`
   （最多 64 个名字）、`head`（请求体前 1024 字符），请求体原文不进 payload、
   **不挂 `truncated`**）——相邻两次请求逐条比 `sha256` 就能看出新增/变化的消息；
   其余超限事件照旧把字符串剪到 10000 字节并加 `truncated:true`；摘要后仍超

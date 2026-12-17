@@ -385,3 +385,42 @@ L1 测试亦同）；⑤ reap 掉的 agent 也走 `WatchAdd` 那几个 ref，字
 - 文档：`docs/design/session-and-resume.md` §5.1 / §6 补「快照可信度判据」「快照首行必须是摘要消息」。
 
 向量与变异验证见 `tests/ORIGIN.md`「fix/ta-legacy-snapshot」。
+
+## 增补（2026-12-17，实测第二轮）：attach OOM 根因 + watch 渲染 + compaction 读写口径（D-14）
+
+真实模型（`opencode/deepseek-v4.1-flash`）+ 真实旧会话 `session-a1797427714702-15327-1`
+的端到端复验暴露 7 个问题（报告 `/tmp/ai6-facts/report/REPORT.md` §二）。分支
+`fix/ta-legacy-snapshot`。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-14a | attach OOM 的根因在哪 | (a) 只把 `session/load` 的 history 分帧（当时写法）；(b) 找出 spawn 的树拷贝为什么 31 MB | **(b)** | (a) 只是症状之一：`tavm` 记 `copy tree: 31460.3 KiB in 677168 objects`、`need 32215368 B > cap 16384 KiB`，`val_deep_copy` 做**树拷贝**（不保共享），13 个 Runtime 闭包各抓一份 `rd`（4.46 MB）→ ×13 就是 31 MB；actor arena 起步即半满，之后任何一次回调结果都必死（`gc_collect_internal` 用未压缩 `heap_ptr` 估 live，`need = heap_ptr + chunk + stack > cap(64MiB)`）。(b) 落地后 `copy tree` = 10397.9 KiB / `need 10647528 B`，`TA_ACTOR_HEAP=11010048` 也能起，连 attach 7 次全 ok |
+| D-14b | 闭包抓 `rd` 怎么去掉 | (a) 给 `rd` 加引用计数共享（vendor 改不了）；(b) 把闭包真正用到的窄值提出来 | **(b)** | `main.ta` 把 `agent_pid`/`sid_box`/`store_ref` 提到 `acp_runtime_with_registry` 顶层；`deps.ta` 新增窄值入口 `agent_pid_of`/`sid_box_of`/`session_switch`/`agent_deps_of_pid`/`commands_set_model`/`set_agent_model_pid`，`set_session_id`/`agent_deps_current`/`set_agent_model`/`command_set_model` 改成委托（调用方语义不变，L1 向量未改期望）。`acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink)` 签名随之改 |
+| D-14c | `session/load` 的 history 怎么进 actor | (a) 一条消息塞整段（OOM 现场）；(b) 分帧写（每帧若干条 update） | **(b)** | 环/邮箱/事件都有字节上限；帧化顺带让 replay 的 backpressure 自然分层。见 `modules/acp/server.ta`（`write_messages` / `handle_load`） |
+| D-14d | 周期快照（`snapshotInterval`）留不留 | (a) 保留但改成写对形状；(b) 删掉整条路径 | **(b)** | 原版 Go 没有周期快照（读侧只认 compaction 快照 + `summary` 回退），ai6 这条路径写的是 `compactions/compaction_<新 entryId>.jsonl`——落进 compaction 命名空间、内容是**压缩前全量**、又不写 WAL entry（无 `snapshotRef` 引用），实测在 342 行旧会话的长任务 run 里产出 745 KB 孤儿文件，读侧还会把它当压缩快照认（I-2）。`Deps.snapshotInterval` 字段、`check_snapshot_interval`/`check_default_interval` 两个内联断言、4 个向量的 `snapshotInterval` 键一并移除 |
+| D-14e | watch 的渲染层放哪 | (a) `src/main.ta` 里直接 print；(b) `modules/acp/client.ta` 里做（`pretty_of_line`/`render_step`/`render_end`/`watch_render`），`real_watch` 只传 flag | **(b)** | 事件形状的解码属于 ACP 客户端；L1 可以对纯函数做向量（`tests/acp_client_test.ta`），不必起进程。样式对齐 `subcommand/run/watch_model.go:414,561-589`，不自行发挥 |
+| D-14f | 斜杠命令回复怎么给 | (a) 原样吐 JSON；(b) 按命令名渲染成一行 | **(b)**，本轮只覆盖 `/compact`：`compaction done: <before> -> <after> tokens` | 原版 `pkg/app/render.go:29 FormatCommandResult` 至少按命令名/shape 渲染。其它命令的渲染层仍缺，留给后续轮次 |
+| D-14g | skill 去重告警 | (a) 每名一行 WARN；(b) 聚合成一行 `WARN skill: N duplicate names skipped (a, b, c)` | **(b)** | 每条进程启动都刷 5 行（真实 HOME 里 skills 重名是常态），把真正的告警淹掉；聚合后信息量不减 |
+| D-14h | `/compact` 的 summary 请求为什么破坏前缀缓存 | (a) 继续把消息摊平成一段文本；(b) 带着结构化 `messages` 发（保留 assistant `tool_calls`），末尾追加 compact 指令 | **(b)** | (a) 的历史前缀与上一轮 `llm_request` 对不上：实测正常 turn 请求(146 条)与 summary 请求(88 条) 前 88 条里 39 条不同（assistant 38 + tool 1，summary 那边 `tool_calls` 出现 0 次），**从第 3 条起前缀就岔** → 177 KB 请求整段前缀缓存 miss（trace 里也看不出，只有比对 blob 才发现）。`modules/context/compact.ta` 的 `AskRequest`/`SummaryRequest` 改为带 `messages`，`summary_request` 走 recent + 历史；实测 summary 请求 153 条里 66 条 assistant 都带 `tool_calls`，相邻两轮 `213/213` 逐条相同 |
+| D-14i | 请求体摘要里「中段消息看不到」怎么解 | (a) `trace_decode` 加 `--inline-blobs`（vendor，不可改）；(b) 事件里多给一个覆盖全量的紧凑索引 `messages_all` | **(b)** | (a) 环每 worker 64 KiB、事件 payload 天花板 32752 B，118–357 KiB 的请求体物理上塞不进事件；且 vendor 不可改。(b)：单字符串 `index:role:bytes:sha16,…`（≈28 B/条，512 条 ≈ 14 KB < `max_event_bytes` 32000），取字符串不取对象数组是因为 `json.write` 平方级拼接（344 个子对象实测把 arena 打满）；`sha16` 与 `blobs/req-<sha16>.json` 同前缀可回查；`message_count > 512` 退回旧窗口形态。契约见 `docs/modules/08-trace.md` R8.13、`tests/ORIGIN.md` |
+
+实现要点：
+- `6/src/main.ta`：`acp_runtime_with_registry` 提升 `agent_pid`/`sid_box`/`store_ref`，7 个闭包不再抓 `rd`；
+  `acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink)`；`real_watch` 调
+  `acpclient.watch_render(..., flags.bool(f,"pretty"), flags.bool(f,"summary"))`。
+- `6/src/deps.ta`：窄值入口 6 个 + 4 个委托；`manual_compact_reply` → `compaction done: … tokens`；
+  `skill_warning` 聚合；`llm_request_for_summary(req, shape, model, specs)` 改用 `req.messages`。
+- `6/modules/acp/server.ta`：history 分帧（`write_messages`）。
+- `6/modules/acp/client.ta`：渲染层（`pretty_of_line` / `render_step` / `render_end` / `watch_render`）。
+- `6/modules/context/compact.ta`：`AskRequest`/`SummaryRequest` 带 `messages`。
+- `6/modules/session/actor.ta`：删周期快照；`Deps.snapshotInterval` 移除。
+- `6/modules/trace/types.ta`：`compact_text` / `digest_fields_with` → `messages_all`；导出
+  `max_payload_bytes() = 32752`（护栏向量 `trace/ring-safe-payload`）。
+- 文档：`docs/modules/08-trace.md` R8.13（`messages_all`）、`docs/modules/07-ctl-subagent.md` R7.3
+  （`--pretty`/`--summary` 有渲染）。
+
+未做/限制（如实登记）：① 除 `/compact` 之外的斜杠命令回复仍是裸 JSON；② acp-server 正在跑 turn 时
+attach，`session/load` 被拒（`cannot load session while a prompt is in flight`），watch 打一行 warning
+后只跟实时更新、不补历史回放；③ `ai send --wait` 对斜杠命令会等到超时（命令回复不发 `TurnEnd`）。
+
+向量与断言见 `tests/ORIGIN.md`「fix/ta-legacy-snapshot」；实测产物见 `/tmp/ai6-facts/report/REPORT.md` §二。
