@@ -1163,12 +1163,15 @@ JSON
     echo "COLD WATCH output: $(cat "$WORK/cold-watch.log")" >&2
     die "cold watch --follow exit: got=$cold_watch_code want=0"
   fi
-  assert_not_contains "$WORK/cold-watch.log" '"code":"gap"' 'cold watch never saw gap'
-  assert_contains "$WORK/cold-watch.log" '"type":"ToolStart"' 'cold watch ToolStart'
-  assert_contains "$WORK/cold-watch.log" '"name":"read"' 'cold watch read tool'
-  assert_contains "$WORK/cold-watch.log" '"name":"edit"' 'cold watch edit tool'
+    assert_not_contains "$WORK/cold-watch.log" '"code":"gap"' 'cold watch never saw gap'
+  # I-3：--pretty（对齐原版 subcommand/run/watch_model.go:696-760）只吐可读文本，
+  # 不再混 raw JSON 帧；这里就是 smoke 里唯一的 --pretty 覆盖点。
+  assert_contains "$WORK/cold-watch.log" '  tool: read start (path=a.txt)' 'cold watch read tool'
+  assert_contains "$WORK/cold-watch.log" '  tool: edit start (path=a.txt)' 'cold watch edit tool'
+  assert_contains "$WORK/cold-watch.log" '  tool: read done' 'cold watch tool done'
   assert_contains "$WORK/cold-watch.log" 'COLD-DONE-L3' 'cold watch final text'
-  assert_contains "$WORK/cold-watch.log" '"type":"TurnEnd"' 'cold watch TurnEnd'
+  assert_contains "$WORK/cold-watch.log" 'ai: turn complete' 'cold watch TurnEnd'
+  assert_not_contains "$WORK/cold-watch.log" '"sessionUpdate"' 'cold watch --pretty 不吐 raw 事件'
     python3 "$HELPER" check-usage "$WORK/cold-watch.log" 'cold watch' legacy "$FAKE_USAGE_VECTOR"
   assert_contains "$COLD_REPO/a.txt" 'COLD-AFTER' 'cold edited file marker'
   local cold_kill_code

@@ -396,8 +396,10 @@ JSON
 
   # ---------- 5. prompt：有密码 sudo（-S 重写 + stdin 注入）----------
   echo "STEP 4/6: prompt 用 sudo 执行 whoami（有密码路径，watch 先订阅）"
+  # 不用 --pretty：I-3 起它只吐可读文本（不带 tool 输出），本脚本要观察工具结果里的
+  # sudo 失败标记/静态 hint，故走 raw 事件流；--pretty 覆盖见 daily_smoke.sh STEP 7/8。
   python3 "$HELPER" runcli 100 "$WORK/watch-pw.exit" "$WORK/watch-pw.log" \
-    "$AI" watch --id-file "$IDFILE" --follow --pretty --timeout 80s \
+    "$AI" watch --id-file "$IDFILE" --follow --timeout 80s \
     >/dev/null 2>&1 &
   sleep 1
   if [ -f "$WORK/watch-pw.exit" ]; then
@@ -463,7 +465,7 @@ PY
   fi
   assert_contains "$WORK/send-nopw.log" 'SUDO-NOPW-DONE' 'nopw turn 完成'
   python3 "$HELPER" runcli 100 "$WORK/watch-nopw.exit" "$WORK/watch-nopw.log" \
-    "$AI" watch --id-file "$IDFILE" --follow --pretty --timeout 80s \
+    "$AI" watch --id-file "$IDFILE" --follow --timeout 80s \
     --session "$nopw_from" \
     >/dev/null 2>&1 &
   for _i in $(seq 1 200); do
