@@ -337,6 +337,51 @@ fn check_hidden_visibility() {
   f1 + f2 + f3
 }
 
+// decode_history 的摘要回退：快照窗口里没有摘要消息时，把 lastCompaction 的摘要放最前
+// （原版 buildSessionContext 顺序）。判据不能用「有没有非 message kind」——runtimeState
+// 也是非 message，那样 has_summary 恒真、摘要永远补不上（实测 resume 请求里摘要 0 处）。
+fn history_state(msgs, summary) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("messages", json.JArr(msgs)),
+    dict.Entry("lastCompaction", if summary == "" { json.JNull } else {
+      json.JObj(dict.str_from_list([
+        dict.Entry("summary", json.JStr(summary)),
+        dict.Entry("type", json.JStr("compaction"))
+      ]))
+    })
+  ]))
+}
+
+fn check_history_summary_fallback() {
+  let id = "hydrate/history-summary-fallback"
+  let rs = json.object_get(kind_entry("runtimeState", "identity payload"), "message")
+  let plain = visible_flag_msg("user", "POST-COMPACT", "")
+  let with_rs = match hydrate.decode_history(history_state(cons(rs, cons(plain, nil)),
+    "LAZY-SUMMARY-MARK")) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (decode)"), format.error_kind(err), "")
+    result.Ok(hs) -> {
+      let head = car(hs)
+      harness.expect_int(str.concat(id, " (count)"), list.length(hs), 3) +
+        harness.expect_str(str.concat(id, " (head kind)"), hydrate.kind(head), "compactionSummary") +
+        harness.expect_str(str.concat(id, " (head summary)"), hydrate.summary(head),
+          "LAZY-SUMMARY-MARK") +
+        harness.expect_str(str.concat(id, " (runtimeState kept)"), hydrate.kind(list.nth(hs, 1)),
+          "runtimeState")
+    }
+  }
+  // 对照组：窗口里已有摘要就不重复补。
+  let summary_msg = visible_flag_msg("user",
+    "[Previous conversation summary]\n\nALREADY-THERE", "")
+  let with_summary = match hydrate.decode_history(history_state(
+    cons(summary_msg, cons(plain, nil)), "LAZY-SUMMARY-MARK")) {
+    result.Err(err) -> harness.expect_str(str.concat(id, " (with-summary decode)"),
+      format.error_kind(err), "")
+    result.Ok(hs) -> harness.expect_int(str.concat(id, " (with-summary count)"),
+      list.length(hs), 2)
+  }
+  with_rs + with_summary
+}
+
 pub fn main() {
   let fails =
     run_signatures("tests/vectors/hydrate/text-roundtrip.json") +
@@ -355,7 +400,8 @@ pub fn main() {
     run_content_types("tests/vectors/hydrate/top-level-toolcalls.json") +
         run_real_sample("tests/vectors/hydrate/real-sample.json") +
     check_hidden_visibility() +
-    check_runtime_state_kind()
+    check_runtime_state_kind() +
+    check_history_summary_fallback()
 
   let corpus_fails = match os.getenv("AI6_HYDRATE_CORPUS") {
     option.None -> 0

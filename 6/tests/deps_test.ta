@@ -648,11 +648,20 @@ fn compact_small_vector() {
   let made_dir = list.length(list.filter(fn(c) {
     c == str.concat("mkdir:", cdir)
   }, calls)) >= 1
+  // 快照首条必须是摘要消息：少了它读侧按旧版快照丢弃（snapshot_usable），/compact 白做。
+  let snap_path = session_actor.snapshot_path(home, home, sid, "e-compact-entry")
+  let snap_body = text_or_empty(fake_session.fs_content(ff, snap_path))
   harness.expect_str("deps/compact-small: reply", result_text,
-    "Compacted: 1 -> 1 messages") +
+    "Compacted: 1 -> 2 messages") +
     harness.expect_int("deps/compact-small: compaction entries",
       session_actor.compaction_count(store), 1) +
-    harness.expect_bool("deps/compact-small: mkdir compactions dir", made_dir, true)
+    harness.expect_bool("deps/compact-small: mkdir compactions dir", made_dir, true) +
+    harness.expect_bool("deps/compact-small: snapshot head is summary",
+      str.index_of(snap_body,
+        "The conversation history before this point was compacted into the following summary:") >= 0,
+      true) +
+    harness.expect_bool("deps/compact-small: snapshot keeps recent message",
+      str.index_of(snap_body, "SMALL-MSG-SENTINEL") >= 0, true)
 }
 
 fn legacy_hint_vector() {
@@ -3978,7 +3987,9 @@ fn w81_resume_compacted_vector() {
     session_actor.message(switch_payload("OLD-RESUME-SENTINEL")))
   let _ = session_actor.append_message(store,
     session_actor.message(switch_payload("OLD-RESUME-SENTINEL-2")))
-  let kept = json.JArr(cons(r12_msg("KEPT-RESUME"), nil))
+  // 快照真实形状：首条是摘要消息（写侧 compact.ta full_compact），再是保留的近期消息。
+  let kept = json.JArr(cons(r12_msg("[Previous conversation summary]\n\nRESUME-SUMMARY-MARK"),
+    cons(r12_msg("KEPT-RESUME"), nil)))
   let _ = session_actor.append_compaction(store, "RESUME-SUMMARY-MARK", kept,
     json.JArr(nil), 100)
   let _ = session_actor.append_message(store,
@@ -4001,9 +4012,9 @@ fn w81_resume_compacted_vector() {
     _ -> ""
   }
   harness.expect_str("R/resume-compacted: context_state view", view,
-    "KEPT-RESUME|POST-RESUME") +
+    "[Previous conversation summary]\n\nRESUME-SUMMARY-MARK|KEPT-RESUME|POST-RESUME") +
   harness.expect_str("R/resume-compacted: view after ensure_fully_loaded", full_view,
-    "KEPT-RESUME|POST-RESUME") +
+    "[Previous conversation summary]\n\nRESUME-SUMMARY-MARK|KEPT-RESUME|POST-RESUME") +
   harness.expect_bool("R/resume-compacted: full state keeps old history (S6)",
     str.index_of(full_state, "OLD-RESUME-SENTINEL") >= 0, true) +
   harness.expect_bool("R/resume-compacted: resume ok", ok, true) +

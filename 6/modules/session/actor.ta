@@ -649,6 +649,61 @@ fn synthetic_id(prefix, n) {
   str.concat(prefix, str.concat(":snap:", str.from_int(n)))
 }
 
+fn block_text(b) {
+  if json.is_object(b) && js(b, "type", "") == "text" { js(b, "text", "") } else { "" }
+}
+
+// 消息正文：content 为字符串直接取；为 block 数组时拼所有 text block。
+fn message_text(m) {
+  if json.is_object(m) {
+    let c = json.object_get(m, "content")
+    if json.is_string(c) {
+      json.string_value(c)
+    } else if json.is_array(c) {
+      str.join(list.map(block_text, json.array_items(c)), "")
+    } else { "" }
+  } else { "" }
+}
+
+// 快照首条是否摘要消息：原版（pkg/session/entries.go:163 buildSessionContext、
+// pkg/app/rpc_app.go:186）与 #530 之后的 ta 都把「压缩后的可见消息」写进快照，首条是
+// 摘要消息。旧版 ta（#530-）写的是压缩前的可见消息（首条是当时的普通消息：实测
+// run a1797427714702-15327-1 快照 199 行无摘要，语料里同类 107 份）。
+//
+// 判据只在这两件事同时成立时才丢快照：首条不是摘要 **且** compaction 条目自己带摘要
+// （历史摘要为空的老 Go 会话 2 份快照无可比对，保守照用）。丢掉后消息本体仍在 WAL 里
+// （S6 不改写历史），退化为 summary_message —— 与 snapshotRef 缺失时同一条路。
+// 接在 snapshot_join（唯一的「快照 + compaction + 其后 entry」拼接点）：lazy 尾扫走的
+// join_canonical、visible_from_log、以及无 seq 老 WAL（文件小于尾窗时也走这条）都会命中；
+// legacy_fold 自己那份 snapshot_entries 不接（它只在无 compaction 可拼接时用）。
+fn snapshot_usable(deps, centry, text) {
+  let lines = str.split(text, "\n")
+  let head = list.foldl(fn(acc, line) {
+    if acc != nil {
+      acc
+    } else if str.trim(line) == "" {
+      nil
+    } else {
+      match json.try_parse(line) {
+        result.Err(_) -> nil
+        result.Ok(m) -> {
+          // 先看 metadata.kind，再退回文本前缀；都没有就判成「非摘要快照」。
+          let kind = js(json.object_get(m, "metadata"), "kind", "")
+          kind == "compactionSummary" || kind == "branchSummary" ||
+            format.is_summary_text(message_text(m))
+        }
+      }
+    }
+  }, nil, lines)
+  if head != nil && !(head) && str.trim(js(centry, "summary", "")) != "" {
+    let _ = deps_warn(deps, "legacy pre-compaction snapshot ignored")
+    false
+  } else { true }
+}
+
+
+
+
 fn summary_message(deps, centry, prefix) {
   let summary = str.concat("[Previous conversation summary]\n\n", js(centry, "summary", ""))
   match format.decode_message(obj([
@@ -672,7 +727,7 @@ fn summary_message(deps, centry, prefix) {
 
 // 快照消息用合成 ID 与线性 parentId 链；与可见序列重建共用这段逻辑。
 fn snapshot_join(deps, centry, snap_text, start_seq, prefix) {
-  if null?(snap_text) || snap_text == "" {
+  if null?(snap_text) || snap_text == "" || !(snapshot_usable(deps, centry, snap_text)) {
     summary_message(deps, centry, prefix)
   } else {
     let _ = 0
@@ -774,8 +829,10 @@ fn scan_tail(deps, id, wal, size, hline, window) {
     Loaded(loaded_with_flag(empty_state(id, deps_now(deps), deps_git_root(deps)), true),
       hline, "")
   } else {
-    let split = str.split(chunk, "\n")
-        let lines = if start > 0 && usable_first(car(split)) {
+        let split = str.split(chunk, "\n")
+    // 原版 lazy.go:141-147：窗口起点落在行中间时首行是半行，解析失败就丢弃；
+    // 恰好落在整行起点则保留。（原先写成 usable_first 为真才丢，正好反了。）
+    let lines = if start > 0 && !(usable_first(car(split))) {
       entry_lines(drop_n(1, split))
     } else { entry_lines(split) }
     let _ = warn_bad_entries(deps, lines)

@@ -23,6 +23,32 @@ fn arr_of(v, key) {
 
 const VERSION = 1
 
+// ---------- 摘要消息文本 ----------
+// 原版 pkg/context/message.go:151（compaction/branch 摘要）与 ai6 快照缺 snapshotRef 时
+// 的 lazy 回退文本（actor.ta summary_message）。快照首条是不是摘要，是「快照 = 压缩后的
+// 可见消息」这一契约的判据（原版 buildSessionContext，entries.go:163）。
+const COMPACT_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+const BRANCH_SUMMARY_PREFIX = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
+const LAZY_SUMMARY_PREFIX = "[Previous conversation summary]\n\n"
+const COMPACT_SUMMARY_SUFFIX = "\n</summary>"
+const BRANCH_SUMMARY_SUFFIX = "\n</summary>"
+
+pub fn compact_summary_prefix() { COMPACT_SUMMARY_PREFIX }
+
+pub fn branch_summary_prefix() { BRANCH_SUMMARY_PREFIX }
+
+pub fn lazy_summary_prefix() { LAZY_SUMMARY_PREFIX }
+
+pub fn compact_summary_suffix() { COMPACT_SUMMARY_SUFFIX }
+
+pub fn branch_summary_suffix() { BRANCH_SUMMARY_SUFFIX }
+
+pub fn is_summary_text(text) {
+  str.index_of(text, COMPACT_SUMMARY_PREFIX) == 0 ||
+    str.index_of(text, BRANCH_SUMMARY_PREFIX) == 0 ||
+    str.index_of(text, LAZY_SUMMARY_PREFIX) == 0
+}
+
 fn entry(key, value) {
   dict.Entry(key, value)
 }

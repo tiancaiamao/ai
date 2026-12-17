@@ -3249,3 +3249,43 @@ prompt）：首个 `llm_request_json` **341 条 / 592060 B**，`head` 里第一�
 
 已知限制（见 DECISIONS D-12）：legacy compaction（无 `snapshotRef`）只回落「摘要 + 其后」；
 旧版代码写的快照（压缩前消息）照旧复活，那是 `f2e1311` 的写入侧，本项只管读侧。
+
+---
+
+## fix/ta-legacy-snapshot — 旧版压缩快照读侧丢弃 + 尾窗首行 / 摘要回退 / `/compact` 快照摘要（DECISIONS D-13）
+
+来源：PR #533（`bd73611`，D 批 + D-12）合入后的**端到端复验**。隔离 HOME（`/tmp/ai6-verify-00b6f9`）
++ fake LLM（`127.0.0.1:38931`）`/resume session-a1797427714702-15327-1-1797427714776` 再发一条 prompt：
+首个 `llm_request_json` 仍是 **347 条 / 555433 B**，`[Previous conversation summary]` 出现 **0 次**，
+`messages[1]` 又是 `<agent:skills>` 的压缩前消息 —— D-12 的口径修好了，但那个 session 的
+compaction entry（seq 200）指向的 `compactions/compaction_a1797434202227-15327-219.jsonl`
+**199 行全是压缩前消息**（首行 `<agent:runtime_state/>`，无摘要）。它是 #530（`5e8ab34`，
+2026-12-17 09:37）之前的二进制写的：读侧无条件相信快照，旧格式把整段压缩前历史又灌回来了。
+同一次复验还带出三个残留：serve 日志 4 次 `skip legacy WAL line in lazy window`（假警告）、
+`hydrate.decode_history` 的摘要回退永不触发、`/compact` 的快照同样缺摘要消息。
+
+| 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
+|---|---|---|---|---|---|
+
+| `legacy-snapshot`（内联）×4 | 真实 session `session-a1797427714702-15327-1` 的快照形状 + 语料统计（`~/.ai/sessions/*/*/messages.jsonl`：3656 个 compaction 快照，3547 摘要开头；107 非摘要开头且 entry `summary` 非空，全为 ta 旧版，349KB–936KB；2 非摘要开头且 `summary` 空） | 快照首行 `<agent:runtime_state/>`（非摘要）+ entry `summary` 非空 → 丢弃快照、warn、退化成 `[Previous conversation summary]\n\n` + `summary` + compaction 之后的 entry；同一 WAL 换成 `summary` 空的 legacy entry → 快照照用（无从区分，与原版一致） | 无（`\|` 拼接后逐字比） | 4 条：resumed chain 逐字、warned、old snapshot messages discarded、empty-summary keeps snapshot | `tests/session_test.ta#check_legacy_snapshot` |
+| `lazy/tail-boundary-line`（内联）×3 | `pkg/session/lazy.go:141-147` 读侧事实 | 256KB 尾窗起点**恰好落在整行起点**，该行是该窗口里唯一的 compaction entry → 必须保留（否则窗口翻倍再读一次） | 无 | 3 条：尾窗长度恰好 262144、`read` 区间列表 = `[262144]`、visible chain 逐字 | `tests/session_test.ta#check_tail_boundary_line` |
+| `hydrate/history-summary-fallback`（内联）×5 | 实测请求体 + `pkg/context/message.go:151` | `messages` 里有 `metadata.kind=runtimeState` 的消息时，`decode_history` 仍必须把 `lastCompaction.summary` 作为首条 `compactionSummary` 补上；已有摘要消息时不重复补 | 无 | 5 条：count、head kind、head summary、runtimeState 保留、对照组不重复补 | `tests/hydrate_test.ta#check_history_summary_fallback` |
+| `deps/compact-small`（内联，扩展）×2 | 原版 `pkg/app/rpc_message_handlers.go:97`（RecentMessages 含摘要） | `/compact` 写出的快照首行是摘要消息（`The conversation history before this point was compacted …`），其后才是保留的近期消息；回复的 `-> M messages` 含摘要 | 无 | 新增 2 条：snapshot head is summary、snapshot keeps recent message（`Compacted: 1 -> 1` → `1 -> 2`） | `tests/deps_test.ta#w81_compact_small_vector` |
+| `R/resume-compacted`（内联，`kept` 改真实写侧形状） | 同上 | `kept` 首条改成本就是摘要消息（真实写侧形状），水合视图 = 摘要 + KEPT + POST | 逐字 | 2 条视图断言随之更新 | `tests/deps_test.ta#w81_resume_compacted_vector` |
+
+`tests/vectors/session/wal/legacy-load.json` 的 fixture 快照改成真实写侧形状（摘要消息开头）：
+判据接在 `snapshot_join`，而这份无 `seq` 老 WAL 因为文件小于尾窗、由 lazy 尾扫的 `join_canonical`
+拼接（不是 `legacy_fold`），原 fixture 里那条裸 `{"role":"user",…"text":"snapshot"}` 谁也不会写出来，
+按新判据会被当旧版快照丢掉。改完 `messages` 仍是「快照那条 + after」，只是文本换成摘要消息。
+
+变异验证（反空过，四次单独回滚后重跑对应模块）：
+
+- `snapshot_usable` 恒 true → `make test-module M=session` 4 FAIL（legacy-snapshot 3 条 + 汇总）。
+- `hydrate` 的 `has_summary` 换回 `kind(h) != "message"` → `M=hydrate` 4 FAIL。
+- `scan_tail` 首行条件换回反的写法 → `M=session` 1 FAIL（`window reads: got 262144|262421`）。
+- `/compact` 快照去掉摘要消息 → `M=deps` 2 FAIL（snapshot head is summary、reply 计数）。
+
+端到端复验（修后，同一隔离 HOME + fake LLM）：首个 `llm_request_json` **152 条 / 242592 B**（修前
+347 / 555433），`messages[2]` = `[Previous conversation summary]\n\n## Current Task …`，压缩前
+`你好` 全消失，serve 日志 `skip legacy WAL line in lazy window` **0 次**（修前 4 次），
+只有 5 次 `legacy pre-compaction snapshot ignored`。

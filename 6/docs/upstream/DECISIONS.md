@@ -355,3 +355,33 @@ L1 测试亦同）；⑤ reap 掉的 agent 也走 `WatchAdd` 那几个 ref，字
 实现（`modules/session/actor.ta`）：`ContextMsg(reply)` 在 owner 里跑 `load_lazy(deps, id, wal_path)` 并把视图回给调用方，**不动 actor 自己的 `s`/`log_text`**（全量状态仍留给需要完整 entry 的入口）；`pub fn context_state(store)` 是对外的唯一入口。接线三处：`src/deps.ta` 的 `/resume`（S5 ③④ 原来调 `ensure_fully_loaded`）、`src/main.ta` 的 ACP `session/load`（`hydrate_session`，原来是 `replay`，同一个 store 已被 UI history 回放升级过）、`src/main.ta` 的 ACP turn 入口 `acp_turn_hydrate`（D-10 新 run 起旧 session 的路径，原来也是 `replay`）。成本：每次水合多一次尾扫（256KB 起，S12 已规定 resume 的 IO 不得与文件总大小挂钩，压缩前的旧 entry 不读）。
 
 未做/限制（如实登记）：① 水合仍**不做** `metadata.agentVisible` 过滤（见 ORIGIN「D 批 D-c」的已知限制，与 D-10 读侧配套）；② 手工构造的 legacy compaction（无 `snapshotRef`）按 `snapshot_join` 回落成「摘要 + 其后 entry」，与 `session-and-resume.md` §5 一致，但「保留的近期消息」无从恢复——原版 `FirstKeptEntryID` 分支 TA 未实现（无此字段写入方）；③ 快照本身若是旧版代码写的（压缩前消息），视图照旧复活——那是 `f2e1311` 写入侧修掉的，D-12 只管读侧。
+
+## 增补（2026-12-20）：旧版压缩快照的读侧判据 + 尾窗首行 / 摘要回退 / `/compact` 快照摘要（D-13）
+
+来源：PR #533（`bd73611`）合入后的端到端复验。隔离 HOME + fake LLM `/resume`
+`session-a1797427714702-15327-1-1797427714776` 后首个 `llm_request_json` 仍是 347 条 / 555433 B、
+摘要 0 处 —— D-12 的「压缩口径」没错，但那个 session 的 compaction 快照（seq 200，
+`compactions/compaction_a1797434202227-15327-219.jsonl`，199 行）**是 #530 之前的二进制写的**，
+行行都是压缩前消息，读侧无条件相信它，于是压缩前历史整段复活。D-12 的限制 ③ 当时如实记了
+「旧版快照照旧复活」，现在必须修。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-13a | 旧版快照怎么识别 | (a) 按文件 mtime / 写入版本号；(b) 快照首条非空行是不是摘要消息；(c) 快照行数 vs entry 的 `kept` 计数 | **(b)**，并加「entry 的 `summary` 非空」为与条件 | (a) 磁盘上没有版本号，mtime 只是猜测；(c) 存量 entry 没有 `kept` 计数（那些字段是本轮新加的，老 entry 只有 summary+snapshotRef）。语料统计（3656 个 compaction 快照）：3547 摘要开头、107「非摘要开头 + `summary` 非空」（全为 ta 旧版，349KB–936KB）、2「非摘要开头 + `summary` 空」——后者无从区分是「更老的写侧」还是「摘要本身就是空」，保守照用快照 |
+| D-13b | 判据接在哪条路径 | (a) 每个拼快照的点各写一遍；(b) 只接 `snapshot_join`（唯一的「快照 + compaction + 其后 entry」拼接点） | **(b)** | 覆盖 lazy 尾扫 `join_canonical`、`visible_from_log`、以及无 `seq` 老 WAL（文件小于尾窗时也走 `join_canonical`）；`legacy_fold` 自己那份 `snapshot_entries` 只在无 compaction 可拼接时用，不接。代价：`vectors/session/wal/legacy-load.json` 的 fixture 快照得从裸消息改成真实写侧形状（摘要消息开头），断言文本随之改，条目数与顺序不变 |
+| D-13c | 丢弃快照之后退化成什么 | (a) 报错让人手工修；(b) 退化成原版「无 `snapshotRef` 的历史文件」分支：`[Previous conversation summary]\n\n` + `summary`，再接 compaction 之后的 entry | **(b)** | (a) 把老 session 变成不可 resume；(b) 与原版 `buildSessionContext` 的 fallback 同形，且「保留的近期消息」仍从 WAL 的 compaction 之后拿得到。同时 `warn("legacy pre-compaction snapshot ignored")` 留痕 |
+| D-13d | 尾窗首行丢弃条件 | (a) 首行「可用（能解析成 entry）」就丢（当时的写法）；(b) 与 `pkg/session/lazy.go:141-147` 一致：**解析失败才丢** | **(b)** | 实测 4 次 `skip legacy WAL line in lazy window` 假警告 = (a) 的副作用；且窗口起点恰好落在整行起点时会把该窗口里唯一的 compaction 丢掉，逼出一次多余的窗口翻倍读（变异验证：`window reads: 262144|262421`） |
+| D-13e | `hydrate.decode_history` 的「有没有摘要」判据 | (a) 有非 `message` kind 的条目（当时写法）；(b) 只数 `compactionSummary` / `branchSummary` | **(b)** | (a) 里 `runtimeState` 也非 `message`，把 `has_summary` 变成恒真 → 摘要回退永不触发（实测 `messages[1]` 是 `<agent:skills>` 就是这个后果）。这是本仓**自己**的判据错，原版按 kind 分派的逻辑照 (b) |
+| D-13f | `/compact`（`src/deps.ta cmd_compact`）写的快照 | (a) 只写 `kept`；(b) 首条补摘要消息 | **(b)** | (a) 在 D-13a 落地后会被读侧判成旧版快照丢掉（快照里没有摘要、entry `summary` 非空），`/compact` 白做。摘要文本用 `format.compact_summary_prefix()` + `summary` + `format.compact_summary_suffix()`，与 `modules/context/compact.ta` 的 `summary_message` 同形；回复计数 `Compacted: N -> M messages` 的 M 随之含摘要（旧向量期望 `1 -> 1` 改 `1 -> 2`）。顺带把三个摘要前缀 + 两个后缀统一放 `modules/session/format.ta`（`compact_/branch_/lazy_summary_prefix()`、`compact_/branch_summary_suffix()`、`is_summary_text()`），`hydrate.ta` 删掉本地 5 个 const |
+
+实现要点：
+- `6/modules/session/actor.ta`：新增 `block_text` / `message_text` / `snapshot_usable(deps, centry, text)`
+  （首条非空行解析成功且 `metadata.kind` ∉ {compactionSummary, branchSummary} 且 `format.is_summary_text` 为假
+  → 视为非摘要；再要求 `entry.summary` 非空才丢，丢时 warn）；`snapshot_join` 里接线；
+  `scan_tail` 首行条件改回 `start > 0 && !(usable_first(car(split)))`。
+- `6/modules/agent/hydrate.ta`：`has_summary` 只数 `compactionSummary`/`branchSummary`；摘要前缀/后缀改用 `format.*`。
+- `6/src/deps.ta`：`cmd_compact` 首条插 `compact_summary_message(summary)`；回复计数用 `kept` 长度。
+- `6/modules/session/format.ta`：摘要前缀/后缀常量 + `pub fn` 访问器 + `is_summary_text`（三前缀任一命中）。
+- 文档：`docs/design/session-and-resume.md` §5.1 / §6 补「快照可信度判据」「快照首行必须是摘要消息」。
+
+向量与变异验证见 `tests/ORIGIN.md`「fix/ta-legacy-snapshot」。

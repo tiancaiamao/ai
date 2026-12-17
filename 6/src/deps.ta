@@ -3023,13 +3023,29 @@ pub fn cmd_compact(store) {
     let archived = list.take(before - list.length(keep), messages)
     let summary = str.concat("Compacted ", str.concat(str.from_int(before - list.length(keep)),
       " older messages"))
-    match session_actor.append_compaction(store, summary, json.JArr(keep), json.JArr(archived), 0) {
+    // 快照首条必须是摘要消息（原版 rpc_message_handlers.go:97 传的 RecentMessages 含摘要）；
+    // 少了它读侧按旧版快照丢弃（session/actor.ta snapshot_usable），摘要也一起没了。
+    let kept = cons(compact_summary_message(summary), keep)
+    match session_actor.append_compaction(store, summary, json.JArr(kept),
+      json.JArr(archived), 0) {
       session_actor.Appended(_, _) -> result.Ok(str.concat("Compacted: ",
         str.concat(str.from_int(before), str.concat(" -> ",
-          str.concat(str.from_int(list.length(keep)), " messages")))))
+          str.concat(str.from_int(list.length(kept)), " messages")))))
       _ -> result.Err("compact failed")
     }
   }
+}
+
+fn compact_summary_message(summary) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(str.concat(session_format.compact_summary_prefix(),
+        str.concat(summary, session_format.compact_summary_suffix())))),
+      dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(0))
+  ]))
 }
 
 fn cmd_toggle(state, args) {

@@ -26,12 +26,7 @@ fn arr_of(v, key) {
   if json.is_array(x) { json.array_items(x) } else { nil }
 }
 
-const COMPACT_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
-const COMPACT_SUFFIX = "\n</summary>"
-const BRANCH_PREFIX = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n"
-const BRANCH_SUFFIX = "\n</summary>"
-// ai6 snapshot 缺 snapshotRef 时的 lazy 回退文本（session/actor.ta:631）。
-const LAZY_PREFIX = "[Previous conversation summary]\n\n"
+// 摘要文本的前缀由 session/format.ta 持有（快照判据也要用，见 snapshot_usable）。
 
 pub type Hydrated {
   Hydrated(message : llm.Message, canonical : json.Json, stopReason : String,
@@ -73,23 +68,24 @@ fn extract_summary(text, prefix, suffix) {
   drop_suffix(suffix, drop_prefix(prefix, text))
 }
 
-fn is_summary_text(text) {
-  str.index_of(text, COMPACT_PREFIX) == 0 || str.index_of(text, BRANCH_PREFIX) == 0 ||
-    str.index_of(text, LAZY_PREFIX) == 0
-}
+fn is_summary_text(text) { format.is_summary_text(text) }
 
 fn summary_kind(m, text) {
   let meta_kind = field(json.object_get(m, "metadata"), "kind", "")
   if meta_kind == "runtimeState" { "runtimeState" }
-  else if meta_kind == "branchSummary" || str.index_of(text, BRANCH_PREFIX) == 0 { "branchSummary" }
+  else if meta_kind == "branchSummary" || str.index_of(text, format.branch_summary_prefix()) == 0 { "branchSummary" }
   else if meta_kind == "compactionSummary" || is_summary_text(text) { "compactionSummary" }
   else { "message" }
 }
 
 fn summary_of(kind, text) {
-  if kind == "branchSummary" { extract_summary(text, BRANCH_PREFIX, BRANCH_SUFFIX) }
-  else if str.index_of(text, COMPACT_PREFIX) == 0 { extract_summary(text, COMPACT_PREFIX, COMPACT_SUFFIX) }
-  else if str.index_of(text, LAZY_PREFIX) == 0 { drop_prefix(LAZY_PREFIX, text) }
+  if kind == "branchSummary" { extract_summary(text, format.branch_summary_prefix(), format.branch_summary_suffix()) }
+  else if str.index_of(text, format.compact_summary_prefix()) == 0 {
+    extract_summary(text, format.compact_summary_prefix(), format.compact_summary_suffix())
+  }
+  else if str.index_of(text, format.lazy_summary_prefix()) == 0 {
+    drop_prefix(format.lazy_summary_prefix(), text)
+  }
   else if kind == "compactionSummary" { text }
   else { "" }
 }
@@ -290,9 +286,9 @@ pub fn decode_entry(entry) {
     else if ty == "message" {
       decode_canonical(json.object_get(entry, "message"), field(entry, "id", ""))
     } else if ty == "compaction" {
-      summary_message(entry, COMPACT_PREFIX, COMPACT_SUFFIX, "compactionSummary")
+      summary_message(entry, format.compact_summary_prefix(), format.compact_summary_suffix(), "compactionSummary")
     } else if ty == "branch_summary" {
-      summary_message(entry, BRANCH_PREFIX, BRANCH_SUFFIX, "branchSummary")
+      summary_message(entry, format.branch_summary_prefix(), format.branch_summary_suffix(), "branchSummary")
     } else { bad("unsupported entry type") }
   }
 }
@@ -316,7 +312,10 @@ pub fn decode_history(state) {
       result.Err(err) -> result.Err(err)
       result.Ok(reversed) -> {
         let hs = list.reverse(reversed)
-        let has_summary = list.foldl(fn(yes, h) { yes || kind(h) != "message" }, false, hs)
+        // 只数摘要类：runtimeState 也非 "message"，把它当摘要会让下面的摘要回退失效。
+        let has_summary = list.foldl(fn(yes, h) {
+          yes || kind(h) == "compactionSummary" || kind(h) == "branchSummary"
+        }, false, hs)
         let compaction = json.object_get(state, "lastCompaction")
         if has_summary || !(json.is_object(compaction)) || field(compaction, "summary", "") == "" { result.Ok(hs) } else {
           let summary_entry = if field(compaction, "type", "") == "" {

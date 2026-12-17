@@ -1451,8 +1451,10 @@ fn run_turn_hydrates_compacted() {
     session_actor.message(r13_msg("user", "OLD-COMPACT-USER")))
   let _ = session_actor.append_message(store,
     session_actor.message(r13_msg("assistant", "OLD-COMPACT-REPLY")))
-  let kept = json.JArr(cons(r13_msg("user", "KEPT-COMPACT-USER"),
-    cons(r13_msg("assistant", "KEPT-COMPACT-REPLY"), nil)))
+  // 快照真实形状：首条是摘要消息（写侧 compact.ta full_compact），再是保留的近期消息。
+  let kept = json.JArr(cons(r13_msg("user", "[Previous conversation summary]\n\nCOMPACT-SUMMARY-MARK"),
+    cons(r13_msg("user", "KEPT-COMPACT-USER"),
+      cons(r13_msg("assistant", "KEPT-COMPACT-REPLY"), nil))))
   let _ = session_actor.append_compaction(store, "COMPACT-SUMMARY-MARK", kept,
     json.JArr(nil), 100)
   let _ = session_actor.append_message(store,

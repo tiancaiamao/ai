@@ -145,6 +145,18 @@ load(sessionID):
   （实测 `session-a1797427714702-15327-1`：WAL 340 条 message + 1 条 compaction，resume 后
   首个 `llm_request_json` 341 条 / 592060 B）；`/messages`、`ai history` 与 UI 的 history 回放
   会把同一个 store 升级成全量，视图也不能因此改变。决定见 DECISIONS D-12。
+- **快照可信度判据（读侧 `session/actor.ta snapshot_usable`）**：快照首条非空行**是摘要消息**
+  （`metadata.kind` ∈ {`compactionSummary`,`branchSummary`}，或文本以
+  `The conversation history before this point was compacted …` / `The following is a summary of a branch …` /
+  `[Previous conversation summary]` 开头）→ 直接用；不是摘要而且 compaction entry 的 `summary` 非空
+  → 判为「旧版二进制写的压缩前快照」，丢弃 + warn `legacy pre-compaction snapshot ignored`，
+  退化成快照缺失分支（`[Previous conversation summary]\n\n` + `summary` + compaction 之后的 entry）。
+  `summary` 为空时保守照用（无从区分「老格式」与「摘要缺失」，原版两者都无）。
+  判据接在 `snapshot_join`（唯一的「快照 + compaction + 其后 entry」拼接点），
+  lazy 尾扫与 `visible_from_log` 都命中。决定见 DECISIONS D-13a/b/c。
+- **尾窗首行**：与 `pkg/session/lazy.go:141-147` 一致 —— 窗口起点落在行中间时首行是半行，
+  **解析失败才丢**；起点恰好落在整行起点时保留该行（否则会丢掉该窗口里唯一的 compaction
+  entry，逼出一次多余的窗口翻倍读）。DECISIONS D-13d。
 - **不得**在全量路径之外读全文：常见 resume 的 IO 必须与文件总大小基本无关。
 - 全量加载只发生在上面第 2 步失败（无 compaction entry）或 `EnsureFullyLoaded` 被调用时。
 
@@ -153,6 +165,10 @@ load(sessionID):
 本文件只规定**落什么**，不规定**怎么切**：
 
 - 快照：`compactions/compaction_<entryID>.jsonl`，JSONL，每行一条 post-compaction 消息（与 `messages.jsonl` 的消息形状一致）。
+  **首行必须是摘要消息**（`modules/context/compact.ta` 的 `summary_message` 或 `src/deps.ta` 的
+  `compact_summary_message`：`compact_summary_prefix` + `summary` + `compact_summary_suffix`），
+  其后才是保留的近期消息 —— 原版 `pkg/app/rpc_message_handlers.go:97` 传给快照的 RecentMessages
+  本身就含摘要。少了这条，读侧按 §5.1 的可信度判据会把它当旧版快照丢弃。
 - 归档：被压缩掉的旧消息写入 `compactions/archived_NNNNN.jsonl` 分页（`archived_%05d`，按已有 `archived_` 前缀文件计数 +1，无单页容量上限），
   行形状就是原版 `AgentMessage` 单行 JSON（无 header / 无 `type`/`seq`/`parentId`），写失败只 warn、不阻断压缩 —— 逐字对齐 `pkg/compact/compact.go:592-635`。
   **读侧边界（原版代码事实，非 ai6 取舍）**：原版 `ai history` 只检索 `messages.jsonl` entry 与 compaction 快照，**不读 `archived_*.jsonl`**
