@@ -958,6 +958,64 @@ fn case_watch_exit_code(path) {
   }, 0, arr_of(input, "cases"))
 }
 
+// I-3：--pretty 渲染（对齐原版 watch_model.go:696-760 pretty 分支）。
+// 逐帧喂 render_step，断言落盘的 stdout/stderr 行（本 fake 中两路同收集面）。
+fn case_render_pretty(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let out = spawn(fn { out_rec(nil) })
+  let d = fake_deps(out)
+  let line_of = fn(update) { acp.frame(acp.update_notification("sid", update)) }
+  let r0 = acpclient.render_new(true, false)
+  let r1 = acpclient.render_step(d, r0, line_of(acp.user_chunk("hi")))
+  let r2 = acpclient.render_step(d, r1, line_of(acp.agent_chunk("hello")))
+  let r3 = acpclient.render_step(d, r2, line_of(acp.agent_chunk(" world")))
+  let r4 = acpclient.render_step(d, r3, line_of(acp.tool_call("c1", "read", "read",
+    obj([dict.Entry("path", json.JStr("a.ta"))]))))
+  let r5 = acpclient.render_step(d, r4,
+    line_of(acp.tool_call_update("c1", "read", "completed", "done")))
+  let r6 = acpclient.render_step(d, r5, line_of(acp.turn_end_update(true, "")))
+  let _ = acpclient.render_end(d, r6)
+  let lines = fetch_out(out)
+  harness.expect_list_str("pretty 渲染行", lines,
+    ["user: hi", "hello world", "", "  tool: read start (path=a.ta)",
+      "  tool: read done", "ai: turn complete"])
+}
+
+// I-3：--summary 只吐最终 assistant 文本（原版 followWatchSummaryWithReason）。
+fn case_render_summary(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let out = spawn(fn { out_rec(nil) })
+  let d = fake_deps(out)
+  let line_of = fn(update) { acp.frame(acp.update_notification("sid", update)) }
+  let r0 = acpclient.render_new(false, true)
+  let r1 = acpclient.render_step(d, r0, line_of(acp.agent_chunk("replay")))
+  let r2 = acpclient.render_commit(r1)
+  let r3 = acpclient.render_step(d, r2, line_of(acp.agent_chunk("live")))
+  let r4 = acpclient.render_step(d, r3, line_of(acp.turn_end_update(true, "")))
+  let _ = acpclient.render_end(d, r4)
+  let lines = fetch_out(out)
+  harness.expect_list_str("summary 只吐最终文本", lines, ["live"])
+}
+
+// I-3：失败 turn 不得报成 turn complete（prettyEvent 的原话）。
+fn case_render_turn_error(path) {
+  let v = harness.load_vector(path)
+  vector_header(v, path)
+  let out = spawn(fn { out_rec(nil) })
+  let d = fake_deps(out)
+  let line_of = fn(update) { acp.frame(acp.update_notification("sid", update)) }
+  let r0 = acpclient.render_new(true, false)
+  let r1 = acpclient.render_step(d, r0, line_of(acp.thought_chunk("thinking...")))
+  let r2 = acpclient.render_step(d, r1, line_of(acp.agent_chunk("answer")))
+  let r3 = acpclient.render_step(d, r2, line_of(acp.turn_end_update(false, "boom")))
+  let _ = acpclient.render_end(d, r3)
+  let lines = fetch_out(out)
+  harness.expect_list_str("失败 turn 渲染", lines,
+    ["thinking...", "", "answer", "ai: turn ended with error: boom"])
+}
+
 fn main() {
   let failures =
     case_route("tests/vectors/acp/client-route.json") +
@@ -978,7 +1036,10 @@ fn main() {
     case_watch_write_failure("tests/vectors/acp/send-write-failure.json") +
     case_cancel_write_failure("tests/vectors/acp/send-write-failure.json") +
     case_cancel_actor("tests/vectors/acp/client-frames.json") +
-    case_watch_exit_code("tests/vectors/acp/watch-exit-code.json")
+    case_watch_exit_code("tests/vectors/acp/watch-exit-code.json") +
+    case_render_pretty("tests/vectors/acp/client-frames.json") +
+    case_render_summary("tests/vectors/acp/client-frames.json") +
+    case_render_turn_error("tests/vectors/acp/client-frames.json")
     if failures == 0 { print("acp client: PASS (7 vectors + 10 actor cases, fire-and-forget)") }
   harness.finish("acp client", failures)
 }

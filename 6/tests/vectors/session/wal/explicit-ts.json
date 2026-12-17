@@ -9,7 +9,6 @@
     "home": "/home/ai6-explicit-ts",
     "sessionId": "s-explicit-ts",
     "now": "2026-11-21T00:00:09Z",
-    "snapshotInterval": -1,
     "appends": [
       {
         "etype": "msg",

@@ -452,7 +452,7 @@ fn context_count_vector() {
   let text = str.concat(str.concat(header, "{\"type\":\"compact\",\"seq\":1}\n"),
     "{\"type\":\"compaction\",\"seq\":2}\n")
   let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, text)]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
     fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -504,7 +504,7 @@ fn wal_pressure_store(sid, with_anchor) {
   let ff = fake_session.new_fs(dict.str_from_list([
     dict.Entry(wal, str.concat(header, str.concat(body, anchor)))
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
     fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   session_actor.new(sd)
@@ -600,7 +600,7 @@ fn switch_session_id_vector() {
     dict.Entry(next_wal, str.concat(switch_wal_header(next_sid),
       switch_wal_line("e-deps-next", "NEXT-DEPS-SENTINEL")))
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { old_sid }, fn() { "e-entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -635,7 +635,7 @@ fn compact_small_vector() {
     dict.Entry(wal, str.concat(switch_wal_header(sid),
       switch_wal_line("e-compact-small", "SMALL-MSG-SENTINEL")))
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "e-compact-entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -1410,12 +1410,54 @@ fn f3a_summary_wire_roles_vector() {
   let tool_msgs = list.filter(fn(x) {
     match x { llm.Message(r, _, _, _, _) -> r == "toolResult" }
   }, wire)
-  harness.expect_str("F3a summary wire: encoded ctx roles become bare wire roles", roles,
+    harness.expect_str("F3a summary wire: encoded ctx roles become bare wire roles", roles,
     "user,user,assistant,toolResult,user") +
   harness.expect_str("F3a summary wire: toolResult keeps tool_call_id", match car(tool_msgs) {
     llm.Message(_, _, tid, _, _) -> tid
   }, "call-1")
 }
+
+// I-6 回归（run a1797488354291-36495-1）：summary 请求此前把 ctx 摊平成 (role, text)，
+// assistant 的 tool_calls / reasoning_content / tool_call_id 结构全丢 → 前缀缓存整段 miss。
+// 断言：summary 请求的 messages 与同一条对话的正常 turn 请求逐字节同前缀（只多末尾 instruction）。
+fn f3a_summary_prefix_matches_turn_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(), deps.ask_ctx_new(), "seed-1")
+  let m1 = f3a_model("m1", 20000, false)
+  let base = f3a_base_deps(m1, "BASE", f3a_budget(20000), stream)
+  let d = deps.recompute_deps(base, m1, spec)
+  let shape = compact.deps_shape(deps.deps_compact_ctx(d))
+  let call = llm.ToolCall("call-1", "bash", "{\"command\":\"ls\"}")
+  let raw = list.append(cons(llm.Message("user", "run ls", "", nil, ""), nil),
+    cons(llm.Message("assistant", "done", "", cons(call, nil), "think-1"),
+      cons(llm.Message("toolResult", "a.txt", "call-1", nil, ""), nil)))
+  let old = list.map(agent_loop.llm_to_ctx_message, raw)
+  let sreq = deps.llm_request_for_summary(compact.summary_request_for(shape, old), shape, m1,
+    f3a_tool_specs())
+  // 正常 turn（loop.send_request）的请求：deps_ctx_build(system, visible) = [user(prefix), ...msgs]
+  let turn = llm.LLMRequest(m1, compact.shape_system(shape),
+    cons(llm.Message("user", compact.shape_prefix(shape), "", nil, ""), raw),
+    f3a_tool_specs(), "", "s1")
+  let stext = wire_messages_text(providers.encode_request("openai-completions", sreq))
+  let ttext = wire_messages_text(providers.encode_request("openai-completions", turn))
+  harness.check("I-6 summary prefix: assistant keeps tool_calls",
+    str.index_of(stext, "\"tool_calls\"") >= 0) +
+  harness.check("I-6 summary prefix: assistant keeps reasoning_content",
+    str.index_of(stext, "\"reasoning_content\":\"think-1\"") >= 0) +
+  harness.check("I-6 summary prefix: turn messages are a strict prefix of summary messages",
+    str.index_of(stext, str.concat(ttext, "\n")) == 0) +
+    harness.check("I-6 summary prefix: the extra message is the trailing instruction",
+    str.index_of(stext, "Summarize current conversation") > str.length(ttext))
+}
+
+// wire_messages_text: 把编码后请求体的 messages 数组逐条写成 JSON 并换行拼接，
+// 便于按前缀比较（比整包字节比较少受 max_tokens/tools 等字段干扰）。
+fn wire_messages_text(body) {
+  let msgs = json.object_get(json.parse(body), "messages")
+  str.join(list.map(fn(m) { json.write(m) }, json.array_items(msgs)), "\n")
+}
+
 
 fn f3a_recompute_vector() {
   let sid_box = deps.sid_box_new("s1")
@@ -1784,11 +1826,11 @@ fn f3c_manual_compact_vector(success, exp) {
           strings(json.object_get(exp, "success_trace"))) +
         harness.expect_list_str("F3c manual WAL", wals,
           cons(js(exp, "wal_compaction", ""), nil)) +
-        harness.check("F3c manual reply tokens", match reply {
-          result.Ok(text) -> str.index_of(text, "\"tokensBefore\"") >= 0 &&
-            str.index_of(text, "\"tokensAfter\"") >= 0
-          result.Err(_) -> false
-        })
+                harness.expect_str("F3c manual reply", match reply {
+          result.Ok(t) -> t
+          result.Err(e) -> e
+        }, str.concat("compaction done: ", str.concat(str.from_int(before),
+          str.concat(" -> ", str.concat(str.from_int(after), " tokens")))))
       } else {
         harness.expect_str("F3c manual kind failed", kind, "failed") +
         harness.check("F3c failure keeps context",
@@ -2093,7 +2135,7 @@ fn w6g_manual_archive_vector() {
   let home = "/home/w6g-archive"
   let sid = "s-w6g-archive"
   let ff = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-22T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-11-22T00:00:00Z" }, fn() { sid },
     fn() { "e-w6g" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -2852,7 +2894,7 @@ fn session_ai_cwd_vector(path) {
     cons(model, nil), nil, role, "", "", nil)
   let cwd_cell = deps.meta_cwd_cell_new(initial_cwd)
   let ff = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-12-10T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-12-10T00:00:00Z" }, fn() { sid },
     fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -2888,7 +2930,7 @@ fn messages_output_vector() {
       switch_wal_line("m1", "first line"), str.concat(
         switch_wal_line("m2", "second line\nthird line"), "")))),
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -3201,7 +3243,8 @@ pub fn main() {
     f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
     f3a_request_shape_vector() +
-    f3a_summary_wire_roles_vector() +
+        f3a_summary_wire_roles_vector() +
+    f3a_summary_prefix_matches_turn_vector() +
     f3a_recompute_vector() +
     f3b_prod_idle_vector() +
     f3c_flag_vector(json.object_get(json.object_get(json.object_get(
@@ -3498,7 +3541,7 @@ fn w81_make_fs(home) {
 }
 
 fn w81_make_store(ff, home, sid) {
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "e-entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   session_actor.new(sd)
@@ -3958,7 +4001,7 @@ fn r12_id_gen() {
 }
 
 fn r12_store(ff, home, sid) {
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, r12_id_gen(), fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   session_actor.new(sd)

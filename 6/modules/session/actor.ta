@@ -20,7 +20,6 @@ fn arr_of(v, key) {
   if json.is_array(x) { json.array_items(x) } else { nil }
 }
 
-const DEFAULT_SNAPSHOT_INTERVAL = 100
 const MAX_ENTRY_BYTES = 4194304
 const TAIL_WINDOW = 262144
 const HEADER_WINDOW = 8192
@@ -36,10 +35,11 @@ pub type Fs {
   Fs(read, write, mkdir_p, read_range, size, write_sync, append, lock, unlock, list_dir)
 }
 
-// snapshotInterval=0 用默认 100；负数关闭周期快照（compact 仍写快照）。
 // gitRoot/metaCtx/warn 是注入 seam：session 模块自身不起子进程、不读 cwd。
+// 快照只有一种：compact 写的「压缩后可见消息」快照（I-2：原周期全量快照已删除，
+// 它占用 compactions/compaction_*.jsonl 命名空间却不写 WAL entry，是孤儿文件）。
 pub type Deps {
-  Deps(home : String, snapshotInterval : Int, now, newId, newEntryId, fs : Fs,
+  Deps(home : String, now, newId, newEntryId, fs : Fs,
     gitRoot, metaCtx, warn, stamp)
 }
 
@@ -206,43 +206,39 @@ fn fs_list_dir(fs, p) {
 }
 
 fn deps_home(deps) {
-  match deps { Deps(home, _, _, _, _, _, _, _, _, _) -> home }
-}
-
-fn deps_interval(deps) {
-  match deps { Deps(_, n, _, _, _, _, _, _, _, _) -> n }
+  match deps { Deps(home, _, _, _, _, _, _, _, _) -> home }
 }
 
 fn deps_now(deps) {
-  match deps { Deps(_, _, now, _, _, _, _, _, _, _) -> now() }
+  match deps { Deps(_, now, _, _, _, _, _, _, _) -> now() }
 }
 
 fn deps_new_id(deps) {
-  match deps { Deps(_, _, _, new_id, _, _, _, _, _, _) -> new_id() }
+  match deps { Deps(_, _, new_id, _, _, _, _, _, _) -> new_id() }
 }
 
 fn deps_new_entry_id(deps) {
-  match deps { Deps(_, _, _, _, new_entry_id, _, _, _, _, _) -> new_entry_id() }
+  match deps { Deps(_, _, _, new_entry_id, _, _, _, _, _) -> new_entry_id() }
 }
 
 fn deps_git_root(deps) {
-  match deps { Deps(_, _, _, _, _, _, git_root, _, _, _) -> git_root() }
+  match deps { Deps(_, _, _, _, _, git_root, _, _, _) -> git_root() }
 }
 
 fn deps_meta_ctx(deps) {
-  match deps { Deps(_, _, _, _, _, _, _, meta_ctx, _, _) -> meta_ctx() }
+  match deps { Deps(_, _, _, _, _, _, meta_ctx, _, _) -> meta_ctx() }
 }
 
 fn deps_warn(deps, text) {
-  match deps { Deps(_, _, _, _, _, _, _, _, warn, _) -> warn(text) }
+  match deps { Deps(_, _, _, _, _, _, _, warn, _) -> warn(text) }
 }
 
 fn deps_stamp(deps) {
-  match deps { Deps(_, _, _, _, _, _, _, _, _, stamp) -> stamp }
+  match deps { Deps(_, _, _, _, _, _, _, _, stamp) -> stamp }
 }
 
 fn deps_fs(deps) {
-  match deps { Deps(_, _, _, _, _, fs, _, _, _, _) -> fs }
+  match deps { Deps(_, _, _, _, fs, _, _, _, _) -> fs }
 }
 
 fn state_seq(s) { ji(s, "lastSeq", 0) }
@@ -948,13 +944,6 @@ fn message_entries(lines) {
   }, nil, lines)
 }
 
-fn snapshot_due(deps, seq) {
-
-  let configured = deps_interval(deps)
-  let n = if configured == 0 { DEFAULT_SNAPSHOT_INTERVAL } else { configured }
-  if n <= 0 { false } else { seq / n * n == seq }
-}
-
 fn too_large(line) { str.length(line) > MAX_ENTRY_BYTES }
 
 // toolCall.arguments 原版是 map；agent 注入的语义字段用 argumentsJson 字符串，
@@ -1131,14 +1120,6 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
                 result.Ok(x) -> x
                 result.Err(_) -> s
               }
-              let _ = if snapshot_due(deps, seq) {
-                let snap_id = deps_new_entry_id(deps)
-                match format.snapshot_text(state_messages(next)) {
-                  result.Err(_) -> 0
-                  result.Ok(text) -> fs_write(deps_fs(deps),
-                    snapshot_path(deps_home(deps), deps_git_root(deps), id, snap_id), text)
-                }
-              } else { 0 }
               let _ = write_meta(deps, id, created, deps_now(deps),
                 list.length(state_messages(next)))
               let _ = send(reply, Appended(seq, parse_entry(line)))

@@ -517,20 +517,26 @@ fn hm_label(m) {
 // 故障模式：handle_load 在 acp-server actor 内全量物化 1109 条历史 → arena OOM。
 // 修复后：read_messages 在短命 worker 内跑，且 messages 先做尾部窗口截断
 // （ACP_REPLAY_TAIL=400）：窗口外（更老的）消息不得进入回放，窗口内语义不变。
+// I-1：回包改为已编码帧字符串后，窗口语义仍靠帧内容断言（1 帧/条 + 末尾 commands 帧）。
 fn check_history_bounded() {
     let id = "acp/history-bounded"
   // 410 条可见 user 消息 > 窗口 400：头 10 条（older-head-*）必须被截掉。
   let messages = history_users(410, 0)
-  let ups = main.acp_history_bounded(fn() { messages })
-    let expected = main.acp_history_from_messages(history_users(400, 10))
-  let f1 = harness.expect_list_str(lab(id, "window == tail(400) history"),
-    list.map(hm_label, ups), list.map(hm_label, expected))
-    let labels = list.map(hm_label, ups)
-  let f2 = e_str(id, "window keeps last tail message", list.nth(labels, 399),
-    "user|tail-msg-409")
-  let f3 = e_str(id, "window drops head message", list.nth(labels, 0),
-    "user|tail-msg-10")
-  f1 + f2 + f3
+  let frames = main.acp_history_bounded("sid", fn() { messages })
+    let f1 = harness.expect_int(lab(id, "window == 400 update frames + 1 commands"),
+    list.length(frames), 401)
+  let f2 = e_str(id, "window keeps last tail message",
+    if str.index_of(list.nth(frames, 399), "tail-msg-409") >= 0 { "hit" } else { "miss" }, "hit")
+  let f3 = e_str(id, "window drops head message",
+    if str.index_of(list.nth(frames, 0), "tail-msg-10") >= 0 { "hit" } else { "miss" }, "hit")
+  let f4 = e_str(id, "head message absent from every frame",
+    if list.length(list.filter(fn(f) { str.index_of(f, "older-head-") >= 0 }, frames)) == 0 {
+      "none"
+    } else { "leak" }, "none")
+  let f5 = e_str(id, "last frame is commands update",
+    if str.index_of(list.nth(frames, 400), "available_commands_update") >= 0 { "hit" } else { "miss" },
+    "hit")
+  f1 + f2 + f3 + f4 + f5
 }
 
 // 造 n 条可见 user 消息，序号从 from 开始：older-head-* / tail-msg-* 可区分窗口内外。

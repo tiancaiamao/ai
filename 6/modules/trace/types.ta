@@ -51,6 +51,9 @@ const digest_message_head_chars = 120
 const digest_tool_head_chars = 40
 const digest_max_tools = 64
 const digest_body_head_chars = 1024
+// 全量消息索引（messages_all）的条数上限：512 条 ≈ 14 KB，加上窗口摘要（首 8+尾 8，
+// 带 120 字符 head）与 tools/head 仍落在 max_event_bytes(32000) 内，留 ~7 KB 余量。
+const digest_all_max_messages = 512
 
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
@@ -228,17 +231,33 @@ fn indexed_digests(msgs, first_index) {
   }, list.zip(msgs, list.range(0, list.length(msgs))))
 }
 
-// message_digests: 首 8 + 尾 8 条摘要（index 是消息在 messages 数组里的序号）。
-// 全量逐条带 sha 会把 2640 条消息的摘要本身撑破事件级预算。
-fn message_digests(msgs) {
-  let total = list.length(msgs)
+// digest_window: 首 8 + 尾 8 条摘要（index 是消息在 messages 数组里的序号）。
+// 全量逐条带 sha256+120 字符 head 会把 2640 条消息的摘要本身撑破事件级预算，
+// 所以带 head 的详细视图只留窗口；中段改由 messages_all 覆盖（见下）。
+fn digest_window(all, total) {
   if total <= digest_head_messages + digest_tail_messages {
-    indexed_digests(msgs, 0)
+    all
   } else {
-    list.append(indexed_digests(list.take(digest_head_messages, msgs), 0),
-      indexed_digests(tail_list(digest_tail_messages, msgs),
-        total - digest_tail_messages))
+    list.append(list.take(digest_head_messages, all),
+      tail_list(digest_tail_messages, all))
   }
+}
+
+// I-7：messages_all = 覆盖**全部**消息的紧凑索引，单字符串
+// `index:role:bytes:sha16,index:role:bytes:sha16,...`。
+// 原版只有首 8+尾 8 条带摘要，中段消息在事件里没有任何痕迹（`messages_omitted:130`
+// 还容易让人以为请求里就 16 条）。取单字符串不取对象数组有两个原因：
+// json.write 是平方级拼接，344 个子对象实测就把 arena 打满（见 trace/ring-safe-payload
+// 的注释）；单条 `user:1052:6db75e5dce741d4a` ≈ 28 B，512 条 ≈ 14 KB，仍在事件预算内。
+// sha16 与旁路 blob 文件名同前缀（blobs/req-<sha16>.json），可按条回查正文。
+// 超过 digest_all_max_messages 条时不带本字段（退回只有窗口的旧形态）。
+fn compact_text(entries) {
+  str.join(list.map(fn(e) {
+    str.join([str.from_int(json.int_value(json.object_get(e, "index"))),
+      str_field(e, "role"),
+      str.from_int(json.int_value(json.object_get(e, "bytes"))),
+      str.substr(str_field(e, "sha256"), 0, 16)], ":")
+  }, entries), ",")
 }
 
 fn omitted_messages(msgs) {
@@ -271,20 +290,31 @@ fn tool_count(parsed) {
   if json.is_array(tools) { json.array_size(tools) } else { 0 }
 }
 
+// digest_fields: 带 messages_all 的版本超预算时，退回只有窗口摘要的旧形态
+// （I-7 的字段是「能装下就多给」，不能因为它把整条摘要挤出预算）。
 fn digest_fields(norm, body, parsed) {
   let msgs = json.array_items(json.object_get(parsed, "messages"))
-  dict.merge(dict.remove(norm, "json"), dict.str_from_list([
+  let all = indexed_digests(msgs, 0)
+  digest_fields_with(norm, body, parsed, all,
+    list.length(msgs) <= digest_all_max_messages)
+}
+
+fn digest_fields_with(norm, body, parsed, all, with_all) {
+  let msgs = json.array_items(json.object_get(parsed, "messages"))
+  let base = dict.merge(dict.remove(norm, "json"), dict.str_from_list([
     entry("digest", json.JStr(digest_tag)),
     entry("body_bytes", json.JInt(str.length(body))),
     entry("body_sha256", json.JStr(digest_of(body))),
     entry("model", json.JStr(str_field(parsed, "model"))),
     entry("message_count", json.JInt(list.length(msgs))),
-    entry("messages", json.JArr(message_digests(msgs))),
+    entry("messages", json.JArr(digest_window(all, list.length(msgs)))),
     entry("messages_omitted", json.JInt(omitted_messages(msgs))),
     entry("tool_count", json.JInt(tool_count(parsed))),
     entry("tools", tool_names(parsed)),
     entry("head", json.JStr(head_chars(body, digest_body_head_chars)))
   ]))
+  if with_all { dict.insert(base, "messages_all", json.JStr(compact_text(all))) }
+  else { base }
 }
 
 // request_digest: 只有「fields 里有可解析 json 请求体且顶层含 messages 数组」

@@ -24,8 +24,12 @@ pub type AskRequest {
   AskRequest(prompt : String, tokens : Int, hardLimit : Int)
 }
 
+// source 是与正常 turn 同序的结构化来源（[prefix as user, ...可见消息, instruction]），
+// deps 侧逐条 to_llm_message → wire，前缀才能与正常 turn 逐字节相同（I-6）。
+// messages 是同一份输入的文本视图，只服务测试/日志。
 pub type SummaryRequest {
-  SummaryRequest(prompt : String, messages : List(messages.LLMMessage))
+  SummaryRequest(prompt : String, messages : List(messages.LLMMessage),
+    source : List(types.Message))
 }
 
 // RequestShape: 与正常 turn 逐字一致的 system/tools/thinking/prefix/sessionID，
@@ -155,17 +159,30 @@ pub fn with_shape(deps, shape) {
 
 pub fn deps_shape(deps) { shape_of(deps) }
 
+// request_source: 正常 turn 的 llm 消息序列（prompt.ctx_build 的形状）在 ctx 域的等价物：
+// 非空 prefix 作为第一条 user 消息，其后只留 agent-visible 消息，末尾追加 instruction。
+fn request_source(msgs, prefix, instruction) {
+  let body = list.filter(messages.visible, msgs)
+  let head = if str.length(prefix) == 0 {
+    body
+  } else {
+    cons(types.Message("user", cons(types.Text(prefix), nil), true), body)
+  }
+  list.append(head, cons(types.Message("user", cons(types.Text(instruction), nil), true), nil))
+}
+
 // summary_request_for: [system?, prefix as user, 完整 old 前缀, 官方模板] 的只读描述。
 pub fn summary_request_for(shape, old) {
   match shape {
     RequestShape(system, tools, thinking, prefix, sessionID, runID, sessionDir, seed, limit) ->
       SummaryRequest(SUMMARY_TEMPLATE,
-        messages.build_request_messages(old, system, prefix, SUMMARY_TEMPLATE))
+        messages.build_request_messages(old, system, prefix, SUMMARY_TEMPLATE),
+        request_source(old, prefix, SUMMARY_TEMPLATE))
   }
 }
 
-pub fn request_prompt(req) { match req { SummaryRequest(prompt, _) -> prompt } }
-pub fn request_messages(req) { match req { SummaryRequest(_, msgs) -> msgs } }
+pub fn request_prompt(req) { match req { SummaryRequest(prompt, _, _) -> prompt } }
+pub fn request_messages(req) { match req { SummaryRequest(_, msgs, _) -> msgs } }
 
 pub fn ask_request_for(shape, tokens, hardLimit, expected) {
   let base = ask_prompt(tokens, hardLimit)
@@ -649,8 +666,9 @@ fn summary_request(old, recent, deps) {
   if has_shape(deps) {
     summary_request_for(shape_of(deps), bounded)
   } else {
-    SummaryRequest(SUMMARY_PROMPT,
-      messages.build_llm_messages(bounded, system_of(deps)))
+        SummaryRequest(SUMMARY_PROMPT,
+      messages.build_llm_messages(bounded, system_of(deps)),
+      request_source(bounded, "", SUMMARY_PROMPT))
   }
 }
 

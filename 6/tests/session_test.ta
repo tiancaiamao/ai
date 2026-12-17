@@ -133,19 +133,19 @@ fn meta_context(role, cwd) {
   ]))
 }
 
-fn make_deps_ctx(home, root, sid, interval, now, ff, warn, id_pid, ctx) {
-  actor.Deps(home, interval, fn() { now }, fn() { sid },
+fn make_deps_ctx(home, root, sid, now, ff, warn, id_pid, ctx) {
+  actor.Deps(home, fn() { now }, fn() { sid },
     fn() { next_id(id_pid) }, fake_session.fs(ff), fn() { root },
     fn() { ctx }, warn, fn(ts) { ts })
 }
 
-fn make_deps_ex(home, root, sid, interval, now, ff, warn, id_pid) {
-  make_deps_ctx(home, root, sid, interval, now, ff, warn, id_pid,
+fn make_deps_ex(home, root, sid, now, ff, warn, id_pid) {
+  make_deps_ctx(home, root, sid, now, ff, warn, id_pid,
     meta_context("test", root))
 }
 
-fn make_deps(home, root, sid, interval, now, ff, id_pid) {
-  make_deps_ex(home, root, sid, interval, now, ff, fn(_) { 0 }, id_pid)
+fn make_deps(home, root, sid, now, ff, id_pid) {
+  make_deps_ex(home, root, sid, now, ff, fn(_) { 0 }, id_pid)
 }
 
 fn actor_deps_ex(v, ff, warn, id_pid) {
@@ -153,9 +153,7 @@ fn actor_deps_ex(v, ff, warn, id_pid) {
   let home = js(input, "home", "")
   let root = js(input, "gitRoot", home)
   let sid = js(input, "sessionId", "")
-  make_deps_ctx(home, root, sid,
-    int_field(input, "snapshotInterval"),
-    js(input, "now", ""), ff, warn, id_pid,
+  make_deps_ctx(home, root, sid, js(input, "now", ""), ff, warn, id_pid,
     meta_context(js(input, "role", ""), js(input, "cwd", root)))
 }
 
@@ -380,7 +378,7 @@ fn run_append_order(path) {
   let now = js(input, "now", "")
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop("e", 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, now, ff, id_pid))
   let replies = append_all(store, arr_of(input, "appends"), now)
   let file_text = text_or_empty(fake_session.fs_content(ff, wal_path(v)))
   let entries = list.map(fn(r) {
@@ -481,7 +479,7 @@ fn run_actor_replay(path, want_messages, want_warnings, want_seq) {
   let ff = fake_session.new_fs(files, nil)
   let warn_pid = spawn(fn { warnings_loop(nil) })
   let id_pid = spawn(fn { id_loop("replay-", 1) })
-  let deps = actor.Deps(home, -1, fn() { js(input, "now", "") }, fn() { sid },
+  let deps = actor.Deps(home, fn() { js(input, "now", "") }, fn() { sid },
     fn() { next_id(id_pid) }, fake_session.fs(ff), fn() { root },
     fn() { meta_context("", root) }, fn(text) { warn_add_msg(warn_pid, text) }, fn(ts) { ts })
   let store = actor.new(deps)
@@ -537,7 +535,7 @@ fn run_partial(path) {
     dict.Entry(actor.messages_path(home, root, sid), str.join(lines_of(v), "\n"))
   ]), nil)
   let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps(home, root, sid, -1, js(input, "now", ""), ff, id_pid))
+  let store = actor.new(make_deps(home, root, sid, js(input, "now", ""), ff, id_pid))
     let s = actor.replay(store)
   let next = actor.append_message(store, semantic_of(json.JObj(dict.str_from_list([
     dict.Entry("payload", msg_payload("x")), dict.Entry("ts", json.JStr(js(input, "now", "")))
@@ -582,7 +580,7 @@ fn check_write_failure() {
   let path = actor.messages_path(home, home, sid)
   let ff = fake_session.new_fs(dict.str_new(), cons(path, nil))
   let id_pid = spawn(fn { id_loop("wf-", 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, js(input, "now", ""), ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, js(input, "now", ""), ff, id_pid))
   let before = text_or_empty(fake_session.fs_content(ff, path))
   let failed = actor.append_message(store, msg_input("x"))
   let after = text_or_empty(fake_session.fs_content(ff, path))
@@ -599,7 +597,7 @@ fn check_too_large() {
   let sid = "s-too-large"
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop("tl-", 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, js(input, "now", ""), ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, js(input, "now", ""), ff, id_pid))
   let big = semantic_msg(json.JObj(dict.str_from_list([
     dict.Entry("role", json.JStr("user")),
     dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
@@ -612,45 +610,6 @@ fn check_too_large() {
     inline_int("too-large", "file line count", line_count(text), 0)
 }
 
-fn check_snapshot_interval() {
-  let input = base_input()
-  let home = js(input, "home", "")
-  let sid = "s-snapshot"
-  let ff = fake_session.new_fs(dict.str_new(), nil)
-  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps(home, home, sid, 2, js(input, "now", ""), ff, id_pid))
-  let _ = actor.append_message(store, msg_input("x"))
-  let second = actor.append_message(store, msg_input("y"))
-  let snap_id = str.concat(sid, "-entry-3")
-  let snap_path = actor.snapshot_path(home, home, sid, snap_id)
-  let written = text_or_empty(fake_session.fs_content(ff, snap_path))
-  let expected = match format.snapshot_text(state_messages(actor.replay(store))) {
-    result.Err(_) -> ""
-    result.Ok(text) -> text
-  }
-  inline_int("snapshot-interval", "seq", reply_seq(second), 2) +
-    inline_str("snapshot-interval", "snapshot bytes", written, expected)
-}
-
-fn check_default_interval() {
-  let input = base_input()
-  let home = js(input, "home", "")
-  let sid = "s-default"
-  let ff = fake_session.new_fs(dict.str_new(), nil)
-  let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps(home, home, sid, 0, js(input, "now", ""), ff, id_pid))
-  list.each(fn(i) { let _ = actor.append_message(store, msg_input(str.from_int(i))) }, list.range(1, 101))
-  let snap_id = str.concat(sid, "-entry-101")
-  inline_str("default-interval", "no snapshot at 50",
-    text_or_empty(fake_session.fs_content(ff, actor.snapshot_path(home, home, sid, str.concat(sid, "-entry-51")))), "") +
-    inline_str("default-interval", "snapshot at 100",
-      text_or_empty(fake_session.fs_content(ff, actor.snapshot_path(home, home, sid, snap_id))),
-      match format.snapshot_text(state_messages(actor.replay(store))) {
-        result.Err(_) -> ""
-        result.Ok(text) -> text
-      })
-}
-
 // D-c：compaction 快照必须写「压缩后的可见消息」（摘要 + 保留消息 + hint + canary）。
 // 实测锚点：run a1797427714702-15327-1 的 compaction 快照 199 行全是压缩前的消息，
 // 新进程 resume（visible_from_log → snapshot_join）后 198 条被压掉的旧消息整段复活。
@@ -661,7 +620,7 @@ fn check_compact_snapshot_kept() {
   let root = "/repo/main"
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop("ck-", 1) })
-  let store = actor.new(make_deps(home, root, sid, -1, test_ts(), ff, id_pid))
+  let store = actor.new(make_deps(home, root, sid, test_ts(), ff, id_pid))
   let _ = actor.append_message(store, msg_input("old-1"))
   let _ = actor.append_message(store, msg_input("old-2"))
   let beforeMsgs = actor.visible_messages(store)
@@ -750,7 +709,7 @@ fn check_compact() {
   let sid = "s-compact"
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, now, ff, id_pid))
   let _ = actor.append_message(store, msg_input("x"))
   let compacted = actor.append_compaction(store, "S", json.JArr(nil), json.JArr(nil), 10)
   let snap_id = str.concat(sid, "-entry-2")
@@ -761,7 +720,7 @@ fn check_compact() {
   let fail_ff = fake_session.new_fs(dict.str_new(), cons(
     actor.snapshot_path(home, home, fail_sid, str.concat(fail_sid, "-entry-2")), nil))
   let fail_id_pid = spawn(fn { id_loop(str.concat(fail_sid, "-entry-"), 1) })
-  let fail_store = actor.new(make_deps(home, home, fail_sid, -1, now, fail_ff, fail_id_pid))
+  let fail_store = actor.new(make_deps(home, home, fail_sid, now, fail_ff, fail_id_pid))
   let _ = actor.append_message(fail_store, msg_input("x"))
   let wal_path_fail = actor.messages_path(home, home, fail_sid)
   let log_before = text_or_empty(fake_session.fs_content(fail_ff, wal_path_fail))
@@ -816,7 +775,7 @@ fn check_archive_paging() {
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let warn_pid = spawn(fn { warnings_loop(nil) })
   let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps_ex(home, home, sid, -1, now, ff,
+  let store = actor.new(make_deps_ex(home, home, sid, now, ff,
     fn(t) { warn_add_msg(warn_pid, t) }, id_pid))
   let _ = actor.append_message(store, msg_input("x"))
   let archived = json.JArr(cons(archive_tool_msg("cut-one", "tool_result_archived", "call-1", 1001),
@@ -837,7 +796,7 @@ fn check_archive_paging() {
   let fail_ff = fake_session.new_fs(dict.str_new(), cons(fail_path, nil))
   let fail_warn_pid = spawn(fn { warnings_loop(nil) })
   let fail_id_pid = spawn(fn { id_loop(str.concat(fail_sid, "-entry-"), 1) })
-  let fail_store = actor.new(make_deps_ex(home, home, fail_sid, -1, now, fail_ff,
+  let fail_store = actor.new(make_deps_ex(home, home, fail_sid, now, fail_ff,
     fn(t) { warn_add_msg(fail_warn_pid, t) }, fail_id_pid))
   let _ = actor.append_message(fail_store, msg_input("x"))
   let failed = actor.append_compaction(fail_store, "S", json.JArr(nil), archived, 10)
@@ -846,7 +805,7 @@ fn check_archive_paging() {
     actor.compactions_dir(home, home, sid), "/archived_zzz"), "not a page")
   let seed_ff = fake_session.new_fs(seed_files, nil)
   let seed_id_pid = spawn(fn { id_loop("seed-", 1) })
-  let seed_store = actor.new(make_deps_ex(home, home, sid, -1, now, seed_ff,
+  let seed_store = actor.new(make_deps_ex(home, home, sid, now, seed_ff,
     fn(_) { 0 }, seed_id_pid))
   let _ = actor.append_message(seed_store, msg_input("x"))
   let _ = actor.append_compaction(seed_store, "S", json.JArr(nil), archived, 10)
@@ -964,7 +923,7 @@ fn check_archive_f2_shape() {
   let sid = "s-archive-f2"
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, now, ff, id_pid))
   let _ = actor.append_message(store, msg_input("x"))
   let assistant = f2_archived("assistant",
     list.append(cons(f2_text_block("run pwd"), nil),
@@ -1021,7 +980,7 @@ fn check_archive_f2_cap() {
   let sid = "s-archive-f2-cap"
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop(str.concat(sid, "-entry-"), 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, now, ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, now, ff, id_pid))
   let _ = actor.append_message(store, msg_input("x"))
   // W6-D5：140 条 / 128 条保留是 producer 的分片元数据，session owner 只负责原样落盘。
   let shard = f2_obj([
@@ -1079,7 +1038,7 @@ fn check_meta() {
   let sid = "s-meta"
   let ff = fake_session.new_fs(dict.str_new(), nil)
   let id_pid = spawn(fn { id_loop("sm-", 1) })
-  let store = actor.new(make_deps(home, home, sid, -1, js(input, "now", ""), ff, id_pid))
+  let store = actor.new(make_deps(home, home, sid, js(input, "now", ""), ff, id_pid))
   let _ = actor.append_message(store, msg_input("x"))
   let info = actor.append_info(store, "named", "Named", js(input, "now", ""))
   let path = actor.messages_path(home, home, sid)
@@ -1177,26 +1136,19 @@ fn check_lazy_append() {
     dict.Entry(wal, before), dict.Entry(snap0, snapshot_text(["snap-1"]))
   ]), nil)
   let id_pid = spawn(fn { id_loop("la-", 1) })
-  let store = actor.new(make_deps(home, root, sid, 1, test_ts(), ff, id_pid))
+  let store = actor.new(make_deps(home, root, sid, test_ts(), ff, id_pid))
   let replied = actor.append_message(store, msg_input("after"))
   let after = text_or_empty(fake_session.fs_content(ff, wal))
   let calls = fake_session.fs_calls(ff)
   let msgs = actor.visible_messages(store)
   let last = list.nth(msgs, list.length(msgs) - 1)
-  let snap = text_or_empty(fake_session.fs_content(ff,
-    actor.snapshot_path(home, root, sid, "la-2")))
   inline_int("lazy-append", "seq", reply_seq(replied), 3) +
     inline_str("lazy-append", "parentId", parent_sig(json.object_get(last, "parentId")),
       "c1") +
     inline_bool("lazy-append", "old bytes kept",
       str.substr(after, 0, str.length(before)) == before, true) +
     inline_int("lazy-append", "append calls", count_exact(calls, str.concat("append:", wal)), 1) +
-    inline_int("lazy-append", "rewrite calls", count_exact(calls, str.concat("write:", wal)), 0) +
-    inline_str("lazy-append", "snapshot content", snap,
-      match format.snapshot_text(state_messages(actor.replay(store))) {
-        result.Err(_) -> ""
-        result.Ok(text) -> text
-      })
+    inline_int("lazy-append", "rewrite calls", count_exact(calls, str.concat("write:", wal)), 0)
 }
 
 // A5：半行截断仍只重放完整前缀；EnsureFullyLoaded 与 lazy 结果一致。
@@ -1242,7 +1194,7 @@ fn check_concurrent_writers() {
   let before = str.concat(test_header(sid), message_line("m1", "", 1, "m1"))
   let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, before)]), nil)
   let id_pid = spawn(fn { id_loop("cw-", 1) })
-    let store = actor.new(make_deps(home, root, sid, -1, test_ts(), ff, id_pid))
+    let store = actor.new(make_deps(home, root, sid, test_ts(), ff, id_pid))
   let parent = self()
 
   let _w1 = spawn(fn {
@@ -1422,12 +1374,12 @@ fn chain_of(msgs) { str.join(list.map(msg_sig, msgs), "\n") }
 
 fn lazy_store(home, root, sid, ff, prefix) {
   let id_pid = spawn(fn { id_loop(prefix, 1) })
-  actor.new(make_deps(home, root, sid, -1, test_ts(), ff, id_pid))
+  actor.new(make_deps(home, root, sid, test_ts(), ff, id_pid))
 }
 
 fn lazy_store_warn(home, root, sid, ff, prefix, warn_pid) {
   let id_pid = spawn(fn { id_loop(prefix, 1) })
-  actor.new(make_deps_ex(home, root, sid, -1, test_ts(), ff,
+  actor.new(make_deps_ex(home, root, sid, test_ts(), ff,
     fn(t) { warn_add_msg(warn_pid, t) }, id_pid))
 }
 
@@ -1939,8 +1891,8 @@ fn main() {
     run_vector("tests/vectors/session/wal/unknown-block-warn.json", run_unknown_block) +
     run_vector("tests/vectors/session/wal/bad-timestamp-warn.json", run_unknown_block) +
     run_vector("tests/vectors/session/runtime-state-kind.json", run_append_order) +
-    check_write_failure() + check_too_large() + check_snapshot_interval() +
-                                check_default_interval() + check_compact() + check_compact_snapshot_kept() +
+    check_write_failure() + check_too_large() +
+                                check_compact() + check_compact_snapshot_kept() +
     check_legacy_snapshot() +
     check_archive_paging() +
     check_archive_f2_shape() + check_archive_f2_cap() + check_meta() +

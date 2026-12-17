@@ -58,7 +58,7 @@ fn entry_text(entry) {
 
 fn summary_request_text(req) {
   match req {
-    compact.SummaryRequest(prompt, msgs) ->
+        compact.SummaryRequest(prompt, msgs, _) ->
       str.concat(prompt, str.concat("\n", messages.render(msgs)))
   }
 }

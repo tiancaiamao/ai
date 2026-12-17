@@ -283,12 +283,28 @@ pub fn agent_deps_of(rd) {
 }
 // wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP turn / hydrate 逐次取它，避免旧模型快照。
 pub fn agent_deps_current(rd) {
-  match rd {
-    RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> {
-      let _ = send(agent, AgentDepsAsk(self()))
-      match recv() { d -> d }
-    }
-  }
+  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent_deps_of_pid(agent) }
+}
+// I-1（REPORT）：ACP Runtime 的闭包在 spawn 时被整树拷贝（val_deep_copy 不保共享），
+// 抓 `rd` 就是每闭包 4.4MB、7 个闭包 31MB —— acp-server actor 的 64MiB arena 起步
+// 就半满，之后任何几 MB 的波动都会撞上限（crash:oom）。下面这些入口让闭包只抓
+// box / store / agent pid 这类窄值。
+pub fn agent_pid_of(rd) {
+  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent }
+}
+pub fn sid_box_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> box }
+}
+// set_session_id 的窄版：box/store/agent 由调用方先取好。
+pub fn session_switch(sid_box, store, agent, sid) {
+  let switched = switch_session_id(sid_box, store, sid)
+  let _ = send(agent, AgentSessionSwitch(sid))
+  switched
+}
+// agent_deps_current 的窄版。
+pub fn agent_deps_of_pid(agent) {
+  let _ = send(agent, AgentDepsAsk(self()))
+  match recv() { d -> d }
 }
 // serve 的 trace/registry run id；非 serve 装配为空字符串。
 pub fn run_id_of(rd) {
@@ -305,18 +321,19 @@ pub fn session_store_of(rd) {
 // ACP set_config_option 切模型时同步斜杠命令侧的活动模型（与 wrapper 同一 Model）。
 // cmd 未装配（L1 假 deps 用 nil 占位）时跳过，不炸 match。
 pub fn command_set_model(rd, model) {
-  match rd {
-    RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) ->
-      if null?(cd) {
-        0
-      } else {
-        match cd {
-          commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _,
-            _, _, _, _, _, _, _, _, _)) -> match model {
-            config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
-          }
-        }
+  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> commands_set_model(cd, model) }
+}
+// 窄版：cd 由调用方先取好（不抓整份 rd）。
+pub fn commands_set_model(cd, model) {
+  if null?(cd) {
+    0
+  } else {
+    match cd {
+      commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _,
+        _, _, _, _, _, _, _, _, _)) -> match model {
+        config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
       }
+    }
   }
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
@@ -367,15 +384,18 @@ pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, 
 
 pub fn set_agent_model(rd, model, warn_sink) {
   match rd {
-    RealDeps(_, _, agent, _, _, home, _, _, _, _, _, _) -> {
-      let provider = match model {
-        config.Model(_, p, _, _, _, _, _, _, _) -> p
-      }
-      let key = resolve_api_key(home, provider, warn_sink)
-      let _ = send(agent, SetAgentModel(model, key))
-      0
-    }
+    RealDeps(_, _, agent, _, _, home, _, _, _, _, _, _) ->
+      set_agent_model_pid(agent, home, model, warn_sink)
   }
+}
+// 窄版：agent pid/home 由调用方先取好。
+pub fn set_agent_model_pid(agent, home, model, warn_sink) {
+  let provider = match model {
+    config.Model(_, p, _, _, _, _, _, _, _) -> p
+  }
+  let key = resolve_api_key(home, provider, warn_sink)
+  let _ = send(agent, SetAgentModel(model, key))
+  0
 }
 pub fn config_of(rd) {
   match rd { RealDeps(_, _, _, _, _, _, _, c, _, _, _, _) -> c }
@@ -388,11 +408,7 @@ pub fn session_id(rd) {
 // ACP session/load：把 session actor / sid_box / wrapper 派生字段一起切到目标 sid。
 pub fn set_session_id(rd, sid) {
   match rd {
-    RealDeps(_, _, agent, _, _, _, _, _, box, _, _, store) -> {
-      let switched = switch_session_id(box, store, sid)
-      let _ = send(agent, AgentSessionSwitch(sid))
-      switched
-    }
+    RealDeps(_, _, agent, _, _, _, _, _, box, _, _, store) -> session_switch(box, store, agent, sid)
   }
 }
 
@@ -1523,13 +1539,14 @@ pub fn manual_compact_with(d, messages, emit, append) {
       compact_archived_shard(d, messages)))
 }
 
+// I-4：命令回复用一行人类可读文本，不再吐原始 JSON 对象。
 pub fn manual_compact_reply(res) {
   match res {
     compact.CompactResult(_, before, after, _, _, kind, _) ->
       if kind == "success" {
-        result.Ok(str.concat("{\n  \"tokensBefore\": ",
-          str.concat(str.from_int(before), str.concat(",\n  \"tokensAfter\": ",
-            str.concat(str.from_int(after), "\n}")))))
+        result.Ok(str.concat("compaction done: ",
+          str.concat(str.from_int(before), str.concat(" -> ",
+            str.concat(str.from_int(after), " tokens")))))
       } else { result.Err(str.concat("compact failed: ", kind)) }
   }
 }
@@ -1798,10 +1815,42 @@ fn stats_rename(from, to) {
   true
 }
 
-// 只取 skill 加载告警，沿用 config.load 的原文案，不新造告警。
+// 只取 legacy 告警进 model 前缀（<agent:skills>），沿用 config.load 的原文案，不新造告警。
+// I-5：重名技能告警不进前缀——对齐 Go skillLoadWarnings：只认
+// DiagnosticCodeLegacyProjectSkills，名字冲突是 "collision" 诊断，不进模型上下文。
 fn skill_warning(w) {
-  if str.index_of(w, "WARN skill ") == 0 ||
-    str.index_of(w, "WARN legacy project skills") == 0 { w } else { "" }
+  if str.index_of(w, "WARN legacy project skills") == 0 { w } else { "" }
+}
+
+fn duplicate_skill_warning(w) {
+  if str.index_of(w, "WARN skill ") == 0 && str.index_of(w, ": duplicate name ") > 0 {
+    true
+  } else { false }
+}
+
+// "WARN skill <label>: duplicate name <name>, skipped" -> <label>
+fn duplicate_skill_label(w) {
+  let parts = str.split(w, ": duplicate name ")
+  if list.length(parts) > 0 {
+    let head = car(parts)
+    if str.length(head) > 11 { str.substr(head, 11, str.length(head) - 11) } else { head }
+  } else { w }
+}
+
+// I-5：重名是部署常态（真实 ~/.ai/skills 有 5 对同名目录），启动时汇总成一行；
+// 冲突诊断对齐 Go 的 slog.Info 级别，不该刷 N 行 WARN 污染 send/watch 输出。
+fn emit_config_warnings(warn_sink, warnings) {
+  let dups = list.filter(duplicate_skill_warning, warnings)
+  let _ = list.each(warn_sink, list.filter(fn(w) {
+    if duplicate_skill_warning(w) { false } else { true }
+  }, warnings))
+  match list.length(dups) {
+    0 -> 0
+    1 -> warn_sink(car(dups))
+    n -> warn_sink(str.concat("WARN skill: ", str.concat(str.from_int(n),
+      str.concat(" duplicate names skipped (",
+        str.concat(str.join(list.map(duplicate_skill_label, dups), ", "), ")")))))
+  }
 }
 
 fn skill_line(name, skills) {
@@ -2231,21 +2280,10 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
 // ctx 的 role 是编码形态（"assistant:<ids>" / "toolResult:<id>"，见 messages.ta），不是 wire role。
 // 摘要请求直接上 wire：必须还原裸 role 并带回 tool_call_id，否则上游按非法 role 拒绝（400），
 // 历史里只要有工具调用，compaction 就永远失败。
-fn ctx_message_to_llm(m) {
-  match m {
-    ctx_messages.LLMMessage(role, content) ->
-      llm.Message(ctx_messages.bare_role(role), content, ctx_messages.encoded_result_id(role), nil, "")
-  }
-}
-
 fn llm_message_to_ctx(m) { agent_loop.llm_to_ctx_message(m) }
 
 fn is_system_message(m) {
   match m { llm.Message(role, _, _, _, _) -> role == "system" }
-}
-
-fn is_ctx_system_message(m) {
-  match m { ctx_messages.LLMMessage(role, _) -> role == "system" }
 }
 
 // LLMRequest.system 已是同一份冻结 system；F1 渲染首条的 system 消息不再重复进 messages。
@@ -2258,15 +2296,13 @@ pub fn llm_request_for_ask(shape, model, specs, built, prompt) {
     specs, "", compact.shape_session_id(shape))
 }
 
+// 与正常 turn / hydrate 共用 agent_loop.to_llm_message 这条 ctx->wire 路径（I-6）。
 pub fn llm_request_for_summary(req, shape, model, specs) {
   match req {
-    compact.SummaryRequest(_prompt, rendered) ->
+    compact.SummaryRequest(_prompt, _rendered, source) ->
       llm.LLMRequest(model, compact.shape_system(shape),
-        list.map(ctx_message_to_llm,
-          list.filter(fn(m) {
-            if is_ctx_system_message(m) { false } else { true }
-          }, rendered)),
-        specs, "", compact.shape_session_id(shape))
+        list.map(agent_loop.to_llm_message, source), specs, "",
+        compact.shape_session_id(shape))
   }
 }
 
@@ -3542,7 +3578,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
         file.read, warn_sink) {
         result.Err(msg) -> result.Err(msg)
         result.Ok(system_prompt) -> {
-      list.each(warn_sink, match cfg {
+      let _ = emit_config_warnings(warn_sink, match cfg {
         config.Config(_, _, _, _, _, _, _, _, _, _, _, warnings) -> warnings
       })
       match cfg {
@@ -3634,7 +3670,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 text, str.from_int(time.now_ms()), ""))
             } else { 0 }
           }
-                    let store = session_actor.new(session_actor.Deps(home, 0,
+                    let store = session_actor.new(session_actor.Deps(home,
           session_now,
           fn() { once_get(sid_box) }, fn() { new_id(ids) },
           session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,

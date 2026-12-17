@@ -296,6 +296,21 @@ fn run_request_digest(v, path) {
       jb(e, "has_truncated", true)) +
     vec_bool(v, path, "digest within event budget",
       str.length(fields_text) <= ji(e, "fields_bytes_max", 0), true) +
+    // I-7：messages_all 覆盖全部消息（不只首 8+尾 8），每条 index:role:bytes:sha16。
+    vec_int(v, path, "messages_all covers every message",
+      list.length(str.split(js(f, "messages_all", ""), ",")),
+      ji(e, "message_count", -2)) +
+    vec_str(v, path, "messages_all first entry",
+      if list.length(str.split(js(f, "messages_all", ""), ",")) > 0 {
+        list.nth(str.split(js(f, "messages_all", ""), ","), 0)
+      } else { "" },
+      str.concat(str.concat(str.from_int(ji(e, "first_index", -2)), ":"),
+        str.concat(str.concat(js(e, "first_role", ""), ":"),
+          str.concat(str.concat(str.from_int(ji(e, "first_bytes", -2)), ":"),
+            str.substr(js(e, "first_sha256", ""), 0, 16))))) +
+    vec_str(v, path, "messages_all last index",
+      str.from_int(list.length(str.split(js(f, "messages_all", ""), ",")) - 1),
+      str.from_int(ji(e, "last_index", -2))) +
     vec_int(v, path, "append message count", ji(gf, "message_count", -1),
       ji(e, "append_message_count", -2)) +
     vec_int(v, path, "append body bytes", ji(gf, "body_bytes", -1),

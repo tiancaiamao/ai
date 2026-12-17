@@ -9,7 +9,6 @@
     "home": "/home/ai6-isolation",
     "sessionId": "s-iso",
     "now": "2026-11-21T00:00:00Z",
-    "snapshotInterval": -1,
     "oldPath": "/home/ai6-isolation/.ai6/sessions/legacy/messages.jsonl",
     "oldContent": "{\"type\":\"message\",\"id\":\"legacy\"}\n",
     "appends": [

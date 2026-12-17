@@ -1636,8 +1636,11 @@ pub fn llm_to_ctx_message(m) {
         str.concat("assistant:", callIds)
       } else { rawRole }
 
+            // reasoning 必须是 Thinking block：Text 会被 ctx_text_of_block 拼进 content，
+      // 往返（to_llm_message）就把 reasoning 混进正文、reasoning 变空 → summary 请求
+      // 与正常 turn 的 wire 前缀不一致（I-6）。Thinking 也是 Go agentctx 的块类型。
       let textBlocks = if str.length(reasoning) > 0 {
-        cons(context.Text(reasoning), cons(context.Text(content), nil))
+        cons(context.Thinking(reasoning), cons(context.Text(content), nil))
       } else { cons(context.Text(content), nil) }
       let callBlocks = list.map(fn(c) {
         match c {
