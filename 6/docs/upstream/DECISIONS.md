@@ -298,3 +298,47 @@ acp 的 JSON-RPC 走 stdin，所以先 `exec 3<&0` 再让子进程 `0<&3`——�
 已在内存）；② WAL 可见消息为 0 且无压缩摘要时仍走原路径（不起额外 actor）；③ 原版还有
 `userVisible`/`priority` 的消费方，本仓仍无；④ 水合多一层 spawn（每 sid 每进程一次）。
 向量与变异验证见 `tests/ORIGIN.md`「D 批 D-e」。
+
+---
+
+## 增补（2026-12-19）：watchdog 覆盖面 + 崩溃时 live 快照（D-11）
+
+来源：现场 run `a1797434635841-39423-1` 的 `crash.log` 只有一行
+`watchdog acp-server exited reason=crash:oom`。`core_watches`（`6/src/main.ta`）只挂
+hub / acp-server / unix-acceptor / ctl-server / agent 五个，**session owner 与每个 sid 的
+常驻 ACP agent actor 都不在 watch 清单**里——而这两个正是当时的内存嫌疑面
+（session owner 每次 append 都 `str.concat(log_text, line)`，124 次累计 churn ≈62MB；
+常驻 agent 各持 71K token 上下文）。于是「谁 OOM」只能猜。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-11a | session owner 怎么进 watch 清单 | (a) 在 `core_watches` 里按 `deps.session_store_of(rd)` 的 `Store(pid)` 追加；(b) 让 session actor 自己注册 | **(a)** | 装配点已经拿得到 `rd`，`Store(pid)` 就是那个 actor 的 pid；store 可能为 nil（L1 假装配），nil 时返回空列表，不挂空 watch |
+| D-11b | 每 sid 常驻 agent actor 怎么进 | (a) 装配期一次性 watch 全部 sid；(b) registry 在 `AcpPutAgent` 时用 `watchdog.add` 补挂 | **(b)** | (a) 不可能：agent actor 是跑到一半才 spawn 的（`acp_load_hydrate` / `acp_real_start_turn`），装配期还没有 pid。(b) registry 本来就独占 sid→pid 映射 |
+| D-11c | 补挂的目标退出要不要触发止损（`on_crash` → cancel 全部 agent + mark run failed） | (a) 一视同仁 escalate；(b) 补挂带 `escalate=false`，只记 crash.log | **(b)** | 一个 sid 的 agent 崩掉只废掉那个 session，不该把整个 run 标 failed（acp-server 自己死了才走 promote 止损）。静态 watch 维持 escalate=true，语义不变 |
+| D-11d | 快照记什么 | (a) 逐 actor 的 live/heap 数值；(b) TA 侧可观测量（WAL 字节数、压缩次数、常驻 agent 数） | **(b)** | (a) 做不到：pin `49ca8c6` 的 tinyactor **没有把 per-actor heap/live 暴露给 TA**——`vendor/tinyactor/src/builtin.c:240-259` 只注册 9 个原语（self/spawn/send/recv/recv_after/recv_peek/recv_commit/monitor/spawn_monitor），全库 `external fn` 无 heap/gc/stat 相关；`gc_heap_report(Proc*)` / `Proc.mbox_bytes` 只在 C 侧（`ta.h:336/1152`），且 `vendor/` 不入库、`make vendor` 会覆盖。**逐 actor 的 arena/heap 直方图走 vendor 的 OOM autopsy（写进程 stderr → `<run>/stderr.log`，见 D-9）**，(b) 只补 autopsy 给不出的三个「当时多大」 |
+
+实现要点：
+- `6/modules/ctl/watchdog.ta`：`WatchAdd(name, pid, escalate)` + `pub fn add(wd, name, pid, escalate)`
+  （运行期补挂，fire-and-forget）；`loop` 里 DOWN 时先把 `names` 查到名字写退出行，再
+  `on_down(name, reason, escalate)`（**每次** DOWN 都回调，含 normal），最后按
+  「非 normal && escalate」才 `on_crash(name)`；静态 watch 的 escalate 缺省 true。
+  `start_with` / 新增 `start_with_down(on_down, on_crash, log_line, watches)` 返回看门狗自己的
+  pid（供 `add`）。
+- `6/src/main.ta`：`pub fn session_watch(rd)`（D-11a，名字 `session`）追加进 `core_watches`；
+  `pub fn acp_agent_registry_watch(registry, wd)`（D-11b，settle 后由装配方调）+ 新增
+  `AcpRegistryWatch` / `AcpAgentCount` / `AcpAgentCounted` 消息，registry 在 `AcpPutAgent` 里
+  `watchdog.add(wd, "agent/<sid>", pid, false)`（D-11c）；`pub fn snapshot_line(rd, acp_reg, name)`
+  → `watchdog snapshot after=<name> wal_bytes=<n> compactions=<n> agents=<n>`（D-11d）；
+  `core_on_down` 在**一次性 actor** 里算这行再交给 `crash_logger(dir)`（`session_actor.wal_size`
+  / `compactions` / `acp_agent_count` 都是裸 `recv`，在 watchdog 邮箱里跑会吞掉排队的 DOWN）。
+  两个装配点（`serve_acp_socket`、`acp_register_and_listen`）都改成
+  `watchdog.start_with_down(...)` 并把返回的 pid 交给 registry。
+
+未做/限制（如实登记）：① per-actor 的 live/heap **数值**拿不到（见 D-11d），要等 vendor 暴露
+才有；② 快照是一次性 actor 里 best-effort 写的——真 OOM 时 `spawn` 本身可能失败，那就只剩
+退出行 + `<run>/stderr.log` 的 autopsy；③ `acp_agent_count` 用 `recv_after(1000)`，只保证
+「registry 已死时 1s 内返回 -1」，不重试；④ 补挂的 `agent/<sid>` 只在 `AcpPutAgent` 那一刻
+挂上——registry 建 watch 之前的 agent 不会回溯（prod 装配序是先起 watchdog 再交给 registry，
+L1 测试亦同）；⑤ reap 掉的 agent 也走 `WatchAdd` 那几个 ref，字典不删条目（只加不删，与
+`AcpPutAgent` 语义一致；长 run 多 sid 时 `names` 字典随 sid 数增长）。
+向量与变异验证见 `tests/ORIGIN.md`「D 批 D-f」。

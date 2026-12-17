@@ -1406,9 +1406,49 @@ fn crash_logger(dir) {
 fn core_watches(rd, h, s, acp_pid) {
   let hub_pid = match h { hub.Hub(_, p) -> p }
   let acceptor = match s { unix.Server(_, _, _, acc) -> acc }
-  [watchdog.Watch("hub", hub_pid), watchdog.Watch("acp-server", acp_pid),
+  list.append([watchdog.Watch("hub", hub_pid), watchdog.Watch("acp-server", acp_pid),
     watchdog.Watch("unix-acceptor", acceptor), watchdog.Watch("ctl-server", deps.server_of(rd)),
-    watchdog.Watch("agent", deps.agent_of(rd))]
+    watchdog.Watch("agent", deps.agent_of(rd))], session_watch(rd))
+}
+
+// D-11（Issue 1）：session owner 也在 watch 清单里。run a1797434635841-39423-1 的
+// crash.log 只有 `acp-server exited reason=crash:oom` 一行，而三个候选内存面里
+// session owner（每次 append 都 `str.concat(log_text, line)`）根本没在 watch 清单——
+// 于是「谁 OOM」只能猜。注意匹配的是 deps 的 session store（可能为 nil：L1 假装配）。
+pub fn session_watch(rd) {
+  match deps.session_store_of(rd) {
+    session_actor.Store(pid) -> [watchdog.Watch("session", pid)]
+    _ -> nil
+  }
+}
+
+// D-11：crash.log 的 live 快照行。谁 OOM 有了名字之后，还差「当时多大」——
+// 三个数对应 run a1797434635841-39423-1 的三个内存候选面：session WAL 字节数
+// （124 次 append 累计 churn ≈62MB）、压缩次数（决定 replay 窗口）、活着的每 sid
+// 常驻 agent 数。逐 actor 的 arena/heap 直方图不在这里：那是 vendor 的 OOM
+// autopsy（写进程 stderr → <run>/stderr.log，见 D-9）。
+// 会在一次性 actor 里跑：session_actor.wal_size / acp_agent_count 内部是裸 recv，
+// 在 watchdog 邮箱里跑会吞掉排队的 DOWN。
+pub fn snapshot_line(rd, acp_reg, name) {
+  let store = deps.session_store_of(rd)
+  let wal = if null?(store) { -1 } else { session_actor.wal_size(store) }
+  let comps = if null?(store) { -1 } else { session_actor.compaction_count(store) }
+  str.concat("watchdog snapshot after=", str.concat(name,
+    str.concat(" wal_bytes=", str.concat(str.from_int(wal),
+      str.concat(" compactions=", str.concat(str.from_int(comps),
+        str.concat(" agents=", str.from_int(acp_agent_count(acp_reg)))))))))
+}
+
+// on_down 回调：每次 DOWN 补写一行快照（自己 spawn 一次性 actor，不等回复；
+// OOM 时 spawn 本身可能失败，那就只有退出行——不影响止损链路）。
+pub fn core_on_down(rd, acp_reg, log) {
+  fn(name, _reason, _escalate) {
+    let _ = spawn(fn {
+      let _ = log(snapshot_line(rd, acp_reg, name))
+      0
+    })
+    0
+  }
 }
 
 // watchdog escalation (run a1796906 fix): when a core actor exits non-normally,
@@ -1445,8 +1485,11 @@ fn serve_acp_socket(rd, dir, cdep, run_id) {
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start_with(core_on_crash(rd, cdep, run_id, acp_reg),
-        crash_logger(dir), core_watches(rd, h, s, acp_pid))
+      let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
+        core_on_crash(rd, cdep, run_id, acp_reg), crash_logger(dir),
+        core_watches(rd, h, s, acp_pid))
+      // D-11：每 sid 的常驻 agent actor 是运行期才建的，交给 registry 事后补挂。
+      let _ = acp_agent_registry_watch(acp_reg, wd)
       let code = deps.wait_stop(rd)
       let _ = unix.close(s)
       code
@@ -1854,31 +1897,64 @@ type AcpPutAgent { AcpPutAgent(sid : String, pid : Pid) }
 type AcpReapAgents { AcpReapAgents(reply : Pid) }
 type AcpReapAgentsNoWait { AcpReapAgentsNoWait }
 type AcpReaped { AcpReaped(count : Int) }
+// D-11：每 sid 的常驻 agent actor 是运行期才建的，静态 watch 清单拿不到它的
+// pid。注册方（serve/acp 装配）把 watchdog pid 交给 registry，AcpPutAgent 时
+// 顺手补挂（escalate=false：单个 sid 的 agent 崩掉只废掉那个 session，不该把
+// 整个 run 标 failed；但它退出会在 crash.log 里留名 → 「谁 OOM」不再是猜）。
+type AcpRegistryWatch { AcpRegistryWatch(wd : Pid) }
+type AcpAgentCount { AcpAgentCount(reply : Pid) }
+type AcpAgentCounted { AcpAgentCounted(count : Int) }
 
 fn stop_agents(agents) {
   list.each(agent_loop.stop, dict.values(agents))
   dict.str_new()
 }
 
-fn acp_agent_registry_loop(agents) {
+fn acp_agent_registry_loop(agents, wd) {
   receive {
     AcpGetAgent(sid, reply) -> {
       let _ = send(reply, AcpAgentLookup(dict.get(agents, sid)))
-      acp_agent_registry_loop(agents)
+      acp_agent_registry_loop(agents, wd)
     }
-    AcpPutAgent(sid, pid) -> acp_agent_registry_loop(dict.insert(agents, sid, pid))
+    AcpPutAgent(sid, pid) -> {
+      let _ = if null?(wd) { 0 } else {
+        watchdog.add(wd, str.concat("agent/", sid), pid, false)
+      }
+      acp_agent_registry_loop(dict.insert(agents, sid, pid), wd)
+    }
+    AcpRegistryWatch(next) -> acp_agent_registry_loop(agents, next)
+    AcpAgentCount(reply) -> {
+      let _ = send(reply, AcpAgentCounted(dict.size(agents)))
+      acp_agent_registry_loop(agents, wd)
+    }
     AcpReapAgents(reply) -> {
       let reaped = dict.size(agents)
       let next = stop_agents(agents)
       let _ = send(reply, AcpReaped(reaped))
-      acp_agent_registry_loop(next)
+      acp_agent_registry_loop(next, wd)
     }
-    AcpReapAgentsNoWait -> acp_agent_registry_loop(stop_agents(agents))
+    AcpReapAgentsNoWait -> acp_agent_registry_loop(stop_agents(agents), wd)
   }
 }
 
 pub fn acp_agent_registry_new() -> Pid {
-  spawn(fn { acp_agent_registry_loop(dict.str_new()) })
+  spawn(fn { acp_agent_registry_loop(dict.str_new(), nil) })
+}
+
+// D-11：装配方把 watchdog pid 交给 registry（在 watchdog 起来之后调）。
+pub fn acp_agent_registry_watch(registry, wd) -> Int {
+  let _ = send(registry, AcpRegistryWatch(wd))
+  0
+}
+
+// D-11：crash.log 快照用——当前活着几个每 sid 常驻 agent。
+// recv_after：registry 自己死的时候不能把调用方挂死（快照是 best-effort 旁路）。
+pub fn acp_agent_count(registry) -> Int {
+  let _ = send(registry, AcpAgentCount(self()))
+  match recv_after(1000) {
+    AcpAgentCounted(n) -> n
+    _ -> -1
+  }
 }
 
 // W4-5：session/load 的 agent 面。state 来自调用方对 session_actor.replay(store)
@@ -2606,8 +2682,10 @@ fn acp_register_and_listen(rd) {
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
-      let _ = watchdog.start_with(core_on_crash(rd, cdep, id, acp_reg),
-        crash_logger(dir), core_watches(rd, h, s, acp_pid))
+      let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
+        core_on_crash(rd, cdep, id, acp_reg), crash_logger(dir),
+        core_watches(rd, h, s, acp_pid))
+      let _ = acp_agent_registry_watch(acp_reg, wd)
       option.Some(s)
     }
   }
