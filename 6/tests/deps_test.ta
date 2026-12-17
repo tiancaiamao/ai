@@ -3222,7 +3222,7 @@ fn trace_blob_vector() {
   harness.expect_bool("blob: small body stays verbatim", smallOk, true) +
   harness.expect_str("blob: json_blob is content addressed", blob, wantBlob) +
   harness.expect_str("blob: file holds the exact body", blobText, big) +
-  harness.expect_str("blob: event body becomes digest", digest, "llm_request_v1") +
+  harness.expect_str("blob: event body becomes digest", digest, "llm_request_v2") +
   harness.expect_str("blob: digest body_sha256 matches blob", js(fields, "body_sha256", ""), sha) +
   harness.expect_bool("blob: digest keeps json_blob by reference",
     js(fields, "json_blob", "") == blob, true) +

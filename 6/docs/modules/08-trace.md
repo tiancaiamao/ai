@@ -121,32 +121,28 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - **R8.12** warn sink 镜像 `log:warn`（category=log，fields
   `level/source/message`）；`log_event` 支持 info/warn/error，任意 `log:*`
   动态名可单独开关。
-- **R8.13**（修订）`llm_request_json` 为 `I`、category=llm，fields 逐字保存请求体
-  `json` 与 `bytes`（`actor_pid` 为 ai6 扩展）；仅当单条事件 fields 序列化
-  >32000 字节（`types.max_event_bytes`，环安全上限，见 §6）时改写
-  fields：`json` 是**顶层含 `messages` 数组的可解析请求体**→ 换成结构化摘要
-  （`digest:"llm_request_v1"`、`body_bytes`、`body_sha256`、`model`、
-  `message_count`、`messages`（首 8 + 尾 8 条，每条
-  `{index, role, bytes, sha256, preview}`：`sha256` 是 `json.write(msg)` 的 64 位
-  hex，`preview` 是该条消息的**可读文字**前 120 字符——`content`（字符串或
-  Anthropic 块数组里的 `text` 块）、`content` 为空时取 `tool_calls` 的
-  `->name(args)`、再退 `reasoning_content`/`reasoning`；换行与制表折成空格，
-  所以**一条消息永远是一行**。只有窗口内这 16 条算 `bytes`+`sha256`）、
-  `messages_omitted`（不在首 8+尾 8 窗口里的条数）、`transcript`
-  （**第五轮**：取代 I-7 的 `messages_all`（`index:role:bytes:sha16,…` 的
-  sha16 CSV 人读不了、只能做机器 diff，而 diff 已由 `sha256` 窗口 +
-  `delta`/`prefix_shared` 覆盖）。`transcript` 是覆盖**全部**消息的可读列表，
-  单字符串、一行一条 `#index role 预览`，预览长度按条数自适应
-  （`digest_transcript_min_preview` 16 … `digest_message_preview_chars` 120
-  字符，总量按 `digest_transcript_budget` 11000 字节折算）；`message_count`
-  > `digest_all_max_messages`(512) 或整条摘要会越过 `max_event_bytes` 时不带
-  该字段，退回只有窗口的形态，**不因为多给可读列表就把摘要挤进 clip 路径**）、
-  `tool_count`、`tools`
-  （最多 64 个名字）、`head`（请求体前 1024 字符），请求体原文不进 payload、
-  **不挂 `truncated`**）——相邻两次请求逐条比 `sha256` 就能看出新增/变化的消息；
-  其余超限事件照旧把字符串剪到 10000 字节并加 `truncated:true`；摘要后仍超
-  预算也回落同一 clip 路径。22KB 级请求体逐字保留（run a1796829333808 的旧
-  截断口径已回退）。
+- **R8.13**（修订，第七轮 = digest `llm_request_v2`）`llm_request_json` 为 `I`、
+  category=llm，fields 逐字保存请求体 `json` 与 `bytes`（`actor_pid` 为 ai6 扩展）；
+  仅当单条事件 fields 序列化 >32000 字节（`types.max_event_bytes`，环安全上限，
+  见 §6）时改写 fields：`json` 是**顶层含 `messages` 数组的可解析请求体**→ 换成
+  **指针 + 形状**的摘要：`digest:"llm_request_v2"`、`body_bytes`、`body_sha256`
+  （正文身份，与旁路 blob 文件名同前缀，可回读校验）、`model`、`message_count`、
+  `tool_count`、`tools`（最多 64 个名字），请求体原文不进 payload、**不挂
+  `truncated`**；前缀关系（`prefix_*`/`prev_messages`/`dropped_messages`/
+  `delta_messages`）与 `delta` 见 R8.13b。其余超限事件照旧把字符串剪到 10000 字节
+  并加 `truncated:true`；摘要本身仍超预算也回落同一 clip 路径。22KB 级请求体逐字
+  保留（run a1796829333808 的旧截断口径已回退）。
+  - **不再进事件的三种副本**（第七轮，用户驳回冗余）：`messages` 窗口（首 8+尾 8
+    条 × `{index, role, bytes, sha256, preview}`）、`transcript`（全量可读列表，
+    第五轮曾取代 I-7 的 `messages_all`）、`head`（请求体前 1024 字符）、
+    `messages_omitted`（可由 `message_count` 推出）。理由：正文全文本来就在
+    `json_blob` 旁路文件里，读侧 `tools/perfetto_view.py` 把 `messages[i]` 摊成
+    perfetto args（R8.13c），事件里再存一份是**同一份数据存两遍**；顺带省掉写侧
+    每条窗口消息一次 `json.write`+`sha256`（那正是之前 arena 贴边 `'oom` 的大头）。
+  - 口径：`body_sha256`/`body_bytes` 覆盖整条请求体，`delta`（新增消息的 wire
+    JSON）覆盖增量 → 「初始 blob + 逐步 delta」就能重建整段对话，不必在事件里
+    再印一份全量列表；compact 之类前缀不连续的请求，`delta` 自然就是那一坨新增
+    内容（`prefix_shape` 如实标注是 `cold|appended|truncated|partial`）。
 - **R8.13b**（第三轮）摘要路径再加**可直读的增量与前缀关系**，perfetto 里不必回查
   blob / grep 索引：
   - `delta`：相对上一次请求**新增**那几条消息的 wire JSON（`providers.encode_messages`，
@@ -188,7 +184,8 @@ pub fn flush() -> Int                                         // 仅测试/关�
     是 provider 的事实。
 - **R8.13c**（第六轮）**全文只在读侧展开**（`tools/perfetto_view.py`）。写侧永不为
   「可能想看全文」付内存和事件预算（这是前几轮 128 MB 贴边 `oom` 的根因）：事件
-  只放指针（`body_sha256`/`json_blob`）+ 10 KB 摘要（R8.13/R8.13b）。想看全量就
+  里只留指针（`body_sha256`/`json_blob`）+ 形状 + 前缀关系 + `delta`
+  （第七轮把剩下的 `messages`/`transcript`/`head` 副本也删了，见 R8.13）。想看全量就
   `trace_decode --perfetto` 之后跑本脚本，把 `json_blob`（或逐字 `json`）里的
   `messages[i]` 摊成 **每条一个 arg**：键 `msg[序号] role`，值是
   `[thinking] …` / `content` / `->name(args)` 按序拼接的可读全文（Anthropic 块数组

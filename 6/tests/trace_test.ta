@@ -229,12 +229,6 @@ fn digest_first(msgs) {
   if list.length(msgs) > 0 { list.nth(msgs, 0) } else { json.JObj(dict.str_new()) }
 }
 
-fn digest_last(msgs) {
-  if list.length(msgs) > 0 {
-    list.nth(msgs, list.length(msgs) - 1)
-  } else { json.JObj(dict.str_new()) }
-}
-
 fn str_sha(text) {
   match sha256.digest(text) {
     option.Some(d) -> d
@@ -244,6 +238,10 @@ fn str_sha(text) {
 
 // R8.13（修订）：超预算请求体 → 结构化摘要（无 json / 无 truncated，且落在事件预算内）；
 // 追加一条 message 的相邻请求 → 首尾摘要可按 sha 定位变化；小请求体仍逐字保存。
+// R8.13（第七轮）：超预算请求体 → 摘要只剩「指针 + 形状 + 前缀关系 + delta」。
+// 全文在 json_blob（内容寻址旁路文件）里，读侧 tools/perfetto_view.py 摊成 perfetto
+// args；事件里不再存 messages 窗口 / transcript / head / messages_omitted——那是同一份
+// 数据存两遍（`messages` 的 16×{bytes,sha256,preview} 还要在写侧白算 16 次 sha256）。
 fn run_request_digest(v, path) {
   let input = input_of(v)
   let e = expect_of(v)
@@ -252,18 +250,11 @@ fn run_request_digest(v, path) {
   let big = req_body(model, ji(input, "message_count", 0), chars, ji(input, "tool_count", 0))
   let big_ev = req_event(input, big)
   let f = json.object_get(payload(big_ev), "fields")
-  let msgs = json.array_items(json.object_get(f, "messages"))
-  let first = digest_first(msgs)
-  let last = digest_last(msgs)
   let tools = json.array_items(json.object_get(f, "tools"))
   let first_tool = digest_first(tools)
-  let head = js(f, "head", "")
-  let first_preview = js(first, "preview", "")
-  let transcript = js(f, "transcript", "")
   let fields_text = json.write(json.JObj(types.normalize_fields(types.fields(big_ev))))
   let more = req_body(model, ji(input, "message_count", 0) + 1, chars, ji(input, "tool_count", 0))
   let gf = json.object_get(payload(req_event(input, more)), "fields")
-  let gmsgs = json.array_items(json.object_get(gf, "messages"))
   let small = req_body(model, ji(input, "small_message_count", 0),
     ji(input, "small_message_chars", 0), ji(input, "small_tool_count", 0))
   let sf = json.object_get(payload(req_event(input, small)), "fields")
@@ -272,20 +263,6 @@ fn run_request_digest(v, path) {
     vec_int(v, path, "body bytes", ji(f, "body_bytes", -1), ji(e, "body_bytes", -2)) +
     vec_str(v, path, "body sha256", js(f, "body_sha256", ""), js(e, "body_sha256", "")) +
     vec_int(v, path, "message count", ji(f, "message_count", -1), ji(e, "message_count", -2)) +
-    vec_int(v, path, "message digests len", list.length(msgs), ji(e, "messages_len", -1)) +
-    vec_int(v, path, "messages omitted", ji(f, "messages_omitted", -1),
-      ji(e, "messages_omitted", -2)) +
-    vec_int(v, path, "first index", ji(first, "index", -1), ji(e, "first_index", -2)) +
-    vec_int(v, path, "last index", ji(last, "index", -1), ji(e, "last_index", -2)) +
-    vec_str(v, path, "first role", js(first, "role", ""), js(e, "first_role", "")) +
-    vec_int(v, path, "first bytes", ji(first, "bytes", -1), ji(e, "first_bytes", -2)) +
-    vec_str(v, path, "first sha256", js(first, "sha256", ""), js(e, "first_sha256", "")) +
-    vec_int(v, path, "first preview chars", str.char_length(first_preview),
-      ji(e, "first_preview_chars", -1)) +
-    vec_bool(v, path, "first preview prefix",
-      starts_with(first_preview, js(e, "first_preview_prefix", "")), true) +
-    vec_int(v, path, "head chars", str.char_length(head), ji(e, "head_chars", -1)) +
-    vec_bool(v, path, "head prefix", starts_with(head, js(e, "head_prefix", "")), true) +
     vec_int(v, path, "tools len", list.length(tools), ji(e, "tools_len", -1)) +
     vec_int(v, path, "tool count", ji(f, "tool_count", -1), ji(e, "tool_count", -2)) +
     vec_str(v, path, "first tool",
@@ -294,38 +271,22 @@ fn run_request_digest(v, path) {
     vec_bool(v, path, "json dropped", present(f, "json"), jb(e, "has_json", true)) +
     vec_bool(v, path, "truncated absent", present(f, "truncated"),
       jb(e, "has_truncated", true)) +
+    // 第七轮：这三种「事件里再存一份可读/可 diff 的副本」都没有了
+    vec_bool(v, path, "messages window is gone", present(f, "messages"),
+      jb(e, "has_messages", true)) +
+    vec_bool(v, path, "messages_omitted is gone", present(f, "messages_omitted"),
+      jb(e, "has_messages_omitted", true)) +
+    vec_bool(v, path, "head is gone", present(f, "head"), jb(e, "has_head", true)) +
+    vec_bool(v, path, "transcript is gone", present(f, "transcript"),
+      jb(e, "has_transcript", true)) +
     vec_bool(v, path, "digest within event budget",
       str.length(fields_text) <= ji(e, "fields_bytes_max", 0), true) +
-    // 第五轮：transcript 覆盖全部消息（不只首 8+尾 8），一行一条可读文本
-    // `#index role bytesB 预览`；旧的 messages_all（sha16 CSV）没有了。
-    vec_int(v, path, "transcript covers every message",
-      list.length(str.split(transcript, "\n")), ji(e, "message_count", -2)) +
-    vec_str(v, path, "transcript first line",
-      if list.length(str.split(transcript, "\n")) > 0 {
-        list.nth(str.split(transcript, "\n"), 0)
-      } else { "" }, js(e, "transcript_first_line", "")) +
-    vec_str(v, path, "transcript last line",
-      if list.length(str.split(transcript, "\n")) > 0 {
-        list.nth(str.split(transcript, "\n"), list.length(str.split(transcript, "\n")) - 1)
-      } else { "" }, js(e, "transcript_last_line", "")) +
-    vec_bool(v, path, "transcript preview is plain text",
-      str.index_of(transcript, str.concat(" ", js(e, "transcript_first_prefix", ""))) > 0,
-      true) +
-    vec_bool(v, path, "messages_all is gone", present(f, "messages_all"), false) +
     vec_int(v, path, "append message count", ji(gf, "message_count", -1),
       ji(e, "append_message_count", -2)) +
     vec_int(v, path, "append body bytes", ji(gf, "body_bytes", -1),
       ji(e, "append_body_bytes", -2)) +
     vec_str(v, path, "append body sha256", js(gf, "body_sha256", ""),
       js(e, "append_body_sha256", "")) +
-    vec_int(v, path, "append last index", ji(digest_last(gmsgs), "index", -1),
-      ji(e, "append_last_index", -2)) +
-    vec_str(v, path, "append last sha256", js(digest_last(gmsgs), "sha256", ""),
-      js(e, "append_last_sha256", "")) +
-    vec_str(v, path, "append first sha256", js(digest_first(gmsgs), "sha256", ""),
-      js(e, "append_first_sha256", "")) +
-    vec_int(v, path, "append messages omitted", ji(gf, "messages_omitted", -1),
-      ji(e, "append_messages_omitted", -2)) +
     vec_int(v, path, "small body bytes kept verbatim", str.length(small_json),
       ji(e, "small_body_bytes", -1)) +
     vec_str(v, path, "small body sha256", str_sha(small_json),
@@ -621,72 +582,6 @@ fn run_delta_fields() {
         types.event_bytes_budget(), true)
 }
 
-// 第五轮：digest 的 preview / transcript 必须是人能直接读的文字——不是 JSON 片段、
-// 不是 sha 索引。四种真实形态各钉一条：带换行的 user 文本、只有 tool_calls 的
-// assistant（content 为空）、只有 reasoning_content 的 assistant、块数组形态的
-// Anthropic content。行内不能残留换行/制表（会把一行拆成多行）。
-fn msg_of(pairs) { json.JObj(dict.str_from_list(pairs)) }
-
-fn preview_body() {
-  let named = [
-    msg_of([dict.Entry("role", json.JStr("user")),
-      dict.Entry("content", json.JStr("第一行\n第二行\t\t带制表"))]),
-    msg_of([dict.Entry("role", json.JStr("assistant")),
-      dict.Entry("content", json.JStr("")),
-      dict.Entry("tool_calls", json.JArr([
-        msg_of([dict.Entry("id", json.JStr("c1")),
-          dict.Entry("function", json.JObj(dict.str_from_list([
-            dict.Entry("name", json.JStr("bash")),
-            dict.Entry("arguments", json.JStr("{\"command\":\"echo r7-ok\"}"))])))])]))]),
-    msg_of([dict.Entry("role", json.JStr("assistant")),
-      dict.Entry("content", json.JStr("")),
-      dict.Entry("reasoning_content", json.JStr("I'm mid-edit, think first"))]),
-    msg_of([dict.Entry("role", json.JStr("user")),
-      dict.Entry("content", json.JArr([
-        msg_of([dict.Entry("type", json.JStr("text")),
-          dict.Entry("text", json.JStr("块一"))]),
-        msg_of([dict.Entry("type", json.JStr("tool_use")),
-          dict.Entry("name", json.JStr("grep"))])]))])
-  ]
-  let filler = list.map(fn(i) {
-    msg_of([dict.Entry("role", json.JStr("user")),
-      dict.Entry("content", json.JStr(str.pad_end(str.concat("f", str.from_int(i)), 900, 120)))])
-  }, list.range(0, 40))
-  json.write(json.JObj(dict.str_from_list([
-    dict.Entry("model", json.JStr("m1")),
-    dict.Entry("messages", json.JArr(list.append(named, filler)))])))
-}
-
-fn run_preview_shapes() {
-  let v = json.JObj(dict.str_from_list([
-    dict.Entry("id", json.JStr("trace/preview-shapes"))]))
-  let path = "tests/trace_test.ta"
-  let ev = types.event("1", "llm_request_json", "I", "t", "sp", "", "llm",
-    dict.str_from_list([
-      dict.Entry("bytes", json.JInt(1)),
-      dict.Entry("json", json.JStr(preview_body())),
-      dict.Entry("actor_pid", json.JInt(7))]))
-  let f = json.object_get(payload(ev), "fields")
-  let transcript = js(f, "transcript", "")
-  let lines = str.split(transcript, "\n")
-  let win = json.array_items(json.object_get(f, "messages"))
-  vec_str(v, path, "newline/tab fold to one line", list.nth(lines, 0),
-    "#0 user 第一行 第二行 带制表") +
-    vec_str(v, path, "tool_calls only assistant", list.nth(lines, 1),
-      "#1 assistant ->bash({\"command\":\"echo r7-ok\"})") +
-    vec_str(v, path, "reasoning only assistant", list.nth(lines, 2),
-      "#2 assistant I'm mid-edit, think first") +
-    vec_str(v, path, "content block array", list.nth(lines, 3),
-      "#3 user 块一 tool_use:grep") +
-    vec_int(v, path, "transcript covers all messages", list.length(lines), 44) +
-    vec_str(v, path, "window preview matches transcript",
-      js(list.nth(win, 0), "preview", ""), "第一行 第二行 带制表") +
-    vec_bool(v, path, "window entry has no raw head",
-      present(list.nth(win, 0), "head"), false) +
-    vec_bool(v, path, "no tab left in any line",
-      list.length(list.filter(fn(l) { str.index_of(l, "\t") >= 0 }, lines)) == 0, true)
-}
-
 fn run_vector(path, run) {
   let v = harness.load_vector(path)
   let shape = json.is_object(json.object_get(v, "input")) &&
@@ -722,10 +617,9 @@ fn main() {
     run_vector("tests/vectors/trace/events-toggle.json", run_toggle) +
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events) +
-    run_delta_fields() +
-    run_preview_shapes()
+    run_delta_fields()
   if failures == 0 {
-    print("trace: PASS (22 vectors + preview shapes)")
+    print("trace: PASS (22 vectors)")
     0
   } else {
     print(str.concat("trace: FAIL (", str.concat(str.from_int(failures), " assertions)")))

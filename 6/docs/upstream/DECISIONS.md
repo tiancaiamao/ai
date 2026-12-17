@@ -481,6 +481,9 @@ r8 的第一次请求 `cache_read=118144` 就是反例。`prefix_*` 是我们的
 
 ## 增补（2026-12-17，实测第五轮）：请求摘要对人可读——`preview` + `transcript`（D-17，取代 D-14i(b)）
 
+> **第七轮已被 D-19 取代**：`messages` 窗口 / `preview` / `transcript` / `head` 全部从事件里删除
+> （全文改由读侧 `tools/perfetto_view.py` 展开，见 D-18）。以下保留为决策过程记录。
+
 用户验收 §四 时驳回：`messages_all` 那串 `index:role:bytes:sha16,…` 「根本不是正常人想要的」。
 它对**机器** diff 有用，对**读 trace 的人**毫无信息量；而机器 diff 已经由窗口的 `sha256` +
 `delta`/`prefix_shared`（D-15）覆盖了，D-14i(b) 是重复建设。
@@ -545,3 +548,49 @@ r8 的第一次请求 `cache_read=118144` 就是反例。`prefix_*` 是我们的
 未做/限制：① arg 值里的换行原样保留，perfetto UI 的 args 表会不会把它们折成一行未实测
 （折了也只是显示，不影响文件内容）；② 不做脱敏，`.bin` 与 blob 本来就同权限同目录；
 ③ 展开后单文件可能几十 MB，切片是使用者的责任（脚本只提供旋钮）。
+
+---
+
+## 增补（2026-12-17，第七轮）：摘要瘦身——事件里不留可读副本（D-19，取代 D-17）
+
+用户验收 D-18 的展开能力后驳回 D-17：「你现在既有 msg 字段又有 messages 字段？！还什么
+transcript / head / json_blob ... 冗余了不少内容呀；delta 是非常有意义的；如果每个都能做准
+确的话，初始的加 delta 也算够用；遇到 compact 之类的时候就全量」。
+
+指出的是真问题：第六轮把全文搬进 perfetto args（`msg[i]`，来自 `json_blob`）之后，
+D-17 留在事件里的 `messages`（首 8+尾 8 窗口，每条 `{index,role,bytes,sha256,preview}`）、
+`transcript`（全量可读列表 ≈10 KB）、`head`（请求体前 1024 字符）、`messages_omitted`
+（`message_count`-16 就能推出）统统变成**同一份数据的第二份副本**，而且是写侧每请求
+16 次 `json.write`+`sha256` 的代价。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-19a | 事件内还留哪些字段 | (a) 照旧留窗口 + transcript + head；(b) 只留**指针**（`body_bytes`/`body_sha256`）+ **形状**（`model`/`message_count`/`tool_count`/`tools`）+ **前缀关系**（`prefix_*`/`prev_messages`/`dropped_messages`/`delta_messages`）+ **`delta`** | **(b)** | 读侧展开（D-18）已经把每条消息全文放进 perfetto args；事件再存 preview/transcript/head 是同数据两遍，`make test-module M=trace` 的 arena 还为此贴着 128 MB 边（D-17c 已记过这笔账）。留下的四类是**互补信息**：指针做身份/回查，形状做筛选，前缀关系做 diff，`delta` 做「增量内容」 |
+| D-19b | `delta` 要不要一起删（毕竟全文也在 blob 里） | (a) 删，统一靠 blob + 前缀字段；(b) **留** | **(b)** | 用户点名「delta 是非常有意义的」。delta 是**增量**（相对上一请求新增消息的 wire JSON），blob 是**全量**——拿 blob 反推增量要先 diff 两份全文、而两侧全文都可能已被 cut。「初始 blob + 逐步 delta」正是用户认可的重建口径；compact 之类前缀不连续的请求，`delta` 天然就是那一坨新增内容，不需要额外规则 |
+| D-19c | digest 版本号 | (a) 仍旧 `llm_request_v1`；(b) bump `llm_request_v2` | **(b)** | 字段集实质变化（v1 带窗口/transcript/head，v2 不带），读侧/向量/断言要能一眼分辨形态；同一个 tag 下两种字段集会让人以为「字段丢了」 |
+| D-19d | 写侧那些 builder 怎么办 | (a) 留着备用；(b) 全删 | **(b)** | `message_preview`/`transcript_text`/`digest_window`/`indexed_digests`/`in_window`/`omitted_messages` 等 14 个函数 + 7 个常量只有摘要用、摘要删了就是死代码；`types.ta` 少 ~250 行 |
+| D-19e | `fits_budget(full)` 回退还留不留 | (a) 留（多一个字段就退回 base）；(b) 删（瘦身后摘要必然远小于预算） | **(b)** | D-17e 的回退是给 transcript 那个 10 KB 字段准备的；v2 里最大的字段是 `tools`（64 个名字）与 `delta`（`delta_emit_chars` 12000，自己已有二次裁剪）。整条摘要进 clip 的路径仍在（裁剪 `json` 后仍超预算），只是不再有「多字段触发回退」这一层 |
+
+实现要点：
+- `6/modules/trace/types.ta`：`digest_tag` `llm_request_v1` → `llm_request_v2`；删 7 个常量
+  （`digest_head_messages`/`digest_tail_messages`/`digest_message_preview_chars`/
+  `digest_body_head_chars`/`digest_transcript_budget`/`digest_transcript_min_preview`/
+  `digest_all_max_messages`）与 18 个函数（`tail_list`/`rune_head`/`flat_ws`/`arg_text`/
+  `content_text`/`call_text`/`calls_text`/`preview_source`/`message_preview`/`message_digest`/
+  `in_window`/`indexed_digests`/`digest_window`/`transcript_preview_chars`/`transcript_line`/
+  `transcript_text`/`omitted_messages`/`digest_fields_with`）；`digest_fields` 收成
+  「指针 + 形状」，末尾 `attach_delta(base, norm)`，不再有 `fits_budget(full)` 回退。
+  保留 `head_chars`（`tool_names` 用）。
+- 断言/向量：`tests/trace_test.ta#run_request_digest` 22 条（新增四条「字段已不在」：
+  `messages`/`messages_omitted`/`head`/`transcript`），删 `run_preview_shapes`（8 断言）与
+  `msg_of`；`tests/vectors/trace/llm-request-digest.json` expect 只留 v2 字段；
+  `tests/deps_test.ta:3225` 摘要 tag 断言 → `llm_request_v2`。
+- 收益（实测）：`make test-module M=trace` 需 arena 从 128 MB 贴边 → **8 MB 通过**（4 MB 仍
+  `'oom`）；`llm_request_json` 事件单条从 ~10 KB 摘要降到指针级，4 MiB 环能装的请求数上升。
+- 文档：`docs/modules/08-trace.md` R8.13 / R8.13c、`tests/ORIGIN.md`
+  （`trace/llm-request-digest` 行 + 有意偏离段第七轮）。
+
+未做/限制：① 事件里不再有逐条 `sha256`，所以「第 k 条消息变了」不能靠摘要直接定位——能定位的
+是「新增了哪些消息」（`delta`）与「前缀共享了多少条」（`prefix_shared`），要看全文仍走读侧；
+② 老 trace（v1 事件）里那四种字段照旧存在，读侧不在乎形态差别（只认 `json`/`json_blob`）；
+③ 不做消息级 blob 去重（D-18e 仍挂着）。
