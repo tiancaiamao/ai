@@ -141,7 +141,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 | R7.1 | `ctl/serve-idfile`, `ctl/serve-port-exhausted`, `ctl/no-tmux-dependency`, `ctl/no-run-limit` |
 
 | R7.2 | `ctl/serve-input-file` |
-| R7.3 | `ctl/flags` |
+| R7.3 | `ctl/flags`, `acp/client-render`（`tests/acp_client_test.ta#case_render_pretty`/`case_render_summary`/`case_render_turn_error`） |
 | R7.4 | `ctl/protocol-unknown` |
 | R7.5 | `ctl/send-wait` |
 | R7.6 | `ctl/protocol-cancel` |

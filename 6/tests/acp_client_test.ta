@@ -995,8 +995,18 @@ fn case_render_summary(path) {
   let r3 = acpclient.render_step(d, r2, line_of(acp.agent_chunk("live")))
   let r4 = acpclient.render_step(d, r3, line_of(acp.turn_end_update(true, "")))
   let _ = acpclient.render_end(d, r4)
-  let lines = fetch_out(out)
+    let lines = fetch_out(out)
   harness.expect_list_str("summary 只吐最终文本", lines, ["live"])
+  // 未 ended（--timeout 到期）：打本轮正在收的文本（原版 current），不得打上一轮
+  // 已 committed 的陈旧文本（原版 last）。旧实现 last-first，此断言会红。
+  let out2 = spawn(fn { out_rec(nil) })
+  let d2 = fake_deps(out2)
+  let s0 = acpclient.render_new(false, true)
+  let s1 = acpclient.render_step(d2, s0, line_of(acp.agent_chunk("stale")))
+  let s2 = acpclient.render_commit(s1)
+  let s3 = acpclient.render_step(d2, s2, line_of(acp.agent_chunk("fresh")))
+  let _ = acpclient.render_end(d2, s3)
+  harness.expect_list_str("summary 超时收尾取本轮文本", fetch_out(out2), ["fresh"])
 }
 
 // I-3：失败 turn 不得报成 turn complete（prettyEvent 的原话）。

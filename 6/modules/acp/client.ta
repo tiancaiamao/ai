@@ -739,10 +739,16 @@ pub fn render_step(deps, r, line) {
 }
 
 // render_end：收尾落盘。--summary 只吐最终 assistant 文本（原版 followWatchSummary）。
+// 取文本优先级对齐原版 `followWatchSummaryWithReason`（watch_model.go:824-836）：
+// 未 ended（--timeout 到期 / 断流）打 **current**（本轮正在收的文本），current 空才回退
+// last；ended（_turn_end / load result）时本轮文本已由 PEnd / render_commit 提交进 last、
+// sum 已清空 → 自然落到 last。ta 的 sum 即原版 currentAssistantText、last 即
+// lastAssistantText。旧的 last-first 写法在「上一轮已提交、本轮超时」时会打印上一轮的
+// 陈旧文本（假答案）。
 pub fn render_end(deps, r) {
   if render_summary(r) {
-    let last = render_last(r)
-    let text = str.trim(if str.length(last) > 0 { last } else { render_sum(r) })
+    let sum = render_sum(r)
+    let text = str.trim(if str.length(sum) > 0 { sum } else { render_last(r) })
     if str.length(text) > 0 { print_out(deps, text) } else { 0 }
   } else {
     render_flush(deps, r, render_buf(r))

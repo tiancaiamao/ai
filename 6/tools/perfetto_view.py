@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """perfetto_view.py —— 把 trace 里的 `llm_request_json` 展开成人能读的 perfetto args。
 
-背景（docs/upstream/DECISIONS.md D-17 / D-18）：
+背景（docs/upstream/DECISIONS.md D-18 / D-19；docs/modules/08-trace.md R8.13 / R8.13c）：
   tinyactor 的 trace 记录有硬预算（每 worker 64 KiB 环、单条 payload ≤ 32752 B、
   整个 trace 4 × 1 MiB 轮转），请求体的**全文**永远不可能塞进事件。所以事件里只放
-  指针：`body_sha256` + `json_blob`（内容寻址的旁路文件）+ 一个 10 KB 的可读摘要
-  （`transcript`）。想把全文看清楚，就在**读侧**展开——本脚本干这件事。
+  指针：`body_sha256` + `json_blob`（内容寻址的旁路文件），外加形状摘要
+  （`model`/`message_count`/`tool_count`/`tools`）、前缀关系（`prefix_*`/`prev_messages`/
+  `dropped_messages`/`delta_messages`）与截断的 `delta`。旧版的 `transcript`/`messages`
+  窗口已在第七轮（D-19）从事件里删掉。想把全文看清楚，就在**读侧**展开——本脚本干这件事。
 
 用法：
   trace_decode --perfetto <run>/trace-000001.bin > raw.perfetto.json
@@ -13,11 +15,13 @@
 
   --run DIR             run 目录（含 blobs/），用来解析事件里的 json_blob 相对路径
   --request N[,N...]    只展开第 N 个 llm_request_json（0 起），其它事件原样保留
-  --from NS / --to NS   按时间戳（nanosecond）切一段
+  --from-ns NS / --to-ns NS  按时间戳（nanosecond）切一段
   展开后的 args：
   msg[000] system      该条消息的可读全文（content / tool_calls / reasoning）
   msg[i] 的键名带序号与 role，perfetto 的 args 表里按顺序一条一行。
-  事件原有的摘要 args（transcript / messages / delta / prefix_* …）一个不动。
+  `new_args.update(args)` 把事件原有的 arg 放在后面（先读全文，再看机器字段）——
+  第七轮之后这些 arg 是 `digest`/`body_sha256`/`model`/`message_count`/`tool_count`/
+  `tools`/`prefix_*`/`delta`，不再是 `transcript`/`messages`。
 """
 import argparse
 import json

@@ -2420,28 +2420,28 @@ pub fn acp_history_from_wal(s) {
   acp_history_from_messages(arr_of(s, "messages"))
 }
 
-// D24：终态 reason 为 stop/end_turn/length；tool_calls/toolUse 仅在该 turn
-// 没有悬挂工具调用时收尾，悬挂判定复用 acp_dangling_calls 的结果。
-fn acp_terminal_reason(reason, dangling) {
-  if reason == "stop" || reason == "end_turn" || reason == "length" { true }
-  else {
-    (reason == "tool_calls" || reason == "toolUse") && list.length(dangling) == 0
-  }
+// D24（第八轮修正）：终态 reason 只有 stop/end_turn/length。
+// `tool_calls`/`toolUse` **不是**终态：WAL 里 assistant(tool_calls) 后接 toolResult
+// 正是「下一个 LLM 调用还没发生」的在飞快照，把它判成收尾会让 watch --follow 在
+// turn 还在跑时收到合成 `_turn_end` 并 exit 0（实测 `ai: turn complete` @seq 11，
+// 当时子 agent 的 turn 又跑了 20 分钟）。原版 replayHistory（pkg/protocol/acp.go:350）
+// 回放从不发 `_turn_end`，保守判「未收尾」才是对齐方向。
+fn acp_terminal_reason(reason) {
+  reason == "stop" || reason == "end_turn" || reason == "length"
 }
 
 // 从消息尾部倒着找第一个可见的业务消息：终态 assistant 表示 turn 已收尾；
 // toolResult 是工具回合中间态，跳过；遇到 user 说明本轮未收尾。
-fn acp_turn_complete_rev(messages, dangling) {
+fn acp_turn_complete_rev(messages) {
   match messages {
     nil -> false
     cons(payload, rest) -> {
-      if acp_skip_payload(payload) { acp_turn_complete_rev(rest, dangling) }
+      if acp_skip_payload(payload) { acp_turn_complete_rev(rest) }
       else {
         let role = js(payload, "role", "")
-        if role == "assistant" {
-          acp_terminal_reason(js(payload, "stopReason", ""), dangling)
-        } else if role == "user" { false }
-        else { acp_turn_complete_rev(rest, dangling) }
+        if role == "assistant" { acp_terminal_reason(js(payload, "stopReason", "")) }
+        else if role == "user" { false }
+        else { acp_turn_complete_rev(rest) }
       }
     }
   }
@@ -2461,7 +2461,7 @@ pub fn acp_history_from_messages(messages) {
       list.append(acc, acp_message_history(results, payload))
     }, nil, messages),
     acp_dangling_history(dangling))
-  if acp_turn_complete_rev(list.reverse(messages), dangling) {
+  if acp_turn_complete_rev(list.reverse(messages)) {
     list.append(history, [acp.HistoryTurnEnd("done")])
   } else { history }
 }

@@ -666,13 +666,16 @@ fn message_text(m) {
 // 摘要消息。旧版 ta（#530-）写的是压缩前的可见消息（首条是当时的普通消息：实测
 // run a1797427714702-15327-1 快照 199 行无摘要，语料里同类 107 份）。
 //
-// 判据只在这两件事同时成立时才丢快照：首条不是摘要 **且** compaction 条目自己带摘要
-// （历史摘要为空的老 Go 会话 2 份快照无可比对，保守照用）。丢掉后消息本体仍在 WAL 里
+// 判据只在这两件事同时成立时才丢快照：首条不是「本次压缩的」摘要 **且** compaction
+// 条目自己带摘要（历史摘要为空的老 Go 会话 2 份快照无可比对，保守照用）。首条是摘要
+// 但内容对不上本次 `centry.summary`（压缩过 ≥2 次的老会话，快照首条是上一次的摘要）
+// 也按旧快照丢弃。丢掉后消息本体仍在 WAL 里
 // （S6 不改写历史），退化为 summary_message —— 与 snapshotRef 缺失时同一条路。
 // 接在 snapshot_join（唯一的「快照 + compaction + 其后 entry」拼接点）：lazy 尾扫走的
 // join_canonical、visible_from_log、以及无 seq 老 WAL（文件小于尾窗时也走这条）都会命中；
 // legacy_fold 自己那份 snapshot_entries 不接（它只在无 compaction 可拼接时用）。
 fn snapshot_usable(deps, centry, text) {
+  let want = str.trim(js(centry, "summary", ""))
   let lines = str.split(text, "\n")
   let head = list.foldl(fn(acc, line) {
     if acc != nil {
@@ -685,13 +688,17 @@ fn snapshot_usable(deps, centry, text) {
         result.Ok(m) -> {
           // 先看 metadata.kind，再退回文本前缀；都没有就判成「非摘要快照」。
           let kind = js(json.object_get(m, "metadata"), "kind", "")
-          kind == "compactionSummary" || kind == "branchSummary" ||
+          let is_sum = kind == "compactionSummary" || kind == "branchSummary" ||
             format.is_summary_text(message_text(m))
+          // 压缩过 ≥2 次的老会话：首条是「上一次」压缩的摘要，它也是摘要消息，只看前缀
+          // 会把它当成本轮快照（几百条压缩前消息照样复活）。所以摘要内容还得包含本次
+          // compaction 条目自己带的 summary 正文（两种写法都满足「包含」关系）。
+          if is_sum && want != "" { str.index_of(message_text(m), want) >= 0 } else { is_sum }
         }
       }
     }
   }, nil, lines)
-  if head != nil && !(head) && str.trim(js(centry, "summary", "")) != "" {
+  if head != nil && !(head) && want != "" {
     let _ = deps_warn(deps, "legacy pre-compaction snapshot ignored")
     false
   } else { true }

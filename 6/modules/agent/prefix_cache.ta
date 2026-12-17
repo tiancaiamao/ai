@@ -261,12 +261,6 @@ pub fn tail_after(n, lst) {
   if n <= 0 { lst } else { match lst { nil -> nil; cons(_, rest) -> tail_after(n - 1, rest) } }
 }
 
-// common_prefix: 两个指纹共享的前导消息条数（compact 请求用：它没有 loop 的
-// 上一请求指纹，只能拿会话快照比，compare 的 lcp 不导出）。
-pub fn common_prefix(prev : Fingerprint, curr : Fingerprint) {
-  lcp(message_hashes(prev), message_hashes(curr))
-}
-
 // verdict_text 之前的初始化哨兵；St 在首个请求前用它，随后由 compare 覆盖。
 pub fn empty_verdict() -> Verdict {
   Verdict("cold_start", -1, false, 0, 0, false, false, false, "")

@@ -445,7 +445,7 @@ attach，`session/load` 被拒（`cannot load session while a prompt is in fligh
 实现要点：
 - `6/modules/trace/types.ta`：`digest_fields_with` 保留 caller 塞的 `prefix_*`/`prev_messages`/`dropped_messages`/`delta_messages`（只从 norm 里摘掉 `json` 与 `delta`），`attach_delta` + `fit_utf8` + `delta_emit_chars()`/`event_bytes_budget()`；`compact_text` 注释修正（`sha16` 与 blob 名**不同源**，不能按条回查）。
 - `6/modules/llm/providers.ta`：新增 `encode_messages(api, messages)`（只编码 messages 数组，与 `encode_request` 同一条路）。
-- `6/modules/agent/prefix_cache.ta`：新增 `shared_count`/`prev_count`/`tail_after`/`common_prefix`（`Verdict` 结构不动）。
+- `6/modules/agent/prefix_cache.ta`：新增 `shared_count`/`prev_count`/`tail_after`（`Verdict` 结构不动）。
 - `6/modules/agent/loop.ta`：`send_request` 在 digest 路径调 `request_delta_fields`（`prefix_reason`/`prefix_hit`/`prefix_shared`/`prev_messages`/`dropped_messages`/`delta_messages`/`delta`）。
 - `6/src/deps.ta`：`compact_delta_fields` + `encoded_lcp`；`compact_request_json`/`llm_text_once_traced`/`summary_answer` 增参（`prevMsgs`/`ctx_build`/`system`）。
 - 文档：`docs/modules/08-trace.md` R8.13b。
