@@ -289,8 +289,10 @@ UI 不能展示一份「已加载」却没进 agent 的历史（D7）。
 ## 14. W3-4c：`session/load` replay 的终态判定（D24）
 
 UI replay 从消息尾部倒着找第一个可见业务消息；`stop` / `end_turn` / `length`
-视为该 turn 已收尾，`tool_calls` / `toolUse` 仅在 `acp_dangling_calls` 找不到悬挂
-工具调用时收尾；遇到 `user` 仍判未收尾。收尾时在历史末尾追加一条合成
+视为该 turn 已收尾（**第八轮修正**），`tool_calls` / `toolUse` 一律**不**收尾——WAL 里
+`assistant(tool_calls)` 后接 `toolResult` 正是下一个 LLM 调用还没发生的在飞快照，
+旧裁定（无悬挂即收尾）会让 `watch --follow` 在 turn 仍在跑时收到合成 `_turn_end`、
+打印 `ai: turn complete` 并 exit 0；遇到 `user` 仍判未收尾。收尾时在历史末尾追加一条合成
 `HistoryTurnEnd("done")` → `_turn_end`（形状沿用 live 事件，`_meta.success=true`）。
 **非等价、ai6 推导**：原版 `replayHistory` 不合成 `_turn_end`
 （`/Users/genius/project/ai/pkg/protocol/acp.go:350-410`），此帧只为 ai6

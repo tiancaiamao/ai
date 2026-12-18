@@ -7,7 +7,6 @@
     "home": "/home/ai6-append",
     "sessionId": "s-append-order",
     "now": "2026-11-21T00:00:00Z",
-    "snapshotInterval": -1,
     "appends": [
       {
         "etype": "msg",

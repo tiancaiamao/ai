@@ -812,7 +812,11 @@ fn run_slash_reply_path() {
   let read = fn(target) { let _ = send(conn, S4ReadReq(target)); 0 }
   let write = fn(line) { let _ = send(rec, S4Write(line)); 0 }
   let commands = fn() { [acp.Command("help", "Show help"), acp.Command("env", "env view")] }
-  let load_history = fn(sid) { let _ = send(rec, S4Call("history", sid)); [acp.HistoryUser("old user")] }
+  // I-1：Runtime.history 交付已编码帧（物化在短命 worker 内）。
+  let load_history = fn(sid) {
+    let _ = send(rec, S4Call("history", sid))
+    acp.frames(acp.replay(sid, [acp.HistoryUser("old user")]))
+  }
   let start_turn = fn(_sid, text, _sink) {
     let _ = send(rec, S4Call("start_turn", text))
     spawn(fn { receive { _ -> 0 } })
@@ -940,7 +944,8 @@ fn run_env_command_path() {
   let commands_menu = fn() { [acp.Command("env", "Set or inspect environment variables injected into bash")] }
   let rt = acp_server_mod.Runtime(fn() { let _ = send(rec, S4Call("new_session", "")); "sess-1" },
     fn() { nil }, commands_menu, fn(sid) { sid == "sess-1" },
-    fn(_sid) { [acp.HistoryUser("old user")] },
+    // I-1：Runtime.history 交付已编码帧。
+    fn(sid) { acp.frames(acp.replay(sid, [acp.HistoryUser("old user")])) },
     fn(sid, _sink) { let _ = send(rec, S4Call("hydrate", sid)); true },
     fn(_sid, _text, _sink) { let _ = send(rec, S4Call("start_turn", "")); spawn(fn { receive { _ -> 0 } }) },
     fn(_a) { 0 }, fn(_a, _t, _s) { 0 }, fn(_i, v) { v },

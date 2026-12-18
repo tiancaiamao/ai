@@ -74,7 +74,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 
 
 - **R7.2** 必填 flag：`--id-file`；`--role` 默认 `coder`；`--input-file` 缺失时从 stdin 读 prompt；`--name` 默认取 id 前 8 位。
-- **R7.3** `--pretty`、`--timeout` 等现有 flag 必须被解析且不报错；`--pretty` 可只影响文本缩进。
+- **R7.3** `--pretty`、`--timeout` 等现有 flag 必须被解析且不报错；`--pretty` 把流渲染成原版同款对话文本（`modules/acp/client.ta` 的 `pretty_of_line`/`render_step`：`user:`/`assistant:`/`thinking:`/`tool: <name> start|done|error`/`ctl: ai: turn complete`，样式对齐 `subcommand/run/watch_model.go:414,561-589`），`--summary` 只留最终文本；**I-3** 起不再忽略。
 - **R7.4** 控制协议每条消息是一行 JSON：请求 `{"id":n,"method":...,"params":...}`，成功 `{"id":n,"result":...}`，错误 `{"id":n,"error":{"code":"unknown_method","message":"..."}}`，推送 `{"method":"update","params":{"event":<TurnEvent>,"seq":n}}`。未知 method 回错误但**不关闭连接**。
 - **R7.5** `prompt` → `enqueue(agent, p)`；`wait=true` 的 `send` 等到下一条 `TurnEnd(reason=done|error|max_turns)` 才返回，期间收到的事件不影响等待。
 - **R7.6** `cancel` → `cancel(agent)`；不改变已缓存事件。
@@ -141,7 +141,7 @@ fn release_slot(reg: Registry, id: String) -> Unit
 | R7.1 | `ctl/serve-idfile`, `ctl/serve-port-exhausted`, `ctl/no-tmux-dependency`, `ctl/no-run-limit` |
 
 | R7.2 | `ctl/serve-input-file` |
-| R7.3 | `ctl/flags` |
+| R7.3 | `ctl/flags`, `acp/client-render`（`tests/acp_client_test.ta#case_render_pretty`/`case_render_summary`/`case_render_turn_error`） |
 | R7.4 | `ctl/protocol-unknown` |
 | R7.5 | `ctl/send-wait` |
 | R7.6 | `ctl/protocol-cancel` |

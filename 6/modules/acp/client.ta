@@ -345,25 +345,26 @@ fn finish_watch(deps, c, timer_ms, code, printed) {
 // ---- watch actor：load 回放 → follow 实时 update；退出码沿用 ctl/client 的 ADT ----
 
 
-fn watch_finish(deps, c, timer_ms, follow, seq, code, printed) {
+fn watch_finish(deps, c, timer_ms, follow, seq, code, printed, r) {
   // W3-2：watch 结束在 stderr 输出 __seq 单行（watch_model.go:652 followWatch 末尾）。__seq
   // 取已输出最后一行的序号（= 下一待发序号 - 1），不每行输出（契约 C8/D5/D9）。
+  let _ = render_end(deps, r)
   let _ = ctl.ops_warn(ctl.deps_ops(deps), str.concat("__seq:", str.from_int(seq - 1)))
   let p = finish_watch(deps, c, timer_ms, code, printed)
-  watch_loop(deps, c, follow, timer_ms, seq, p, code, true, true)
+  watch_loop(deps, c, follow, timer_ms, seq, p, code, true, true, render_raw())
 }
 
-fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) {
+fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r) {
     receive {
         AcpStart(sid) -> {
       let write = fn(frame) { conn.write_line(c, frame) }
       if write(load_line(LOAD_REQUEST_ID, sid)) != 0 {
         let _ = ctl.ops_warn(ctl.deps_ops(deps), write_error_text("session/load"))
-        watch_finish(deps, c, timer_ms, follow, seq, 1, printed)
+        watch_finish(deps, c, timer_ms, follow, seq, 1, printed, r)
       } else {
         let read = conn.read_line(c)
         let _ = read(self())
-        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
       }
     }
     conn.Line(line) -> {
@@ -371,13 +372,15 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
       let read = conn.read_line(c)
       let _ = read(self())
       if done {
-        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
       } else if is_result_for(line, LOAD_REQUEST_ID) {
-        // load result 之前的 update 都是历史回放；不 follow 时到此停止。
+                // load result 之前的 update 都是历史回放；不 follow 时到此停止。
         if follow {
-          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true)
+          // summary：回放结束也提交一次「最终文本」（原版 stopOnReplay 分支）。
+          let r_commit = render_commit(r)
+          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true, r_commit)
         } else {
-          watch_finish(deps, c, timer_ms, follow, seq, 0, printed)
+          watch_finish(deps, c, timer_ms, follow, seq, 0, printed, r)
         }
       } else if is_error_for(line, LOAD_REQUEST_ID) {
         // 对齐原版 followWatch（Go subcommand/run/watch_model.go:626-633）：load 失败
@@ -385,22 +388,25 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
         // 不再以 exit 2 结束（exit 2 只留给 --timeout 到期）。
         let _ = ctl.ops_warn(ctl.deps_ops(deps), replay_failed_text(error_message(line)))
         if follow {
-          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true)
+          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true, r)
         } else {
           // 非 follow 只有回放一种输出：回放拿不到就是没拿到状态，以 1 结束
           // （原版 ACP 客户端无此路径，非等价，登记 tests/ORIGIN.md）。
-          watch_finish(deps, c, timer_ms, follow, seq, 1, printed)
+          watch_finish(deps, c, timer_ms, follow, seq, 1, printed, r)
         }
       } else {
-        match map_update(line, seq, replay_done == false) {
+                match map_update(line, seq, replay_done == false) {
           Mapped(lines, turn_end) -> {
-            let next = emit_lines(deps, lines, printed)
+            let r2 = render_step(deps, r, line)
+            // --pretty/--summary：只渲染可读文本；事件行仍照原样记账（__seq 水位不变）。
+            let next = if render_on(r2) { count_lines(lines, printed) }
+              else { emit_lines(deps, lines, printed) }
             let next_seq = seq + list.length(lines)
             if turn_end {
               watch_finish(deps, c, timer_ms, follow, next_seq,
-                watch_exit_code(reason_of(lines, "")), next)
+                watch_exit_code(reason_of(lines, "")), next, r2)
             } else {
-              watch_loop(deps, c, follow, timer_ms, next_seq, next, code, false, replay_done)
+              watch_loop(deps, c, follow, timer_ms, next_seq, next, code, false, replay_done, r2)
             }
           }
         }
@@ -408,36 +414,361 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done) 
     }
     ctlclient.ClientTick -> {
       if done {
-        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
-      } else { watch_finish(deps, c, timer_ms, follow, seq, 2, printed) }
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
+      } else { watch_finish(deps, c, timer_ms, follow, seq, 2, printed, r) }
     }
     ctlclient.ClientDisconnect -> {
       if done {
-        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
-      } else { watch_finish(deps, c, timer_ms, follow, seq, 1, printed) }
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
+      } else { watch_finish(deps, c, timer_ms, follow, seq, 1, printed, r) }
     }
     // W15-fix4：finish_watch 已 conn.close，pump 的 EOF 会投 'eof 进本 actor 邮箱；
     // receive 无 catch-all（未识别消息永久滞留），'eof 卡队首会让主进程收尾的
     // FetchClient 永远得不到应答——CLI 进程悬挂直至外层超时强杀（exit=1 假象，
     // 冷 watch 竞态必输）。连接已关，'eof 只需吞掉，probe 应答语义不变。
-    'eof -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+    'eof -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     ctlclient.FetchClient(reply) -> {
       let _ = send(reply, ctlclient.ClientReply(
         ctlclient.WatchResult(code : code, printed : list.reverse(printed))))
-      watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+      watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     }
     ctlclient.ClientDoneProbe(reply) -> {
       let _ = send(reply, ctlclient.ClientDoneReply(done))
-      watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+      watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     }
-    _ -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done)
+    _ -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
   }
 }
 
+// ---- I-3：--pretty / --summary 渲染 ----
+// 对齐原版 `ai watch --follow [--pretty|--summary]`
+// （subcommand/run/watch_model.go:696-760 + tui.ParseACPUpdate / prettyEvent）。
+// 渲染状态贯穿 watch_loop，不另起 printer actor：收尾不需要 flush 屏障，
+// 也就不会为了等屏障吞掉 FetchClient（那会让主进程悬挂）。
+
+pub type PrettyEvent {
+  PText(role : String, text : String)
+  PTool(text : String)
+  PMeta(text : String)
+  // PEnd：_turn_end——summary 模式在这里把本轮 assistant 文本提交为「最终文本」。
+  PEnd(text : String)
+  PNone
+}
+
+pub type WatchRender {
+  WatchRender(pretty : Bool, summary : Bool, block : String, buf : String, sum : String,
+    last : String)
+}
+
+pub fn render_raw() { WatchRender(false, false, "", "", "", "") }
+
+pub fn render_new(pretty, summary) { WatchRender(pretty, summary, "", "", "", "") }
+
+fn render_on(r) {
+  match r { WatchRender(pretty, summary, _, _, _, _) -> pretty || summary }
+}
+
+fn render_summary(r) {
+  match r { WatchRender(_, summary, _, _, _, _) -> summary }
+}
+
+fn render_pretty_of(r) { match r { WatchRender(pretty, _, _, _, _, _) -> pretty } }
+fn render_block(r) { match r { WatchRender(_, _, block, _, _, _) -> block } }
+fn render_buf(r) { match r { WatchRender(_, _, _, buf, _, _) -> buf } }
+fn render_sum(r) { match r { WatchRender(_, _, _, _, sum, _) -> sum } }
+fn render_last(r) { match r { WatchRender(_, _, _, _, _, last) -> last } }
+
+fn render_state(r, block, buf, sum, last) {
+  WatchRender(render_pretty_of(r), render_summary(r), block, buf, sum, last)
+}
+
+// render_commit：summary 模式的「本轮结束」提交（原版 followWatchSummaryWithReason：
+// 回放结束与 _turn_end 两处都把 current 提交成 last）。
+pub fn render_commit(r) {
+  let sum = render_sum(r)
+  if str.length(sum) == 0 { r }
+  else { render_state(r, render_block(r), render_buf(r), "", sum) }
+}
+
+fn print_out(deps, text) {
+  let _ = ctl.deps_output(deps)(text)
+  0
+}
+
+fn print_warn(deps, text) {
+  let _ = ctl.ops_warn(ctl.deps_ops(deps), text)
+  0
+}
+
+fn render_out(deps, r, text) {
+  if render_summary(r) { 0 } else { print_out(deps, text) }
+}
+
+fn render_warn(deps, r, text) {
+  if render_summary(r) { 0 } else { print_warn(deps, text) }
+}
+
+pub fn render_kind(block) {
+  if block == "" { "" }
+  else if block == "thinking" { "thinking" }
+  else if block == "tool" { "tool" }
+  else { "text" }
+}
+
+// render_blank：块切换的空行（原版：kind 变化且上一块不是 tool 时补空行；
+// assistant → user 的角色切换也补一行，见 watch_model.go:721-730）。
+fn render_blank(deps, r, prev_block, new_block) {
+  if prev_block == "" { 0 }
+  else if render_kind(prev_block) != render_kind(new_block) {
+    if render_kind(prev_block) == "tool" { 0 } else { render_out(deps, r, "") }
+  } else if new_block == "text:user" { render_out(deps, r, "") }
+  else { 0 }
+}
+
+fn render_flush(deps, r, buf) {
+  if str.length(buf) == 0 { 0 } else { render_out(deps, r, buf) }
+}
+
+pub fn pretty_trunc(s, max_len) {
+  if str.length(s) <= max_len { s }
+  else if max_len <= 3 { str.substr(s, 0, max_len) }
+  else { str.concat(str.substr(s, 0, max_len - 3), "...") }
+}
+
+fn pretty_json_text(v) {
+  if json.is_string(v) { json.string_value(v) }
+  else if json.is_int(v) { str.from_int(json.int_value(v)) }
+  else { json.write(v) }
+}
+
+fn pretty_join(parts, acc) {
+  match parts {
+    nil -> acc
+    cons(one, rest) -> pretty_join(rest,
+      if str.length(acc) == 0 { one } else { str.concat(acc, str.concat(" ", one)) })
+  }
+}
+
+// 原版 formatToolArgs（tui/event_parser.go:477）：只挑这几个键，`key=value` 空格连接。
+fn pretty_tool_detail(u) {
+  let args = json.object_get(u, "rawInput")
+  if json.is_object(args) {
+    let parts = list.foldl(fn(acc, k) {
+      let v = json.object_get(args, k)
+      if present(v) {
+        list.append(acc, [str.concat(k, str.concat("=", pretty_json_text(v)))])
+      } else { acc }
+    }, nil, ["path", "file", "command", "pattern", "query", "url"])
+    pretty_join(parts, "")
+  } else { "" }
+}
+
+fn pretty_text_event(role, text) {
+  if str.length(text) == 0 { PNone } else { PText(role, text) }
+}
+
+fn pretty_compaction(meta) {
+  let status = js(meta, "status", "")
+  let info = json.object_get(meta, "info")
+  let auto = json.object_get(info, "auto")
+  let label = if json.is_bool(auto) && json.bool_value(auto) { "auto-compaction" }
+    else { "compaction" }
+  let before = jint(info, "before", 0)
+  let head = str.concat("ai: ", label)
+  if status == "start" {
+    if before > 0 {
+      str.concat(head, str.concat(" started (", str.concat(str.from_int(before), " messages)")))
+    } else { str.concat(head, " started") }
+  } else {
+    let err_text = js(info, "error", "")
+    let after = jint(info, "after", 0)
+    if err_text != "" {
+      str.concat(head, str.concat(" failed: ", err_text))
+    } else if before > 0 && after > 0 {
+      str.concat(head, str.concat(" done (", str.concat(str.from_int(before),
+        str.concat(" -> ", str.concat(str.from_int(after), " messages)")))))
+    } else { str.concat(head, " done") }
+  }
+}
+
+fn pretty_delay_text(ns) {
+  if ns >= 1000000000 {
+    let tenths = ns / 100000000
+    str.concat(str.from_int(tenths / 10), str.concat(".", str.concat(
+      str.from_int(tenths - (tenths / 10) * 10), "s")))
+  } else {
+    str.concat(str.from_int((ns + 500000) / 1000000), "ms")
+  }
+}
+
+fn pretty_retry(meta) {
+  let attempt = jint(meta, "attempt", 0)
+  if attempt <= 0 { PNone } else {
+    let max_retries = jint(meta, "maxRetries", 0)
+    let error_type = js(meta, "errorType", "")
+    let label = if str.length(error_type) == 0 { "unknown" } else { error_type }
+    let base = str.concat("ai: LLM retry ", str.concat(str.from_int(attempt),
+      str.concat("/", str.concat(str.from_int(max_retries), str.concat(" (",
+        str.concat(label, str.concat(", waiting ",
+          str.concat(pretty_delay_text(jint(meta, "delay", 0)), ")"))))))))
+    let err_text = js(meta, "error", "")
+    if err_text == "" { PMeta(base) }
+    else { PMeta(str.concat(base, str.concat(": ", pretty_trunc(err_text, 120)))) }
+  }
+}
+
+fn pretty_turn_end(meta) {
+  let reason = js(meta, "reason", "")
+  let err_text = js(meta, "error", "")
+  let success = json.object_get(meta, "success")
+  let failed = reason == "error" || (str.length(reason) == 0 &&
+    (str.length(err_text) > 0 || (json.is_bool(success) && json.bool_value(success) == false)))
+  if failed {
+    if str.length(err_text) > 0 {
+      PEnd(str.concat("ai: turn ended with error: ", err_text))
+    } else { PEnd("ai: turn ended with error") }
+  } else { PEnd("ai: turn complete") }
+}
+
+fn pretty_of_update(u) {
+  let kind = js(u, "sessionUpdate", "")
+  if kind == "agent_message_chunk" {
+    pretty_text_event("assistant", content_text(u))
+  } else if kind == "agent_thought_chunk" {
+    pretty_text_event("thinking", content_text(u))
+  } else if kind == "user_message_chunk" {
+    pretty_text_event("user", content_text(u))
+  } else if kind == "tool_call" {
+    let title = js(u, "title", "")
+    let detail = pretty_tool_detail(u)
+    let base = str.concat("tool: ", str.concat(title, " start"))
+    if detail == "" { PTool(base) }
+    else { PTool(str.concat(base, str.concat(" (", str.concat(detail, ")")))) }
+  } else if kind == "tool_call_update" {
+    // 原版只认 "failed"/"completed"；ta server 用的是 "error"/"completed"
+    // （modules/acp/protocol.ta tool_call_update），"error"/"cancelled" 归一到失败分支。
+    let title = js(u, "title", "")
+    let status = js(u, "status", "")
+    let text = tool_output(u)
+    if status == "failed" || status == "error" || status == "cancelled" {
+      PTool(str.concat("tool: ", str.concat(title,
+        str.concat(" error: ", pretty_trunc(text, 200)))))
+    } else if status == "completed" {
+      PTool(str.concat("tool: ", str.concat(title, " done")))
+    } else if str.length(text) == 0 {
+      PTool(str.concat("tool: ", title))
+    } else { PTool(str.concat("tool: ", str.concat(title, str.concat(": ", text)))) }
+  } else if kind == "_compaction" {
+    PMeta(pretty_compaction(json.object_get(u, "_meta")))
+  } else if kind == "_error" {
+    let err_text = js(json.object_get(u, "_meta"), "error", "")
+    if str.length(err_text) == 0 { PMeta("ai: error: unknown error") }
+    else { PMeta(str.concat("ai: error: ", err_text)) }
+  } else if kind == "_llm_retry" {
+    pretty_retry(json.object_get(u, "_meta"))
+  } else if kind == "_loop_guard" {
+    let reason = js(json.object_get(u, "_meta"), "reason", "")
+    if str.length(reason) == 0 { PMeta("ai: loop guard triggered: unknown") }
+    else { PMeta(str.concat("ai: loop guard triggered: ", reason)) }
+  } else if kind == "_tool_call_recovery" {
+    let meta = json.object_get(u, "_meta")
+    let reason = js(meta, "reason", "")
+    let text = if str.length(reason) == 0 { "malformed tool-call markup" } else { reason }
+    let attempt = jint(meta, "attempt", 0)
+    if attempt > 0 {
+      PMeta(str.concat("ai: recovered malformed tool call (attempt ",
+        str.concat(str.from_int(attempt), str.concat("): ", pretty_trunc(text, 220)))))
+    } else {
+      PMeta(str.concat("ai: recovered malformed tool call: ", pretty_trunc(text, 220)))
+    }
+  } else if kind == "_turn_end" {
+    pretty_turn_end(json.object_get(u, "_meta"))
+  } else { PNone }
+}
+
+pub fn pretty_of_line(line) {
+  match json.try_parse(str.trim(line)) {
+    result.Err(_) -> PNone
+    result.Ok(v) -> {
+      if js(v, "method", "") != "session/update" { PNone }
+      else { pretty_of_update(json.object_get(json.object_get(v, "params"), "update")) }
+    }
+  }
+}
+
+// render_step：吃一行 ACP 帧，打印它渲染出的行，返回新状态。
+pub fn render_step(deps, r, line) {
+  let block = render_block(r)
+  let buf = render_buf(r)
+  let sum = render_sum(r)
+  let last = render_last(r)
+  if render_on(r) == false { r } else {
+    match pretty_of_line(line) {
+      PNone -> r
+      PText(role, text) -> {
+        let next_block = if role == "thinking" { "thinking" } else { str.concat("text:", role) }
+        let next_sum = if role == "assistant" { str.concat(sum, text) } else { sum }
+        if next_block == block {
+          render_state(r, block, str.concat(buf, text), next_sum, last)
+        } else {
+          let _ = render_flush(deps, r, buf)
+          let _ = render_blank(deps, r, block, next_block)
+          let prefix = if role == "user" { "user: " } else { "" }
+          render_state(r, next_block, str.concat(prefix, text), next_sum, last)
+        }
+      }
+      PTool(text) -> {
+        let _ = render_flush(deps, r, buf)
+        let _ = render_blank(deps, r, block, "tool")
+        let _ = render_out(deps, r, str.concat("  ", text))
+        render_state(r, "tool", "", sum, last)
+      }
+      PMeta(text) -> {
+        let _ = render_flush(deps, r, buf)
+        let _ = render_warn(deps, r, text)
+        render_state(r, "", "", sum, last)
+      }
+      PEnd(text) -> {
+        let _ = render_flush(deps, r, buf)
+        let _ = render_warn(deps, r, text)
+        let next_last = if str.length(sum) == 0 { last } else { sum }
+        render_state(r, "", "", "", next_last)
+      }
+    }
+  }
+}
+
+// render_end：收尾落盘。--summary 只吐最终 assistant 文本（原版 followWatchSummary）。
+// 取文本优先级对齐原版 `followWatchSummaryWithReason`（watch_model.go:824-836）：
+// 未 ended（--timeout 到期 / 断流）打 **current**（本轮正在收的文本），current 空才回退
+// last；ended（_turn_end / load result）时本轮文本已由 PEnd / render_commit 提交进 last、
+// sum 已清空 → 自然落到 last。ta 的 sum 即原版 currentAssistantText、last 即
+// lastAssistantText。旧的 last-first 写法在「上一轮已提交、本轮超时」时会打印上一轮的
+// 陈旧文本（假答案）。
+pub fn render_end(deps, r) {
+  if render_summary(r) {
+    let sum = render_sum(r)
+    let text = str.trim(if str.length(sum) > 0 { sum } else { render_last(r) })
+    if str.length(text) > 0 { print_out(deps, text) } else { 0 }
+  } else {
+    render_flush(deps, r, render_buf(r))
+  }
+}
+
+// count_lines：只记账不打印（pretty 模式仍按事件行数推进 __seq 水位）。
+fn count_lines(lines, printed) {
+  list.foldl(fn(acc, line) { cons(line, acc) }, printed, lines)
+}
 pub fn watch(c, sid, follow, timeout, deps, from_seq) {
+  watch_render(c, sid, follow, timeout, deps, from_seq, false, false)
+}
+
+// I-3：--pretty / --summary 走同一 watch actor（渲染状态随消息推进，收尾即落盘）。
+pub fn watch_render(c, sid, follow, timeout, deps, from_seq, pretty, summary) {
   let timer_ms = ctlclient.timeout_ms(timeout)
+  let r0 = render_new(pretty, summary)
   let observer = spawn(fn {
-    watch_loop(deps, c, follow, timer_ms, from_seq + 1, nil, 0, false, false)
+    watch_loop(deps, c, follow, timer_ms, from_seq + 1, nil, 0, false, false, r0)
   })
   let _ = send(observer, AcpStart(sid))
   if timer_ms > 0 {

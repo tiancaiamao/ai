@@ -169,8 +169,7 @@ fn run_counter(v, path) {
 
 fn field_event(input) {
   let unit = js(input, "unit", "x")
-  let raw = str.join(list.map(fn(_) { unit },
-    list.range(0, ji(input, "length", 0))), "")
+  let raw = rep(ji(input, "length", 0), unit)
   types.event(js(input, "ts", ""), js(input, "name", ""), js(input, "phase", ""),
     js(input, "traceId", ""), js(input, "spanId", ""),
     js(input, "parentSpanId", ""), js(input, "category", ""),
@@ -230,12 +229,6 @@ fn digest_first(msgs) {
   if list.length(msgs) > 0 { list.nth(msgs, 0) } else { json.JObj(dict.str_new()) }
 }
 
-fn digest_last(msgs) {
-  if list.length(msgs) > 0 {
-    list.nth(msgs, list.length(msgs) - 1)
-  } else { json.JObj(dict.str_new()) }
-}
-
 fn str_sha(text) {
   match sha256.digest(text) {
     option.Some(d) -> d
@@ -245,6 +238,10 @@ fn str_sha(text) {
 
 // R8.13（修订）：超预算请求体 → 结构化摘要（无 json / 无 truncated，且落在事件预算内）；
 // 追加一条 message 的相邻请求 → 首尾摘要可按 sha 定位变化；小请求体仍逐字保存。
+// R8.13（第七轮）：超预算请求体 → 摘要只剩「指针 + 形状 + 前缀关系 + delta」。
+// 全文在 json_blob（内容寻址旁路文件）里，读侧 tools/perfetto_view.py 摊成 perfetto
+// args；事件里不再存 messages 窗口 / transcript / head / messages_omitted——那是同一份
+// 数据存两遍（`messages` 的 16×{bytes,sha256,preview} 还要在写侧白算 16 次 sha256）。
 fn run_request_digest(v, path) {
   let input = input_of(v)
   let e = expect_of(v)
@@ -253,17 +250,11 @@ fn run_request_digest(v, path) {
   let big = req_body(model, ji(input, "message_count", 0), chars, ji(input, "tool_count", 0))
   let big_ev = req_event(input, big)
   let f = json.object_get(payload(big_ev), "fields")
-  let msgs = json.array_items(json.object_get(f, "messages"))
-  let first = digest_first(msgs)
-  let last = digest_last(msgs)
   let tools = json.array_items(json.object_get(f, "tools"))
   let first_tool = digest_first(tools)
-  let head = js(f, "head", "")
-  let first_head = js(first, "head", "")
   let fields_text = json.write(json.JObj(types.normalize_fields(types.fields(big_ev))))
   let more = req_body(model, ji(input, "message_count", 0) + 1, chars, ji(input, "tool_count", 0))
   let gf = json.object_get(payload(req_event(input, more)), "fields")
-  let gmsgs = json.array_items(json.object_get(gf, "messages"))
   let small = req_body(model, ji(input, "small_message_count", 0),
     ji(input, "small_message_chars", 0), ji(input, "small_tool_count", 0))
   let sf = json.object_get(payload(req_event(input, small)), "fields")
@@ -272,20 +263,6 @@ fn run_request_digest(v, path) {
     vec_int(v, path, "body bytes", ji(f, "body_bytes", -1), ji(e, "body_bytes", -2)) +
     vec_str(v, path, "body sha256", js(f, "body_sha256", ""), js(e, "body_sha256", "")) +
     vec_int(v, path, "message count", ji(f, "message_count", -1), ji(e, "message_count", -2)) +
-    vec_int(v, path, "message digests len", list.length(msgs), ji(e, "messages_len", -1)) +
-    vec_int(v, path, "messages omitted", ji(f, "messages_omitted", -1),
-      ji(e, "messages_omitted", -2)) +
-    vec_int(v, path, "first index", ji(first, "index", -1), ji(e, "first_index", -2)) +
-    vec_int(v, path, "last index", ji(last, "index", -1), ji(e, "last_index", -2)) +
-    vec_str(v, path, "first role", js(first, "role", ""), js(e, "first_role", "")) +
-    vec_int(v, path, "first bytes", ji(first, "bytes", -1), ji(e, "first_bytes", -2)) +
-    vec_str(v, path, "first sha256", js(first, "sha256", ""), js(e, "first_sha256", "")) +
-    vec_int(v, path, "first head chars", str.char_length(first_head),
-      ji(e, "first_head_chars", -1)) +
-    vec_bool(v, path, "first head prefix",
-      starts_with(first_head, js(e, "first_head_prefix", "")), true) +
-    vec_int(v, path, "head chars", str.char_length(head), ji(e, "head_chars", -1)) +
-    vec_bool(v, path, "head prefix", starts_with(head, js(e, "head_prefix", "")), true) +
     vec_int(v, path, "tools len", list.length(tools), ji(e, "tools_len", -1)) +
     vec_int(v, path, "tool count", ji(f, "tool_count", -1), ji(e, "tool_count", -2)) +
     vec_str(v, path, "first tool",
@@ -294,6 +271,14 @@ fn run_request_digest(v, path) {
     vec_bool(v, path, "json dropped", present(f, "json"), jb(e, "has_json", true)) +
     vec_bool(v, path, "truncated absent", present(f, "truncated"),
       jb(e, "has_truncated", true)) +
+    // 第七轮：这三种「事件里再存一份可读/可 diff 的副本」都没有了
+    vec_bool(v, path, "messages window is gone", present(f, "messages"),
+      jb(e, "has_messages", true)) +
+    vec_bool(v, path, "messages_omitted is gone", present(f, "messages_omitted"),
+      jb(e, "has_messages_omitted", true)) +
+    vec_bool(v, path, "head is gone", present(f, "head"), jb(e, "has_head", true)) +
+    vec_bool(v, path, "transcript is gone", present(f, "transcript"),
+      jb(e, "has_transcript", true)) +
     vec_bool(v, path, "digest within event budget",
       str.length(fields_text) <= ji(e, "fields_bytes_max", 0), true) +
     vec_int(v, path, "append message count", ji(gf, "message_count", -1),
@@ -302,14 +287,6 @@ fn run_request_digest(v, path) {
       ji(e, "append_body_bytes", -2)) +
     vec_str(v, path, "append body sha256", js(gf, "body_sha256", ""),
       js(e, "append_body_sha256", "")) +
-    vec_int(v, path, "append last index", ji(digest_last(gmsgs), "index", -1),
-      ji(e, "append_last_index", -2)) +
-    vec_str(v, path, "append last sha256", js(digest_last(gmsgs), "sha256", ""),
-      js(e, "append_last_sha256", "")) +
-    vec_str(v, path, "append first sha256", js(digest_first(gmsgs), "sha256", ""),
-      js(e, "append_first_sha256", "")) +
-    vec_int(v, path, "append messages omitted", ji(gf, "messages_omitted", -1),
-      ji(e, "append_messages_omitted", -2)) +
     vec_int(v, path, "small body bytes kept verbatim", str.length(small_json),
       ji(e, "small_body_bytes", -1)) +
     vec_str(v, path, "small body sha256", str_sha(small_json),
@@ -481,7 +458,19 @@ fn run_toggle(v, path) {
 // off >= total 才装得下 → total > 32768（环的一半，含 16 字节记录头）会被
 // enqueue 按概率丢弃。这里钉住 types.to_payload 的最坏情况：fields 恰好吃满
 // max_event_bytes 时 payload 不得越过 max_payload_bytes()。
-fn rep(n, unit) { str.join(list.map(fn(_) { unit }, list.range(0, n)), "") }
+// rep 折半拼接，不用 list.range(0, n) + list.map：1 MB 的字段要建 110 万个
+// pair，还按元素递归压栈（stack_floor 单调下移，把 heap 挤到 arena 一半以下），
+// 光 oversize-field 两个向量就吃掉 50 MB；trace 测试因此一直贴着
+// TA_ACTOR_HEAP=128 MB 的边缘，摘要里多几千字节就 'oom。
+fn rep(n, unit) {
+  if n <= 0 { "" } else {
+    if n == 1 { unit } else {
+      let half = rep(n / 2, unit)
+      let twice = str.concat(half, half)
+      if n - n / 2 > n / 2 { str.concat(twice, unit) } else { twice }
+    }
+  }
+}
 
 // ring_fields：序列化恰好 n 字节的 fields。每字段 `"kNNNN":"<len 个 x>"` 加分隔
 // 逗号固定占 11 字节，加花括号 2 → 总字节 = 1 + 11k + Σlen，余数补在末字段的值上。
@@ -534,6 +523,65 @@ fn run_ring_safe_payload(v, path) {
       jb(e, "truncated_over_budget", false))
 }
 
+// 第三轮：delta 字段（loop 的 request_delta_fields / deps 的 compact_delta_fields）
+// 在 digest 路径里必须原样可读：放得下逐字保留，放不下裁到剩余预算并带显式标记，
+// 且整条 fields 仍落在 max_event_bytes 内（绝不把 body 挤成 clipped）。
+fn delta_event(input, body, delta, shared) {
+  types.event(js(input, "ts", ""), "llm_request_json", "I", "s-delta", "sp-delta",
+    "", "llm", dict.str_from_list([
+      dict.Entry("bytes", json.JInt(str.length(body))),
+      dict.Entry("json", json.JStr(body)),
+      dict.Entry("prefix_reason", json.JStr("truncated")),
+      dict.Entry("prefix_hit", json.JBool(true)),
+      dict.Entry("prefix_shared", json.JInt(shared)),
+      dict.Entry("prev_messages", json.JInt(215)),
+      dict.Entry("curr_messages", json.JInt(153)),
+      dict.Entry("dropped_messages", json.JInt(215 - shared)),
+      dict.Entry("delta_messages", json.JInt(1)),
+      dict.Entry("delta", json.JStr(delta))]))
+}
+
+fn run_delta_fields() {
+  let v = json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr("trace/delta-fields"))]))
+  let path = "tests/trace_test.ta"
+  let input = json.JObj(dict.str_from_list([
+    dict.Entry("ts", json.JStr("1")), dict.Entry("name", json.JStr("llm_request_json")),
+    dict.Entry("phase", json.JStr("I")), dict.Entry("traceId", json.JStr("t")),
+    dict.Entry("spanId", json.JStr("sp")), dict.Entry("parentSpanId", json.JStr("")),
+    dict.Entry("category", json.JStr("llm"))]))
+  let body = req_body("m1", 40, 900, 0)
+  let small = "{\"role\":\"user\",\"content\":\"<agent:compact comment=\\\"DON'T ASK!\\\">\"}"
+  let ev1 = delta_event(input, body, small, 152)
+  let f1 = json.object_get(payload(ev1), "fields")
+  let big = rep(60000, "Z")
+  let ev2 = delta_event(input, body, big, 152)
+  let f2 = json.object_get(payload(ev2), "fields")
+  let d2 = js(f2, "delta", "")
+  let f5 = json.object_get(payload(delta_event(input, req_body("m1", 400, 900, 0), big, 0)),
+    "fields")
+  vec_bool(v, path, "body over budget goes digest", present(f1, "digest"), true) +
+    vec_bool(v, path, "body json dropped", present(f1, "json"), false) +
+    vec_str(v, path, "delta verbatim when it fits", js(f1, "delta", ""), small) +
+    vec_int(v, path, "prefix_shared kept", ji(f1, "prefix_shared", -1), 152) +
+    vec_str(v, path, "prefix_reason kept", js(f1, "prefix_reason", ""), "truncated") +
+    vec_bool(v, path, "prefix_hit kept", jb(f1, "prefix_hit", false), true) +
+    vec_int(v, path, "prev_messages kept", ji(f1, "prev_messages", -1), 215) +
+    vec_int(v, path, "dropped_messages kept", ji(f1, "dropped_messages", -1), 63) +
+    vec_bool(v, path, "oversize delta clipped",
+      str.length(d2) < str.length(big) && str.length(d2) > 0, true) +
+    vec_bool(v, path, "oversize delta keeps head",
+      starts_with(d2, "ZZZZZZZZZZ"), true) +
+        vec_bool(v, path, "oversize delta marked",
+      str.index_of(d2, " chars cut; full body in json_blob]") > 0, true) +
+    vec_bool(v, path, "fields within event budget",
+      str.length(json.write(json.JObj(types.normalize_fields(f2)))) <=
+        types.event_bytes_budget(), true) +
+    vec_bool(v, path, "big base fields within event budget",
+      str.length(json.write(json.JObj(types.normalize_fields(f5)))) <=
+        types.event_bytes_budget(), true)
+}
+
 fn run_vector(path, run) {
   let v = harness.load_vector(path)
   let shape = json.is_object(json.object_get(v, "input")) &&
@@ -568,7 +616,8 @@ fn main() {
     run_vector("tests/vectors/trace/cancel-turn-pair.json", run_ops) +
     run_vector("tests/vectors/trace/events-toggle.json", run_toggle) +
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
-    run_vector("tests/vectors/trace/perfetto-fields.json", run_events)
+    run_vector("tests/vectors/trace/perfetto-fields.json", run_events) +
+    run_delta_fields()
   if failures == 0 {
     print("trace: PASS (22 vectors)")
     0

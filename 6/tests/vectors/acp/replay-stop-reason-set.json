@@ -1,7 +1,7 @@
 {
   "id": "acp/replay-stop-reason-set",
   "module": "acp",
-  "source": "裁定 .pge/w3-decisions.md D24：终态 stop/end_turn/length 视为 turn 收尾；tool_calls/toolUse 仅当该 turn 无悬挂工具调用时收尾。原版 /Users/genius/project/ai/pkg/protocol/acp.go:350-410 replayHistory 不发 _turn_end；合成帧是 ai6 扩展（非等价、ai6 推导），沿用 W3-4a 的 _turn_end 形状。悬挂判定复用 src/main.ta acp_dangling_calls。",
+  "source": "裁定 .pge/w3-decisions.md D24（第八轮修正）：只有终态 stop/end_turn/length 视为 turn 收尾；tool_calls/toolUse 即便工具调用都已有结果也**不**收尾（WAL 里 assistant(tool_calls)+toolResult 正是在飞快照，旧裁定会让 watch --follow 假报 turn complete）。原版 /Users/genius/project/ai/pkg/protocol/acp.go:350-410 replayHistory 不发 _turn_end；合成帧是 ai6 扩展（非等价、ai6 推导），沿用 W3-4a 的 _turn_end 形状。",
   "normalize": [],
   "cases": [
     {
@@ -22,8 +22,8 @@
         ]},
         {"role": "toolResult", "toolCallId": "call-done", "toolName": "read", "content": [{"type": "text", "text": "MARKER"}]}
       ],
-      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "_turn_end", "available_commands_update"],
-      "turn_end": true
+      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "available_commands_update"],
+      "turn_end": false
     },
     {
       "id": "acp/replay-stop-reason/tool-use-no-dangling",
@@ -34,8 +34,8 @@
         ]},
         {"role": "toolResult", "toolCallId": "call-use-done", "toolName": "read", "content": [{"type": "text", "text": "MARKER"}]}
       ],
-      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "_turn_end", "available_commands_update"],
-      "turn_end": true
+      "expect_variants": ["user_message_chunk", "tool_call", "tool_call_update", "available_commands_update"],
+      "turn_end": false
     },
     {
       "id": "acp/replay-stop-reason/tool-calls-dangling",

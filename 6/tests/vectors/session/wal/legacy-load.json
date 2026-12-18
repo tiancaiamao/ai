@@ -1,7 +1,7 @@
 {
   "id": "session/wal/legacy-load",
   "module": "session",
-  "source": "实测 docs/upstream/top/session-format.md §历史语料；评测反馈 .pge/eval-A1.md 风险 3/4；规格推导 docs/design/session-and-resume.md §3.3、§9 A2/A3",
+  "source": "实测 docs/upstream/top/session-format.md §历史语料；评测反馈 .pge/eval-A1.md 风险 3/4；规格推导 docs/design/session-and-resume.md §3.3、§9 A2/A3；快照首条按 §5「压缩后的可见消息」用摘要消息（原 fixture 的普通消息不是真实写侧形状）",
   "normalize": [],
   "input": {
     "home": "/home/u",
@@ -16,11 +16,11 @@
       "{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"c1\",\"timestamp\":\"2026-11-21T00:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"after\"}]}}"
     ],
     "snapshotRef": "compactions/compaction_00001.jsonl",
-    "snapshot": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"snapshot\"}]}\n"
+    "snapshot": "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[Previous conversation summary]\\n\\nS\"}],\"timestamp\":0}\n"
   },
   "expect": {
     "messages": [
-      "snapshot",
+      "[Previous conversation summary]\n\nS",
       "after"
     ],
     "warnings": 1,

@@ -40,17 +40,25 @@ const max_event_bytes = 32000
 // 护栏向量 trace/ring-safe-payload 用这个值钉 to_payload。
 pub fn max_payload_bytes() { 32752 }
 
+// 事件 fields 的字节预算（max_event_bytes）；给测试和其它模块读。
+pub fn event_bytes_budget() { max_event_bytes }
 
-// P0-3：超预算请求体的摘要窗口。10000 字节 clip 会把 messages/tools 全丢掉
-// （226 KiB 请求只剩 system prompt 头），两次相邻请求无法 diff；改成结构化摘要
-// 后单条事件落在事件级预算内，且整条请求/每条消息都有稳定 sha。
-const digest_tag = "llm_request_v1"
-const digest_head_messages = 8
-const digest_tail_messages = 8
-const digest_message_head_chars = 120
+
+// P0-3 → 第七轮：超预算请求体的摘要只留**指针 + 形状 + 前缀关系 + delta**。
+// 10000 字节 clip 会把 messages/tools 全丢掉（226 KiB 请求只剩 system prompt 头），
+// 两次相邻请求无法 diff；改成结构化摘要后单条事件落在事件级预算内。
+// 正文全文在 json_blob（内容寻址旁路文件）里，读侧 tools/perfetto_view.py 把
+// messages[i] 摊成 perfetto args（R8.13c）——事件里再存一份窗口 sha256 / preview /
+// transcript 只是把同一份数据存两遍（用户驳回冗余）。v2 = 这份瘦身后的形态。
+const digest_tag = "llm_request_v2"
 const digest_tool_head_chars = 40
 const digest_max_tools = 64
-const digest_body_head_chars = 1024
+// delta（相对上一次请求新增的消息，wire JSON）的字符上限：emit 侧先按
+// delta_emit_chars 剪一次（别让大对话撑爆 arena），digest 侧再按剩余预算二次
+// 裁剪/丢弃（见 attach_delta）。
+// TA 没有 pub const，用函数导出。
+pub fn delta_emit_chars() { 12000 }
+const digest_delta_reserve = 128
 
 
 pub fn event(ts, name, phase, traceId, spanId, parentSpanId, category, fields) {
@@ -207,46 +215,6 @@ fn head_chars(text, n) {
   if str.char_length(text) <= n { text } else { str.char_slice(text, 0, n) }
 }
 
-fn tail_list(n, lst) { list.reverse(list.take(n, list.reverse(lst))) }
-
-// message_digest: 单条消息的规范文本 = json.write(msg)（对象按键名排序，
-// 稳定可复现）。相邻两次请求同一条消息的 sha 不变 = 该条没变。
-fn message_digest(msg, index) {
-  let text = json.write(msg)
-  json.JObj(dict.str_from_list([
-    entry("index", json.JInt(index)),
-    entry("role", json.JStr(str_field(msg, "role"))),
-    entry("bytes", json.JInt(str.length(text))),
-    entry("sha256", json.JStr(digest_of(text))),
-    entry("head", json.JStr(head_chars(text, digest_message_head_chars)))
-  ]))
-}
-
-fn indexed_digests(msgs, first_index) {
-  list.map(fn(pair) {
-    match pair { list.Zip(msg, i) -> message_digest(msg, first_index + i) }
-  }, list.zip(msgs, list.range(0, list.length(msgs))))
-}
-
-// message_digests: 首 8 + 尾 8 条摘要（index 是消息在 messages 数组里的序号）。
-// 全量逐条带 sha 会把 2640 条消息的摘要本身撑破事件级预算。
-fn message_digests(msgs) {
-  let total = list.length(msgs)
-  if total <= digest_head_messages + digest_tail_messages {
-    indexed_digests(msgs, 0)
-  } else {
-    list.append(indexed_digests(list.take(digest_head_messages, msgs), 0),
-      indexed_digests(tail_list(digest_tail_messages, msgs),
-        total - digest_tail_messages))
-  }
-}
-
-fn omitted_messages(msgs) {
-  let total = list.length(msgs)
-  let kept = digest_head_messages + digest_tail_messages
-  if total > kept { total - kept } else { 0 }
-}
-
 fn tool_name_of(t) {
   let n = json.object_get(t, "name")
   if json.is_string(n) {
@@ -271,20 +239,58 @@ fn tool_count(parsed) {
   if json.is_array(tools) { json.array_size(tools) } else { 0 }
 }
 
+// digest_fields: 请求体装不进事件预算 → 只留指针与形状：
+//   digest/body_bytes/body_sha256（正文身份）+ model/message_count/tool_count/tools
+//   （形状）+ prefix_*（前缀关系，由 caller 放进 norm）+ delta（新增消息原文）。
+// 不再存 messages 窗口（16 × {bytes, sha256, preview}）、transcript（全量预览）、
+// head（前 1024 字符）：全文在 json_blob 里，读侧 perfetto_view.py 摊成 msg[i]
+// args（R8.13c），事件里再存一份是同一份数据存两遍。
 fn digest_fields(norm, body, parsed) {
   let msgs = json.array_items(json.object_get(parsed, "messages"))
-  dict.merge(dict.remove(norm, "json"), dict.str_from_list([
-    entry("digest", json.JStr(digest_tag)),
-    entry("body_bytes", json.JInt(str.length(body))),
-    entry("body_sha256", json.JStr(digest_of(body))),
-    entry("model", json.JStr(str_field(parsed, "model"))),
-    entry("message_count", json.JInt(list.length(msgs))),
-    entry("messages", json.JArr(message_digests(msgs))),
-    entry("messages_omitted", json.JInt(omitted_messages(msgs))),
-    entry("tool_count", json.JInt(tool_count(parsed))),
-    entry("tools", tool_names(parsed)),
-    entry("head", json.JStr(head_chars(body, digest_body_head_chars)))
-  ]))
+  attach_delta(dict.merge(dict.remove(dict.remove(norm, "json"), "delta"),
+    dict.str_from_list([
+      entry("digest", json.JStr(digest_tag)),
+      entry("body_bytes", json.JInt(str.length(body))),
+      entry("body_sha256", json.JStr(digest_of(body))),
+      entry("model", json.JStr(str_field(parsed, "model"))),
+      entry("message_count", json.JInt(list.length(msgs))),
+      entry("tool_count", json.JInt(tool_count(parsed))),
+      entry("tools", tool_names(parsed))
+    ])), norm)
+}
+
+// attach_delta: 请求体装不进事件时，caller 把 delta（相对上一次请求新增的那几条
+// 消息，wire JSON）+ prefix_shared/prev_messages/dropped_messages 放进 fields。
+// 除 delta 外的字段由 base 原样带过来；delta 在这里按剩余预算重新裁剪，放不下就
+// 整条丢掉并标 delta_omitted——绝不能因为 delta 把整条 digest 挤成 clipped。
+fn attach_delta(base, norm) {
+  let raw = json.object_get(json.JObj(norm), "delta")
+  if json.is_string(raw) == false {
+    base
+  } else {
+    let text = json.string_value(raw)
+    let room = max_event_bytes - fields_bytes(base) - digest_delta_reserve
+    if room <= 0 {
+      dict.insert(base, "delta_omitted", json.JBool(true))
+    } else {
+      let kept = fit_utf8(text, room, str.char_length(text))
+      let cut = str.char_length(text) - str.char_length(kept)
+      let marker = if cut > 0 {
+        str.concat("…[+", str.concat(str.from_int(cut),
+          " chars cut; full body in json_blob]"))
+      } else { "" }
+      dict.insert(base, "delta", json.JStr(str.concat(kept, marker)))
+    }
+  }
+}
+
+// fit_utf8: 取前 n 个 rune 且字节数 ≤ room。str.length/substr 是字节口径，按 rune
+// 预算可能切出 4 倍字节，按字节切会切开 UTF-8，所以逐次收缩 rune 数。
+fn fit_utf8(text, room, n) {
+  if n <= 0 { "" } else {
+    let s = head_chars(text, n)
+    if str.length(s) <= room { s } else { fit_utf8(text, room, n - n / 4 - 1) }
+  }
 }
 
 // request_digest: 只有「fields 里有可解析 json 请求体且顶层含 messages 数组」

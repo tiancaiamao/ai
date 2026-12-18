@@ -278,7 +278,8 @@ fn fixture_hydrate_with(reg, sid, input, provider, history_messages) {
     let observer = spawn(fn { fanout(sink, fake_agent.sink(ff)) })
         main.acp_load_hydrate(deps, reg, hydrate_sid, observer, ask_replay(provider))
   }
-  let history = fn(_sid) { main.acp_history_from_messages(history_messages) }
+  // I-1：Runtime.history 交付已编码帧。
+  let history = fn(sid) { acp.frames(acp.replay(sid, main.acp_history_from_messages(history_messages))) }
   let cancel = fn(agent) { main.acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) { main.acp_real_enqueue_source(agent, sid, text, source) }
   let get_config = fn(_, default) { default }
@@ -1373,7 +1374,7 @@ fn run_turn_hydrates_old_session() {
     str.concat(wal_message(2, "assistant", "OLD-HYDRATE-REPLY", true), "\n"))
   let text = str.concat(body, str.concat(wal_message(3, "user", "OLD-HIDDEN-NOTE", false), "\n"))
   let hfs = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, text)]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "e9" }, fake_session.fs(hfs), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -1443,7 +1444,7 @@ fn run_turn_hydrates_compacted() {
   let home = "/home/acp-turn-compacted"
   let sid = "session-旧-run-compacted"
   let hfs = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, r13_id_gen(), fake_session.fs(hfs), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -1451,8 +1452,10 @@ fn run_turn_hydrates_compacted() {
     session_actor.message(r13_msg("user", "OLD-COMPACT-USER")))
   let _ = session_actor.append_message(store,
     session_actor.message(r13_msg("assistant", "OLD-COMPACT-REPLY")))
-  let kept = json.JArr(cons(r13_msg("user", "KEPT-COMPACT-USER"),
-    cons(r13_msg("assistant", "KEPT-COMPACT-REPLY"), nil)))
+  // 快照真实形状：首条是摘要消息（写侧 compact.ta full_compact），再是保留的近期消息。
+  let kept = json.JArr(cons(r13_msg("user", "[Previous conversation summary]\n\nCOMPACT-SUMMARY-MARK"),
+    cons(r13_msg("user", "KEPT-COMPACT-USER"),
+      cons(r13_msg("assistant", "KEPT-COMPACT-REPLY"), nil))))
   let _ = session_actor.append_compaction(store, "COMPACT-SUMMARY-MARK", kept,
     json.JArr(nil), 100)
   let _ = session_actor.append_message(store,
@@ -1508,7 +1511,7 @@ fn run_session_watch() {
   let home = "/home/acp-session-watch"
   let sid = "session-watch-1"
   let hfs = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "e1" }, fake_session.fs(hfs), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)

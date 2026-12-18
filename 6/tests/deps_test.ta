@@ -452,7 +452,7 @@ fn context_count_vector() {
   let text = str.concat(str.concat(header, "{\"type\":\"compact\",\"seq\":1}\n"),
     "{\"type\":\"compaction\",\"seq\":2}\n")
   let ff = fake_session.new_fs(dict.str_from_list([dict.Entry(wal, text)]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
     fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -504,7 +504,7 @@ fn wal_pressure_store(sid, with_anchor) {
   let ff = fake_session.new_fs(dict.str_from_list([
     dict.Entry(wal, str.concat(header, str.concat(body, anchor)))
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" }, fn() { sid },
     fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   session_actor.new(sd)
@@ -600,7 +600,7 @@ fn switch_session_id_vector() {
     dict.Entry(next_wal, str.concat(switch_wal_header(next_sid),
       switch_wal_line("e-deps-next", "NEXT-DEPS-SENTINEL")))
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { old_sid }, fn() { "e-entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -635,7 +635,7 @@ fn compact_small_vector() {
     dict.Entry(wal, str.concat(switch_wal_header(sid),
       switch_wal_line("e-compact-small", "SMALL-MSG-SENTINEL")))
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "e-compact-entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -648,11 +648,20 @@ fn compact_small_vector() {
   let made_dir = list.length(list.filter(fn(c) {
     c == str.concat("mkdir:", cdir)
   }, calls)) >= 1
+  // 快照首条必须是摘要消息：少了它读侧按旧版快照丢弃（snapshot_usable），/compact 白做。
+  let snap_path = session_actor.snapshot_path(home, home, sid, "e-compact-entry")
+  let snap_body = text_or_empty(fake_session.fs_content(ff, snap_path))
   harness.expect_str("deps/compact-small: reply", result_text,
-    "Compacted: 1 -> 1 messages") +
+    "Compacted: 1 -> 2 messages") +
     harness.expect_int("deps/compact-small: compaction entries",
       session_actor.compaction_count(store), 1) +
-    harness.expect_bool("deps/compact-small: mkdir compactions dir", made_dir, true)
+    harness.expect_bool("deps/compact-small: mkdir compactions dir", made_dir, true) +
+    harness.expect_bool("deps/compact-small: snapshot head is summary",
+      str.index_of(snap_body,
+        "The conversation history before this point was compacted into the following summary:") >= 0,
+      true) +
+    harness.expect_bool("deps/compact-small: snapshot keeps recent message",
+      str.index_of(snap_body, "SMALL-MSG-SENTINEL") >= 0, true)
 }
 
 fn legacy_hint_vector() {
@@ -1401,12 +1410,54 @@ fn f3a_summary_wire_roles_vector() {
   let tool_msgs = list.filter(fn(x) {
     match x { llm.Message(r, _, _, _, _) -> r == "toolResult" }
   }, wire)
-  harness.expect_str("F3a summary wire: encoded ctx roles become bare wire roles", roles,
+    harness.expect_str("F3a summary wire: encoded ctx roles become bare wire roles", roles,
     "user,user,assistant,toolResult,user") +
   harness.expect_str("F3a summary wire: toolResult keeps tool_call_id", match car(tool_msgs) {
     llm.Message(_, _, tid, _, _) -> tid
   }, "call-1")
 }
+
+// I-6 回归（run a1797488354291-36495-1）：summary 请求此前把 ctx 摊平成 (role, text)，
+// assistant 的 tool_calls / reasoning_content / tool_call_id 结构全丢 → 前缀缓存整段 miss。
+// 断言：summary 请求的 messages 与同一条对话的正常 turn 请求逐字节同前缀（只多末尾 instruction）。
+fn f3a_summary_prefix_matches_turn_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let spec = f3a_spec(stream, fn() { "s1" }, deps.prefix_cache_new(), deps.ask_ctx_new(), "seed-1")
+  let m1 = f3a_model("m1", 20000, false)
+  let base = f3a_base_deps(m1, "BASE", f3a_budget(20000), stream)
+  let d = deps.recompute_deps(base, m1, spec)
+  let shape = compact.deps_shape(deps.deps_compact_ctx(d))
+  let call = llm.ToolCall("call-1", "bash", "{\"command\":\"ls\"}")
+  let raw = list.append(cons(llm.Message("user", "run ls", "", nil, ""), nil),
+    cons(llm.Message("assistant", "done", "", cons(call, nil), "think-1"),
+      cons(llm.Message("toolResult", "a.txt", "call-1", nil, ""), nil)))
+  let old = list.map(agent_loop.llm_to_ctx_message, raw)
+  let sreq = deps.llm_request_for_summary(compact.summary_request_for(shape, old), shape, m1,
+    f3a_tool_specs())
+  // 正常 turn（loop.send_request）的请求：deps_ctx_build(system, visible) = [user(prefix), ...msgs]
+  let turn = llm.LLMRequest(m1, compact.shape_system(shape),
+    cons(llm.Message("user", compact.shape_prefix(shape), "", nil, ""), raw),
+    f3a_tool_specs(), "", "s1")
+  let stext = wire_messages_text(providers.encode_request("openai-completions", sreq))
+  let ttext = wire_messages_text(providers.encode_request("openai-completions", turn))
+  harness.check("I-6 summary prefix: assistant keeps tool_calls",
+    str.index_of(stext, "\"tool_calls\"") >= 0) +
+  harness.check("I-6 summary prefix: assistant keeps reasoning_content",
+    str.index_of(stext, "\"reasoning_content\":\"think-1\"") >= 0) +
+  harness.check("I-6 summary prefix: turn messages are a strict prefix of summary messages",
+    str.index_of(stext, str.concat(ttext, "\n")) == 0) +
+    harness.check("I-6 summary prefix: the extra message is the trailing instruction",
+    str.index_of(stext, "Summarize current conversation") > str.length(ttext))
+}
+
+// wire_messages_text: 把编码后请求体的 messages 数组逐条写成 JSON 并换行拼接，
+// 便于按前缀比较（比整包字节比较少受 max_tokens/tools 等字段干扰）。
+fn wire_messages_text(body) {
+  let msgs = json.object_get(json.parse(body), "messages")
+  str.join(list.map(fn(m) { json.write(m) }, json.array_items(msgs)), "\n")
+}
+
 
 fn f3a_recompute_vector() {
   let sid_box = deps.sid_box_new("s1")
@@ -1775,11 +1826,11 @@ fn f3c_manual_compact_vector(success, exp) {
           strings(json.object_get(exp, "success_trace"))) +
         harness.expect_list_str("F3c manual WAL", wals,
           cons(js(exp, "wal_compaction", ""), nil)) +
-        harness.check("F3c manual reply tokens", match reply {
-          result.Ok(text) -> str.index_of(text, "\"tokensBefore\"") >= 0 &&
-            str.index_of(text, "\"tokensAfter\"") >= 0
-          result.Err(_) -> false
-        })
+                harness.expect_str("F3c manual reply", match reply {
+          result.Ok(t) -> t
+          result.Err(e) -> e
+        }, str.concat("compaction done: ", str.concat(str.from_int(before),
+          str.concat(" -> ", str.concat(str.from_int(after), " tokens")))))
       } else {
         harness.expect_str("F3c manual kind failed", kind, "failed") +
         harness.check("F3c failure keeps context",
@@ -2084,7 +2135,7 @@ fn w6g_manual_archive_vector() {
   let home = "/home/w6g-archive"
   let sid = "s-w6g-archive"
   let ff = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-22T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-11-22T00:00:00Z" }, fn() { sid },
     fn() { "e-w6g" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -2843,7 +2894,7 @@ fn session_ai_cwd_vector(path) {
     cons(model, nil), nil, role, "", "", nil)
   let cwd_cell = deps.meta_cwd_cell_new(initial_cwd)
   let ff = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-12-10T00:00:00Z" }, fn() { sid },
+  let sd = session_actor.Deps(home, fn() { "2026-12-10T00:00:00Z" }, fn() { sid },
     fn() { "e1" }, fake_session.fs(ff), fn() { home }, fn() { json.JNull },
     fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -2879,7 +2930,7 @@ fn messages_output_vector() {
       switch_wal_line("m1", "first line"), str.concat(
         switch_wal_line("m2", "second line\nthird line"), "")))),
   ]), nil)
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   let store = session_actor.new(sd)
@@ -2961,6 +3012,58 @@ fn f3a_ask_request_json_vector() {
     "auto-compaction-s1-summary") +
   harness.expect_bool("summary: request body is the compact prompt",
     str.length(blob_field(sum, "json")) > 1000, true)
+}
+
+// 压缩请求的 llm_call E 要带 provider 用量（与主 turn 同名字段）：prefix_shared 只是
+// 「我们算出来的共享前缀」，cache_read 才是「provider 真的命中了缓存」的证据。
+// cached = -1（未上报）时不写 cache_read，显式 0 保留（对齐 loop.ta emit_llm_call_end）。
+fn compact_llm_events(events, source, phase) {
+  list.filter(fn(e) {
+    trace_types.name(e) == "llm_call" && trace_types.phase(e) == phase &&
+      blob_field(e, "source") == source
+  }, events)
+}
+
+fn compact_llm_end(events, source) {
+  let ends = compact_llm_events(events, source, "E")
+  if null?(ends) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
+  else { car(ends) }
+}
+
+fn f3a_compact_usage_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"),
+    cons(llm.Done(llm.Usage(1000, 20, 800)), nil)))
+  let stream = f3a_probe_stream(probe)
+  let m1 = f3a_model("m1", 20000, false)
+  let col = w6g_trace_new()
+  let spec = f3a_spec(stream, fn() { "s2" }, deps.prefix_cache_new(),
+    deps.ask_ctx_new(), "seed-2")
+  let d = deps.recompute_deps(w6g_base_deps(m1, "BASE", f3a_budget(20000), stream,
+    fn(event) { let _ = send(col, W6gTraceMsg(event)); 0 }), m1, spec)
+  let _ = deps.deps_ctx_ask(d)()
+  let _ = deps.deps_ctx_compact(d)(list.map(agent_loop.llm_to_ctx_message, w6g_messages(60)),
+    deps.deps_compact_ctx(d))
+  let events = w6g_trace_events(col)
+  let askEnd = compact_llm_end(events, "ask")
+  let askF = json.JObj(trace_types.fields(askEnd))
+  let sumEnd = compact_llm_end(events, "summary")
+  let sumF = json.JObj(trace_types.fields(sumEnd))
+  let begin = compact_llm_events(events, "ask", "B")
+  let beginF = json.JObj(trace_types.fields(
+    if null?(begin) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
+    else { car(begin) }))
+  harness.expect_int("compact usage: ask E input_tokens",
+    json.int_value(json.object_get(askF, "input_tokens")), 1000) +
+    harness.expect_int("compact usage: ask E output_tokens",
+      json.int_value(json.object_get(askF, "output_tokens")), 20) +
+    harness.expect_int("compact usage: ask E total_tokens",
+      json.int_value(json.object_get(askF, "total_tokens")), 1020) +
+    harness.expect_int("compact usage: ask E cache_read",
+      json.int_value(json.object_get(askF, "cache_read")), 800) +
+    harness.expect_int("compact usage: summary E cache_read",
+      json.int_value(json.object_get(sumF, "cache_read")), 800) +
+    harness.expect_str("compact usage: B writes no usage",
+      js(beginF, "input_tokens", "absent"), "absent")
 }
 
 
@@ -3119,7 +3222,7 @@ fn trace_blob_vector() {
   harness.expect_bool("blob: small body stays verbatim", smallOk, true) +
   harness.expect_str("blob: json_blob is content addressed", blob, wantBlob) +
   harness.expect_str("blob: file holds the exact body", blobText, big) +
-  harness.expect_str("blob: event body becomes digest", digest, "llm_request_v1") +
+  harness.expect_str("blob: event body becomes digest", digest, "llm_request_v2") +
   harness.expect_str("blob: digest body_sha256 matches blob", js(fields, "body_sha256", ""), sha) +
   harness.expect_bool("blob: digest keeps json_blob by reference",
     js(fields, "json_blob", "") == blob, true) +
@@ -3189,10 +3292,12 @@ pub fn main() {
     trace_blob_vector() +
     trace_blob_prune_vector() +
     f3a_ask_request_json_vector() +
+    f3a_compact_usage_vector() +
     f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
     f3a_request_shape_vector() +
-    f3a_summary_wire_roles_vector() +
+        f3a_summary_wire_roles_vector() +
+    f3a_summary_prefix_matches_turn_vector() +
     f3a_recompute_vector() +
     f3b_prod_idle_vector() +
     f3c_flag_vector(json.object_get(json.object_get(json.object_get(
@@ -3489,7 +3594,7 @@ fn w81_make_fs(home) {
 }
 
 fn w81_make_store(ff, home, sid) {
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, fn() { "e-entry" }, fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   session_actor.new(sd)
@@ -3949,7 +4054,7 @@ fn r12_id_gen() {
 }
 
 fn r12_store(ff, home, sid) {
-  let sd = session_actor.Deps(home, -1, fn() { "2026-11-21T00:00:00Z" },
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
     fn() { sid }, r12_id_gen(), fake_session.fs(ff), fn() { home },
     fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
   session_actor.new(sd)
@@ -3978,7 +4083,9 @@ fn w81_resume_compacted_vector() {
     session_actor.message(switch_payload("OLD-RESUME-SENTINEL")))
   let _ = session_actor.append_message(store,
     session_actor.message(switch_payload("OLD-RESUME-SENTINEL-2")))
-  let kept = json.JArr(cons(r12_msg("KEPT-RESUME"), nil))
+  // 快照真实形状：首条是摘要消息（写侧 compact.ta full_compact），再是保留的近期消息。
+  let kept = json.JArr(cons(r12_msg("[Previous conversation summary]\n\nRESUME-SUMMARY-MARK"),
+    cons(r12_msg("KEPT-RESUME"), nil)))
   let _ = session_actor.append_compaction(store, "RESUME-SUMMARY-MARK", kept,
     json.JArr(nil), 100)
   let _ = session_actor.append_message(store,
@@ -4001,9 +4108,9 @@ fn w81_resume_compacted_vector() {
     _ -> ""
   }
   harness.expect_str("R/resume-compacted: context_state view", view,
-    "KEPT-RESUME|POST-RESUME") +
+    "[Previous conversation summary]\n\nRESUME-SUMMARY-MARK|KEPT-RESUME|POST-RESUME") +
   harness.expect_str("R/resume-compacted: view after ensure_fully_loaded", full_view,
-    "KEPT-RESUME|POST-RESUME") +
+    "[Previous conversation summary]\n\nRESUME-SUMMARY-MARK|KEPT-RESUME|POST-RESUME") +
   harness.expect_bool("R/resume-compacted: full state keeps old history (S6)",
     str.index_of(full_state, "OLD-RESUME-SENTINEL") >= 0, true) +
   harness.expect_bool("R/resume-compacted: resume ok", ok, true) +

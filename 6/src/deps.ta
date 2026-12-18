@@ -4,6 +4,7 @@
 import "tinyactor:lib/file" as file
 import "ai6:modules/agent/hydrate" as hydrate
 import "ai6:modules/agent/loop" as agent_loop
+import "ai6:modules/agent/prefix_cache" as prefix_cache
 import "ai6:modules/agent/types" as agent_types
 import "ai6:modules/auth" as auth
 import "ai6:modules/common" as common
@@ -283,12 +284,28 @@ pub fn agent_deps_of(rd) {
 }
 // wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP turn / hydrate 逐次取它，避免旧模型快照。
 pub fn agent_deps_current(rd) {
-  match rd {
-    RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> {
-      let _ = send(agent, AgentDepsAsk(self()))
-      match recv() { d -> d }
-    }
-  }
+  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent_deps_of_pid(agent) }
+}
+// I-1（REPORT）：ACP Runtime 的闭包在 spawn 时被整树拷贝（val_deep_copy 不保共享），
+// 抓 `rd` 就是每闭包 4.4MB、7 个闭包 31MB —— acp-server actor 的 64MiB arena 起步
+// 就半满，之后任何几 MB 的波动都会撞上限（crash:oom）。下面这些入口让闭包只抓
+// box / store / agent pid 这类窄值。
+pub fn agent_pid_of(rd) {
+  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent }
+}
+pub fn sid_box_of(rd) {
+  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> box }
+}
+// set_session_id 的窄版：box/store/agent 由调用方先取好。
+pub fn session_switch(sid_box, store, agent, sid) {
+  let switched = switch_session_id(sid_box, store, sid)
+  let _ = send(agent, AgentSessionSwitch(sid))
+  switched
+}
+// agent_deps_current 的窄版。
+pub fn agent_deps_of_pid(agent) {
+  let _ = send(agent, AgentDepsAsk(self()))
+  match recv() { d -> d }
 }
 // serve 的 trace/registry run id；非 serve 装配为空字符串。
 pub fn run_id_of(rd) {
@@ -305,18 +322,19 @@ pub fn session_store_of(rd) {
 // ACP set_config_option 切模型时同步斜杠命令侧的活动模型（与 wrapper 同一 Model）。
 // cmd 未装配（L1 假 deps 用 nil 占位）时跳过，不炸 match。
 pub fn command_set_model(rd, model) {
-  match rd {
-    RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) ->
-      if null?(cd) {
-        0
-      } else {
-        match cd {
-          commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _,
-            _, _, _, _, _, _, _, _, _)) -> match model {
-            config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
-          }
-        }
+  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> commands_set_model(cd, model) }
+}
+// 窄版：cd 由调用方先取好（不抓整份 rd）。
+pub fn commands_set_model(cd, model) {
+  if null?(cd) {
+    0
+  } else {
+    match cd {
+      commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _,
+        _, _, _, _, _, _, _, _, _)) -> match model {
+        config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
       }
+    }
   }
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
@@ -367,15 +385,18 @@ pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, 
 
 pub fn set_agent_model(rd, model, warn_sink) {
   match rd {
-    RealDeps(_, _, agent, _, _, home, _, _, _, _, _, _) -> {
-      let provider = match model {
-        config.Model(_, p, _, _, _, _, _, _, _) -> p
-      }
-      let key = resolve_api_key(home, provider, warn_sink)
-      let _ = send(agent, SetAgentModel(model, key))
-      0
-    }
+    RealDeps(_, _, agent, _, _, home, _, _, _, _, _, _) ->
+      set_agent_model_pid(agent, home, model, warn_sink)
   }
+}
+// 窄版：agent pid/home 由调用方先取好。
+pub fn set_agent_model_pid(agent, home, model, warn_sink) {
+  let provider = match model {
+    config.Model(_, p, _, _, _, _, _, _, _) -> p
+  }
+  let key = resolve_api_key(home, provider, warn_sink)
+  let _ = send(agent, SetAgentModel(model, key))
+  0
 }
 pub fn config_of(rd) {
   match rd { RealDeps(_, _, _, _, _, _, _, c, _, _, _, _) -> c }
@@ -388,11 +409,7 @@ pub fn session_id(rd) {
 // ACP session/load：把 session actor / sid_box / wrapper 派生字段一起切到目标 sid。
 pub fn set_session_id(rd, sid) {
   match rd {
-    RealDeps(_, _, agent, _, _, _, _, _, box, _, _, store) -> {
-      let switched = switch_session_id(box, store, sid)
-      let _ = send(agent, AgentSessionSwitch(sid))
-      switched
-    }
+    RealDeps(_, _, agent, _, _, _, _, _, box, _, _, store) -> session_switch(box, store, agent, sid)
   }
 }
 
@@ -1523,13 +1540,14 @@ pub fn manual_compact_with(d, messages, emit, append) {
       compact_archived_shard(d, messages)))
 }
 
+// I-4：命令回复用一行人类可读文本，不再吐原始 JSON 对象。
 pub fn manual_compact_reply(res) {
   match res {
     compact.CompactResult(_, before, after, _, _, kind, _) ->
       if kind == "success" {
-        result.Ok(str.concat("{\n  \"tokensBefore\": ",
-          str.concat(str.from_int(before), str.concat(",\n  \"tokensAfter\": ",
-            str.concat(str.from_int(after), "\n}")))))
+        result.Ok(str.concat("compaction done: ",
+          str.concat(str.from_int(before), str.concat(" -> ",
+            str.concat(str.from_int(after), " tokens")))))
       } else { result.Err(str.concat("compact failed: ", kind)) }
   }
 }
@@ -1798,10 +1816,42 @@ fn stats_rename(from, to) {
   true
 }
 
-// 只取 skill 加载告警，沿用 config.load 的原文案，不新造告警。
+// 只取 legacy 告警进 model 前缀（<agent:skills>），沿用 config.load 的原文案，不新造告警。
+// I-5：重名技能告警不进前缀——对齐 Go skillLoadWarnings：只认
+// DiagnosticCodeLegacyProjectSkills，名字冲突是 "collision" 诊断，不进模型上下文。
 fn skill_warning(w) {
-  if str.index_of(w, "WARN skill ") == 0 ||
-    str.index_of(w, "WARN legacy project skills") == 0 { w } else { "" }
+  if str.index_of(w, "WARN legacy project skills") == 0 { w } else { "" }
+}
+
+fn duplicate_skill_warning(w) {
+  if str.index_of(w, "WARN skill ") == 0 && str.index_of(w, ": duplicate name ") > 0 {
+    true
+  } else { false }
+}
+
+// "WARN skill <label>: duplicate name <name>, skipped" -> <label>
+fn duplicate_skill_label(w) {
+  let parts = str.split(w, ": duplicate name ")
+  if list.length(parts) > 0 {
+    let head = car(parts)
+    if str.length(head) > 11 { str.substr(head, 11, str.length(head) - 11) } else { head }
+  } else { w }
+}
+
+// I-5：重名是部署常态（真实 ~/.ai/skills 有 5 对同名目录），启动时汇总成一行；
+// 冲突诊断对齐 Go 的 slog.Info 级别，不该刷 N 行 WARN 污染 send/watch 输出。
+fn emit_config_warnings(warn_sink, warnings) {
+  let dups = list.filter(duplicate_skill_warning, warnings)
+  let _ = list.each(warn_sink, list.filter(fn(w) {
+    if duplicate_skill_warning(w) { false } else { true }
+  }, warnings))
+  match list.length(dups) {
+    0 -> 0
+    1 -> warn_sink(car(dups))
+    n -> warn_sink(str.concat("WARN skill: ", str.concat(str.from_int(n),
+      str.concat(" duplicate names skipped (",
+        str.concat(str.join(list.map(duplicate_skill_label, dups), ", "), ")")))))
+  }
 }
 
 fn skill_line(name, skills) {
@@ -2081,33 +2131,75 @@ pub fn read_reason(kind, e) {
   }
 }
 
-type F3aCollectReply { F3aCollectReply(value : result.Result(String, String)) }
+// F3aText：ask/summary 的文本 + provider 上报的用量（llm.Usage，cached < 0 = 未上报）。
+// 没有这一层时压缩请求的 llm_call E 只有 outcome，provider 侧到底命中没命中前缀缓
+// 存查不到（主 turn 的 llm_call E 有 cache_read，压缩这条真空）。
+type F3aText { F3aText(text : String, usage : llm.Usage) }
+
+type F3aCollectReply { F3aCollectReply(value : result.Result(F3aText, String)) }
+
+fn f3a_text_of(v) {
+  match v {
+    result.Ok(t) -> match t {
+      F3aText(text, _) -> result.Ok(text)
+    }
+    result.Err(e) -> result.Err(e)
+  }
+}
 
 // 一次性收集到 Done：Done 缺失一律 error，空文本才回退 thinking；
 // 两档超时在每次收信后按注入时钟重算（ask 10min/2min，summary 5min/2min）。
 // 收集放在独立 actor：LLM 事件只进该 actor 邮箱，不吞调用方排队消息。
 pub fn llm_text_once(stream, req, now, chunk_timeout, total_timeout) {
-  llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, false)
+  f3a_text_of(llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, false))
 }
 
 // ask/summary 专用：Error 的 message（connect dns/refused/eof/sse 等具体原因）
 // 拼进 Err 字符串，让 compact 的 retry/failure 事件能携带真实原因。
 pub fn llm_text_once_reason(stream, req, now, chunk_timeout, total_timeout) {
+  f3a_text_of(llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, true))
+}
+
+// 压缩请求带用量版本（trace 用）：Ok 里同时给出文本与 provider usage。
+fn llm_text_once_usage(stream, req, now, chunk_timeout, total_timeout) {
   llm_text_once_collect(stream, req, now, chunk_timeout, total_timeout, true)
 }
 
 // ask/summary 也是真实的 LLM 调用，之前在主 turn 的 llm_call span 之外完全不可见。
 // 复用 llm_call 事件名（trace config 已登记），用压缩 span 区分来源。
-fn compact_llm_fields(model, source, outcome) {
+// 用量条目与主 turn 的 llm_call E（loop.ta emit_llm_call_end）同名同义：
+// cached = -1 表示 provider 未上报，显式 0 要保留；input/output 未上报（<0）整组不写。
+fn compact_usage_entries(usage) {
+  match usage {
+    llm.Usage(input, output, cached) ->
+      if input >= 0 && output >= 0 {
+        list.append(
+          [dict.Entry("input_tokens", json.JInt(input)),
+           dict.Entry("output_tokens", json.JInt(output)),
+           dict.Entry("total_tokens", json.JInt(input + output))],
+          if cached >= 0 { cons(dict.Entry("cache_read", json.JInt(cached)), nil) }
+          else { nil })
+      } else {
+        if cached >= 0 { cons(dict.Entry("cache_read", json.JInt(cached)), nil) }
+        else { nil }
+      }
+  }
+}
+
+fn compact_llm_fields(model, source, outcome, usage) {
   match model {
     config.Model(id, provider, _, api, _, _, _, _, _) ->
-      dict.str_from_list([
+      dict.str_from_list(list.append(compact_usage_entries(usage), [
         dict.Entry("api", json.JStr(api)),
         dict.Entry("model", json.JStr(id)),
         dict.Entry("outcome", json.JStr(outcome)),
         dict.Entry("provider", json.JStr(provider)),
-        dict.Entry("source", json.JStr(source))])
+        dict.Entry("source", json.JStr(source))]))
   }
+}
+
+fn compact_llm_fields_no_usage(model, source, outcome) {
+  compact_llm_fields(model, source, outcome, llm.Usage(-1, -1, -1))
 }
 
 fn compact_llm_call(emit, now, shape, source, phase, fields) {
@@ -2125,17 +2217,74 @@ fn pid_text(p) { str.from_int(car(cons(p, nil))) }
 // 复用主 turn 的 llm_request_json 事件名（默认事件集已开），source 区分 ask/summary，
 // span 与 compact_llm_call 同名 → 同一个压缩 span 下的请求体/回复可对齐。
 // 超预算的请求体由 trace_blob.enrich 落 blobs/，事件里只留 digest + json_blob。
-fn compact_request_json(emit, now, shape, source, model, req) {
+//
+// compact_delta_fields: ask/summary 没有 loop 的「上一次请求指纹」，改用会话快照的
+// 可见消息当 prev（prefix_prev_source=session_snapshot 标注来源，不冒充上一请求的
+// 实际 body）；逐条比 provider 收到的消息字节，给出共享条数 + 增量全文。
+fn compact_delta_fields(fields, api : String, req : llm.LLMRequest,
+    prevMsgs, ctx_build, system) {
+  let curr = list.filter(non_system_message, req.messages)
+  // prev 与主 turn 的 wire 同一口径：filter(non_system, ctx_build(system,
+  // visible(snapshot)))。直接用 visible 会把渲染后的 system 消息当成第 0 条，
+  // 而请求体的 system 在独立字段，逐条比对会在 index 0 就 diverge。
+  let prev = list.filter(non_system_message,
+    ctx_build(system, agent_loop.visible_llm_messages(prevMsgs)))
+  let enc = fn(m) { providers.encode_messages(api, cons(m, nil)) }
+  let prevN = list.length(prev)
+  let currN = list.length(curr)
+  let shared = encoded_lcp(list.map(enc, prev), list.map(enc, curr))
+  // prefix_shape 用自己的词，不套 loop 的 prefix_hit 语义（那是「整段前缀可复用」的
+  // 布尔，这里 151/152 共享也会是 false，写在事件里只会误导）。
+  let shape = if shared == 0 { "cold" }
+    else { if shared == prevN { "appended" }
+      else { if shared == currN { "truncated" } else { "partial" } } }
+  let tail = prefix_cache.tail_after(shared, curr)
+  let dropped = prevN - shared
+  let encoded = providers.encode_messages(api, tail)
+  let clipped = if str.char_length(encoded) <= trace_types.delta_emit_chars() { encoded }
+    else { str.concat(str.char_slice(encoded, 0, trace_types.delta_emit_chars()),
+      "…[+cut; full body in json_blob]") }
+  dict.merge(fields, dict.str_from_list([
+    dict.Entry("prefix_shape", json.JStr(shape)),
+    dict.Entry("prefix_shared", json.JInt(shared)),
+    dict.Entry("prefix_prev_source", json.JStr("session_snapshot")),
+    dict.Entry("prev_messages", json.JInt(prevN)),
+    dict.Entry("curr_messages", json.JInt(currN)),
+    dict.Entry("dropped_messages", json.JInt(if dropped > 0 { dropped } else { 0 })),
+    dict.Entry("delta_messages", json.JInt(list.length(tail))),
+    dict.Entry("delta", json.JStr(clipped))]))
+}
+
+// encoded_lcp: 逐条比「provider 实际收到的消息字节」。不用 prefix_cache.fingerprint
+// 的 message_json 哈希：那套把 assistant 顶层 id 也算进指纹，session 快照往返会
+// 给它填上 id（loop 现场构造时是 ""），字节明明一致却报 messages_diverged。
+// 前缀缓存只看 provider 收到的字节，这里就按字节比。
+fn encoded_lcp(a, b) {
+  match a {
+    nil -> 0
+    cons(x, ra) -> match b {
+      nil -> 0
+      cons(y, rb) -> if x == y { 1 + encoded_lcp(ra, rb) } else { 0 }
+    }
+  }
+}
+
+fn compact_request_json(emit, now, shape, source, model, req, prevMsgs, ctx_build, system) {
   let sid = compact.shape_session_id(shape)
   let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
     match model {
-    config.Model(_, _, _, api, _, _, _, _, _) -> {
+    config.Model(mid, _, _, api, _, _, _, _, _) -> {
       let body = providers.encode_request(api, req)
-      let fields = dict.str_from_list([
+      let plain = dict.str_from_list([
         dict.Entry("bytes", json.JInt(str.length(body))),
         dict.Entry("json", json.JStr(body)),
         dict.Entry("source", json.JStr(source)),
         dict.Entry("actor_pid", json.JStr(pid_text(self())))])
+      // 请求体装不进事件（digest 路径）时补前缀判定 + 增量全文：perfetto 里直接
+      // 能看出「153 条是 215 条的截断、共享 152 条、新增就是这条 compact 指令」。
+      let fields = if trace_types.over_budget(plain) {
+        compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
+      } else { plain }
       let _ = emit(trace_types.event(now(), "llm_request_json", "I", sid, span, "",
         "llm", fields))
       0
@@ -2143,18 +2292,24 @@ fn compact_request_json(emit, now, shape, source, model, req) {
   }
 }
 
-fn llm_text_once_traced(emit, now, shape, source, model, stream, req, chunk, total) {
-  let _ = compact_request_json(emit, now, shape, source, model, req)
+fn llm_text_once_traced(emit, now, shape, source, model, prevMsgs, ctx_build, system,
+    stream, req, chunk, total) {
+  let _ = compact_request_json(emit, now, shape, source, model, req, prevMsgs,
+    ctx_build, system)
   let _ = compact_llm_call(emit, now, shape, source, "B",
-    compact_llm_fields(model, source, ""))
-  let value = llm_text_once_reason(stream, req, now, chunk, total)
-  let outcome = match value {
+    compact_llm_fields_no_usage(model, source, ""))
+  let collected = llm_text_once_usage(stream, req, now, chunk, total)
+  let outcome = match collected {
     result.Ok(_) -> "ok"
     result.Err(e) -> e
   }
+  let usage = match collected {
+    result.Ok(t) -> match t { F3aText(_, u) -> u }
+    result.Err(_) -> llm.Usage(-1, -1, -1)
+  }
   let _ = compact_llm_call(emit, now, shape, source, "E",
-    compact_llm_fields(model, source, outcome))
-  value
+    compact_llm_fields(model, source, outcome, usage))
+  f3a_text_of(collected)
 }
 
 
@@ -2204,12 +2359,12 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
       // 必须显式成臂：落到 catch-all 会被当成协议错误并取消 stream。
       llm.Retry(_) -> llm_collect(pid, text, thinking, now, started, now(),
         chunk_timeout, total_timeout, with_reason)
-      llm.Done(_) -> {
+      llm.Done(usage) -> {
         let _ = llm_cancel(pid)
         if str.length(str.trim(text)) > 0 {
-          result.Ok(text)
+          result.Ok(F3aText(text, usage))
         } else if str.length(str.trim(thinking)) > 0 {
-          result.Ok(thinking)
+          result.Ok(F3aText(thinking, usage))
         } else { result.Err("empty") }
       }
       llm.Error(kind, message) -> {
@@ -2231,21 +2386,14 @@ fn llm_collect(pid, text, thinking, now, started, last, chunk_timeout, total_tim
 // ctx 的 role 是编码形态（"assistant:<ids>" / "toolResult:<id>"，见 messages.ta），不是 wire role。
 // 摘要请求直接上 wire：必须还原裸 role 并带回 tool_call_id，否则上游按非法 role 拒绝（400），
 // 历史里只要有工具调用，compaction 就永远失败。
-fn ctx_message_to_llm(m) {
-  match m {
-    ctx_messages.LLMMessage(role, content) ->
-      llm.Message(ctx_messages.bare_role(role), content, ctx_messages.encoded_result_id(role), nil, "")
-  }
-}
-
 fn llm_message_to_ctx(m) { agent_loop.llm_to_ctx_message(m) }
 
 fn is_system_message(m) {
   match m { llm.Message(role, _, _, _, _) -> role == "system" }
 }
 
-fn is_ctx_system_message(m) {
-  match m { ctx_messages.LLMMessage(role, _) -> role == "system" }
+fn non_system_message(m) {
+  match m { llm.Message(role, _, _, _, _) -> role != "system" }
 }
 
 // LLMRequest.system 已是同一份冻结 system；F1 渲染首条的 system 消息不再重复进 messages。
@@ -2258,15 +2406,13 @@ pub fn llm_request_for_ask(shape, model, specs, built, prompt) {
     specs, "", compact.shape_session_id(shape))
 }
 
+// 与正常 turn / hydrate 共用 agent_loop.to_llm_message 这条 ctx->wire 路径（I-6）。
 pub fn llm_request_for_summary(req, shape, model, specs) {
   match req {
-    compact.SummaryRequest(_prompt, rendered) ->
+    compact.SummaryRequest(_prompt, _rendered, source) ->
       llm.LLMRequest(model, compact.shape_system(shape),
-        list.map(ctx_message_to_llm,
-          list.filter(fn(m) {
-            if is_ctx_system_message(m) { false } else { true }
-          }, rendered)),
-        specs, "", compact.shape_session_id(shape))
+        list.map(agent_loop.to_llm_message, source), specs, "",
+        compact.shape_session_id(shape))
   }
 }
 
@@ -2294,8 +2440,8 @@ fn ask_answer(spec, shape, model, ctx_build, system, hard_limit, emit) {
               let req = llm_request_for_ask(shape, model, specs,
                 ctx_build(system, agent_loop.visible_llm_messages(messages)), prompt)
 
-              llm_text_once_traced(emit, clock, shape, "ask", model, stream, req,
-                F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
+              llm_text_once_traced(emit, clock, shape, "ask", model, messages, ctx_build,
+                system, stream, req, F3A_ASK_CHUNK_MS, F3A_ASK_TOTAL_MS)
             }
           }
         }
@@ -2303,13 +2449,16 @@ fn ask_answer(spec, shape, model, ctx_build, system, hard_limit, emit) {
   }
 }
 
-fn summary_answer(spec, shape, model, req, emit) {
+fn summary_answer(spec, shape, model, req, ctx_build, system, emit) {
   match spec {
-    RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, _, stream, clock) -> {
-      let llm_req = llm_request_for_summary(req, shape, model, specs)
-      llm_text_once_traced(emit, clock, shape, "summary", model, stream, llm_req,
-        F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
-    }
+    RecomputeSpec(_, _, _, specs, _, _, _, _, _, _, _, _, ask_ctx, stream, clock) ->
+      match ask_ctx_get(ask_ctx) {
+        AskCtxSnapshot(messages, _) -> {
+          let llm_req = llm_request_for_summary(req, shape, model, specs)
+          llm_text_once_traced(emit, clock, shape, "summary", model, messages, ctx_build,
+            system, stream, llm_req, F3A_ASK_CHUNK_MS, F3A_SUMMARY_TOTAL_MS)
+        }
+      }
   }
 }
 
@@ -2367,7 +2516,9 @@ pub fn recompute_deps(d, model, spec) {
           let ask_fn = fn(_req) {
             ask_answer(spec, shape, model, ctxBuild, system, hard_limit, traceEmit)
           }
-          let summary_fn = fn(req) { summary_answer(spec, shape, model, req, traceEmit) }
+          let summary_fn = fn(req) {
+            summary_answer(spec, shape, model, req, ctxBuild, system, traceEmit)
+          }
           let compact_ctx = compact.with_shape(
             compact.ContextDeps(system, toolDefs, budget_cfg, ask_fn, summary_fn,
               fn(event) {
@@ -3023,13 +3174,29 @@ pub fn cmd_compact(store) {
     let archived = list.take(before - list.length(keep), messages)
     let summary = str.concat("Compacted ", str.concat(str.from_int(before - list.length(keep)),
       " older messages"))
-    match session_actor.append_compaction(store, summary, json.JArr(keep), json.JArr(archived), 0) {
+    // 快照首条必须是摘要消息（原版 rpc_message_handlers.go:97 传的 RecentMessages 含摘要）；
+    // 少了它读侧按旧版快照丢弃（session/actor.ta snapshot_usable），摘要也一起没了。
+    let kept = cons(compact_summary_message(summary), keep)
+    match session_actor.append_compaction(store, summary, json.JArr(kept),
+      json.JArr(archived), 0) {
       session_actor.Appended(_, _) -> result.Ok(str.concat("Compacted: ",
         str.concat(str.from_int(before), str.concat(" -> ",
-          str.concat(str.from_int(list.length(keep)), " messages")))))
+          str.concat(str.from_int(list.length(kept)), " messages")))))
       _ -> result.Err("compact failed")
     }
   }
+}
+
+fn compact_summary_message(summary) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("content", json.JArr(cons(json.JObj(dict.str_from_list([
+      dict.Entry("text", json.JStr(str.concat(session_format.compact_summary_prefix(),
+        str.concat(summary, session_format.compact_summary_suffix())))),
+      dict.Entry("type", json.JStr("text"))
+    ])), nil))),
+    dict.Entry("role", json.JStr("user")),
+    dict.Entry("timestamp", json.JInt(0))
+  ]))
 }
 
 fn cmd_toggle(state, args) {
@@ -3526,7 +3693,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
         file.read, warn_sink) {
         result.Err(msg) -> result.Err(msg)
         result.Ok(system_prompt) -> {
-      list.each(warn_sink, match cfg {
+      let _ = emit_config_warnings(warn_sink, match cfg {
         config.Config(_, _, _, _, _, _, _, _, _, _, _, warnings) -> warnings
       })
       match cfg {
@@ -3618,7 +3785,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 text, str.from_int(time.now_ms()), ""))
             } else { 0 }
           }
-                    let store = session_actor.new(session_actor.Deps(home, 0,
+                    let store = session_actor.new(session_actor.Deps(home,
           session_now,
           fn() { once_get(sid_box) }, fn() { new_id(ids) },
           session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,

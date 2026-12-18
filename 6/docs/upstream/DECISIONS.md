@@ -355,3 +355,242 @@ L1 测试亦同）；⑤ reap 掉的 agent 也走 `WatchAdd` 那几个 ref，字
 实现（`modules/session/actor.ta`）：`ContextMsg(reply)` 在 owner 里跑 `load_lazy(deps, id, wal_path)` 并把视图回给调用方，**不动 actor 自己的 `s`/`log_text`**（全量状态仍留给需要完整 entry 的入口）；`pub fn context_state(store)` 是对外的唯一入口。接线三处：`src/deps.ta` 的 `/resume`（S5 ③④ 原来调 `ensure_fully_loaded`）、`src/main.ta` 的 ACP `session/load`（`hydrate_session`，原来是 `replay`，同一个 store 已被 UI history 回放升级过）、`src/main.ta` 的 ACP turn 入口 `acp_turn_hydrate`（D-10 新 run 起旧 session 的路径，原来也是 `replay`）。成本：每次水合多一次尾扫（256KB 起，S12 已规定 resume 的 IO 不得与文件总大小挂钩，压缩前的旧 entry 不读）。
 
 未做/限制（如实登记）：① 水合仍**不做** `metadata.agentVisible` 过滤（见 ORIGIN「D 批 D-c」的已知限制，与 D-10 读侧配套）；② 手工构造的 legacy compaction（无 `snapshotRef`）按 `snapshot_join` 回落成「摘要 + 其后 entry」，与 `session-and-resume.md` §5 一致，但「保留的近期消息」无从恢复——原版 `FirstKeptEntryID` 分支 TA 未实现（无此字段写入方）；③ 快照本身若是旧版代码写的（压缩前消息），视图照旧复活——那是 `f2e1311` 写入侧修掉的，D-12 只管读侧。
+
+## 增补（2026-12-20）：旧版压缩快照的读侧判据 + 尾窗首行 / 摘要回退 / `/compact` 快照摘要（D-13）
+
+来源：PR #533（`bd73611`）合入后的端到端复验。隔离 HOME + fake LLM `/resume`
+`session-a1797427714702-15327-1-1797427714776` 后首个 `llm_request_json` 仍是 347 条 / 555433 B、
+摘要 0 处 —— D-12 的「压缩口径」没错，但那个 session 的 compaction 快照（seq 200，
+`compactions/compaction_a1797434202227-15327-219.jsonl`，199 行）**是 #530 之前的二进制写的**，
+行行都是压缩前消息，读侧无条件相信它，于是压缩前历史整段复活。D-12 的限制 ③ 当时如实记了
+「旧版快照照旧复活」，现在必须修。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-13a | 旧版快照怎么识别 | (a) 按文件 mtime / 写入版本号；(b) 快照首条非空行是不是摘要消息；(c) 快照行数 vs entry 的 `kept` 计数 | **(b)**，并加「entry 的 `summary` 非空」为与条件 | (a) 磁盘上没有版本号，mtime 只是猜测；(c) 存量 entry 没有 `kept` 计数（那些字段是本轮新加的，老 entry 只有 summary+snapshotRef）。语料统计（3656 个 compaction 快照）：3547 摘要开头、107「非摘要开头 + `summary` 非空」（全为 ta 旧版，349KB–936KB）、2「非摘要开头 + `summary` 空」——后者无从区分是「更老的写侧」还是「摘要本身就是空」，保守照用快照 |
+| D-13b | 判据接在哪条路径 | (a) 每个拼快照的点各写一遍；(b) 只接 `snapshot_join`（唯一的「快照 + compaction + 其后 entry」拼接点） | **(b)** | 覆盖 lazy 尾扫 `join_canonical`、`visible_from_log`、以及无 `seq` 老 WAL（文件小于尾窗时也走 `join_canonical`）；`legacy_fold` 自己那份 `snapshot_entries` 只在无 compaction 可拼接时用，不接。代价：`vectors/session/wal/legacy-load.json` 的 fixture 快照得从裸消息改成真实写侧形状（摘要消息开头），断言文本随之改，条目数与顺序不变 |
+| D-13c | 丢弃快照之后退化成什么 | (a) 报错让人手工修；(b) 退化成原版「无 `snapshotRef` 的历史文件」分支：`[Previous conversation summary]\n\n` + `summary`，再接 compaction 之后的 entry | **(b)** | (a) 把老 session 变成不可 resume；(b) 与原版 `buildSessionContext` 的 fallback 同形，且「保留的近期消息」仍从 WAL 的 compaction 之后拿得到。同时 `warn("legacy pre-compaction snapshot ignored")` 留痕 |
+| D-13d | 尾窗首行丢弃条件 | (a) 首行「可用（能解析成 entry）」就丢（当时的写法）；(b) 与 `pkg/session/lazy.go:141-147` 一致：**解析失败才丢** | **(b)** | 实测 4 次 `skip legacy WAL line in lazy window` 假警告 = (a) 的副作用；且窗口起点恰好落在整行起点时会把该窗口里唯一的 compaction 丢掉，逼出一次多余的窗口翻倍读（变异验证：`window reads: 262144|262421`） |
+| D-13e | `hydrate.decode_history` 的「有没有摘要」判据 | (a) 有非 `message` kind 的条目（当时写法）；(b) 只数 `compactionSummary` / `branchSummary` | **(b)** | (a) 里 `runtimeState` 也非 `message`，把 `has_summary` 变成恒真 → 摘要回退永不触发（实测 `messages[1]` 是 `<agent:skills>` 就是这个后果）。这是本仓**自己**的判据错，原版按 kind 分派的逻辑照 (b) |
+| D-13f | `/compact`（`src/deps.ta cmd_compact`）写的快照 | (a) 只写 `kept`；(b) 首条补摘要消息 | **(b)** | (a) 在 D-13a 落地后会被读侧判成旧版快照丢掉（快照里没有摘要、entry `summary` 非空），`/compact` 白做。摘要文本用 `format.compact_summary_prefix()` + `summary` + `format.compact_summary_suffix()`，与 `modules/context/compact.ta` 的 `summary_message` 同形；回复计数 `Compacted: N -> M messages` 的 M 随之含摘要（旧向量期望 `1 -> 1` 改 `1 -> 2`）。顺带把三个摘要前缀 + 两个后缀统一放 `modules/session/format.ta`（`compact_/branch_/lazy_summary_prefix()`、`compact_/branch_summary_suffix()`、`is_summary_text()`），`hydrate.ta` 删掉本地 5 个 const |
+
+实现要点：
+- `6/modules/session/actor.ta`：新增 `block_text` / `message_text` / `snapshot_usable(deps, centry, text)`
+  （首条非空行解析成功且 `metadata.kind` ∉ {compactionSummary, branchSummary} 且 `format.is_summary_text` 为假
+  → 视为非摘要；再要求 `entry.summary` 非空才丢，丢时 warn）；`snapshot_join` 里接线；
+  `scan_tail` 首行条件改回 `start > 0 && !(usable_first(car(split)))`。
+- `6/modules/agent/hydrate.ta`：`has_summary` 只数 `compactionSummary`/`branchSummary`；摘要前缀/后缀改用 `format.*`。
+- `6/src/deps.ta`：`cmd_compact` 首条插 `compact_summary_message(summary)`；回复计数用 `kept` 长度。
+- `6/modules/session/format.ta`：摘要前缀/后缀常量 + `pub fn` 访问器 + `is_summary_text`（三前缀任一命中）。
+- 文档：`docs/design/session-and-resume.md` §5.1 / §6 补「快照可信度判据」「快照首行必须是摘要消息」。
+
+向量与变异验证见 `tests/ORIGIN.md`「fix/ta-legacy-snapshot」。
+
+## 增补（2026-12-17，实测第二轮）：attach OOM 根因 + watch 渲染 + compaction 读写口径（D-14）
+
+真实模型（`opencode/deepseek-v4.1-flash`）+ 真实旧会话 `session-a1797427714702-15327-1`
+的端到端复验暴露 7 个问题（报告 `/tmp/ai6-facts/report/REPORT.md` §二）。分支
+`fix/ta-legacy-snapshot`。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-14a | attach OOM 的根因在哪 | (a) 只把 `session/load` 的 history 分帧（当时写法）；(b) 找出 spawn 的树拷贝为什么 31 MB | **(b)** | (a) 只是症状之一：`tavm` 记 `copy tree: 31460.3 KiB in 677168 objects`、`need 32215368 B > cap 16384 KiB`，`val_deep_copy` 做**树拷贝**（不保共享），13 个 Runtime 闭包各抓一份 `rd`（4.46 MB）→ ×13 就是 31 MB；actor arena 起步即半满，之后任何一次回调结果都必死（`gc_collect_internal` 用未压缩 `heap_ptr` 估 live，`need = heap_ptr + chunk + stack > cap(64MiB)`）。(b) 落地后 `copy tree` = 10397.9 KiB / `need 10647528 B`，`TA_ACTOR_HEAP=11010048` 也能起，连 attach 7 次全 ok |
+| D-14b | 闭包抓 `rd` 怎么去掉 | (a) 给 `rd` 加引用计数共享（vendor 改不了）；(b) 把闭包真正用到的窄值提出来 | **(b)** | `main.ta` 把 `agent_pid`/`sid_box`/`store_ref` 提到 `acp_runtime_with_registry` 顶层；`deps.ta` 新增窄值入口 `agent_pid_of`/`sid_box_of`/`session_switch`/`agent_deps_of_pid`/`commands_set_model`/`set_agent_model_pid`，`set_session_id`/`agent_deps_current`/`set_agent_model`/`command_set_model` 改成委托（调用方语义不变，L1 向量未改期望）。`acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink)` 签名随之改 |
+| D-14c | `session/load` 的 history 怎么进 actor | (a) 一条消息塞整段（OOM 现场）；(b) 分帧写（每帧若干条 update） | **(b)** | 环/邮箱/事件都有字节上限；帧化顺带让 replay 的 backpressure 自然分层。见 `modules/acp/server.ta`（`write_messages` / `handle_load`） |
+| D-14d | 周期快照（`snapshotInterval`）留不留 | (a) 保留但改成写对形状；(b) 删掉整条路径 | **(b)** | 原版 Go 没有周期快照（读侧只认 compaction 快照 + `summary` 回退），ai6 这条路径写的是 `compactions/compaction_<新 entryId>.jsonl`——落进 compaction 命名空间、内容是**压缩前全量**、又不写 WAL entry（无 `snapshotRef` 引用），实测在 342 行旧会话的长任务 run 里产出 745 KB 孤儿文件，读侧还会把它当压缩快照认（I-2）。`Deps.snapshotInterval` 字段、`check_snapshot_interval`/`check_default_interval` 两个内联断言、4 个向量的 `snapshotInterval` 键一并移除 |
+| D-14e | watch 的渲染层放哪 | (a) `src/main.ta` 里直接 print；(b) `modules/acp/client.ta` 里做（`pretty_of_line`/`render_step`/`render_end`/`watch_render`），`real_watch` 只传 flag | **(b)** | 事件形状的解码属于 ACP 客户端；L1 可以对纯函数做向量（`tests/acp_client_test.ta`），不必起进程。样式对齐 `subcommand/run/watch_model.go:414,561-589`，不自行发挥 |
+| D-14f | 斜杠命令回复怎么给 | (a) 原样吐 JSON；(b) 按命令名渲染成一行 | **(b)**，本轮只覆盖 `/compact`：`compaction done: <before> -> <after> tokens` | 原版 `pkg/app/render.go:29 FormatCommandResult` 至少按命令名/shape 渲染。其它命令的渲染层仍缺，留给后续轮次 |
+| D-14g | skill 去重告警 | (a) 每名一行 WARN；(b) 聚合成一行 `WARN skill: N duplicate names skipped (a, b, c)` | **(b)** | 每条进程启动都刷 5 行（真实 HOME 里 skills 重名是常态），把真正的告警淹掉；聚合后信息量不减 |
+| D-14h | `/compact` 的 summary 请求为什么破坏前缀缓存 | (a) 继续把消息摊平成一段文本；(b) 带着结构化 `messages` 发（保留 assistant `tool_calls`），末尾追加 compact 指令 | **(b)** | (a) 的历史前缀与上一轮 `llm_request` 对不上：实测正常 turn 请求(146 条)与 summary 请求(88 条) 前 88 条里 39 条不同（assistant 38 + tool 1，summary 那边 `tool_calls` 出现 0 次），**从第 3 条起前缀就岔** → 177 KB 请求整段前缀缓存 miss（trace 里也看不出，只有比对 blob 才发现）。`modules/context/compact.ta` 的 `AskRequest`/`SummaryRequest` 改为带 `messages`，`summary_request` 走 recent + 历史；实测 summary 请求 153 条里 66 条 assistant 都带 `tool_calls`，相邻两轮 `213/213` 逐条相同 |
+| D-14i | 请求体摘要里「中段消息看不到」怎么解 | (a) `trace_decode` 加 `--inline-blobs`（vendor，不可改）；(b) 事件里多给一个覆盖全量的紧凑索引 `messages_all` | **(b)** | (a) 环每 worker 64 KiB、事件 payload 天花板 32752 B，118–357 KiB 的请求体物理上塞不进事件；且 vendor 不可改。(b)：单字符串 `index:role:bytes:sha16,…`（≈28 B/条，512 条 ≈ 14 KB < `max_event_bytes` 32000），取字符串不取对象数组是因为 `json.write` 平方级拼接（344 个子对象实测把 arena 打满）；`sha16` 与 `blobs/req-<sha16>.json` 同前缀可回查；`message_count > 512` 退回旧窗口形态。契约见 `docs/modules/08-trace.md` R8.13、`tests/ORIGIN.md` |
+
+实现要点：
+- `6/src/main.ta`：`acp_runtime_with_registry` 提升 `agent_pid`/`sid_box`/`store_ref`，7 个闭包不再抓 `rd`；
+  `acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink)`；`real_watch` 调
+  `acpclient.watch_render(..., flags.bool(f,"pretty"), flags.bool(f,"summary"))`。
+- `6/src/deps.ta`：窄值入口 6 个 + 4 个委托；`manual_compact_reply` → `compaction done: … tokens`；
+  `skill_warning` 聚合；`llm_request_for_summary(req, shape, model, specs)` 改用 `req.messages`。
+- `6/modules/acp/server.ta`：history 分帧（`write_messages`）。
+- `6/modules/acp/client.ta`：渲染层（`pretty_of_line` / `render_step` / `render_end` / `watch_render`）。
+- `6/modules/context/compact.ta`：`AskRequest`/`SummaryRequest` 带 `messages`。
+- `6/modules/session/actor.ta`：删周期快照；`Deps.snapshotInterval` 移除。
+- `6/modules/trace/types.ta`：`compact_text` / `digest_fields_with` → `messages_all`；导出
+  `max_payload_bytes() = 32752`（护栏向量 `trace/ring-safe-payload`）。
+- 文档：`docs/modules/08-trace.md` R8.13（`messages_all`）、`docs/modules/07-ctl-subagent.md` R7.3
+  （`--pretty`/`--summary` 有渲染）。
+
+未做/限制（如实登记）：① 除 `/compact` 之外的斜杠命令回复仍是裸 JSON；② acp-server 正在跑 turn 时
+attach，`session/load` 被拒（`cannot load session while a prompt is in flight`），watch 打一行 warning
+后只跟实时更新、不补历史回放；③ `ai send --wait` 对斜杠命令会等到超时（命令回复不发 `TurnEnd`）。
+
+向量与断言见 `tests/ORIGIN.md`「fix/ta-legacy-snapshot」；实测产物见 `/tmp/ai6-facts/report/REPORT.md` §二。
+
+## 增补（2026-12-17，实测第三轮）：perfetto 直读请求内容与前缀关系（D-15）
+
+用户验收 §二 时指出：perfetto 里 `llm_request_json` 走 digest 后**看不到请求内容**
+（只有 `messages_all` 的 `index:role:bytes:sha16` 索引），compact 的 ask/summary
+请求更是连一条前缀信息都没有（215→153 的相邻两次请求，事件里看不出是不是前缀缓存），
+要回答「这 153 条是不是那 215 条的前缀」只能回查 blobs + grep。报告
+`/tmp/ai6-facts/report/REPORT.md` §三；分支 `fix/ta-legacy-snapshot`。
+
+| # | 项 | 候选修法 | 选定 | 理由 |
+|---|---|---|---|---|
+| D-15a | 请求体太大了，perfetto 里怎么「直接读」 | (a) 放宽 `max_event_bytes` / 加大环；(b) 事件里带**增量全文**，原文仍走旁路 blob | **(b)** | (a) 物理上不可能：vendor `src/trace.c` 每 worker 一条 64 KiB 环（`TRACE_QUEUE_CAP` 1<<16），记录 >半环（32768，含 16 B 头）按概率整条丢弃，`max_event_bytes`=32000 是硬天花板，而请求体 118–357 KiB。(b)：正常情况下「只看上一个请求 + 本次增量」正是读 trace 的人要的，且增量（一两轮对话）通常几 KB |
+| D-15b | 增量取哪一段 | (a) 固定取末尾 N 条；(b) 由前缀判定给出起点（共享前缀之后的全部） | **(b)** | (a) 会把已共享的重复显示、又漏掉真正的变化。(b) 主 turn 直接用 loop 的 `prefix_cache.Verdict`（`prefix_cache.shared_count`/`prev_count`/`tail_after` 三个纯函数派生，Verdict 九字段一字未改，Go 对齐向量不受影响）；`appended`→上次条数，`truncated`→本次条数，`messages_diverged`→`diverge_index`，其余→0 |
+| D-15c | compact ask/summary 的 prev 从哪来 | (a) 让 agent loop 把「上一请求指纹」暴露给 deps；(b) 用会话快照的可见消息当 prev，并在事件里标注来源 | **(b)** | (a) 要把 loop 的 `St` 穿过 Deps 暴露出来，为一处可观测性改跨层契约，不划算。(b)：`ask_answer`/`summary_answer` 手上就有 `AskCtxSnapshot(messages, tokens)` + `ctx_build` + `system`，`filter(non_system, ctx_build(system, visible(snapshot)))` 与主 turn 发出去的 wire 同一口径；事件里 `prefix_prev_source:"session_snapshot"` 明写它是快照而不是上一请求的实际 body |
+| D-15d | 前缀怎么比 | (a) 复用 `prefix_cache.fingerprint`/`compare` 的 message_json 哈希；(b) 比 provider 实际收到的**编码字节** | **(b)** | 实测 (a) 报 `shared=2`（真值 151）：`message_json` 把 assistant 顶层 `id` 也算进指纹，session 快照往返时被 `to_llm_message` 填成首个 call id，而 loop 现场构造是 `""`（loop 里 W6-REVIEWFIX2 已为归档比过这事）。前缀缓存只看 provider 收到的字节，`encoded_lcp` 逐条比 `providers.encode_messages(api, [msg])`，实测 151/152 与 blob 逐条比对一致 |
+| D-15e | compact 事件用不用 loop 的 `prefix_hit` | (a) 套 `prefix_hit`/`prefix_reason`；(b) 用 compact 自己的 `prefix_shape` | **(b)** | (a) 会把 151/152 共享的请求标成 `hit:false`/`messages_diverged`（那是 loop「整段前缀可复用」的布尔），在 perfetto 上误导读成「缓存没命中」。(b)：`prefix_shape` ∈ `cold|appended|truncated|partial` + `prefix_shared` 数字，不冒充 loop 语义 |
+| D-15f | delta 会撑爆事件怎么办 | (a) 不剪（超预算就整条事件走 clip，正文丢）；(b) emit 侧先剪到 12000 字符，digest 侧再按剩余预算二次裁剪并加显式标记 | **(b)** | (a) 大对话一次 diff 就能把整条摘要挤成 `truncated:true`（比不改更糟）。(b)：`types.delta_emit_chars()`（TA 没有 `pub const`，用函数导出，deps 用 `trace_types.delta_emit_chars()`，loop 用 `trace.delta_emit_chars()`）先蓄一次；`types.attach_delta` 在 digest 里按 `max_event_bytes - fields_bytes(base) - 128` 再剪，标记 `…[+N chars cut; full body in json_blob]`；连 1 字符都放不下就整条丢成 `delta_omitted:true`。护栏：`tests/trace_test.ta` `run_delta_fields`（13 断言） |
+
+实现要点：
+- `6/modules/trace/types.ta`：`digest_fields_with` 保留 caller 塞的 `prefix_*`/`prev_messages`/`dropped_messages`/`delta_messages`（只从 norm 里摘掉 `json` 与 `delta`），`attach_delta` + `fit_utf8` + `delta_emit_chars()`/`event_bytes_budget()`；`compact_text` 注释修正（`sha16` 与 blob 名**不同源**，不能按条回查）。
+- `6/modules/llm/providers.ta`：新增 `encode_messages(api, messages)`（只编码 messages 数组，与 `encode_request` 同一条路）。
+- `6/modules/agent/prefix_cache.ta`：新增 `shared_count`/`prev_count`/`tail_after`（`Verdict` 结构不动）。
+- `6/modules/agent/loop.ta`：`send_request` 在 digest 路径调 `request_delta_fields`（`prefix_reason`/`prefix_hit`/`prefix_shared`/`prev_messages`/`dropped_messages`/`delta_messages`/`delta`）。
+- `6/src/deps.ta`：`compact_delta_fields` + `encoded_lcp`；`compact_request_json`/`llm_text_once_traced`/`summary_answer` 增参（`prevMsgs`/`ctx_build`/`system`）。
+- 文档：`docs/modules/08-trace.md` R8.13b。
+
+未做/限制：① 增量超过 ~12 KB（例如单个 20 KB 的 tool 输出）会被剪，全文仍要看 `json_blob` 指的旁路 blob；② compact 侧的 prev 是会话快照不是上一请求的实际 body（`prefix_prev_source` 已标注）；③ 顺带观察到一次 `/compact` 触发了两轮 compaction（两次 summary 请求内容相同、同一 blob，见 `10-e2e-r3-compact.perfetto.json` 两个 `compaction B/E`），本轮未改。
+
+## 增补（2026-12-17，实测第四轮）：压缩请求的 provider 用量（D-16）
+
+用户验收 §三 时追问：`prefix_shared=151` 是我们自己算的，**provider 真的按缓存算了吗**？
+查下来压缩路径的 `llm_call E` 只有 `{api,model,outcome,provider,source}`——`deps.llm_collect` 在
+`llm.Done(usage)` 那一臂 `result.Ok(text)` 把 `Usage` 丢了，而主 turn 的 `emit_llm_call_end`
+是写 `cache_read` 的，两条路口径不一致。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-16a | 压缩请求的 usage 从哪来 | (a) 不补，只用我们自己算的 `prefix_shared`；(b) `llm_collect` 的 Done 臂保留 `llm.Usage` 并写进 `llm_call E` | **(b)** | (a) 就是用户这次驳回的点：没有 provider 侧证据，「前缀缓存命中」只是自述。(b) `tests/deps_test.ta` `f3a_compact_usage_vector`（6 断言） |
+| D-16b | 公开 API 动不动 | (a) `llm_text_once`/`llm_text_once_reason` 改成回 `Result(F3aText, String)`；(b) 内部新增 `F3aText(text, usage)` + `llm_text_once_usage`，两个公开函数照旧回文本 | **(b)** | 公开签名被 `tests/deps_test.ta` 的 7 处向量钉着，且调用方只关心文本；usage 是 trace 专用，不值得污染公开面 |
+| D-16c | 字段名与缺省语义 | (a) 自己起一套名字（`cached`/`prompt`）；(b) 与主 turn `llm_call E` 同名同义：`input_tokens`/`output_tokens`/`total_tokens`/`cache_read`，`cached < 0`（provider 未上报）不写、显式 `0` 保留；`B` 事件用量未知一并不写 | **(b)** | 同一事件名在两条路径上必须同名，否则 perfetto 里没法横向比；`-1` 表示「没上报」是既有约定（`llm/types.ta:67`） |
+
+实测（run `a1797504188206-64995-1`，真实模型 `opencode/deepseek-v4.1-flash`）：
+`/compact` 的 summary 请求（153 条）`input_tokens=80010, cache_read=80000`（99.99% 来自缓存），
+两个 turn 请求 `118144/118289`、`118272/118347`。即 `prefix_shared=151` 不是我们编的。
+
+口径澄清（写进文档）：`cold_start` 只表示**本进程还没有上一请求的指纹**，不等于 provider 没缓存；
+r8 的第一次请求 `cache_read=118144` 就是反例。`prefix_*` 是我们的判定，`cache_read` 是 provider 的事实。
+
+实现要点：
+- `6/src/deps.ta`：`F3aText(text, usage)` + `f3a_text_of`；`llm_collect` 的 Done 臂不再丢 usage；`llm_text_once_usage`；`compact_usage_entries`（四个字段口径同 `loop.ta emit_llm_call_end`）。
+- 文档：`docs/modules/08-trace.md` R8.13b 补一句：压缩请求的 `llm_call E` 带 usage。
+
+未做/限制：① r8 里 `/compact` 依然发两轮 summary 请求，第二轮被 kill 掐断所以没有 usage 事件；
+② provider 不上报 `prompt_tokens_details` 时仍只有 `cache_read` 缺失、只剩我们算的 `prefix_*`。
+
+## 增补（2026-12-17，实测第五轮）：请求摘要对人可读——`preview` + `transcript`（D-17，取代 D-14i(b)）
+
+> **第七轮已被 D-19 取代**：`messages` 窗口 / `preview` / `transcript` / `head` 全部从事件里删除
+> （全文改由读侧 `tools/perfetto_view.py` 展开，见 D-18）。以下保留为决策过程记录。
+
+用户验收 §四 时驳回：`messages_all` 那串 `index:role:bytes:sha16,…` 「根本不是正常人想要的」。
+它对**机器** diff 有用，对**读 trace 的人**毫无信息量；而机器 diff 已经由窗口的 `sha256` +
+`delta`/`prefix_shared`（D-15）覆盖了，D-14i(b) 是重复建设。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-17a | `messages_all` 留不留 | (a) 留，再补一个可读字段；(b) 删掉，换成覆盖全量的**可读**列表 `transcript` | **(b)** | (a) 两个字段讲同一件事，事件预算（32000 B）不答应；sha16 CSV 的可读性补不回来——它本身就是索引不是内容。(b)：`transcript` 一行一条 `#index role 预览`，`str.split("\n")` 后就是人眼扫的对话列表 |
+| D-17b | 一条消息「可读」取什么 | (a) 继续给 `json.write(msg)` 前缀（去转义后的 JSON 片段）；(b) 按语义取内容：`content` → `tool_calls` → `reasoning` | **(b)** | (a) 去转义后仍是 `{"role":"assistant","content":"","tool_calls":[{…`，读的人要自己在大括号里找正文。(b)：`content` 是字符串就直接用，是 Anthropic 块数组就取 `text` 块（非文本块记 `type:name`）；`content` 为空时把 `tool_calls` 缩成 `->name(args…)`（args 折行截 60）；再退 `reasoning_content`/`reasoning`。换行/制表折成空格 → **一条消息恒为一行**（否则一行拆成多行，`#index` 与内容对不上） |
+| D-17c | transcript 形态与预算 | (a) 每行带字节数/sha16 便于回查；(b) 只有 `#index role 预览`，预览长度按条数自适应 | **(b)** | (a) 要逐条 `json.write`+`sha256`——120 条消息 × 1 KB 会明显抬高 arena 峰值（`make test-module M=trace` 的 128 MB 已经贴着边）；窗口 16 条已经带 `bytes`+`sha256`，全量再算一遍是重复。(b)：`transcript_preview_chars(n) = clamp((11000 - 16n)/n, 16, 120)`，120 条实测每行 75 字符、整串 ≈10 KB；`message_count > 512`（`digest_all_max_messages`）时不带该字段 |
+| D-17d | 中段消息还算不算 `bytes`/`sha256` | (a) 照旧全算（只为留给 transcript）；(b) 只在首 8+尾 8 窗口内算 | **(b)** | 字段删了就没地方用（`indexed_digests` 的中段只剩 `index/role/preview`）；省下的正是 200+ 次 `json.write`+`sha256`。这也是本轮把 trace 测试从 OOM 拉回 128 MB 以内的主要一处 |
+| D-17e | 带 transcript 后超预算怎么办 | (a) 整条摘要走 clip（正文全丢）；(b) 先试带 transcript 的形态，超预算就退回只有窗口的摘要 | **(b)** | (a) 比不改更糟：多一个字段反而让整条 `llm_request_json` 变成 `truncated:true` 的 10000 字节 blob。(b)：`fits_budget(full)` 不过就贴回 `base`，与 D-15f 的 delta 预算是同一套「超了就退回，不让可观测性字段自相残杀」 |
+
+实现要点：
+- `6/modules/trace/types.ta`：删 `compact_text`（`messages_all` 的 builder）；新增 `flat_ws`/`arg_text`/
+  `content_text`/`call_text`/`calls_text`/`preview_source`/`message_preview`/`rune_head`（先
+  `str.substr(text, 0, n*4+4)` 再按 rune 截，避免 `char_slice` 扫长串）/`transcript_preview_chars`/
+  `transcript_line`/`transcript_text`/`in_window`；`digest_window` 的每条 `head` → `preview`；
+  `digest_fields_with` 末尾 `attach_delta(if fits_budget(full) { full } else { base }, norm)`。
+- 向量/断言：`tests/trace_test.ta`（`messages_all` 4 断言 → `transcript` 4 断言 + 「`messages_all`
+  已不存在」；`first_head_*` → `first_preview_*`；新增 `run_preview_shapes` 8 断言钉四种真实形态）、
+  `tests/vectors/trace/llm-request-digest.json`（`first_preview_chars=120`、`first_preview_prefix="m0xxx"`、
+  `transcript_first_line="#0 user m0…"(75 字符)`、`transcript_last_line="#119 user m119…"`）。
+- 文档：`docs/modules/08-trace.md` R8.13、`tests/ORIGIN.md`（`trace/llm-request-digest` 行 + 有意偏离段）。
+
+未做/限制：① 预览宽度是字符数不是显示宽度（CJK 一行可能占两倍像素）；② `content` 块数组里
+非文本块（`tool_result`/`image`）只留类型名，不回显其内容；③ 预览被截断时没有省略号标记，
+只按字符数硬截。
+
+---
+
+## 增补（2026-12-17，第六轮）：全文**只在读侧**展开（D-18）
+
+用户问：「64 KiB 环 / 单条 32768 B 这些约束哪来的，上游么？为什么是物理限制？perfetto.json
+也应该能切片才合理，不然不是可以无限涨大？」——约束确实来自上游 tinyactor，但它是**预算
+设计**不是物理定律：
+
+| 约束 | 出处（`vendor/tinyactor/src/trace.c`） | 实际规则 |
+|---|---|---|
+| 每 worker 64 KiB 环 | `:60` `TRACE_QUEUE_CAP (1u<<16)` | 每 worker 一条 SPSC 字节环（生产=该 worker，消费=唯一写线程），不是全进程一个 |
+| 单条 payload 上限 | `:568-571` `max_payload = min(size-80, 65520)` | **硬上限 65520**（环容量 − 16 B 记录头），不是 32768 |
+| ai6 用 32000 | `6/modules/trace/types.ta:25-36` | 可靠阈值：跨环边界要预留 pad，超半环就**看写指针位置**决定能不能装下——实测 34–53 KiB 时 17 条丢 3 条 |
+| 总量上限 | `:269 rotate_file` + 默认 `count=4, size=1 MiB` | 4 × 1 MiB 循环覆盖（`wb` 截断），老事件**被丢**；只有 span 走不轮转的 `trace-spans.bin` ledger |
+| 溢出行为 | `enqueue()`：`len>max_payload` / `n+reserve>budget` / `h-tail+reserve>cap` → `dropped++` | 丢，不阻塞。热路径不持锁、不等、不放大块分配 |
+
+所以「一条事件 = 整个 trace 的 0.8%」是稀缺资源，正文这类东西**本来就不该进事件**。
+四层分工：写侧（常量）→ 事件（指针 + 判定）→ 内容（内容寻址存储）→ 视图（读侧物化 + 切片）。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-18a | 展开放哪 | (a) 改 tinyactor `trace_decode` 加 `--inline-dir`；(b) ai 侧后处理脚本 | **(b)** | vendor 对我们只读；形态未定（逐条 args / 整段文本 / 切片口径都是产品决策）；`trace_decode` 里零 `blob` 字样，它只把 fields 原样倒出。通用的那半（按引用展开内容寻址 sidecar）等形态稳定再提上游 |
+| D-18b | 展开成什么形态 | (a) 一整段 `transcript_full` 字符串；(b) **每条消息一个 arg** | **(b)** | 用户明确要在 ui.perfetto.dev 里逐条读。键 `msg[012] assistant`，值是该条可读全文（`[thinking]` / `content` / `->name(args)`）；事件原有的摘要 args 一个不动、排在后面 |
+| D-18c | 要不要切片 | (a) 不切，全量展开；(b) `--request N[,N]` / `--from-ns` / `--to-ns` | **(b)** | 展开后体积由 blob store 决定，不再受 4 MiB 环约束：r9（6 请求）130 KB → 2.19 MB，33 请求的 run 会到几十 MB；perfetto UI 一次读整个文件。实测单请求切片 516 KB |
+| D-18d | 顺手把事件预算放宽到 65520？ | (a) 放宽；(b) 不动 | **(b)** | 65520 是环的硬上限、不是可靠上限（超半环概率性丢事件）；而且整个 trace 才 4 MiB，一条大事件挤掉几十条小事件，得不偿失。方向相反：事件更瘦，内容放到读侧展开 |
+| D-18e | blob 存储去重（消息级寻址 + manifest） | (a) 现在做；(b) 记为下一步 | **(b)** | 现在是请求级 `blobs/req-<sha16>.json`，213 条消息的 30 个请求各存一份。改成 `msgs/<msg_sha16>.json` + 请求 = 有序 sha 列表，能把长 run 的 blob 体积降到 O(新增内容)——但它只影响磁盘，不影响本轮要的「能读」，单独一轮做 |
+
+实现要点（`6/tools/perfetto_view.py`，展示层工具，不入 `make build`/`make test`）：
+- 输入 `trace_decode --perfetto` 的输出；`--run <run>` 解析事件里的 `json_blob` 相对路径
+  （也吃逐字 `json` 字段的小请求体）；每条消息 → `msg[%03d] <role>` arg。
+- 断言（r9，真实模型）：6 个 `llm_request_json` 的 `msg[...]` 条数 == `message_count`
+  （213/215/217/219/155/155，0 mismatch）、`transcript`/`prefix_shared` 等原字段一个不少。
+
+未做/限制：① arg 值里的换行原样保留，perfetto UI 的 args 表会不会把它们折成一行未实测
+（折了也只是显示，不影响文件内容）；② 不做脱敏，`.bin` 与 blob 本来就同权限同目录；
+③ 展开后单文件可能几十 MB，切片是使用者的责任（脚本只提供旋钮）。
+
+---
+
+## 增补（2026-12-17，第七轮）：摘要瘦身——事件里不留可读副本（D-19，取代 D-17）
+
+用户验收 D-18 的展开能力后驳回 D-17：「你现在既有 msg 字段又有 messages 字段？！还什么
+transcript / head / json_blob ... 冗余了不少内容呀；delta 是非常有意义的；如果每个都能做准
+确的话，初始的加 delta 也算够用；遇到 compact 之类的时候就全量」。
+
+指出的是真问题：第六轮把全文搬进 perfetto args（`msg[i]`，来自 `json_blob`）之后，
+D-17 留在事件里的 `messages`（首 8+尾 8 窗口，每条 `{index,role,bytes,sha256,preview}`）、
+`transcript`（全量可读列表 ≈10 KB）、`head`（请求体前 1024 字符）、`messages_omitted`
+（`message_count`-16 就能推出）统统变成**同一份数据的第二份副本**，而且是写侧每请求
+16 次 `json.write`+`sha256` 的代价。
+
+| # | 决策点 | 选项 | 选了 | 理由 |
+|---|---|---|---|---|
+| D-19a | 事件内还留哪些字段 | (a) 照旧留窗口 + transcript + head；(b) 只留**指针**（`body_bytes`/`body_sha256`）+ **形状**（`model`/`message_count`/`tool_count`/`tools`）+ **前缀关系**（`prefix_*`/`prev_messages`/`dropped_messages`/`delta_messages`）+ **`delta`** | **(b)** | 读侧展开（D-18）已经把每条消息全文放进 perfetto args；事件再存 preview/transcript/head 是同数据两遍，`make test-module M=trace` 的 arena 还为此贴着 128 MB 边（D-17c 已记过这笔账）。留下的四类是**互补信息**：指针做身份/回查，形状做筛选，前缀关系做 diff，`delta` 做「增量内容」 |
+| D-19b | `delta` 要不要一起删（毕竟全文也在 blob 里） | (a) 删，统一靠 blob + 前缀字段；(b) **留** | **(b)** | 用户点名「delta 是非常有意义的」。delta 是**增量**（相对上一请求新增消息的 wire JSON），blob 是**全量**——拿 blob 反推增量要先 diff 两份全文、而两侧全文都可能已被 cut。「初始 blob + 逐步 delta」正是用户认可的重建口径；compact 之类前缀不连续的请求，`delta` 天然就是那一坨新增内容，不需要额外规则 |
+| D-19c | digest 版本号 | (a) 仍旧 `llm_request_v1`；(b) bump `llm_request_v2` | **(b)** | 字段集实质变化（v1 带窗口/transcript/head，v2 不带），读侧/向量/断言要能一眼分辨形态；同一个 tag 下两种字段集会让人以为「字段丢了」 |
+| D-19d | 写侧那些 builder 怎么办 | (a) 留着备用；(b) 全删 | **(b)** | `message_preview`/`transcript_text`/`digest_window`/`indexed_digests`/`in_window`/`omitted_messages` 等 14 个函数 + 7 个常量只有摘要用、摘要删了就是死代码；`types.ta` 少 ~250 行 |
+| D-19e | `fits_budget(full)` 回退还留不留 | (a) 留（多一个字段就退回 base）；(b) 删（瘦身后摘要必然远小于预算） | **(b)** | D-17e 的回退是给 transcript 那个 10 KB 字段准备的；v2 里最大的字段是 `tools`（64 个名字）与 `delta`（`delta_emit_chars` 12000，自己已有二次裁剪）。整条摘要进 clip 的路径仍在（裁剪 `json` 后仍超预算），只是不再有「多字段触发回退」这一层 |
+
+实现要点：
+- `6/modules/trace/types.ta`：`digest_tag` `llm_request_v1` → `llm_request_v2`；删 7 个常量
+  （`digest_head_messages`/`digest_tail_messages`/`digest_message_preview_chars`/
+  `digest_body_head_chars`/`digest_transcript_budget`/`digest_transcript_min_preview`/
+  `digest_all_max_messages`）与 18 个函数（`tail_list`/`rune_head`/`flat_ws`/`arg_text`/
+  `content_text`/`call_text`/`calls_text`/`preview_source`/`message_preview`/`message_digest`/
+  `in_window`/`indexed_digests`/`digest_window`/`transcript_preview_chars`/`transcript_line`/
+  `transcript_text`/`omitted_messages`/`digest_fields_with`）；`digest_fields` 收成
+  「指针 + 形状」，末尾 `attach_delta(base, norm)`，不再有 `fits_budget(full)` 回退。
+  保留 `head_chars`（`tool_names` 用）。
+- 断言/向量：`tests/trace_test.ta#run_request_digest` 22 条（新增四条「字段已不在」：
+  `messages`/`messages_omitted`/`head`/`transcript`），删 `run_preview_shapes`（8 断言）与
+  `msg_of`；`tests/vectors/trace/llm-request-digest.json` expect 只留 v2 字段；
+  `tests/deps_test.ta:3225` 摘要 tag 断言 → `llm_request_v2`。
+- 收益（实测）：`make test-module M=trace` 需 arena 从 128 MB 贴边 → **8 MB 通过**（4 MB 仍
+  `'oom`）；`llm_request_json` 事件单条从 ~10 KB 摘要降到指针级，4 MiB 环能装的请求数上升。
+- 文档：`docs/modules/08-trace.md` R8.13 / R8.13c、`tests/ORIGIN.md`
+  （`trace/llm-request-digest` 行 + 有意偏离段第七轮）。
+
+未做/限制：① 事件里不再有逐条 `sha256`，所以「第 k 条消息变了」不能靠摘要直接定位——能定位的
+是「新增了哪些消息」（`delta`）与「前缀共享了多少条」（`prefix_shared`），要看全文仍走读侧；
+② 老 trace（v1 事件）里那四种字段照旧存在，读侧不在乎形态差别（只认 `json`/`json_blob`）；
+③ 不做消息级 blob 去重（D-18e 仍挂着）。

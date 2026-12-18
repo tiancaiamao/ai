@@ -1665,8 +1665,9 @@ fn real_watch(args) {
             match route_of_file(cdep, fpath) {
               acpclient.Acp(c, sid, _) -> {
                 let from_seq = servectl.read_watch_seq(cdep, rid)
-                let pid = acpclient.watch(c, sid, flags.bool(f, "follow"), timeout_text,
-                  cdep, from_seq)
+                                let pid = acpclient.watch_render(c, sid, flags.bool(f, "follow"),
+                  timeout_text, cdep, from_seq, flags.bool(f, "pretty"),
+                  flags.bool(f, "summary"))
                 finish_watch(pid, deadline, timeout_text, rd, rid, from_seq)
               }
               acpclient.Legacy(addr) -> {
@@ -1992,27 +1993,29 @@ pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
 // 失败被客户端忽略、legacy/ctl 入口抢跑）首请求只剩 system + 新消息：run
 // a1797434635841-39423-1 的 4 条 / 4874 token 即此，7.5 分钟 64 次 tool 全用在
 // `ai history` 重建上下文。
-pub fn acp_turn_hydrate(rd, registry, sid, sink) -> Bool {
+// I-1：参数换成窄值（store / sid_box / agent pid）——本函数被 ACP Runtime 的闭包
+// 引用，抓 `rd` 就是再拷一份 4.4MB。
+pub fn acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink) -> Bool {
   // L1 装配的 RealDeps 用 nil 占位 store（无会话家目录）：没有 WAL 可读，直接跳过。
-  if null?(deps.session_store_of(rd)) {
+  if null?(store) {
     false
   } else {
     // WAL 的读（水合）与写（append/压缩）必须落在同一 session；不等时先切
     // （W4-6 唯一切换入口）。等值时不动，避免无谓的 session actor round-trip。
-    let _ = if deps.session_id(rd) == sid {
+    let _ = if deps.sid_box_get(sid_box) == sid {
       0
     } else {
-      let _ = deps.set_session_id(rd, sid)
+      let _ = deps.session_switch(sid_box, store, agent_pid, sid)
       0
     }
     // D-12：context_state 而不是 replay。replay 给的是 actor 的内部状态，一旦这个 store
     // 被 /messages、ai history、UI history 回放升成全量（或本进程刚压缩过），它就含
     // 压缩前的旧历史，拿去水合会把被压掉的整段复活。
-    let state = session_actor.context_state(deps.session_store_of(rd))
+    let state = session_actor.context_state(store)
     if wal_has_history(state) == false {
       false
     } else {
-      acp_load_hydrate(deps.agent_deps_current(rd), registry, sid, sink, state)
+      acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), registry, sid, sink, state)
     }
   }
 }
@@ -2417,28 +2420,28 @@ pub fn acp_history_from_wal(s) {
   acp_history_from_messages(arr_of(s, "messages"))
 }
 
-// D24：终态 reason 为 stop/end_turn/length；tool_calls/toolUse 仅在该 turn
-// 没有悬挂工具调用时收尾，悬挂判定复用 acp_dangling_calls 的结果。
-fn acp_terminal_reason(reason, dangling) {
-  if reason == "stop" || reason == "end_turn" || reason == "length" { true }
-  else {
-    (reason == "tool_calls" || reason == "toolUse") && list.length(dangling) == 0
-  }
+// D24（第八轮修正）：终态 reason 只有 stop/end_turn/length。
+// `tool_calls`/`toolUse` **不是**终态：WAL 里 assistant(tool_calls) 后接 toolResult
+// 正是「下一个 LLM 调用还没发生」的在飞快照，把它判成收尾会让 watch --follow 在
+// turn 还在跑时收到合成 `_turn_end` 并 exit 0（实测 `ai: turn complete` @seq 11，
+// 当时子 agent 的 turn 又跑了 20 分钟）。原版 replayHistory（pkg/protocol/acp.go:350）
+// 回放从不发 `_turn_end`，保守判「未收尾」才是对齐方向。
+fn acp_terminal_reason(reason) {
+  reason == "stop" || reason == "end_turn" || reason == "length"
 }
 
 // 从消息尾部倒着找第一个可见的业务消息：终态 assistant 表示 turn 已收尾；
 // toolResult 是工具回合中间态，跳过；遇到 user 说明本轮未收尾。
-fn acp_turn_complete_rev(messages, dangling) {
+fn acp_turn_complete_rev(messages) {
   match messages {
     nil -> false
     cons(payload, rest) -> {
-      if acp_skip_payload(payload) { acp_turn_complete_rev(rest, dangling) }
+      if acp_skip_payload(payload) { acp_turn_complete_rev(rest) }
       else {
         let role = js(payload, "role", "")
-        if role == "assistant" {
-          acp_terminal_reason(js(payload, "stopReason", ""), dangling)
-        } else if role == "user" { false }
-        else { acp_turn_complete_rev(rest, dangling) }
+        if role == "assistant" { acp_terminal_reason(js(payload, "stopReason", "")) }
+        else if role == "user" { false }
+        else { acp_turn_complete_rev(rest) }
       }
     }
   }
@@ -2458,7 +2461,7 @@ pub fn acp_history_from_messages(messages) {
       list.append(acc, acp_message_history(results, payload))
     }, nil, messages),
     acp_dangling_history(dangling))
-  if acp_turn_complete_rev(list.reverse(messages), dangling) {
+  if acp_turn_complete_rev(list.reverse(messages)) {
     list.append(history, [acp.HistoryTurnEnd("done")])
   } else { history }
 }
@@ -2475,15 +2478,21 @@ pub fn acp_history_from_messages(messages) {
 const ACP_REPLAY_TAIL = 400
 
 type AcpHistoryGo { AcpHistoryGo(reply : Pid) }
-type AcpHistoryDone { AcpHistoryDone(updates : List(acp.HistoryMessage)) }
+// I-1：回包是**已编码的帧字符串**而非 HistoryMessage 对象树——见下方 acp_history_worker。
+type AcpHistoryDone { AcpHistoryDone(frames : List(String)) }
 
 // 短命 worker：单次请求-回包后返回（actor 函数结束 = arena 释放）。
-fn acp_history_worker(read_messages) {
+// I-1：payloads / HistoryMessage / update 树 / json 串四份表示都只在这个 worker 内
+// 依次出现；回给调用方（acp-server actor）的只有 List(String)。原实现在
+// acp-server actor 里接收并再物化一份 update 树 + json.write 整包，400 条真实消息
+// 就涨到 1.5M objects / 65MB，撞 64MiB arena（crash:oom，见 REPORT I-1）。
+fn acp_history_worker(sid, read_messages) {
   receive {
     AcpHistoryGo(reply) -> {
       let updates = acp_history_from_messages(acp_history_tail(read_messages(),
         ACP_REPLAY_TAIL))
-      let _ = send(reply, AcpHistoryDone(updates))
+      let frames = acp.frames(acp.replay(sid, updates))
+      let _ = send(reply, AcpHistoryDone(frames))
       0
     }
   }
@@ -2491,7 +2500,7 @@ fn acp_history_worker(read_messages) {
 
 fn acp_history_wait() {
   match recv() {
-    AcpHistoryDone(updates) -> updates
+    AcpHistoryDone(frames) -> frames
     _ -> acp_history_wait()
   }
 }
@@ -2517,8 +2526,8 @@ fn acp_drop_front(n, messages) {
   }
 }
 
-pub fn acp_history_bounded(read_messages) {
-  let worker = spawn(fn { acp_history_worker(read_messages) })
+pub fn acp_history_bounded(sid, read_messages) {
+  let worker = spawn(fn { acp_history_worker(sid, read_messages) })
   let _ = send(worker, AcpHistoryGo(self()))
   acp_history_wait()
 }
@@ -2564,12 +2573,17 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let home = deps.home_of(rd)
   let session_root = deps.session_root(home)
   let sids = spawn(fn { acp_sid_loop("") })
+  // I-1：下面 13 个闭包在 spawn 时被整树拷贝（不保共享），抓整份 `rd` 就是每闭包
+  // 4.4MB → acp-server actor 起步 31MB / 64MiB arena。先取窄值，闭包只抓它们。
+  let agent_pid = deps.agent_pid_of(rd)
+  let sid_box = deps.sid_box_of(rd)
+  let store_ref = deps.session_store_of(rd)
   let acp_registry = acp_agent_registry_new()
   let acp_broker = acp_reuse_broker_new(acp_registry)
   let models = acp_models(cfg)
   let acp_cmds = acp_commands(cfg)
   let new_session = fn() {
-    let sid = deps.session_id(rd)
+    let sid = deps.sid_box_get(sid_box)
     let _ = send(sids, SetSid(sid))
     sid
   }
@@ -2582,29 +2596,28 @@ pub fn acp_runtime_with_registry(rd, owner) {
     // 注意数据源：real_serve_started 已把 ctl 记录的 session 写进 deps 的 sid_box
     // （deps.session_id），而 acp_runtime 自己的 sids box 只有 session/new 才置值——
     // idle serve 时为空，不能用。
-    if deps.session_id(rd) == sid {
+    if deps.sid_box_get(sid_box) == sid {
       true
     } else {
       file.exists(path.join(path.join(session_root, sid), "messages.jsonl")) == 1
     }
   }
-    let history = fn(sid) {
+  let history = fn(sid) {
     let _ = send(sids, SetSid(sid))
-    // D8：UI replay 仍读磁盘全量；先切 deps 的 sid_box，避免新进程里读到空会话。
-    let _ = deps.set_session_id(rd, sid)
+    // D8：UI replay 仍读磁盘全量；先切 sid_box，避免新进程里读到空会话。
+    let _ = deps.session_switch(sid_box, store_ref, agent_pid, sid)
     // ACP 回放仍需 WAL payload（history 消费 content/metadata），不能拿
     // commands.Read.messages 的 MessageInfo 行，故从 session store 直接取。
-    let store = deps.session_store_of(rd)
-    acp_history_bounded(fn() { deps.cmd_full_messages(store) })
+    acp_history_bounded(sid, fn() { deps.cmd_full_messages(store_ref) })
   }
   let hydrate_session = fn(load_sid, sink) {
     // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。且必须走 context_state：
     // 同一个 store 刚被 UI 的 history 回放（cmd_full_messages）全量升级过，直接
     // replay 拿到的是含压缩前旧历史的全量状态。
     let _ = send(sids, SetSid(load_sid))
-    let _ = deps.set_session_id(rd, load_sid)
-    let state = session_actor.context_state(deps.session_store_of(rd))
-    acp_load_hydrate(deps.agent_deps_current(rd), acp_registry, load_sid, sink, state)
+    let _ = deps.session_switch(sid_box, store_ref, agent_pid, load_sid)
+    let state = session_actor.context_state(store_ref)
+    acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, sink, state)
   }
   let cmd_deps = deps.command_deps_of(rd)
   let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
@@ -2615,8 +2628,9 @@ pub fn acp_runtime_with_registry(rd, owner) {
     let _ = send(acp_mirror, MirrorSink(sink))
     // D-10：本进程首次为该 sid 起 turn 时由 broker 调用的水合入口（见
     // acp_turn_hydrate）。放 prompt 前完成，首请求就带旧历史。
-    let hydrate = fn() { acp_turn_hydrate(rd, acp_registry, prompt_sid, acp_mirror) }
-    acp_reuse_start_hydrated(acp_broker, deps.agent_deps_current(rd),
+    let hydrate = fn() { acp_turn_hydrate(store_ref, sid_box, agent_pid, acp_registry,
+      prompt_sid, acp_mirror) }
+    acp_reuse_start_hydrated(acp_broker, deps.agent_deps_of_pid(agent_pid),
       prompt_sid, expanded, acp_mirror, hydrate)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
@@ -2626,8 +2640,8 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let set_model = fn(_id, value) {
     match acp_model_from_value(cfg, value) {
       option.Some(m) -> {
-        let _ = deps.set_agent_model(rd, m, acp_io.log)
-        let _ = deps.command_set_model(rd, m)
+        let _ = deps.set_agent_model_pid(agent_pid, home, m, acp_io.log)
+        let _ = deps.commands_set_model(cmd_deps, m)
         value
       }
       option.None -> value

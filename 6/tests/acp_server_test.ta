@@ -258,9 +258,10 @@ fn fixture_with(busy_mode) {
     let _ = send(rec, RecordCall("hydrate", sid))
     true
   }
+  // I-1：Runtime.history 现在交付已编码帧（物化+json 在短命 worker 内完成）。
   let load_history = fn(sid) {
     let _ = send(rec, RecordCall("history", sid))
-    fake_history(sid)
+    acp.frames(acp.replay(sid, fake_history(sid)))
   }
     let start_turn = fn(_sid, text, sink) {
     let agent = spawn(fn { fake_agent(sink, rec) })
