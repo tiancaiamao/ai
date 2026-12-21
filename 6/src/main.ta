@@ -1584,46 +1584,49 @@ fn real_serve_started(f, rd, args, run_id) {
       }
 }
 
-fn client_fetch(pid) {
-
-  let _ = file.write("/dev/stderr", "DBG client_fetch sent\n")
+fn client_fetch(pid, dl) {
+  // 收尾探测带界（B2 根因）：裸 recv() 无界阻塞——观察者已死或队首滞留无关
+  // 消息时收尾路径永远不返回。recv_after + deadline 兜底（0=无法取回结果），
+  // 进程按 wait_done 已定的退出码收口，绝不悬挂。
   let _ = send(pid, client.FetchClient(self()))
-  receive {
+  match recv_after(200) {
     client.ClientReply(client.WatchResult(code, _)) -> code
-    // W15-fix4：跳过无关消息（如握手 timer 的竞态残留），只认 probe 应答。
-    _ -> client_fetch(pid)
+    _ -> if time.monotonic_ms() >= dl { 0 } else { client_fetch(pid, dl) }
   }
 }
 
-fn client_fetch_count(pid) {
+fn client_fetch_count(pid, dl) {
   let _ = send(pid, client.FetchClient(self()))
-  receive {
+  match recv_after(200) {
     client.ClientReply(client.WatchResult(_, printed)) -> list.length(printed)
-    _ -> client_fetch_count(pid)
+    _ -> if time.monotonic_ms() >= dl { 0 } else { client_fetch_count(pid, dl) }
   }
 }
 
 fn wait_done(pid, deadline) {
-  if client.is_done(pid) { 0 } else if deadline > 0 && time.monotonic_ms() >= deadline { 2 } else {
-    let _ = time.sleep(20)
-    wait_done(pid, deadline)
+  // deadline 优先：到期即 2（超时 hint 由此打印一次），即使观察者恰在同一时刻
+  // 把 done 置位——follow 超时的 tick 与 CLI deadline 同源同时长，谁先到都以
+  // 超时收口（Go subcommand/run/watch_model.go:440-454 的 timer 分支语义；
+  // Go select 两就绪分支随机，这里取确定性的 deadline 优先，登记 ORIGIN）。
+  if deadline > 0 && time.monotonic_ms() >= deadline { 2 } else {
+    match client.done_state(pid) {
+      client.DoneState(true, code) -> code
+      client.DoneState(false, _) -> { let _ = time.sleep(20); wait_done(pid, deadline) }
+    }
   }
 }
 
 fn finish_watch(pid, deadline, timeout_text, rd, rid, from_seq) {
   let code = wait_done(pid, deadline)
-  let _ = file.write("/dev/stderr", str.concat("DBG finish_watch wait_done code=", str.from_int(code), "\n"))
   let _ = report_timeout("watch", timeout_text, code)
-  let _ = file.write("/dev/stderr", "DBG after report_timeout\n")
-  let result_code = client_fetch(pid)
-  let _ = file.write("/dev/stderr", str.concat("DBG after client_fetch result=", str.from_int(result_code), "\n"))
+  // fetch/记账的上界：有 deadline 用 deadline，否则 60s 安全网（收尾绝不无界阻塞）。
+  let fetch_dl = if deadline > 0 { deadline } else { time.monotonic_ms() + 60000 }
+  let result_code = client_fetch(pid, fetch_dl)
   // W3-2：watch 的 seq 接续点——终值 = from_seq + len(printed)（恒等式）；只 ACP 分支落盘。
   let _ = if str.length(rid) > 0 {
-    servectl.record_watch_seq(deps.deps_of(rd), rid, from_seq + client_fetch_count(pid))
+    servectl.record_watch_seq(deps.deps_of(rd), rid, from_seq + client_fetch_count(pid, fetch_dl))
   } else { 0 }
-  let _ = file.write("/dev/stderr", "DBG after record_watch_seq\n")
   let _ = transport.close_all(deps.transport_of(rd))
-  let _ = file.write("/dev/stderr", "DBG after close_all\n")
   if code != 0 { code } else { result_code }
 }
 

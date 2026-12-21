@@ -346,7 +346,6 @@ fn finish_watch(deps, c, timer_ms, code, printed) {
 
 
 fn watch_finish(deps, c, timer_ms, follow, seq, code, printed, r) {
-  let _ = ctl.ops_warn(ctl.deps_ops(deps), str.concat("DBG watch_finish code=", str.from_int(code)))
   // W3-2：watch 结束在 stderr 输出 __seq 单行（watch_model.go:652 followWatch 末尾）。__seq
   // 取已输出最后一行的序号（= 下一待发序号 - 1），不每行输出（契约 C8/D5/D9）。
   let _ = render_end(deps, r)
@@ -434,8 +433,7 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, 
       watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     }
     ctlclient.ClientDoneProbe(reply) -> {
-      let _ = ctl.ops_warn(ctl.deps_ops(deps), "DBG watch_loop probe hit")
-      let _ = send(reply, ctlclient.ClientDoneReply(done))
+      let _ = send(reply, ctlclient.ClientDoneReply(done, code))
       watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     }
     _ -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
