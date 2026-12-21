@@ -1586,6 +1586,7 @@ fn real_serve_started(f, rd, args, run_id) {
 
 fn client_fetch(pid) {
 
+  let _ = file.write("/dev/stderr", "DBG client_fetch sent\n")
   let _ = send(pid, client.FetchClient(self()))
   receive {
     client.ClientReply(client.WatchResult(code, _)) -> code
@@ -1611,13 +1612,18 @@ fn wait_done(pid, deadline) {
 
 fn finish_watch(pid, deadline, timeout_text, rd, rid, from_seq) {
   let code = wait_done(pid, deadline)
+  let _ = file.write("/dev/stderr", str.concat("DBG finish_watch wait_done code=", str.from_int(code), "\n"))
   let _ = report_timeout("watch", timeout_text, code)
+  let _ = file.write("/dev/stderr", "DBG after report_timeout\n")
   let result_code = client_fetch(pid)
+  let _ = file.write("/dev/stderr", str.concat("DBG after client_fetch result=", str.from_int(result_code), "\n"))
   // W3-2：watch 的 seq 接续点——终值 = from_seq + len(printed)（恒等式）；只 ACP 分支落盘。
   let _ = if str.length(rid) > 0 {
     servectl.record_watch_seq(deps.deps_of(rd), rid, from_seq + client_fetch_count(pid))
   } else { 0 }
+  let _ = file.write("/dev/stderr", "DBG after record_watch_seq\n")
   let _ = transport.close_all(deps.transport_of(rd))
+  let _ = file.write("/dev/stderr", "DBG after close_all\n")
   if code != 0 { code } else { result_code }
 }
 
@@ -2764,7 +2770,6 @@ fn acp_finish(socket_server) {
 
 fn real_help(cmd) {
   // usage 只写 stdout，且在任何 deps.build() 之前返回（F-GS1-1）。
-  // history 的 per-action usage 在 src/main.ta 本文件（不在 modules/ctl/flags）。
   if cmd == "history" { print(history_usage()) } else { print(flags.usage(cmd)) }
   0
 }

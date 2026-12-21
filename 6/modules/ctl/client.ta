@@ -183,6 +183,7 @@ pub fn watch(addr, from_seq, follow, timeout, deps) {
 
 // CLI 装配入口：只读取 loop 已有的 done 标志，不改变 watch 协议语义。
 pub fn is_done(pid) {
+  let _ = file.write("/dev/stderr", "DBG is_done probe sent\n")
   let _ = send(pid, ClientDoneProbe(self()))
   match recv() { ClientDoneReply(done) -> done }
 }
