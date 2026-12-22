@@ -95,6 +95,11 @@ pub type LLMEvent {
   // Retry：整流重试决策点（先于 sleep 或放弃发出），由 agent 层转成 trace
   // instant + ACP _llm_retry；不改变重试次数与零 delta 政策。
   Retry(info : RetryInfo)
+    // StreamReset：流中失败后的一次性恢复点（run 2d9bd5，F2）。Retry
+    // outcome="scheduled" 之后、新 attempt 之前发出：caller 必须丢弃本步
+    // 已累积的部分 text/thinking/toolCalls（agent 层 consume 清状态），
+    // 新 attempt 从零开始——R2.11「已有 delta 不重试」防的重复发射由此消除。
+  StreamReset
   Done(usage : Usage)
     // stack 是「源头」处抓到的 TA 调用栈（vm.backtrace，叶→根，逐行 "at <fn>"）；
   // 本地失败（transport/timeout/cancelled）在 client 的 send 点埋栈。SSE ErrorFrame

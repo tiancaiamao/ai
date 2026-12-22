@@ -215,6 +215,15 @@ fn stream_one(conn, sc, observer) {
           // body 阶段零 delta 读错误向量：写完响应头后立即断开，
                     // 客户端 sse_loop 得到 EOF（非超时、零 delta），验证 body 阶段整流重试。
           write_all(conn, sse_head())
+        } else if mode == "mid-eof" {
+          // 流中 EOF（run 2d9bd5 F2）：头 + 两帧 delta 后不带终止帧即断开。
+          // 客户端已发射 delta（emitted=true）才读到 EOF，验证 retry_stream
+          // 的一次性恢复（Retry emitted=true + StreamReset + 新 attempt）。
+          // delta 硬编码（h/e），与 script body 解耦——第二次 attempt 仍走
+          // 传入的 sse 载荷。
+          write_all(conn, sse_head()) && write_all(conn,
+            str.concat("data: {\"choices\":[{\"delta\":{\"content\":\"h\"}}]}\n\n",
+              "data: {\"choices\":[{\"delta\":{\"content\":\"e\"}}]}\n\n"))
         } else if mode == "body-silent" {
           // body 阶段零 delta 超时向量：写完响应头后沉默不写帧，
           // 客户端 sse_loop 读超时（零 delta），验证 R2.9b × R2.11 边界重试。

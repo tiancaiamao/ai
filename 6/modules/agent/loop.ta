@@ -1440,6 +1440,14 @@ fn consume(st, streamer, owner, synthetic) {
       emit_llm_retry_event(st, info)
       consume(st, streamer, owner, synthetic)
     }
+    // F2(run 2d9bd5)：流中失败的恢复点——llm 层发 StreamReset 后重开新
+    // attempt。本步已累积的部分 text/thinking/toolCalls 必须丢弃（新 attempt
+    // 从零重发整段回答），否则旧 attempt 的部分输出会与新 attempt 的输出
+    // 拼在一起（这正是旧 R2.11 禁止流中重试的重复发射问题）。
+    llm.StreamReset -> {
+      consume(st_update(st_with_thinking(st, ""), "", nil, st_messages(st),
+        st_seq(st), st_steps(st)), streamer, owner, synthetic)
+    }
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))
       emit_text_delta_trace(st, s)

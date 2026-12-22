@@ -1,0 +1,43 @@
+{
+  "id": "llm/transport/mid-stream-reset-retry",
+  "module": "llm",
+  "source": "运行事故 run 2d9bd5 发现 2 + 原源码：流中失败（已有 delta）此前按 R2.11 直接 Error 终态（防重复发射）；现由 client.retry_stream 恢复一次——Retry(outcome=scheduled, emitted=true) + StreamReset（agent 层丢弃本步部分 text/thinking/toolCalls）+ 新 attempt 从零重发整段。预算不延长：start 仍是 stream 入口锚点（总时限共享），attempt 上限 timeout/transport=1 → 恰一次恢复；耗尽时 emitted 路径维持只有终态 Error。对齐原版 auto-retry 的恢复意图（pkg/agent/llm_retry.go）且消除其重复发射缺陷；docs/modules/02-llm.md R2.11",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "script_file": "tests/vectors/llm/responses/connect-retry.sse",
+    "modes": [
+      "mid-eof",
+      "sse"
+    ]
+  },
+  "expect": {
+    "requests": 2,
+    "connects": 2,
+    "starts": 1,
+    "connect": "http|127.0.0.1|<PORT>",
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "retry:scheduled/1/1/transport/body/true/0",
+      "stream_reset",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "done"
+    ]
+  }
+}

@@ -3356,3 +3356,27 @@ payload：stopReason=`error`，content = [partial?] + [`\n\n`+失败说明]；�
 仍是常量 `"error"`（W3-2 的 reason→两字段映射，ORIGIN 既有条目）；失败原文的持久化
 通道是 session store 的 assistant 消息（本修复），镜像行语义与原版 `run.go mirror`
 对齐，不混入原文。
+
+实现锚点（发现 2）：`modules/llm/client.ta` `retry_stream(kind, body, phase, deps, req,
+caller, attempt, start)`——流中失败（本次 attempt 已发射过 delta）的唯一恢复入口：
+attempt < max_retries(kind) 时发 Retry(outcome="scheduled", emitted=true) +
+`types.StreamReset`，退避后以同一 `start` 锚点开新 attempt（总时限共享，预算不延长；
+timeout/transport 上限均为 1 → 恰一次恢复；总预算耗尽时 attempt_request 在连接前
+直接终态——R2.11-D 既有行为，`llm/transport/total-timeout` 锁定）。接入四个 emitted
+失败分支：sse_loop 的读超时 / 读错误 / 未知结果臂、end_body 的 chunked 错误 /
+chunked eof / 普通 eof 臂。恢复预算耗尽时 emitted 路径维持「只有终态 Error」形态
+（不发 exhausted Retry）。`modules/agent/loop.ta` consume 新增 `llm.StreamReset` 臂：
+清 st_text/st_thinking/st_calls（StreamReset 不外发给 Agent 调用方，如 llm.Start）。
+fake_llm 新增 `mid-eof` 模式（tests/fake_llm.ta，头 + 两帧 delta 无终止帧即断开），
+scenarios_test 的 make_scripts 同步识别。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `llm/transport/mid-stream-reset-retry` | 运行事故 + 原源码 | run 2d9bd5 发现 2 + 原版 auto-retry 意图（`pkg/agent/llm_retry.go`）且消除其重复发射缺陷；docs/modules/02-llm.md R2.11 | `trim:trailing` | 事件 `start,h,e,retry:scheduled/1/1/transport/body/true/0,stream_reset,h,e,l,done`——旧 attempt 的 l 丢弃（断开前只送达 h/e），新 attempt 整段重发 h/e/l；`Start` 是 stream() 入口的一次性事件、不随 attempt 重发（与既有 retry() 路径同构）；requests=2、connects=2、starts=1 | `tests/vectors/llm/transport/mid-stream-reset-retry.json`；`tests/llm_test.ta` run_transport_retry_vector |
+| `scenarios/mid-stream-reset-retry` | 运行事故 + 原源码 | 同上的 agent 层语义：最终 WAL assistant 只含新 attempt 文本 `FINAL-ANSWER`（StreamReset 已清 loop 部分状态）；规则 docs/modules/02-llm.md R2.11 × 06-agent.md StreamReset 不外发 | `drop:ts`, `sort:fields`, `loopback-port`, `fixed:apiKey`, `inline:sse` | 事件 `TurnStart,TextDelta:h,TextDelta:e,LlmRetry:1/1/50000000/transport/body/true（场景 deps 退避基数 50000000ms，sleep 注入为 no-op）,TextDelta:FINAL-ANSWER,TokenUsage,TurnEnd(done)`；wal_details 第二条 = `assistant\|FINAL-ANSWER\|\|`（无 h/e 拼接）；wal_stop_reasons `["","stop"]`；llm_calls=2；两次请求 messages 相同（部分输出不进上下文）；turn 恰一次 | `tests/vectors/scenarios/mid-stream-reset-retry.json`；`tests/scenarios_test.ta` make_scripts `mid-eof` 分支 |
+| `llm/error/mid-stream-eof`（期望同步） | 规格推导 + 运行事故 | 同上：流中 EOF 先恢复一次；恢复预算耗尽后第二次仍流中 EOF → 终态 Error 保持 phase=body 语义（attempt 2/2，见 run_terminal_error_context 的 2/2 断言）；旧语义（流中 EOF 直接终态）是本修复消除的缺陷 | `drop:error_message`, `trim:trailing` | events `start,h,e,l,retry:scheduled/1/1/transport/body/true/0,stream_reset,h,e,l,error:transport`；starts=1、terminals=1、has_done=false、requests=2 | `tests/vectors/llm/error/mid-stream-eof.json`（modes `["eof","eof"]`，run_scripted_vector 因单连接假设废弃删除，改走 run_transport_retry_vector） |
+| `llm/transport/stream-timeout-reset-retry`（原 `total-timeout` 重构） | 运行事故 + 原源码 | 流中 chunk 超时（余量充足的确定性构造）→ retry_stream 恢复 → attempt 2（silent）再次超时且恢复预算耗尽 → Retry(exhausted) + 终态 Error。原 total-timeout 向量（总预算恰好耗尽时恢复的形状）因 budget==0 与 1ms 的 ms 取整竞态不可确定性断言（实测两种形态都出现：直接终态 / 恢复后 exhausted），由本向量取代；budget==0 门本身由 head-timeout-shared-budget（头阶段）锁定 | `trim:trailing` | events `start,h,e,retry:scheduled/1/1/transport/body/true/0,stream_reset,retry:exhausted/1/1/timeout/head/false/0,error:timeout`；requests=2、connects=2、starts=1 | `tests/vectors/llm/transport/mid-stream-reset-exhausted.json`（modes `["mid-eof","silent"]`，chunk 200ms / total 100s；首 attempt 用 mid-eof——断开不占住 fake 的单线程 serve 循环，attempt 2 的请求记录因而在终态断言前落盘） |
+
+`terminal_body_eof_case`（tests/llm_test.ta，终态文本契约）同步：phase=body 的
+`unexpected eof [phase=body …]` 终态现在出现在恢复后的 attempt 2 再次流中 EOF 时，
+attempt 文本 1/2 → 2/2，其余上下文（provider/model/api/url）不变。
