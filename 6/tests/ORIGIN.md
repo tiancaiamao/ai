@@ -3290,3 +3290,35 @@ compaction entry（seq 200）指向的 `compactions/compaction_a1797434202227-15
 347 / 555433），`messages[2]` = `[Previous conversation summary]\n\n## Current Task …`，压缩前
 `你好` 全消失，serve 日志 `skip legacy WAL line in lazy window` **0 次**（修前 4 次），
 只有 5 次 `legacy pre-compaction snapshot ignored`。
+
+## fix/ta-watch-timeout-hang — watch 收尾路径全部有界（B1 follow 不退出 / B2 非 follow 挂死）
+
+根因（实测 + 源码定位）：CLI 收尾路径三处裸 `recv()` 无界阻塞——`client_fetch`/`client_fetch_count`
+（src/main.ta，收尾取观察者结果）与 `is_done` 探测（modules/ctl/client.ta）。观察者无应答或主进程
+邮箱队首滞留无关消息时，`wait_done` 之后整条收尾永不返回：B1 follow 打印超时 hint 后进程不退出；
+B2 非 follow 无输出挂死。原版（Go subcommand/run/watch_model.go:440-454）无此问题：deadline 在
+CLI 侧 select 里，超时只结束 watch 会话——hint 打印一次、exit 2，目标 agent 不受影响。
+
+修法（规格推导，Go anchor watch_model.go:440-454）：
+
+- `wait_done` deadline 优先：到期即 2（hint 由此打印一次），再读观察者 done/退出码。
+- 探测协议 `ClientDoneReply(done, code)` 携带最终退出码 + `recv_after(100)` 有界（原版无探测
+  进程，此为 TA 双进程形态的等价物；done=false 时 code 恒 0）。
+- `client_fetch`/`client_fetch_count` 改 `recv_after(200)` + deadline（无 --timeout 时 60s 安全
+  网）兜底 0，收尾绝不无界阻塞。
+
+偏差登记（对 Go）：
+
+1. Go `select` 在 done 与 timer.C 同时就绪时随机取分支；TA 取确定性的 deadline 优先（follow
+   超时 tick 与 CLI deadline 同源同时长，谁先到都以超时收口）。
+2. 非 follow 空闲 agent 实测：回放完成后干净 exit 0（Go 同）。B2 报告里「超时 message」形态只在
+   观察者无应答时出现，现被有界收口为 hint 一次 + exit 2，不再挂死。
+3. finish 路径 recv 队首无关消息按 catch-all 丢弃（进程即将退出，语义安全；原版邮箱语义不同）。
+
+实测（6/bin/ai 对 serve agent a1797862541855-83062-1，2026-12-22）：
+
+- 非 follow `watch --timeout 6s`：EXIT=0 DUR=2s，stderr `ctl: __seq:0`（修前：挂死无输出）。
+- follow `watch --follow --timeout 5s`（turn in flight）：stdout 43 条实时 update，stderr hint
+  **一次** `--- timeout after 5s: ...`，EXIT=2 DUR=6s（修前：打印 hint 后永不退出）。
+- plain `watch --follow`（turn 完成中）：43 条 update + TurnEnd(seq 86) + `ctl: __seq:86`，
+  EXIT=0 DUR=4s。

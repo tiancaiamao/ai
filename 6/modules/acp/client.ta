@@ -433,7 +433,7 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, 
       watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     }
     ctlclient.ClientDoneProbe(reply) -> {
-      let _ = send(reply, ctlclient.ClientDoneReply(done))
+      let _ = send(reply, ctlclient.ClientDoneReply(done, code))
       watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
     }
     _ -> watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)

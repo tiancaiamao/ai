@@ -29,7 +29,14 @@ pub type ClientDisconnect { ClientDisconnect }
 type Reconnect { Reconnect(addr : String, from_seq : Int, last_seq : Int, retried : Bool) }
 
 pub type ClientDoneProbe { ClientDoneProbe(reply : Pid) }
-pub type ClientDoneReply { ClientDoneReply(done : Bool) }
+
+// done 与最终退出码一起回报：CLI wait_done 依此区分「正常收口 / 超时 / 出错」，
+// 不再丢掉观察者已定的退出码（原版无此探测：deadline 全在 CLI 侧 select，
+// Go subcommand/run/watch_model.go:440-454）。
+pub type ClientDoneReply { ClientDoneReply(done : Bool, code : Int) }
+
+// done_state 的返回：done=false 时 code 恒为 0。
+pub type DoneState { DoneState(done : Bool, code : Int) }
 
 fn js(v, key, default) {
   if json.is_object(v) {
@@ -162,7 +169,7 @@ fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc) {
       loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
     }
     ClientDoneProbe(reply) -> {
-      let _ = send(reply, ClientDoneReply(done))
+      let _ = send(reply, ClientDoneReply(done, code))
       loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
     }
   }
@@ -181,8 +188,13 @@ pub fn watch(addr, from_seq, follow, timeout, deps) {
   observer
 }
 
-// CLI 装配入口：只读取 loop 已有的 done 标志，不改变 watch 协议语义。
-pub fn is_done(pid) {
+// CLI 装配入口：只读取 loop 已有的 done 标志与退出码，不改变 watch 协议语义。
+// 探测必须带界（B1/B2 根因）：观察者无应答或队首滞留无关消息时，recv_after(100)
+// 兜底返回未完成，由调用方 deadline 收口——收尾路径绝不无界阻塞。
+pub fn done_state(pid) {
   let _ = send(pid, ClientDoneProbe(self()))
-  match recv() { ClientDoneReply(done) -> done }
+  match recv_after(100) {
+    ClientDoneReply(done, code) -> DoneState(done, code)
+    _ -> DoneState(false, 0)
+  }
 }

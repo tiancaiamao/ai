@@ -341,11 +341,11 @@ fn fake_deps(rec) {
 }
 
 fn wait_actor(pid, deadline) {
-  if ctlclient.is_done(pid) { true }
-  else if time.monotonic_ms() >= deadline { false }
-  else {
-    let _ = time.sleep(5)
-    wait_actor(pid, deadline)
+  match ctlclient.done_state(pid) {
+    ctlclient.DoneState(true, _) -> true
+    ctlclient.DoneState(false, _) ->
+      if time.monotonic_ms() >= deadline { false }
+      else { let _ = time.sleep(5); wait_actor(pid, deadline) }
   }
 }
 

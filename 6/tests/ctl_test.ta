@@ -1238,7 +1238,10 @@ fn run_watch_cold_start(path) {
       ji(input, "request_id", 1))
     feed_client(observer, rec, target, n)
   let f2 = f1 + vec_bool(v, path, "follow stays subscribed after empty replay",
-    client.is_done(observer) == false, jb(expect, "stay_subscribed", true))
+    match client.done_state(observer) {
+      client.DoneState(false, _) -> true
+      client.DoneState(_, _) -> false
+    }, jb(expect, "stay_subscribed", true))
   list.each(fn(ev) { let _ = post_event(srv, event_of(json.object_get(ev, "event"))); 0 },
     arr_of(input, "live_events"))
   feed_client(observer, rec, target, n + list.length(sub_lines))
@@ -2175,7 +2178,7 @@ fn run_timeout_semantics(path) {
   feed_client(observer, rec, target, n)
       let _ = send(observer, client.ClientDisconnect)
   // 同步等 observer 处理断线（其回信排在重订阅之后），再取 fake send_line 记录的重订阅请求。
-  let _ = client.is_done(observer)
+  let _ = client.done_state(observer)
   // 重订阅请求已被 fake send_line 记录；直接把它交给 server，避免把回放的旧行二次投递给 observer。
   let before = fetch_lines(rec, target, 0)
   let n2 = list.length(before) - 1
