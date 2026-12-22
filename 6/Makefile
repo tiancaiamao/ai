@@ -149,8 +149,9 @@ test: vendor origin-check test-e2e-skip-gate | toolchain ta-gate
 test-module: vendor origin-check | toolchain ta-gate
 	@set -e; \
 	if [ -z "$(M)" ]; then echo "用法: make test-module M=<name>" >&2; exit 2; fi; \
-	f="tests/$(M)_test.ta"; \
+		f="tests/$(M)_test.ta"; \
 	if [ ! -f "$$f" ]; then echo "test-module: 未找到 $$f" >&2; exit 2; fi; \
+	mkdir -p tests/tmp; \
 	if [ -z "$(TIMEOUT)" ]; then \
 	  echo "FAIL - test watchdog: neither timeout nor gtimeout found" >&2; \
 	  exit 1; \
