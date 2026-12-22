@@ -3251,6 +3251,13 @@ prompt）：首个 `llm_request_json` **341 条 / 592060 B**，`head` 里第一�
 `make test-module M=deps` → 2 条 FAIL（`hydrated has kept recent message`、
 `hydrated drops pre-compaction history`），其余 6 条仍 PASS。
 
+| `R/resume-then-reads`（内联，非 JSON 向量） | 规格推导（读侧不裁剪的 S6 口径：读入口显式全量升级，`ai history` 只读 WAL/快照；D-12 水合口径的交点补集）+ 实测（见下变异验证） | writer store 在 fake fs 造已压缩 WAL：2 旧（wr-1/wr-2）→ `append_compaction`（wr-3，快照=摘要+KEPT，真实写侧形状）→ 1 压缩后（wr-4）；懒加载新 store 按字面顺序走 `/resume` → `/messages` → `/stats` → `ai history`：水合仍是压缩口径（不含旧消息）；`cmd_full_messages` 全量升级后逐字含旧 2 条 + POST（读侧不裁剪）；`command_stats` 与 /messages 同一 read_payloads（total==条数、compactions==1）；`main.history_run` read `--entry wr-1`（H2 `--session` 直达）命中旧 entry，list `--json --oldest-first` ids=[wr-1,wr-2,wr-4,wr-3:0,wr-3:1]（WAL 3 条 + 快照副本 2 条）；升级不污染 sid/store：sid_box 仍 w81-next、context_state 仍压缩口径、追加仍落被恢复 WAL | 无（逐字/子串查） | 20 条：resume ok、水合含摘要/POST/不含旧、/messages 逐字+计数、stats total/users/compactions、history read exit+寻址+内容、list exit+ids 逐字、stderr 静默、sid_box、升级后视图逐字+不含旧、追加落 WAL+replay 可见 | `tests/deps_test.ta#w81_resume_then_reads_vector` |
+
+变异验证（反空过）：`src/deps.ta` 的 `cmd_full_messages` 改用 `context_state`（压缩口径
+不升级）重跑 `make test-module M=deps` → exit 2，1 条 FAIL（`/messages is full
+(S6: pre-compaction back)`）。把 `cmd_resume` 的水合源换回 `ensure_fully_loaded` 重跑 →
+exit 2，3 条 FAIL（本向量 `hydrated drops pre-compaction history` + R12 既有 2 条）。
+
 已知限制（见 DECISIONS D-12）：legacy compaction（无 `snapshotRef`）只回落「摘要 + 其后」；
 旧版代码写的快照（压缩前消息）照旧复活，那是 `f2e1311` 的写入侧，本项只管读侧。
 

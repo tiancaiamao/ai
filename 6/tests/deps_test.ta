@@ -25,6 +25,7 @@ import "ai6:modules/session/actor" as session_actor
 import "ai6:modules/session/format" as format
 import "ai6:modules/tools/skill_stats" as skill_stats
 import "ai6:src/deps" as deps
+import "ai6:src/main" as main
 import "ai6:tests/fake_agent" as fake_agent
 import "ai6:tests/fake_session" as fake_session
 import "tinyactor:lib/file" as file
@@ -3333,7 +3334,8 @@ pub fn main() {
     w81_resume_tool_cwd_vector() +
     w81_wrapper_hydrate_full_chain_vector() +
     w81_wrapper_compacted_vector() +
-    w81_resume_compacted_vector()
+    w81_resume_compacted_vector() +
+    w81_resume_then_reads_vector()
 
   if n == 0 {
         print("deps: PASS (8 vectors)")
@@ -4154,4 +4156,188 @@ fn w81_wrapper_compacted_vector() {
     str.index_of(text, "RECENT-W81") >= 0, true) +
   harness.expect_bool("W8-1/wrapper-compacted: no archived early sentinel",
     str.index_of(text, "EARLY-W81-SENTINEL") < 0, true)
+}
+
+// ---------- R/resume-then-reads：/resume 先水合 → 读侧 /messages、/stats、ai history ----------
+// D-12/D-13 家族的交点补集。R/resume-compacted 钉的是「ensure→resume」顺序（先全量
+// 升级再水合），acp-wiring/turn-hydrate-compacted 钉的是「ensure→turn」；这里钉字面
+// 顺序「resume → 读」：懒加载 store 先 /resume 进已压缩 session（压缩口径水合），再
+// 依次跑 /messages（cmd_full_messages → ensure_fully_loaded 全量升级）、/stats（与
+// /messages 同一 read_payloads 数据面）、ai history（只读 fs 的 CLI 面）。必须同时
+// 成立：读侧三入口看到同一份全量（含压缩前旧消息，读侧不裁剪，S6）；这次全量升级
+// 不得污染 sid/store——sid_box 不动、context_state 仍是压缩口径（下一次水合源）、
+// compaction 计数不变、追加仍落在被恢复 session 的 WAL。
+
+type RrId { RrIdNext(reply : Pid) }
+
+fn rr_id_loop(prefix, n) {
+  receive {
+    RrIdNext(reply) -> {
+      let _ = send(reply, str.concat(prefix, str.from_int(n)))
+      rr_id_loop(prefix, n + 1)
+    }
+  }
+}
+
+fn rr_id_gen(prefix) {
+  let pid = spawn(fn { rr_id_loop(prefix, 1) })
+  fn() {
+    let _ = send(pid, RrIdNext(self()))
+    match recv() { s -> s }
+  }
+}
+
+// 场景 store：与 r12_store 同形，但 entry-id 生成器可配前缀——writer/resumed 两个
+// store 各用一套（wr-*/rr-*），避免恢复后追加撞上 fixture 的 entryId（history 按
+// entryId 首见去重）。
+fn rr_store(ff, home, sid, gen) {
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, gen, fake_session.fs(ff), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  session_actor.new(sd)
+}
+
+// fake fs → ctl.Fs（ai history 的注入 fs；H2 `--session` 直达 session 目录，免造
+// run fixture）。字段对齐与 tests/history_cli_test.ta 的 ctl_fs_of 同口径。
+fn rr_ctl_fs(ff) {
+  match fake_session.fs(ff) {
+    session_actor.Fs(read, write, mkdir_p, _, _, _, _, _, _, list_dir) ->
+      ctl.Fs(read, write, mkdir_p, fn(_a, _b) { 0 }, list_dir)
+  }
+}
+
+// out/err 收集：复用 f3b_recorder（记录形如 "kind|文本"），读侧按前缀剥壳还原。
+fn rr_printer(rec, kind) {
+  fn(s) { let _ = f3b_note(rec, kind, s); 0 }
+}
+
+fn rr_kind_lines(rec, kind) {
+  let prefix = str.concat(kind, "|")
+  let n = str.length(prefix)
+  list.map(fn(s) { str.substr(s, n, str.length(s) - n) },
+    list.filter(fn(s) { common.starts_with(s, prefix) }, f3b_calls(rec)))
+}
+
+// `ai history list --json` 逐行一条 JSON；提取 entry_id 序列（空行/坏行不计）。
+fn rr_entry_id(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> ""
+    result.Ok(v) -> js(v, "entry_id", "")
+  }
+}
+
+fn rr_list_ids(out_text) {
+  list.filter(fn(id) { str.length(id) > 0 },
+    list.map(rr_entry_id, str.split(out_text, "\n")))
+}
+
+fn w81_resume_then_reads_vector() {
+  // fixture：writer store 在 fake fs 上造「已压缩 session」——2 旧（wr-1/wr-2）→
+  // compaction（wr-3，快照 = 摘要 + KEPT）→ 1 压缩后（wr-4）；快照消息形状与真实
+  // 写侧 compact.ta full_compact 同构（首条是摘要消息）。
+  let home = w81_real_meta("reads", w81_meta_json("", ""))
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let writer = rr_store(ff, home, "w81-next", rr_id_gen("wr-"))
+  let _ = session_actor.append_message(writer,
+    session_actor.message(switch_payload("OLD-RR-SENTINEL")))
+  let _ = session_actor.append_message(writer,
+    session_actor.message(switch_payload("OLD-RR-SENTINEL-2")))
+  let kept = json.JArr(cons(r12_msg("[Previous conversation summary]\n\nRR-SUMMARY-MARK"),
+    cons(r12_msg("KEPT-RR"), nil)))
+  let _ = session_actor.append_compaction(writer, "RR-SUMMARY-MARK", kept,
+    json.JArr(nil), 100)
+  let _ = session_actor.append_message(writer,
+    session_actor.message(switch_payload("POST-RR")))
+
+  // 第 1 步：新 store（模拟另一进程）/resume 进 w81-next；给 agent 的水合上下文
+  // 是压缩口径（前序事实钉住：resume 这条腿本身没退化）。
+  let box = deps.sid_box_new("w81-old")
+  let store = rr_store(ff, home, "w81-next", rr_id_gen("rr-"))
+  let agent = w81_agent_new()
+  let sref = deps.server_ref_new(w81_server_new())
+  let res = deps.cmd_resume(home, box, store, sref, agent, fn() { false },
+    fn(_cwd) { 0 }, fn(_sid) { 0 }, "w81-next")
+  let resumed = match res { result.Ok(_) -> true; result.Err(_) -> false }
+  let hydrated = match w81_agent_snap(agent) {
+    W81AgentSt(_, cons(hs, _), _) -> w81_hydrate_texts(hs)
+    _ -> ""
+  }
+
+  // 第 2 步：/messages —— cmd_full_messages 把 store 升级成全量；读侧不裁剪，
+  // 压缩前的旧消息必须回来。
+  let msgs = deps.cmd_full_messages(store)
+  let msgs_text = str.join(list.map(switch_msg_text, msgs), "|")
+
+  // 第 3 步：/stats —— 与 /messages 同一 read_payloads 数据面；compactions 取
+  // store 可见 WAL 的计数。
+  let stats = deps.command_stats(msgs, session_actor.compaction_count(store),
+    "RR-SYS", [ctx_types.ToolDef("read", "read file", json.JNull)], 1024,
+    false, false)
+  let s_total = match stats {
+    commands.Stats(_, _, _, _, _, total, _, _, _, _, _, _, _) -> total
+  }
+  let s_users = match stats {
+    commands.Stats(_, _, _, _, _, _, users, _, _, _, _, _, _) -> users
+  }
+  let s_compactions = match stats {
+    commands.Stats(_, _, _, _, _, _, _, _, _, _, compactions, _, _) -> compactions
+  }
+
+  // 第 4 步：ai history —— 只读 fs 的 CLI 面；旧 entry 仍可寻址（read），list
+  // 覆盖 WAL 3 条 + 快照副本 2 条（H7，快照项 id = <compid>:<i>）。
+  let sdir = session_actor.session_dir(home, home, "w81-next")
+  let rec = f3b_recorder()
+  let read_code = main.history_run(rr_ctl_fs(ff), home, fn(_r) { home }, "read",
+    ["--entry", "wr-1", "--session", sdir], rr_printer(rec, "out"),
+    rr_printer(rec, "err"))
+  let read_out = str.join(rr_kind_lines(rec, "out"), "\n")
+  let errs = rr_kind_lines(rec, "err")
+  let list_code = main.history_run(rr_ctl_fs(ff), home, fn(_r) { home }, "list",
+    ["--session", sdir, "--oldest-first", "--json"], rr_printer(rec, "out"),
+    rr_printer(rec, "err"))
+  let list_ids = rr_list_ids(str.join(rr_kind_lines(rec, "out"), "\n"))
+  let errs = list.append(errs, rr_kind_lines(rec, "err"))
+
+  // 第 5 步：升级后 sid/store 完好——可见上下文仍是压缩口径，追加仍落在被恢复
+  // session 的 WAL。
+  let view_after = r12_texts(session_actor.context_state(store))
+  let _ = session_actor.append_message(store,
+    session_actor.message(switch_payload("AFTER-RR-APPEND")))
+  let wal_text = fake_session.fs_content(ff,
+    session_actor.messages_path(home, home, "w81-next"))
+  let replay_after = r12_texts(session_actor.replay(store))
+
+  harness.expect_bool("R/resume-then-reads: resume ok", resumed, true) +
+  harness.expect_bool("R/resume-then-reads: hydrated has compaction summary",
+    str.index_of(hydrated, "RR-SUMMARY-MARK") >= 0, true) +
+  harness.expect_bool("R/resume-then-reads: hydrated has post-compaction message",
+    str.index_of(hydrated, "POST-RR") >= 0, true) +
+  harness.expect_bool("R/resume-then-reads: hydrated drops pre-compaction history",
+    str.index_of(hydrated, "OLD-RR-SENTINEL") < 0, true) +
+  harness.expect_str("R/resume-then-reads: /messages is full (S6: pre-compaction back)",
+    msgs_text, "OLD-RR-SENTINEL|OLD-RR-SENTINEL-2|POST-RR") +
+  harness.expect_int("R/resume-then-reads: /messages count", list.length(msgs), 3) +
+  harness.expect_int("R/resume-then-reads: /stats total matches /messages entry",
+    s_total, list.length(msgs)) +
+  harness.expect_int("R/resume-then-reads: /stats users", s_users, 3) +
+  harness.expect_int("R/resume-then-reads: /stats compactions", s_compactions, 1) +
+  harness.expect_int("R/resume-then-reads: history read exits", read_code, 0) +
+  harness.expect_bool("R/resume-then-reads: history read addresses old entry",
+    str.index_of(read_out, "entry_id: wr-1") >= 0, true) +
+  harness.expect_bool("R/resume-then-reads: history read returns old content",
+    str.index_of(read_out, "OLD-RR-SENTINEL") >= 0, true) +
+  harness.expect_int("R/resume-then-reads: history list exits", list_code, 0) +
+  harness.expect_list_str("R/resume-then-reads: history list is full scope (WAL + snapshot)",
+    list_ids, ["wr-1", "wr-2", "wr-4", "wr-3:0", "wr-3:1"]) +
+  harness.expect_int("R/resume-then-reads: history stderr silent", list.length(errs), 0) +
+  harness.expect_str("R/resume-then-reads: sid box survives the upgrade",
+    deps.sid_box_get(box), "w81-next") +
+  harness.expect_str("R/resume-then-reads: visible context stays compaction-scoped",
+    view_after, "[Previous conversation summary]\n\nRR-SUMMARY-MARK|KEPT-RR|POST-RR") +
+  harness.expect_bool("R/resume-then-reads: upgrade does not revive old history",
+    str.index_of(view_after, "OLD-RR-SENTINEL") < 0, true) +
+  harness.expect_bool("R/resume-then-reads: append lands in resumed WAL",
+    str.index_of(wal_text, "AFTER-RR-APPEND") >= 0, true) +
+  harness.expect_bool("R/resume-then-reads: append visible in replay",
+    str.index_of(replay_after, "AFTER-RR-APPEND") >= 0, true)
 }
