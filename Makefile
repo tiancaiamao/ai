@@ -65,11 +65,11 @@ e2e:
 
 # Format code
 fmt:
-	gofmt -w .
+	git ls-files '*.go' | xargs gofmt -w
 
 # Check that code is formatted (fails if any file needs formatting)
 fmt-check:
-	@output=$$(gofmt -l .); \
+	@output=$$(git ls-files '*.go' | xargs gofmt -l); \
 	if [ -n "$$output" ]; then \
 		echo "ERROR: the following files need formatting (run 'make fmt'):"; \
 		echo "$$output"; \
