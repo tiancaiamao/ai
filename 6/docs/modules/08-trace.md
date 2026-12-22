@@ -68,6 +68,15 @@ pub fn flush() -> Int                                         // 仅测试/关�
 - serve 每次 run 独立目录：`~/.ai/runs/<id>/trace-000000.bin …`；非 serve
   装配（如 `ai acp`）用 `~/.ai/traces/trace-*.bin`，绑定 sink 前清掉该目录旧
   `trace-*.bin`，避免解码器 glob 混入上个进程的相对时间戳记录。
+- **遗留文件**：`~/.ai/traces/trace.jsonl` 是 #501（进程级 trace 流落地）之前
+  旧实现的产物，现行代码（TA src、tinyactor C sink、Go 参考实现）都不读不写。
+  旧构建（≤ #500，含 30c8e29 的非 serve 启动截断）的 `ai acp` 每次启动会把
+  它截断成 0 字节，故老机器上残留的 0 字节 `trace.jsonl` 只是死文件，可安全
+  删除；判断落盘健康只看 `trace-*.bin`/`trace-spans.bin`，与它无关。
+- **可见性滞后**：写者线程逐条 `fwrite`，走 stdio 缓冲；只有 `flush()`
+  （测试断言 / ctl shutdown / acp stdio EOF）才 `fflush`+`fsync`。活进程的
+  `trace-*.bin`/`trace-spans.bin` 对其它进程可能显示 0 字节或大小不变
+  （64 字节文件头仍在缓冲），不是「落盘断了」。
 
 ## 5. 行为规则
 
