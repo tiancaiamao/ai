@@ -1,0 +1,30 @@
+{
+  "id": "scenarios/mid-stream-reset-retry",
+  "module": "scenarios",
+  "source": "运行事故 + 原源码：run 2d9bd5 发现 2 的 agent 层语义——流中失败（已有 delta）经 retry_stream 恢复后，最终 assistant 消息只含新 attempt 的整段输出——StreamReset 已把旧 attempt 的部分 text/thinking/toolCalls 从 loop 状态丢弃，不再与重发内容拼接（旧 R2.11 禁止流中重试的重复发射问题由此消除）。预算不延长：llm_calls=2（timeout/transport 上限 1 → 恰一次恢复）；失败说明不落 WAL（turn 最终成功，无失败终态）。规则 docs/modules/02-llm.md R2.11 + docs/modules/06-agent.md（StreamReset 不外发，如 llm.Start）",
+  "normalize": ["drop:ts", "sort:fields", "loopback-port", "fixed:apiKey", "inline:sse"],
+  "input": {
+    "system": "sys-mid-reset",
+    "sessionId": "mid-stream-reset-retry",
+    "prompt": "trigger mid-stream reset",
+    "tools": [],
+    "tool_output": "",
+    "now": "2026-12-12T00:00:00Z",
+    "sse_bodies": ["", "data: {\"choices\":[{\"delta\":{\"content\":\"FINAL-ANSWER\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: [DONE]"],
+    "sse_modes": ["mid-eof", "json"]
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "TextDelta", "LlmRetry", "TextDelta", "TokenUsage", "TurnEnd(done)"],
+    "event_details": ["TurnStart", "TextDelta:h", "TextDelta:e", "LlmRetry:1/1/50000000/transport/body/true", "TextDelta:FINAL-ANSWER", "TokenUsage:1|2", "TurnEnd:done"],
+    "turn_boundaries": ["TurnStart", "TurnEnd(done)"],
+    "wal_types": ["msg", "msg"],
+    "wal_details": ["user|trigger mid-stream reset||", "assistant|FINAL-ANSWER||"],
+    "wal_stop_reasons": ["", "stop"],
+    "request_messages": [["system|sys-mid-reset||", "user|trigger mid-stream reset||"], ["system|sys-mid-reset||", "user|trigger mid-stream reset||"]],
+    "llm_calls": 2,
+    "tool_calls": [],
+    "turn_start_count": 1,
+    "turn_end_count": 1,
+    "turn_end_reasons": ["done"]
+  }
+}

@@ -57,7 +57,7 @@
   ],
   "wal_stop_reasons": [
    "",
-   "stop"
+   "error"
   ],
   "llm_calls": 2,
   "acp_error_details": [

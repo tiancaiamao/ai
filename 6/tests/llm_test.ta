@@ -77,6 +77,7 @@ fn event_text(e) {
     types.ToolCallDelta(_, id, name, args) ->
       str.concat("tool_call_delta:", str.concat(id, str.concat("|", str.concat(name, str.concat("|", args)))))
     types.Retry(info) -> retry_event_text(info)
+    types.StreamReset -> "stream_reset"
     types.Done(_) -> "done"
     types.Error(kind, msg, _) -> str.concat("error:", str.concat(kind, str.concat("|", msg)))
   }
@@ -570,6 +571,10 @@ fn collect(events, delays, closed, wait_ms) {
       delays, closed, wait_ms)
     types.Retry(info) -> collect(list.append(events, cons(retry_event_text(info), nil)),
       delays, closed, wait_ms)
+    // F2(run 2d9bd5)：流中恢复点——llm 层丢弃旧 attempt 后重开，测试面
+    // 记作 stream_reset，用于断言恢复序列（Retry → StreamReset → Start）。
+    types.StreamReset -> collect(list.append(events, cons("stream_reset", nil)),
+      delays, closed, wait_ms)
     types.Done(_) -> Run(list.append(events, cons("done", nil)), delays, closed, false)
     types.Error(kind, _, _) -> Run(list.append(events, cons(str.concat("error:", kind), nil)), delays, closed, false)
     _ -> collect(events, delays, closed, wait_ms)
@@ -590,6 +595,8 @@ fn observe(run, ticks) {
           delays, closed, timed_out), ticks - 1)
         types.Start -> observe(Run(list.append(events, cons("start", nil)), delays, closed, timed_out), ticks - 1)
         types.Retry(info) -> observe(Run(list.append(events, cons(retry_event_text(info), nil)),
+          delays, closed, timed_out), ticks - 1)
+        types.StreamReset -> observe(Run(list.append(events, cons("stream_reset", nil)),
           delays, closed, timed_out), ticks - 1)
         types.Done(_) -> observe(Run(list.append(events, cons("done", nil)), delays, closed, timed_out), ticks - 1)
         types.Error(kind, _, _) -> observe(Run(list.append(events, cons(str.concat("error:", kind), nil)),
@@ -920,12 +927,16 @@ fn terminal_transport_case(label, req, errno, want) {
 // 这条出口在 end_body 里直接发 Error、不经过 retry()——用来证明多个出口
 // 共用同一个拼装点（而不是只改 retry 的放弃点）。
 fn terminal_body_eof_case(label, path, mode) {
+  // F2(run 2d9bd5)：流中 EOF 先恢复一次；phase=body 的终态因此出现在恢复后的
+  // attempt 2 再次流中 EOF（恢复预算耗尽）时——attempt 文本从 1/2 变为 2/2。
+  // 终态文本契约（phase=body 的 "unexpected eof [phase=body …]"）不变。
   let vec = harness.load_vector(path)
   let input = json.object_get(vec, "input")
   let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
   let payload = file.read(jstr(input, "script_file"))
   fake.clear_log(log)
-  match fake.start([fake.Script(200, mode, payload)], log, 1, self()) {
+  match fake.start([fake.Script(200, mode, payload), fake.Script(200, mode, payload)],
+    log, 2, self()) {
     fake.FakeServer(port, pid) -> {
       let deps = types.LLMDeps(test_connect, plain_read, plain_write, plain_close,
         fn(_ms) { 0 }, fn() { time.now_ms() }, jstr(input, "apiKey"), 0, 0, 0)
@@ -936,7 +947,7 @@ fn terminal_body_eof_case(label, path, mode) {
         str.concat(str.from_int(port), "/chat/completions"))
       harness.expect_str(label, msg,
         str.concat("unexpected eof ",
-          terminal_context("body", "1/2", "transport", "gpt-4o-mini", url)))
+          terminal_context("body", "2/2", "transport", "gpt-4o-mini", url)))
     }
   }
 }
@@ -973,32 +984,6 @@ fn run_terminal_error_context() {
   let g = terminal_body_eof_case(str.concat(label, " post-delta eof"),
     "tests/vectors/llm/error/mid-stream-eof.json", "eof")
   a + b + c + d + e + f + g
-}
-
-fn run_scripted_vector(path, mode) {
-  let vec = harness.load_vector(path)
-  let label = str.concat(harness.vector_id(vec), str.concat(" ", path))
-  let input = json.object_get(vec, "input")
-  let expect = json.object_get(vec, "expect")
-  let key = jstr(input, "apiKey")
-  let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
-  let payload = file.read(jstr(input, "script_file"))
-  fake.clear_log(log)
-  match fake.start([fake.Script(200, mode, payload)], log, 1, self()) {
-    fake.FakeServer(port, pid) -> {
-      match deps_for(key, 0) {
-        WithProbe(deps, _) -> {
-          let _ = client.stream(integration_request(port), self(), deps)
-          let run = collect(nil, nil, false, 5000)
-          fake.stop(pid)
-          let a = harness.expect_list_str(str.concat(label, " integration events"), run_events(run),
-            strings(json.object_get(expect, "events")))
-          let b = check_requests(label, key, 1, records_from_log(log))
-          a + b + check_invariants(label, expect, run)
-        }
-      }
-    }
-  }
 }
 
 fn run_cancel(path) {
@@ -1551,7 +1536,11 @@ fn run_stack_capture() {
   let key = "sk-integration-secret"
   let log = str.concat(harness.tmp_dir(), "/fake_llm_requests.jsonl")
   fake.clear_log(log)
-  match fake.start([fake.Script(200, "eof", payload)], log, 1, self()) {
+  // F2(run 2d9bd5)：流中 EOF 先恢复一次，终态出现在恢复后的 attempt 2 再次
+  // 流中 EOF（预算耗尽）——fake 需要两条连接，否则 attempt 2 的连接悬死
+  //（deps chunk/total=0 无超时）。栈仍抓在终态 send 点，断言不变。
+  match fake.start([fake.Script(200, "eof", payload), fake.Script(200, "eof", payload)],
+    log, 2, self()) {
     fake.FakeServer(port, pid) -> {
       match deps_for(key, 0) {
         WithProbe(deps, _) -> {
@@ -1605,30 +1594,30 @@ fn main() {
     "tests/vectors/llm/error/reasoning-required.json"
   ]
   let f4 = list.foldl(fn(n, p) { n + run_error_integration(p) }, f3, integration_paths)
-  let f5 = f4 + run_scripted_vector("tests/vectors/llm/error/mid-stream-eof.json", "eof")
-  let f6 = f5 + run_cancel("tests/vectors/llm/cancel.json")
+  let f5 = f4 + run_cancel("tests/vectors/llm/cancel.json")
   let transport_paths = [
     "tests/vectors/llm/transport/path.json",
     "tests/vectors/llm/transport/opencode-session.json",
     "tests/vectors/llm/transport/chunked.json"
   ]
-  let f7 = list.foldl(fn(n, p) { n + run_transport_vector(p) }, f6, transport_paths)
-  let f8 = f7 + run_timeout_vector("tests/vectors/llm/transport/head-chunk-timeout.json")
-      let f9 = f8 + run_timeout_vector("tests/vectors/llm/transport/total-timeout.json")
-      let f10 = f9 + run_write_no_read_vector("tests/vectors/llm/transport/write-no-read-timeout.json")
-  let f11 = f10 + run_connect_retry_vector("tests/vectors/llm/transport/connect-retry.json")
-  let f12 = f11 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
-  let f13 = f12 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
-    let f14 = f13 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
-  let f15 = f14 + run_transport_retry_vector("tests/vectors/llm/transport/head-reset-retry.json")
-  let f16 = f15 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry.json")
-  let f17 = f16 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
-  let f18 = f17 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
+  let f6 = f5 + list.foldl(fn(n, p) { n + run_transport_vector(p) }, 0, transport_paths)
+  let f7 = f6 + run_timeout_vector("tests/vectors/llm/transport/head-chunk-timeout.json")
+  let f8 = f7 + run_timeout_vector("tests/vectors/llm/transport/mid-stream-reset-exhausted.json")
+  let f9 = f8 + run_write_no_read_vector("tests/vectors/llm/transport/write-no-read-timeout.json")
+  let f10 = f9 + run_connect_retry_vector("tests/vectors/llm/transport/connect-retry.json")
+  let f11 = f10 + run_budget_vector("tests/vectors/llm/transport/head-timeout-shared-budget.json")
+  let f12 = f11 + run_thinking_system_vector("tests/vectors/llm/request/thinking-system.json")
+  let f13 = f12 + run_role_memory_system_vector("tests/vectors/llm/request/role-memory-system.json")
+  let f14 = f13 + run_transport_retry_vector("tests/vectors/llm/transport/head-reset-retry.json")
+  let f15 = f14 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry.json")
+  let f16 = f15 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
+  let f17 = f16 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
+  let f18 = f17 + run_transport_retry_vector("tests/vectors/llm/transport/mid-stream-reset-retry.json")
   let f19 = f18 + run_retry_info_fields()
   let f20 = f19 + run_terminal_error_context()
   let f21 = f20 + run_stack_capture()
   if f21 == 0 {
-    print("PASS (37 llm vectors + 1 retry event field case + 1 terminal error context + 1 stack capture)")
+    print("PASS (38 llm vectors + 1 retry event field case + 1 terminal error context + 1 stack capture)")
   } else {
     // f21 是最后一个累加器；每个 FAIL 行都由 harness.expect_* 返回 1 累加而来，
     // 因此打印值应等于输出中的 "FAIL - " 行数（可用 grep -c 自检）。

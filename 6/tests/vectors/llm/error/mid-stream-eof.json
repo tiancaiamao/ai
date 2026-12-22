@@ -1,16 +1,36 @@
 {
   "id": "llm/error/mid-stream-eof",
   "module": "llm",
-  "source": "规格推导：docs/modules/02-llm.md §5 R2.9、§7；docs/design.md §5 P0 Feature 2(5)。SSE 正文取自 tests/vectors/llm/sse/simple-delta.json 的原版事件形状（/Users/genius/project/ai/pkg/llm/types.go:181-220），末帧人为截断以模拟半帧断开",
-  "normalize": ["drop:error_message", "trim:trailing"],
+  "source": "规格推导：docs/modules/02-llm.md §5 R2.9、§7；docs/design.md §5 P0 Feature 2(5)。SSE 正文取自 tests/vectors/llm/sse/simple-delta.json 的原版事件形状（/Users/genius/project/ai/pkg/llm/types.go:181-220），末帧人为截断以模拟半帧断开。**2026-12-22（run 2d9bd5 F2）更新**：流中 EOF（已有 delta）先经 retry_stream 恢复一次——Retry(scheduled, emitted=true) + StreamReset + 新 attempt 从零重发 h/e/l；恢复预算耗尽（transport 上限 1）后第二次仍流中 EOF → 终态 Error 保持 phase=body 语义（attempt 2/2，见 run_terminal_error_context 的 2/2 断言）。旧语义（流中 EOF 直接终态）是本修复消除的缺陷",
+  "normalize": [
+    "drop:error_message",
+    "trim:trailing"
+  ],
   "input": {
     "api": "openai-completions",
     "apiKey": "sk-integration-secret",
     "script_file": "tests/vectors/llm/responses/mid-stream-eof.sse",
-    "mode": "eof"
+    "modes": [
+      "eof",
+      "eof"
+    ]
   },
   "expect": {
-    "events": ["start", "text_delta:h", "text_delta:e", "text_delta:l", "error:transport"],
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "retry:scheduled/1/1/transport/body/true/0",
+      "stream_reset",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "error:transport"
+    ],
+    "requests": 2,
+    "connects": 2,
+    "connect": "http|127.0.0.1|<PORT>",
     "starts": 1,
     "terminals": 1,
     "has_done": false

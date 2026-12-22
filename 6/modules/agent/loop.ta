@@ -1311,20 +1311,49 @@ fn run_tools(st, calls, usage, owner, synthetic) {
 
 
 // 错误终态：assistant 消息必须携带失败说明并落 WAL。对齐原版
-// sanitizeMessageForNonSuccessStopReason：非成功终止的 assistant 消息若为空，
-// UI 与 session 持久化都只见一条静默空行，事后无法从 WAL 还原失败原因
-//（曾导致 run a1797074491309-66686-1 三次 transport 失败在 WAL 完全不可见）。
+// sanitizeMessageForNonSuccessStopReason（pkg/agent/tool_guard.go:352-396）：
+// 非成功终止的 assistant 消息保留已有内容并把失败说明追加其后，stopReason
+// 保持非成功值。此前 WAL 写 stopReason="stop"（成功标记）且部分文本存在时
+// 丢弃失败原文——run 2d9bd5 的失败 turn 在 watch 回放里成了干净的
+// "ai: turn complete"/exit 0，事后无法从持久化还原失败原因。
 fn error_result(st, message) {
-  // 流中错误时 st_text 已有部分输出（用户已见）：对齐原版 sanitize
-  // 语义——保留部分文本，仅在为空时以失败说明替代。
-  let text = if st_text(st) == "" { message } else { st_text(st) }
+  // 流中错误时 st_text 已有部分输出（用户已见）：对齐原版 sanitize 语义——
+  // 保留部分文本，失败说明追加其后（内存态单串用 "\n\n" 连接）。
+  let partial = st_text(st)
+  let text = if partial == "" { message } else {
+    str.concat(partial, str.concat("\n\n", message))
+  }
   let assistant = llm.Message("assistant", text, "", nil, "")
   let withAnswer = st_with_messages(st,
     list.append(st_messages(st), cons(assistant, nil)))
-  let next = append_wal(withAnswer, "assistant", text, "", "", nil,
-    text == "", "")
+  let next = append_wal_error(withAnswer, partial, message)
   types.LoopResult("error", assistant, false, false, st_seq(next),
     st_messages(next))
+}
+
+// 失败终态的 WAL assistant：stopReason="error"（非成功标记，原版 sanitize
+// 对非成功 stopReason 原样保留以便归类），content = [部分文本?] + [失败说明]
+// 文本块（"\n\n" 前缀沿用原版 sanitize 的追加形状）。回放侧
+// （src/main.ta acp_turn_end_rev）据此合成失败的 _turn_end；空 partial 时
+// meta.empty_response 沿用 canary 语义。
+fn append_wal_error(st: St, partial: String, message: String) {
+  let blocks = if partial == "" { cons(text_block(message), nil) } else {
+    cons(text_block(partial), cons(text_block(str.concat("\n\n", message)), nil))
+  }
+  let payload = json.JObj(dict.str_from_list(list.append([
+    dict.Entry("role", json.JStr("assistant")),
+    dict.Entry("content", json.JArr(blocks)),
+    dict.Entry("toolCallId", json.JStr("")),
+    dict.Entry("toolCalls", json.JArr(nil)),
+    dict.Entry("stopReason", json.JStr("error"))
+  ], [
+    dict.Entry("meta", json.JObj(dict.str_from_list(
+      cons(dict.Entry("empty_response", json.JBool(partial == "")), nil)))),
+    dict.Entry("op", json.JStr("message")),
+    dict.Entry("timestamp", json.JStr(deps_now(st_deps(st))()))
+  ])))
+  let _ = deps_wal_append(st_deps(st))(payload)
+  st_with_seq(st, st_seq(st) + 1)
 }
 
 // context_length：向外层申请一次性恢复许可；外层拒绝则走 R6.7，不再重试。
@@ -1410,6 +1439,14 @@ fn consume(st, streamer, owner, synthetic) {
       emit_llm_retry_trace(st, info)
       emit_llm_retry_event(st, info)
       consume(st, streamer, owner, synthetic)
+    }
+    // F2(run 2d9bd5)：流中失败的恢复点——llm 层发 StreamReset 后重开新
+    // attempt。本步已累积的部分 text/thinking/toolCalls 必须丢弃（新 attempt
+    // 从零重发整段回答），否则旧 attempt 的部分输出会与新 attempt 的输出
+    // 拼在一起（这正是旧 R2.11 禁止流中重试的重复发射问题）。
+    llm.StreamReset -> {
+      consume(st_update(st_with_thinking(st, ""), "", nil, st_messages(st),
+        st_seq(st), st_steps(st)), streamer, owner, synthetic)
     }
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))

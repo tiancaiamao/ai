@@ -1,0 +1,42 @@
+{
+  "id": "llm/transport/mid-stream-reset-exhausted",
+  "module": "llm",
+  "source": "运行事故 run 2d9bd5 发现 2 + 原源码：流中 EOF（已有 delta，mid-eof 模式立即断开、不占住 fake 单线程 serve 循环）走 retry_stream 的一次性恢复（Retry emitted=true + StreamReset + 新 attempt 从零重发）；恢复后的 attempt 2（silent）chunk 超时且恢复预算耗尽（上限 1）→ Retry(exhausted) + 终态 Error。预算不延长：start 锚点共享。原 total-timeout 向量（总预算恰好耗尽的恢复形状）因 budget==0 与 1ms 的 ms 取整竞态不可确定性断言（实测两种形态都出现），由本向量的 chunk-deadline 构造取代（余量充足 → 恢复必然发生）；budget==0 门本身由 head-timeout-shared-budget（头阶段）锁定。旧语义「流中超时直接终态不重试」是本修复消除的缺陷。docs/modules/02-llm.md R2.11",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/v1",
+      "api": "openai-completions",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "script_file": "tests/vectors/llm/responses/infinite.sse",
+    "modes": [
+      "mid-eof",
+      "silent"
+    ],
+    "chunkTimeoutMs": 200,
+    "totalTimeoutMs": 100000
+  },
+  "expect": {
+    "requests": 2,
+    "connects": 2,
+    "starts": 1,
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "retry:scheduled/1/1/transport/body/true/0",
+      "stream_reset",
+      "retry:exhausted/1/1/timeout/head/false/0",
+      "error:timeout"
+    ]
+  }
+}

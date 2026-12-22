@@ -1,0 +1,25 @@
+{
+  "id": "agent/llm-error-partial",
+  "module": "agent",
+  "source": "运行事故 run 2d9bd5：mid-stream 失败（已有部分 delta）时 error_result 只落部分文本且 stopReason 写成成功标记 \"stop\"，失败原文在持久化中不可见，watch 回放把失败 turn 渲染成干净的 done/exit 0；对齐原版 sanitizeMessageForNonSuccessStopReason（/Users/genius/project/ai/pkg/agent/tool_guard.go:352-396）——保留已有内容、失败说明追加其后（\"\\n\\n\" 前缀）、stopReason 保持非成功值（\"error\"）",
+  "normalize": ["drop:ts", "sort:fields"],
+  "input": {
+    "prompt": {"sessionId": "s-error-partial", "text": "question", "role": "user", "maxTurns": 0, "source": "user"},
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "llm_script": ["start", "text_delta:PARTIAL ", "error:transport|connection reset by peer", "done"]
+  },
+  "expect": {
+    "events": ["TurnStart", "TextDelta", "Error", "TurnEnd(error)"],
+    "event_details": ["TurnStart", "TextDelta:PARTIAL ", "Error:connection reset by peer", "TurnEnd:error"],
+    "wal_messages": ["user", "assistant"],
+    "wal_details": ["user|question||", "assistant|PARTIAL ||"],
+    "wal_block_summaries": ["text:question", "text:PARTIAL ,text:\n\nconnection reset by peer"],
+    "wal_meta": ["", ""],
+    "wal_stop_reasons": ["", "error"],
+    "llm_calls": 1,
+    "tool_calls": [],
+    "turn_start_count": 1,
+    "turn_end_reasons": ["error"]
+  }
+}

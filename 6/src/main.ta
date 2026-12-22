@@ -2441,16 +2441,45 @@ fn acp_terminal_reason(reason) {
 
 // 从消息尾部倒着找第一个可见的业务消息：终态 assistant 表示 turn 已收尾；
 // toolResult 是工具回合中间态，跳过；遇到 user 说明本轮未收尾。
-fn acp_turn_complete_rev(messages) {
+// 失败终态 assistant（stopReason="error"，error_result 追加的失败说明在最后
+// 一个文本块）的失败原文：取最后一个非空 text 块，剥掉 sanitize 追加的
+// "\n\n" 前缀；取不到退 "error"。
+fn acp_error_text_of(payload) {
+  let texts = list.foldl(fn(acc, block) {
+    let t = js(block, "text", "")
+    if t == "" { acc } else { cons(t, acc) }
+  }, nil, acp_array(json.object_get(payload, "content")))
+  match texts {
+    nil -> "error"
+    cons(last, _) -> if str.index_of(last, "\n\n") == 0 {
+      str.substr(last, 2, str.length(last) - 2)
+    } else { last }
+  }
+}
+
+// 从消息尾部倒着找第一个可见的业务消息：终态 assistant 表示 turn 已收尾；
+// toolResult 是工具回合中间态，跳过；遇到 user 说明本轮未收尾。
+// 返回 ""（未收尾）、"done"（成功终态）或失败原文（stopReason="error" 的
+// 终态 assistant）。run 2d9bd5：失败 turn 的 WAL assistant 曾写成
+// stopReason="stop"，冷 watch / --follow 的回放段把失败渲染成干净的
+// "ai: turn complete" 并 exit 0；现在失败终态也判收尾，但合成的是失败
+// _turn_end（success=false，error=失败原文），客户端 exit 3。
+fn acp_turn_end_rev(messages) {
   match messages {
-    nil -> false
+    nil -> ""
     cons(payload, rest) -> {
-      if acp_skip_payload(payload) { acp_turn_complete_rev(rest) }
+      if acp_skip_payload(payload) { acp_turn_end_rev(rest) }
       else {
         let role = js(payload, "role", "")
-        if role == "assistant" { acp_terminal_reason(js(payload, "stopReason", "")) }
-        else if role == "user" { false }
-        else { acp_turn_complete_rev(rest) }
+        if role == "assistant" {
+          if js(payload, "stopReason", "") == "error" {
+            acp_error_text_of(payload)
+          } else if acp_terminal_reason(js(payload, "stopReason", "")) {
+            "done"
+          } else { acp_turn_end_rev(rest) }
+        }
+        else if role == "user" { "" }
+        else { acp_turn_end_rev(rest) }
       }
     }
   }
@@ -2470,9 +2499,8 @@ pub fn acp_history_from_messages(messages) {
       list.append(acc, acp_message_history(results, payload))
     }, nil, messages),
     acp_dangling_history(dangling))
-  if acp_turn_complete_rev(list.reverse(messages)) {
-    list.append(history, [acp.HistoryTurnEnd("done")])
-  } else { history }
+  let ended = acp_turn_end_rev(list.reverse(messages))
+  if ended != "" { list.append(history, [acp.HistoryTurnEnd(ended)]) } else { history }
 }
 
 // ---- B（run a1796906 修复）：ACP 回放有界化 ----

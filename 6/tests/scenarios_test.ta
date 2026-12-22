@@ -447,6 +447,10 @@ fn make_scripts(bodies, modes, acc) {
       match modes {
         cons("reset", ms) ->
           make_scripts(rest, ms, cons(fake.Script(200, "reset", ""), acc))
+        // 流中 EOF（run 2d9bd5 F2）：delta 已发射后断开，验证 retry_stream
+        // 恢复 + loop 丢弃旧 attempt 的部分状态（hardcoded h/e，body 无意义）。
+        cons("mid-eof", ms) ->
+          make_scripts(rest, ms, cons(fake.Script(200, "mid-eof", ""), acc))
         cons(_, ms) -> make_scripts(rest, ms, cons(fake.Script(200, "json", body), acc))
         nil -> make_scripts(rest, nil, cons(fake.Script(200, "json", body), acc))
       }
@@ -783,6 +787,7 @@ fn main() {
     "tests/vectors/scenarios/r5b-steer-wal-pair.json",
     "tests/vectors/scenarios/r5c-abort-wal.json",
     "tests/vectors/scenarios/transport-error-wal.json",
+    "tests/vectors/scenarios/mid-stream-reset-retry.json",
     "tests/vectors/scenarios/steer-prefix-freeze.json",
     "tests/vectors/scenarios/followup-single-turn-end.json",
     "tests/vectors/scenarios/steer-queue-front.json"

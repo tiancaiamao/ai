@@ -293,8 +293,9 @@ fn finish_sse(caller, st, emitted) {
 }
 
 // end_body：EOF 或 chunked 终止块到达时 flush 尾部并收尾。
-// chunked 错误与提前 EOF 也是 transport；若本次 attempt 尚未发射任何事件
-//（零 delta），整流重试不产生重复输出，与 connect/头阶段同理（R2.9b）。
+// chunked 错误与提前 EOF 也是 transport；零 delta 时整流重试不产生重复
+// 输出，与 connect/头阶段同理（R2.9b）；已有 delta 走 retry_stream 的一次性
+// 恢复（F2，StreamReset + 新 attempt）。
 fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
   match body {
     Body(sst, cst, is_chunked) -> if is_chunked {
@@ -306,7 +307,8 @@ fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
               true
             } else if str.length(chunked.error(cst2)) > 0 {
               if em {
-                terminal_send("transport", chunked.error(cst2), "body", attempt, req, caller)
+                retry_stream("transport", chunked.error(cst2), "body", deps, req,
+                  caller, attempt, start)
               } else {
                 retry("transport", 0, chunked.error(cst2), "body", em, deps, req, caller, attempt, start)
               }
@@ -314,7 +316,8 @@ fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
               match finish_sse(caller, sst2, em) {
                 Finished(true, _) -> true
                 Finished(false, em2) -> if em2 {
-                  terminal_send("transport", "unexpected eof", "body", attempt, req, caller)
+                  retry_stream("transport", "unexpected eof", "body", deps, req,
+                    caller, attempt, start)
                 } else {
                   retry("transport", 0, "unexpected eof", "body", em, deps, req, caller, attempt, start)
                 }
@@ -332,7 +335,8 @@ fn end_body(caller, deps, conn, req, attempt, start, body, emitted) {
         Finished(false, em) -> {
           let _ = socket_close(deps, conn)
           if em {
-            terminal_send("transport", "unexpected eof", "body", attempt, req, caller)
+            retry_stream("transport", "unexpected eof", "body", deps, req,
+              caller, attempt, start)
           } else {
             retry("transport", 0, "unexpected eof", "body", em, deps, req, caller, attempt, start)
           }
@@ -379,17 +383,20 @@ fn read_err(msg) {
 
 // sse_loop：终止帧到达后立即停止读，不等待 EOF。
 // emitted：本次 attempt 是否已向 caller 发射过事件。零 delta 的读错误
-//（含超时）可整流重试——与 connect/头阶段同理；已有 delta 则按 R2.11
-// 终态（重试会造成事件重复发射）。
+//（含超时）整流重试——与 connect/头阶段同理；已有 delta 走 retry_stream
+// 的一次性恢复（F2：StreamReset 丢弃部分状态后重开 attempt，重复发射
+// 不再发生），恢复预算耗尽才终态。
 fn sse_loop(caller, conn, deps, req, attempt, body, start, emitted) {
   match socket_read(deps, conn, 4096, start) {
     result.Err(msg) -> {
       let _ = socket_close(deps, conn)
       if emitted {
+        // 流中失败（已有 delta）：走 retry_stream 的一次性恢复（F2）；
+        // 恢复预算耗尽则终态，文本经 terminal_error 加上下文。
         if msg == "timeout" || msg == "total timeout" {
-          terminal_send("timeout", msg, "stream", attempt, req, caller)
+          retry_stream("timeout", msg, "stream", deps, req, caller, attempt, start)
         } else {
-          terminal_send("transport", read_err(msg), "stream", attempt, req, caller)
+          retry_stream("transport", read_err(msg), "stream", deps, req, caller, attempt, start)
         }
       } else if msg == "timeout" || msg == "total timeout" {
         retry("timeout", 0, msg, "stream", emitted, deps, req, caller, attempt, start)
@@ -417,7 +424,8 @@ fn sse_loop(caller, conn, deps, req, attempt, body, start, emitted) {
     _ -> {
       let _ = socket_close(deps, conn)
       if emitted {
-        terminal_send("transport", "transport read failed", "stream", attempt, req, caller)
+        retry_stream("transport", "transport read failed", "stream", deps, req,
+          caller, attempt, start)
       } else {
         retry("transport", 0, "transport read failed", "stream", emitted, deps, req, caller, attempt, start)
       }
@@ -540,6 +548,32 @@ fn retry(kind, status, body, phase, emitted, deps, req, caller, attempt, start) 
         let delay = providers.backoff_ms(base, attempt)
         send(caller, types.Retry(retry_info(req, kind, body, phase, emitted,
           attempt + 1, delay, "scheduled")))
+        let _ = sleep_fn(delay)
+        attempt_request(req, caller, deps, attempt + 1, start)
+      }
+    }
+  }
+}
+
+// retry_stream：流中失败（本次 attempt 已发射过 delta）的唯一恢复入口。
+// run 2d9bd5 F2：R2.11/R2.9b 的「已有 delta 不重试」防的是重复发射；恢复时
+// 先发 Retry(outcome="scheduled", emitted=true)，再发 StreamReset（agent 层
+// 丢弃本步已累积的部分 text/thinking/toolCalls，新 attempt 从零开始），重复
+// 不再发生。预算不延长：start 仍是 stream 入口锚点，总时限与 attempt 上限
+// 跨恢复共享——timeout/transport 上限均为 1，故恰一次恢复；总预算耗尽时
+// attempt_request 在连接前直接终态（R2.11-D 既有行为）。耗尽上限时不发
+// exhausted Retry（emitted 路径维持「只有终态 Error」的既有形态，向量
+// llm/transport/total-timeout 锁定）。
+fn retry_stream(kind, body, phase, deps, req, caller, attempt, start) {
+  if attempt >= providers.max_retries(kind) {
+    terminal_send(kind, body, phase, attempt, req, caller)
+  } else {
+    match deps {
+      types.LLMDeps(_, _, _, _, sleep_fn, _, _, base, _, _) -> {
+        let delay = providers.backoff_ms(base, attempt)
+        send(caller, types.Retry(retry_info(req, kind, body, phase, true,
+          attempt + 1, delay, "scheduled")))
+        send(caller, types.StreamReset)
         let _ = sleep_fn(delay)
         attempt_request(req, caller, deps, attempt + 1, start)
       }

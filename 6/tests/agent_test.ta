@@ -1366,6 +1366,7 @@ fn main() {
     run_vector("tests/vectors/agent/max-turns.json") +
     run_vector("tests/vectors/agent/max-turns-unlimited.json") +
     run_vector("tests/vectors/agent/llm-error.json") +
+    run_vector("tests/vectors/agent/llm-error-partial.json") +
     run_vector("tests/vectors/agent/empty-response.json") +
     run_vector("tests/vectors/agent/cancel-stream.json") +
     run_vector("tests/vectors/agent/cancel-tool.json") +

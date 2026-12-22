@@ -284,13 +284,17 @@ fn run_stop_reason_set(path) {
     let ends = list.length(list.filter(fn(k) { k == "_turn_end" }, kinds))
     let f2 = e_int(id, str.concat(cid, " _turn_end count"), ends,
     if jb(case, "turn_end", false) { 1 } else { 0 })
+    // run 2d9bd5：失败终态（stopReason="error"）合成 _turn_end success=false、
+    // error=失败原文；成功终态维持 success=true、error=""。
     let f3 = if ends == 0 { 0 } else {
       let end_up = update_obj(ups, list.length(kinds) - 2)
       let end_meta = json.object_get(end_up, "_meta")
       e_bool(id, str.concat(cid, " _turn_end success"),
       json.is_bool(json.object_get(end_meta, "success")) &&
-      json.bool_value(json.object_get(end_meta, "success")), true) +
-      e_str(id, str.concat(cid, " _turn_end error"), js(end_meta, "error", ""), "")
+      json.bool_value(json.object_get(end_meta, "success")),
+      jb(case, "turn_end_success", true)) +
+      e_str(id, str.concat(cid, " _turn_end error"), js(end_meta, "error", ""),
+      js(case, "turn_end_error", ""))
     }
     fails + f1 + f2 + f3
   }, 0, arr_of(v, "cases"))
