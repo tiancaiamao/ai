@@ -1338,7 +1338,7 @@ B2 附属断言调整（同一撤销）：
 
 | 向量 | 来源类型 | 来源 / 锚点 | 归一化 | 测试入口 | 断言与偏离说明 |
 | --- | --- | --- | --- | --- | --- |
-| `acp/replay-stop-reason-set` | 已定裁定 + 实测（第八轮修正） + 原源码反证 | `.pge/w3-decisions.md` D24（**第八轮修正**：终态只有 `stop`/`end_turn`/`length`；`tool_calls`/`toolUse` 即便无悬挂工具调用也不收尾——WAL 里 `assistant(tool_calls)` 后接 `toolResult` 正是在飞快照，旧裁定判成收尾导致 `ai watch --follow` 在 turn 仍在跑时收到合成 `_turn_end`、打印 `ai: turn complete` 并 exit 0，实测 `ai watch --id a1797519069003-63649-1 --follow --pretty` @`__seq:11`）；`/Users/genius/project/ai/pkg/protocol/acp.go:350-410` `replayHistory`（原版从不发 `_turn_end`）；`acp.go:23-29` stopReason 常量 | 无 | `tests/acp_replay_test.ta#run_stop_reason_set`；`tests/vectors/acp/replay-stop-reason-set.json` | 6 条 case 逐条断言完整 `session/update` 变体序列 + `_turn_end` 恰好 1/0；接受时核 `_meta.success=true`、`_meta.error=""`。覆盖 `length` 接受、`tool_calls`/`toolUse`（无悬挂与有悬挂一律）拒绝、最新业务消息为 `user` 拒绝；终态判定只看 `src/main.ta#acp_terminal_reason` 的 stopReason 白名单。**已知残留（未改）**：`stop` 也可能是 loop 写入 WAL 的合成错误文本（`timeout [phase=stream ...]`，`stopReason="stop"`），那种情况回放判收尾是对的（turn 确实结束了），但 `_turn_end` 恒为 `success=true`、watch 退出码 0，与 live 路径的 exit 3 不一致。**非等价、ai6 推导**：原版 `replayHistory` 不合成 `_turn_end`，此帧是 ai6 为 `watch --follow` 收敛新增的扩展，形状沿用 W3-4a 的 `_turn_end`，不得表述为与原版等价。 |
+| `acp/replay-stop-reason-set` | 已定裁定 + 实测（第八轮修正） + 原源码反证 | `.pge/w3-decisions.md` D24（**第八轮修正**：终态只有 `stop`/`end_turn`/`length`；`tool_calls`/`toolUse` 即便无悬挂工具调用也不收尾——WAL 里 `assistant(tool_calls)` 后接 `toolResult` 正是在飞快照，旧裁定判成收尾导致 `ai watch --follow` 在 turn 仍在跑时收到合成 `_turn_end`、打印 `ai: turn complete` 并 exit 0，实测 `ai watch --id a1797519069003-63649-1 --follow --pretty` @`__seq:11`）；`/Users/genius/project/ai/pkg/protocol/acp.go:350-410` `replayHistory`（原版从不发 `_turn_end`）；`acp.go:23-29` stopReason 常量 | 无 | `tests/acp_replay_test.ta#run_stop_reason_set`；`tests/vectors/acp/replay-stop-reason-set.json` | 6 条 case 逐条断言完整 `session/update` 变体序列 + `_turn_end` 恰好 1/0；接受时核 `_meta.success=true`、`_meta.error=""`。覆盖 `length` 接受、`tool_calls`/`toolUse`（无悬挂与有悬挂一律）拒绝、最新业务消息为 `user` 拒绝；终态判定只看 `src/main.ta#acp_terminal_reason` 的 stopReason 白名单。**已知残留（未改）**：`stop` 也可能是 loop 写入 WAL 的合成错误文本（`timeout [phase=stream ...]`，`stopReason="stop"`），那种情况回放判收尾是对的（turn 确实结束了），但 `_turn_end` 恒为 `success=true`、watch 退出码 0，与 live 路径的 exit 3 不一致。**【2026-12-22 更新：该残留由 run 2d9bd5 修复】**——失败终态 assistant 落 `stopReason="error"`（见 `agent/llm-error-partial` 与文末 `fix/ta-dogfood-provider-resilience`），`acp_turn_end_rev` 对它判收尾但合成失败 `_turn_end`；本文件新增 `error-terminal` / `error-terminal-partial` 两 case 锁定。**非等价、ai6 推导**：原版 `replayHistory` 不合成 `_turn_end`，此帧是 ai6 为 `watch --follow` 收敛新增的扩展，形状沿用 W3-4a 的 `_turn_end`，不得表述为与原版等价。 |
 
 ### W3-GATE-2：real smoke 回放路径的 usage 断言边界
 
@@ -2722,7 +2722,10 @@ TurnEnd 无论成败都 AddMessage）并经 `append_wal` 落一条 assistant 行
 stopReason 落
 `stop`（`append_wal_payload` 的 assistant 无 calls 分支），非原版的 `error`——
 沿用外层 max_turns 分支既有的 WAL 行形状（"max turns reached" 文本行 stopReason
-同为 stop），不为此扩 WAL 格式。
+同为 stop），不为此扩 WAL 格式。**【2026-12-22 更新：本段 stopReason=stop 的决定
+已被 run 2d9bd5 推翻】**——stop 是成功标记，回放侧无法区分失败 turn 与干净完成；
+现在失败终态走 `append_wal_error`：stopReason=`error`、失败说明作为追加文本块
+保留（不再丢弃），见文末 `fix/ta-dogfood-provider-resilience` 一节。
 
 场景测试基建：`tests/scenarios_test.ta` `make_scripts` 增加 `sse_modes`（与
 `sse_bodies` 一一对应，缺省仍 "json"），复用 fake_llm 的 `reset` 模式。
@@ -3322,3 +3325,34 @@ CLI 侧 select 里，超时只结束 watch 会话——hint 打印一次、exit 
   **一次** `--- timeout after 5s: ...`，EXIT=2 DUR=6s（修前：打印 hint 后永不退出）。
 - plain `watch --follow`（turn 完成中）：43 条 update + TurnEnd(seq 86) + `ctl: __seq:86`，
   EXIT=0 DUR=4s。
+## fix/ta-dogfood-provider-resilience —— run 2d9bd5 发现 1+2：失败 turn 的回放显形 + 流中一次恢复
+
+Dogfood run 2d9bd5（provider-resilience & error surfacing）的两条 6/ 侧修复。
+发现 1 的 live 路径已由 B 批 P1-1 修掉（`_error` + 失败 `_turn_end`、watch exit 3）；
+本次修的是**回放/冷 watch 路径**（`ai watch` 冷启动、attach、`--follow` 的 replay 段），
+以及发现 2 的流中整流恢复。
+
+| 向量 ID | 来源类型 | 来源 | 归一化 | 断言 | 向量文件 |
+| --- | --- | --- | --- | --- | --- |
+| `agent/llm-error-partial` | 运行事故 + 原源码 | run 2d9bd5：mid-stream 失败（已有部分 delta）时 `error_result` 只落部分文本且 `stopReason="stop"`（成功标记），失败原文在持久化中不可见，watch 回放把失败 turn 渲染成干净 done；对齐 `sanitizeMessageForNonSuccessStopReason`（`pkg/agent/tool_guard.go:352-396`）——保留已有内容、失败说明追加其后（`\n\n` 前缀）、stopReason 保持非成功值；规则 `docs/modules/04-session.md` R4.12 | `drop:ts`, `sort:fields` | 事件 `TurnStart/TextDelta/Error/TurnEnd(error)`；WAL 恰两条；失败 assistant 的 `wal_block_summaries` = `text:PARTIAL ,text:\n\nconnection reset by peer`（两块：部分文本 + 失败说明）、`wal_stop_reasons` 第二位 = `error`、`wal_meta` 第二位 = `""`（partial 非空 → 无 empty_response） | `tests/vectors/agent/llm-error-partial.json`；`tests/agent_test.ta` run_vector |
+| `acp/replay-stop-reason-set`（新增 `error-terminal` / `error-terminal-partial` 两 case） | 原源码 + 规格推导 + 实测反证 | run 2d9bd5 实测：冷 `ai watch` 对失败 turn 回放出 `_turn_end reason="done"`、`--pretty` 打 `ai: turn complete`、exit 0（live 同一 turn exit 1 + 失败原文）；对齐原版 stopReason 成功域（`tool_guard.go:330-343` `isSuccessfulStopReason`：`stop/tool_calls/toolUse/length`）——`error` 属非成功域，回放侧据此合成失败 `_turn_end`；实现锚点 `src/main.ta` `acp_turn_end_rev`（原 `acp_turn_complete_rev` 改返回收尾原因串）+ `acp_error_text_of`（失败原文 = 最后一个非空 text 块剥 `\n\n` 前缀） | 无 | `error-terminal`：单块失败说明 → variants `user_message_chunk, agent_message_chunk, _turn_end, available_commands_update`，`_turn_end` success=false、error=失败原文；`error-terminal-partial`：`[部分文本, "\n\n失败说明"]` 两块 → 两段 `agent_message_chunk` + 失败 `_turn_end`，error 只取追加块（剥 `\n\n`） | `tests/vectors/acp/replay-stop-reason-set.json`；`tests/acp_replay_test.ta#run_stop_reason_set`（接受面扩 `turn_end_success`/`turn_end_error` case 键） |
+| `scenarios/transport-error-wal`（期望同步） | 同上 run 2d9bd5 | 失败终态 WAL assistant 的 stopReason 从 `stop` 改为 `error`（同 `agent/llm-error-partial` 的形状规则，head 阶段失败无 partial → 单块失败说明） | 既有 | `wal_stop_reasons` = `["", "error"]`；其余断言不变 | `tests/vectors/scenarios/transport-error-wal.json` |
+| `agent/llm-error`（期望同步） | 同上 | 无 partial 的错误终态：文本不变（整条即失败说明），仅 stopReason `stop` → `error` | 既有 | 新增 `wal_stop_reasons` = `["", "error"]` | `tests/vectors/agent/llm-error.json` |
+
+实现锚点（发现 1）：`modules/agent/loop.ta` `error_result` → `append_wal_error`（专用
+payload：stopReason=`error`，content = [partial?] + [`\n\n`+失败说明]；内存态
+`llm.Message` 文本同形拼接，下一 turn LLM 上下文与原版 sanitize 后的消息一致）；
+`src/main.ta` `acp_turn_end_rev`（Bool → 收尾原因串：`""` 未收尾 / `done` / 失败原文）
++ `acp_error_text_of`；`acp_history_from_messages` 末尾按非空原因合成
+`HistoryTurnEnd(<原因>)` → `protocol.replay_step` 的既有映射（非 done →
+`turn_end_update(false, <原因>)`）→ 客户端既有失败渲染（`ai: turn ended with error: …`
++ exit 3）。**客户端零改动**——live 路径 P1-1 的失败形状在回放侧复用。
+
+**与原版的关系（发现 1）**：原版 `replayHistory` 从不合成 `_turn_end`（只在 live
+流里发），ai6 的合成帧是既有扩展（W2-4b）；本次只是把合成帧的成败判定从
+「stopReason 白名单」扩成「白名单 ∪ error 终态」，失败时带原文，不新增帧种类。
+
+**events.jsonl 镜像（`mirror_error`）不改**：`ctl` 面 `agent_end` 行的 `error` 字段
+仍是常量 `"error"`（W3-2 的 reason→两字段映射，ORIGIN 既有条目）；失败原文的持久化
+通道是 session store 的 assistant 消息（本修复），镜像行语义与原版 `run.go mirror`
+对齐，不混入原文。

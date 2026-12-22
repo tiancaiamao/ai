@@ -68,6 +68,31 @@
       ],
       "expect_variants": ["user_message_chunk", "agent_message_chunk", "user_message_chunk", "available_commands_update"],
       "turn_end": false
+    },
+    {
+      "id": "acp/replay-stop-reason/error-terminal",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "stopReason": "error", "content": [{"type": "text", "text": "connection reset by peer"}]}
+      ],
+      "expect_variants": ["user_message_chunk", "agent_message_chunk", "_turn_end", "available_commands_update"],
+      "turn_end": true,
+      "turn_end_success": false,
+      "turn_end_error": "connection reset by peer"
+    },
+    {
+      "id": "acp/replay-stop-reason/error-terminal-partial",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "stopReason": "error", "content": [
+          {"type": "text", "text": "PARTIAL-ANSWER "},
+          {"type": "text", "text": "\n\napi key invalid (401)"}
+        ]}
+      ],
+      "expect_variants": ["user_message_chunk", "agent_message_chunk", "agent_message_chunk", "_turn_end", "available_commands_update"],
+      "turn_end": true,
+      "turn_end_success": false,
+      "turn_end_error": "api key invalid (401)"
     }
   ]
 }
