@@ -1578,8 +1578,8 @@ pub fn manual_compact_run(d, askCtx, emit, append, hydrate, emitEvent) {
   match ask_ctx_get(askCtx) {
     AskCtxSnapshot(messages, _) -> {
       let before = list.length(messages)
-      let _ = emitEvent(agent_types.CompactionStart(
-        agent_loop.compact_info_start("manual_command", before)))
+      let startEvent = agent_types.CompactionStart(
+        agent_loop.compact_info_start("manual_command", before))
       let res = manual_compact_with(d, messages, emit, append)
       match res {
         compact.CompactResult(_, _, _, _, _, kind, output) -> {
@@ -1587,6 +1587,12 @@ pub fn manual_compact_run(d, askCtx, emit, append, hydrate, emitEvent) {
             agent_loop.compact_error_text(kind)
           }
           let after = if kind == "success" { list.length(output) } else { 0 }
+          // Start+End 必须在此处一起回投：压缩中途（摘要 LLM 往返、成功路径的
+          // hydrate→registry 查询）会在命令 actor 上多次进入 receive，actor 语言
+          // 的 receive 不保留不匹配消息，压缩开始时就投递的 Start 事件会被吞掉
+          // （run11 实证：只有 End 到达观察面）。压缩完成后投递，Start/End 成对
+          // 且有序到达；idle ctl 路径不受影响（wrapper 全程不重入 receive）。
+          let _ = emitEvent(startEvent)
           let _ = emitEvent(agent_types.CompactionEnd(
             agent_loop.compact_info_end("manual_command", before, after, error)))
           let reply = manual_compact_reply(res)
