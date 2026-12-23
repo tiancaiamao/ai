@@ -304,7 +304,7 @@ fn execute(name: String, args_json: String, ctx: ExecCtx) -> ToolResult
 type TurnEvent {
   TurnStart; TextDelta(s); ThinkingDelta(s);
   ToolStart(id, name, args); ToolEnd(result); 
-  CompactionStart; CompactionEnd(summary);
+  CompactionStart(info); CompactionEnd(info);  // #518：CompactionInfo 形状 JSON
   TokenUsage(in, out); Error(msg, stack); TurnEnd
 }
 fn run_turn(req: Prompt, deps: Deps, sink: Pid) -> Pid

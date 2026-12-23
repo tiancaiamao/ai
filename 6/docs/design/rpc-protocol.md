@@ -133,7 +133,7 @@ catalog 是**一个 select 类型的 config option**，不是裸字符串列表�
 
 | `sessionUpdate` | 触发 | `_meta` | 原版锚点 |
 |---|---|---|---|
-| `_compaction` | compaction start / end | `status:"start"|"end"`、`info` | `pkg/protocol/acp.go:723-733` |
+| `_compaction` | compaction start / end | `status:"start"|"end"`、`info`（CompactionInfo 形状 JSON，#518：字段序 type/auto/before/after/error/trigger/summary/tokens_before/tokens_after/truncated_count 全 omitempty，同原版 `pkg/agent/event.go:77-92`；失败带 `error`，in-loop 成功带 `type`/`after`/`summary`/`tokens_*`，手工/idle 成功为稀疏 `{auto?,before,after,trigger}`） | `pkg/protocol/acp.go:723-733` |
 | `_error` | `EventError`（流式失败 / 诊断） | `error`、`errorStack` | `pkg/protocol/acp.go:733-740` |
 | `_llm_retry` | LLM 重试 | 事件负载 | `pkg/protocol/acp.go:742-745` |
 | `_loop_guard` | loop guard 触发 | 事件负载 | `pkg/protocol/acp.go:747-750` |

@@ -427,8 +427,8 @@ fn adapt_event(event, tools) {
     types.ContextUsage(used, size) ->
       Adapted(protocol.MessageEnd("assistant", used, size), tools)
     types.CompactionAsk -> Adapted(protocol.Internal, tools)
-    types.CompactionStart -> Adapted(protocol.CompactionStart(empty_obj()), tools)
-    types.CompactionEnd(summary) -> Adapted(protocol.CompactionEnd(json.JStr(summary)), tools)
+    types.CompactionStart(info) -> Adapted(protocol.CompactionStart(info), tools)
+    types.CompactionEnd(info) -> Adapted(protocol.CompactionEnd(info), tools)
     types.Error(msg, stack) -> Adapted(protocol.Error(msg, stack), tools)
     // _llm_retry（issue #514）：非终态刷新，不改变本次 turn 的状态；_meta 由
     // agent 层按 LLMRetryInfo 形状构造，这里原样透传（TUI 解析 attempt/

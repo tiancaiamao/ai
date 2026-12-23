@@ -1476,7 +1476,7 @@ B2 附属断言调整（同一撤销）：
 | `context/W6-F1#w6_canary` / `#w6_forced_flow` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/compact/canary.go:25-42,45-64`、`compact.go:834-851,930-949`；契约 I4；W6-D1；`.pge/eval-W6-F1.md` | 无（内联精确事件/次数） | `tests/context_test.ta#w6_canary`、`#w6_forced_flow` | canary 从消息读回、成功后才清理重种；首行报值校验失败 → `canary_forced` 强制压缩恰好一次（ask 仅一次、摘要仅一次），第二次 check 为 `none`、无二次压缩；旧 D10「失败就不压缩」已按 I4 纠正。 |
 | `context/W6-F1#w6_split` / `#split/tail-small20` / `#split/tail-cap100` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/compact/compact.go:102-113,270-297,389-463`、`pkg/context/token_estimation.go:10-20`；契约 I6、§5.1；W6-D3；`.pge/eval-W6-F1.md` P0 修复复核 | 无（可区分 ID 逐条比较） | `tests/context_test.ta#w6_split`、`#w6_split_tail_small20`、`#w6_split_tail_cap100` | `recent` 是最新端后缀且保持原序、`old` 是最旧端前缀、`old∩recent=∅`、最新消息不丢；>50 强制保留约 30%、`minKeep` 回退分支有覆盖。**W6-D3 token floor**：`message_chars/4`、`limit/2`、`threshold*30/100`、`available*75/100` 均为整数除法（floor）；模块文档旧 `ceil` 已由 F5 纠正，实现不动。 |
 | `context/W6-F1#w6_request_shape` / `#w6_hint` / `#w6_full_flow` / `#w6_noop_flow` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/compact/compact.go:743-788,495-521`；契约 I3/I7/I8；`.pge/eval-W6-F1.md` | 无（内联请求体/事件断言） | `tests/context_test.ta#w6_request_shape`、`#w6_hint`、`#w6_full_flow`、`#w6_noop_flow` | ask/summary 复用注入的 system/tools/thinking/prefix/sessionID 同序；summary 前插 `ai history` 指引（archive note），尾部 `compaction_hint` 为 agent-visible/user-hidden；成功路径事件仅 Start/End、失败路径见 `context/compact/failure.json`；≤50 且放得下 → `kind=noop`，零事件/零 entry/零摘要调用。 |
-| `agent/compaction#failure` / `#cap` | 原源码 + 规格推导 | 原版 `pkg/context/agent_state.go:36-60`、`pkg/agent/llm_prefix_cache.go:48-64`；契约 I5/A9；W6-D2/D4/D5；`.pge/eval-W6-F2.md` | 无（内联逐字段断言） | `tests/agent_test.ta#run_compaction_failure_case` / `#run_archived_cap_case`（：`1006`、`:1079`） | 摘要失败：events 仅 `CompactionStart`、无 compact entry、两次 LLM 请求均为原文、无 reset check event、`TurnEnd` 仍一次；cap：200 条被截到 ≤128 条且 ≤262144 字节、保留最新端、分片元数据字段齐全。 |
+| `agent/compaction#failure` / `#cap` | 原源码 + 规格推导 | 原版 `pkg/context/agent_state.go:36-60`、`pkg/agent/llm_prefix_cache.go:48-64`；契约 I5/A9；W6-D2/D4/D5；`.pge/eval-W6-F2.md`；issue #518 后失败也发 End（见文末 §issue-518） | 无（内联逐字段断言） | `tests/agent_test.ta#run_compaction_failure_case` / `#run_archived_cap_case`（：`1006`、`:1079`） | 摘要失败：events 为 `CompactionStart` + `CompactionEnd`（error 变体，`error=compact-llm-failed`；#518 对齐原版 `pkg/agent/loop_state.go:115-123` 失败发 End）、无 compact entry、两次 LLM 请求均为原文、无 reset check event、`TurnEnd` 仍一次；cap：200 条被截到 ≤128 条且 ≤262144 字节、保留最新端、分片元数据字段齐全。 |
 | `deps/F3a#collector` / `#ask-verdict` / `#request-shape` / `#recompute` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/compact/compact.go:743-788`、`pkg/agent/llm_stream.go:42-83`；契约 I3/I4；`.pge/eval-W6-F3a.md` | 无（fake LLM/WAL 逐调用断言） | `tests/deps_test.ta#f3a_collector_vector`、`#f3a_ask_verdict_vector`、`#f3a_request_shape_vector`、`#f3a_recompute_vector` | 真 ask LLM 的 yes/no 按逐字 canary 判定；ask/summary 请求复用 system/tools/prefix/sessionID；`/model` 与 session 切换触发重算，不回退 F2 reset/no-op。来源非「自洽夹具」：fake 只提供网络边界，断言读真实注入路径的请求/事件。 |
 | `deps/F3b#production-idle` | 原源码 + 设计契约 + 规格推导 | 契约 §7 的 5 条 idle 调度；`modules/context/idle.ta`；`src/deps.ta` wrapper；`.pge/eval-W6-F3b.md`；`tests/vectors/ctl/set-config-auto-compaction.json#production.expect` | 无（fake arm/cancel/run 逐事件断言） | `tests/deps_test.ta#f3b_prod_idle_vector`、`#f3b_gates_vector`、`#f3b_prompt_vector`、`#f3b_queued_vector`、`#f3b_real_compact_vector` | provider TTL 295s arm、deepseek=0 不 arm；新 prompt 取消旧 epoch 且排队等 run 完成；fire 四门禁（epoch/busy/auto/threshold）；真压缩 trace `source=idle` 且写 WAL；失败只记 `idle.failed:failed`、不重试不再 arm。 |
 | `deps/F3c#tri-state` | 原源码 + 设计契约 + 规格推导 | 原版 `pkg/app/rpc_message_handlers.go:17-30,37-111`；契约 §7；`.pge/eval-W6-F3c.md`；`tests/vectors/ctl/set-config-auto-compaction.json#production.f3c.expect` | 无（回包/trace 逐字断言） | `tests/deps_test.ta#f3c_flag_vector`、`#f3c_auto_off_vector`、`#f3c_manual_compact_vector` | queued → 逐字 `{"status":"queued"}`；idle 成功 → B/E trace `source=manual_command`、`wal|compaction` 且上下文真替换；失败 → `trace|compaction|E|manual_command|compact-llm-failed:llm-error`（A2 kind 透传，run a1796906 修复）、无 WAL、回 `compact failed: failed`；auto=false 时手工 `/compact` 仍可执行。 |
@@ -3388,3 +3388,54 @@ scenarios_test 的 make_scripts 同步识别。
 `terminal_body_eof_case`（tests/llm_test.ta，终态文本契约）同步：phase=body 的
 `unexpected eof [phase=body …]` 终态现在出现在恢复后的 attempt 2 再次流中 EOF 时，
 attempt 文本 1/2 → 2/2，其余上下文（provider/model/api/url）不变。
+
+## issue #518：compaction 事件携带 CompactionInfo（2026-12，agent/acp/ctl/deps）
+
+原源码锚点：`pkg/agent/event.go:77-92`（`CompactionInfo` JSON，字段序
+type/auto/before/after/error/trigger/summary/tokens_before/tokens_after/truncated_count，
+全字段 omitempty）；`pkg/agent/loop_state.go:96-190`（in-loop Start `{auto?,before,trigger}`、
+失败 End `{auto?,before,error,trigger}`、nil-result End `{auto?,before,trigger}`、成功 End 全形
+`{type,auto?,before,after,trigger,summary,tokens_before?,tokens_after?,truncated_count?}`）；
+`pkg/agent/loop.go:207/221/280`（trigger=pre_llm_threshold/context_limit_recovery auto=true、
+manual_command auto=false）；`pkg/app/rpc_message_handlers.go:36-56,87,105`（compactNow：
+Start 恒发，End 经 defer 恒发——成功补 `after`、失败补 `error`，均为稀疏形状）；
+`pkg/app/idle_compact.go:22-26`（idle → `compactNow("idle", auto=true)`）；
+`subcommand/run/tui/event_parser.go:639-664`（watch TUI `_compaction` 文案，
+`modules/acp/client.ta` `pretty_compaction` 逐字对齐）。
+
+实现口径（`modules/agent/loop.ta` `compact_info_start/compact_info_end/compact_info_end_success`，
+`src/deps.ta` idle/manual 路径复用同一组构造）：
+
+- `CompactionStart(info)` / `CompactionEnd(info)` 的 info 为上述形状 JSON；acp/ctl 层无损透传
+  （同 LlmRetry 的 meta，不在中间层重拼字段）。ctl wire 事件由 `{type,summary}` 改为
+  `{type,info}`（仅进程内 round-trip，无持久化格式变更）。
+- in-loop 失败路径现在也发 `CompactionEnd`（此前 ai6 只发 `CompactionStart`+`Error`）——
+  这是对原版 `loop_state.go:115-123` 的**对齐**，修正旧登记（上文 `agent/compaction#failure`
+  行与 §W6-D2 相关描述以本节为准）。
+- **偏离 1（错误文本保真）**：原版失败 End 的 `error=compactErr.Error()`（LLM 错误原文）；
+  ai6 `ctx_compact` 只回 kind，`compact_error_text` 把 `failed` 映射为 `compact-llm-failed`、
+  其余 kind 原样透传，底层错误原文不透出。
+- **偏离 2（手动手/压缩与 ForceManual）**：手工 `/compact` 排队 flag 经 `deps.ta`
+  `with_manual_compact_flag` 投出新增决策变体 `context.CompactDecision.ForceManual`
+  （原版 `loop.go:280` 直接 `performCompaction("manual_command", false, ...)`；ai6 的 decide
+  接缝无 trigger 参数，只能以独立变体区分 trigger/auto）。`ctx.CompactDecision` 新增变体，
+  `modules/context/compact.ta#check` 对 ForceManual 兜底同 Force。
+- **偏离 3（type/truncated_count 恒缺省）**：ai6 无 mini 压缩，`type` 恒 `"major"`、
+  `truncated_count` 恒 0 恒缺省；原版仅在 mini 压缩时取非缺省值。
+- 手工/idle 空闲路径（`cmd_compact_manual`/`idle_compact_with`）的事件以
+  `TurnEventValue(self())` 回投命令闭包所在 actor：acp server → `_compaction` 帧
+  （hub broadcast 到全部 slot，`ai watch` 实时可见）；ctl server → ring + broadcast
+  （`ServerEvent` 同路，无 ack）。wrapper actor 转发 TurnEventValue 到 holder。
+- 手工/idle 成功 End 为 compactNow 稀疏形状 `{auto?,before,after,trigger}`（无 summary/tokens_*），
+  与 in-loop 成功 End 全形不同——两边分别对齐原版 `rpc_message_handlers.go:87` 与
+  `loop_state.go:165-186`。
+
+向量更新：`tests/vectors/agent/compaction.json#failure_case`、
+`tests/vectors/agent/compaction-fail-hard.json` 增加 `CompactionEnd`（error 变体）；
+`tests/vectors/ctl/set-config-auto-compaction.json` `flag_boundary` 由 `force` 改
+`force-manual`（decision 名可观察面）；`tests/deps_test.ta#f3c` 两条硬编码期望同步；
+`tests/scenarios_test.ta` / `tests/deps_test.ta` / `tests/agent_test.ta` 的事件
+label/detail 匹配改为携带 arity 的构造子模式。实机验收（tmux：serve/watch/send，
+auto 与 manual 两路）见 PR 描述；trace 镜像 `compaction_start`/`compaction_end`
+（`loop.ta` `emit_event_mirror`）不携带 CompactionInfo 字段，与原版
+`pkg/agent/agent.go:235-262` 一致（仅 event_at）。

@@ -363,6 +363,17 @@ fn loop(agent, deps, entries, subscribers, busy, pending, pendingSteer,
         }
       }
     }
+    // 手工 /compact 的空闲路径在命令闭包里执行（可能落在本 actor，也可能在
+    // acp server actor）；闭包以 TurnEventValue(self()) 投递压缩事件，此处与
+    // ServerEvent 同路汇入 ring + broadcast（无 ack 对端，不回执）。
+    types.TurnEventValue(event) -> {
+      let next = protocol.append_event(entries, event)
+      let sent = broadcast(deps, session_id, subscribers,
+        protocol.last_entry(next), write_failures)
+      loop(agent, deps, next, broadcast_subscribers(sent), busy, pending,
+        pendingSteer, shutdown, shutdown_socket, session_id,
+        broadcast_failures(sent))
+    }
     ServerEvent(event, reply) -> {
       let next = protocol.append_event(entries, event)
       let sent = broadcast(deps, session_id, subscribers,

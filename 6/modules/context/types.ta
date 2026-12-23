@@ -37,7 +37,11 @@ pub type BudgetCfg {
     intervalLow : Int, intervalMedium : Int, intervalHigh : Int, keepRecent : Int)
 }
 
-pub type CompactDecision { None; Ask; Force }
+// ForceManual：手工 /compact 的排队 flag（src/deps.ta with_manual_compact_flag）
+// 在 decide 接缝投出的强制压缩。与 Force 分开是因为原版手工压缩的 trigger/auto
+// 与自动路径不同（performCompaction("manual_command", auto=false)，
+// pkg/agent/loop.go:279-281），compaction 事件需要区分二者。
+pub type CompactDecision { None; Ask; Force; ForceManual }
 
 fn js(v, key, default) {
   if json.is_object(v) {

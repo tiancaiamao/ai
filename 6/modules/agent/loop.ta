@@ -145,7 +145,7 @@ fn emit_event_mirror(st, event) {
       mirror("error", st_turn_span(st), st_turn_span(st), dict.str_from_list([
         dict.Entry("error_message", json.JStr(msg)),
         dict.Entry("error_stack", json.JStr(stack))]))
-    types.CompactionStart ->
+    types.CompactionStart(_) ->
       mirror("compaction_start", st_turn_span(st), st_turn_span(st), dict.str_new())
     types.CompactionEnd(_) ->
       mirror("compaction_end", st_turn_span(st), st_turn_span(st), dict.str_new())
@@ -1926,12 +1926,92 @@ fn compact_reset_reason(source) {
   str.concat("compaction:", source)
 }
 
+// compaction 事件的 CompactionInfo JSON。字段与键序逐一对齐原版
+// pkg/agent/event.go:77-92（全字段 omitempty：false/0/"" 不落键；键序随
+// 结构体声明序 type,auto,before,after,error,trigger,summary,tokens_*）。
+// 手工/idle 路径（src/deps.ta）复用同一组构造，避免两处键名漂移。
+pub fn compact_auto(source) {
+  // 原版触发点：pre_llm_threshold / context_limit_recovery auto=true
+  // （loop.go:207/221），manual_command auto=false（loop.go:280）。
+  source != "manual_command"
+}
+
+// 压缩失败原因（ai6 的 ctx_compact 只回 kind：failed / compact-llm-failed[:err]；
+// 底层 LLM 错误原文不透出，登记 tests/ORIGIN.md 偏离）。
+pub fn compact_error_text(kind) {
+  if kind == "failed" { "compact-llm-failed" } else { kind }
+}
+
+pub fn compact_info_start(source, before) {
+  let auto = if compact_auto(source) {
+    cons(dict.Entry("auto", json.JBool(true)), nil)
+  } else { nil }
+  let bef = if before > 0 {
+    cons(dict.Entry("before", json.JInt(before)), nil)
+  } else { nil }
+  json.JObj(dict.str_from_list(list.append(auto,
+    list.append(bef, cons(dict.Entry("trigger", json.JStr(source)), nil)))))
+}
+
+// 稀疏 end：noop {auto?,before,trigger}、失败 {auto?,before,error,trigger}
+// （原版 loop_state.go:118-135）、手工/idle 成功 {auto?,before,after,trigger}
+// （原版 compactNow rpc_message_handlers.go:44-52/86，end 不带 type/summary/tokens_*）。
+pub fn compact_info_end(source, before, after, error) {
+  let auto = if compact_auto(source) {
+    cons(dict.Entry("auto", json.JBool(true)), nil)
+  } else { nil }
+  let bef = if before > 0 {
+    cons(dict.Entry("before", json.JInt(before)), nil)
+  } else { nil }
+  let aft = if after > 0 {
+    cons(dict.Entry("after", json.JInt(after)), nil)
+  } else { nil }
+  let err = if str.length(error) > 0 {
+    cons(dict.Entry("error", json.JStr(error)), nil)
+  } else { nil }
+  json.JObj(dict.str_from_list(list.append(auto,
+    list.append(bef, list.append(aft, list.append(err,
+      cons(dict.Entry("trigger", json.JStr(source)), nil)))))))
+}
+
+// 成功终态：{type,auto?,before,after,trigger,summary,tokens_before?,tokens_after?}
+// （原版 loop_state.go:165-174）。before/after 是消息条数（原版取
+// len(RecentMessages)），tokens_* 取 CompactResult 的 token 口径；ai6 无 mini
+// 压缩：type 恒 "major"、truncated_count 恒 0 恒缺省。
+fn compact_info_end_success(source, summary, tokensBefore, tokensAfter,
+  beforeMessages, afterMessages) {
+  let auto = if compact_auto(source) {
+    cons(dict.Entry("auto", json.JBool(true)), nil)
+  } else { nil }
+  let bef = if beforeMessages > 0 {
+    cons(dict.Entry("before", json.JInt(beforeMessages)), nil)
+  } else { nil }
+  let aft = if afterMessages > 0 {
+    cons(dict.Entry("after", json.JInt(afterMessages)), nil)
+  } else { nil }
+  let sum = if str.length(summary) > 0 {
+    cons(dict.Entry("summary", json.JStr(summary)), nil)
+  } else { nil }
+  let tb = if tokensBefore > 0 {
+    cons(dict.Entry("tokens_before", json.JInt(tokensBefore)), nil)
+  } else { nil }
+  let ta = if tokensAfter > 0 {
+    cons(dict.Entry("tokens_after", json.JInt(tokensAfter)), nil)
+  } else { nil }
+  json.JObj(dict.str_from_list(list.append(
+    cons(dict.Entry("type", json.JStr("major")), nil),
+    list.append(auto, list.append(bef, list.append(aft,
+      list.append(cons(dict.Entry("trigger", json.JStr(source)), nil),
+        list.append(sum, list.append(tb, ta)))))))))
+}
+
 // 内层压缩：只编排注入的 ctx_compact 与 WAL，不实现摘要算法；不发 TurnEnd。
 fn compact_history(st, owner, source, synthetic) {
   let deps = st_deps(st)
   let span = deps_new_id(deps)()
   emit_compact_trace(st, source, "B", span)
-  emit(st, types.CompactionStart)
+  emit(st, types.CompactionStart(compact_info_start(source,
+    list.length(st_messages(st)))))
   // P0：compact 的尺寸/切分链只认 ctx.Message；在 agent 边界转换真实 llm.Message，
   // 否则 budget.message_chars 恒 0（预算内 noop / 超预算 old 为空）。
   let ctxMessages = list.map(llm_to_ctx_message, st_messages(st))
@@ -1940,7 +2020,8 @@ fn compact_history(st, owner, source, synthetic) {
       if kind == "noop" {
         // W6-FINAL/F3：原版 noop 也发 Start+End（tokensAfter==tokensBefore）；
         // 闭合 span 后仍走原「不换上下文、不写 WAL」分支。
-        emit(st, types.CompactionEnd(""))
+        emit(st, types.CompactionEnd(compact_info_end(source,
+          list.length(messages), 0, "")))
         emit_compact_trace(st, source, "E", span)
         send_request(st_with_check(st, 0), owner, synthetic)
             } else if compact_is_success(kind) == false {
@@ -1952,6 +2033,8 @@ fn compact_history(st, owner, source, synthetic) {
         // turn 继续（Ask 路径用户已通过 Error 事件知情）。session WAL 完好，
         // 人工 /compact 或 LLM 恢复后可继续。
         // W6-FINAL/F6：B 必须闭合，即使 End 的形状与原版不同（见 ORIGIN）。
+        emit(st, types.CompactionEnd(compact_info_end(source,
+          list.length(st_messages(st)), 0, compact_error_text(kind))))
                 emit_compact_trace(st, source, "E", span)
         let tokens = deps_ctx_tokens(deps)(st_messages(st))
         match deps_decide(deps)(tokens, 0, deps_budget(deps)) {
@@ -1960,10 +2043,17 @@ fn compact_history(st, owner, source, synthetic) {
               "context still over hard limit after failed compaction"))
             error_result(st, "context still over hard limit after failed compaction")
           }
+          // 手工 flag 在失败重判时被消费：与 Force 同为硬失败（R5.16 口径）。
+          context.ForceManual -> {
+            emit(st, types.Error("compact-llm-failed",
+              "context still over hard limit after failed compaction"))
+            error_result(st, "context still over hard limit after failed compaction")
+          }
           _ -> send_request(st_with_check(st, 0), owner, synthetic)
         }
       } else {
-        emit(st, types.CompactionEnd(summary))
+        emit(st, types.CompactionEnd(compact_info_end_success(source, summary,
+          before, after, list.length(st_messages(st)), list.length(messages))))
         emit_compact_trace(st, source, "E", span)
         let replaced = st_with_messages(st, list.map(from_ctx_message, messages))
 
@@ -1990,6 +2080,9 @@ fn await_llm(st, owner, synthetic) {
   match deps_decide(deps)(tokens, st_since_check(st), deps_budget(deps)) {
     context.None -> send_request(st, owner, synthetic)
     context.Force -> compact_history(st, owner, "pre_llm_threshold", synthetic)
+    // 手工 /compact 的排队 flag（原版 loop.go:279-281 在工具步边界消费，
+    // trigger=manual_command、auto=false）。
+    context.ForceManual -> compact_history(st, owner, "manual_command", synthetic)
     context.Ask -> {
       emit(st, types.CompactionAsk)
       if deps_ctx_ask(deps)() {

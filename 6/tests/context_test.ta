@@ -106,6 +106,8 @@ fn decision_name(d) {
     types.None -> "None"
     types.Ask -> "Ask"
     types.Force -> "Force"
+    // 手工 flag 专用的 ForceManual 不经本测试的 decide 路径，仅保穷尽。
+    types.ForceManual -> "ForceManual"
   }
 }
 
@@ -481,6 +483,7 @@ fn w6_decision(d) {
     types.None -> "None"
     types.Ask -> "Ask"
     types.Force -> "Force"
+    types.ForceManual -> "ForceManual"
   }
 }
 

@@ -124,7 +124,7 @@ fn event_label(event) {
     types.TokenUsage(_, _) -> "TokenUsage"
     types.ContextUsage(_, _) -> "ContextUsage"
     types.CompactionAsk -> "CompactionAsk"
-    types.CompactionStart -> "CompactionStart"
+    types.CompactionStart(_) -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
     types.LlmRetry(_) -> "LlmRetry"
     types.Error(_, _) -> "Error"
@@ -173,8 +173,8 @@ fn event_detail(event) {
     types.ContextUsage(u, s) ->
       str.concat("ContextUsage:", str.concat(str.from_int(u), str.concat("|", str.from_int(s))))
     types.CompactionAsk -> "CompactionAsk"
-    types.CompactionStart -> "CompactionStart"
-    types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
+    types.CompactionStart(_) -> "CompactionStart"
+    types.CompactionEnd(info) -> str.concat("CompactionEnd:", js(info, "summary", ""))
     // url 含 loopback 临时端口，provider/model/api 由 llm 层向量覆盖；
     // 场景向量只断言决策点本身（与 tests/llm_test.ta 的 retry: 字符串同构）。
     types.LlmRetry(meta) -> str.concat("LlmRetry:",

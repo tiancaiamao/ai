@@ -32,7 +32,10 @@ type Prompt = {
 type TurnEvent {
   TurnStart; TextDelta(s: String); ThinkingDelta(s: String);
   ToolStart(id: String, name: String, args: String); ToolEnd(result: ToolResult);
-  CompactionAsk; CompactionStart; CompactionEnd(summary: String);
+  CompactionAsk; CompactionStart(info); CompactionEnd(info);
+    // #518：info 为 CompactionInfo 形状 JSON（原版 pkg/agent/event.go:77-92，
+    // 全字段 omitempty；失败带 error，成功带 type/after/summary/tokens_*）。
+    // watch TUI 文案对齐 subcommand/run/tui/event_parser.go:639-664。
   TokenUsage(in: Int, out: Int);
   Error(msg: String, stack: String);
   TurnEnd(reason: String)              // done | cancelled | max_turns | error
