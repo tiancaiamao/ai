@@ -195,3 +195,122 @@ func TestACPClientResponseNotBlockedByFullUpdatesChannel(t *testing.T) {
 		t.Fatal("server was blocked writing updates or response")
 	}
 }
+
+// TestConnectACPResilientRetriesAfterStalledHandshake covers the #552 shape:
+// the first connection is accepted but the backend never services the
+// handshake (stranded pre-dispatcher connection). The client must abandon it
+// and succeed on a fresh connection instead of hanging forever.
+func TestConnectACPResilientRetriesAfterStalledHandshake(t *testing.T) {
+	dials := 0
+	dial := func() (Conn, error) {
+		dials++
+		if dials == 1 {
+			// Black hole: drained but never answered — the stranded
+			// pre-dispatcher connection from #552.
+			blackHole, clientEnd := net.Pipe()
+			go func() {
+				defer blackHole.Close()
+				conn := transport.NewNetConn(blackHole)
+				for {
+					if _, err := conn.ReadMessage(); err != nil {
+						return
+					}
+				}
+			}()
+			return transport.NewNetConn(clientEnd), nil
+		}
+		server, clientConn := net.Pipe()
+		go func() {
+			defer server.Close()
+			conn := transport.NewNetConn(server)
+			for {
+				request, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				var envelope struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if json.Unmarshal(request, &envelope) != nil {
+					return
+				}
+				response := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1"}}`, envelope.ID)
+				if err := conn.WriteMessage([]byte(response)); err != nil {
+					return
+				}
+			}
+		}()
+		return transport.NewNetConn(clientConn), nil
+	}
+
+	start := time.Now()
+	client, sid, err := ConnectACPResilient(dial, 3, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("ConnectACPResilient error = %v, want success on retry", err)
+	}
+	defer client.Close()
+	if sid != "sess-1" {
+		t.Fatalf("sessionId = %q, want %q", sid, "sess-1")
+	}
+	if dials != 2 {
+		t.Fatalf("dials = %d, want 2", dials)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("retry took too long: %v", elapsed)
+	}
+}
+
+// TestConnectACPResilientExhaustsAttempts: a backend that strands every
+// connection must surface an error instead of hanging forever.
+func TestConnectACPResilientExhaustsAttempts(t *testing.T) {
+	dial := func() (Conn, error) {
+		blackHole, clientEnd := net.Pipe()
+		go func() {
+			defer blackHole.Close()
+			conn := transport.NewNetConn(blackHole)
+			for {
+				if _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		return transport.NewNetConn(clientEnd), nil
+	}
+	if _, _, err := ConnectACPResilient(dial, 2, 50*time.Millisecond); err == nil {
+		t.Fatal("ConnectACPResilient error = nil, want exhaustion error")
+	}
+}
+
+// TestNewSessionTimesOut: session/new must not wait forever when the backend
+// stops responding after initialize (#552 follow-up).
+func TestNewSessionTimesOut(t *testing.T) {
+	server, clientConn := net.Pipe()
+	defer server.Close()
+	client := NewACPClient(transport.NewNetConn(clientConn))
+	defer client.Close()
+
+	go func() {
+		conn := transport.NewNetConn(server)
+		// Answer initialize, then go silent for session/new.
+		request, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var envelope struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if json.Unmarshal(request, &envelope) != nil {
+			return
+		}
+		_ = conn.WriteMessage([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, envelope.ID)))
+		_, _ = conn.ReadMessage() // session/new arrives; never answered
+	}()
+
+	if err := client.initializeWithTimeout(50 * time.Millisecond); err != nil {
+		t.Fatalf("initialize error = %v, want success", err)
+	}
+	if _, err := client.newSessionWithTimeout(50 * time.Millisecond); err == nil {
+		t.Fatal("newSession error = nil, want timeout")
+	}
+}

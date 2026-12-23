@@ -127,8 +127,12 @@ func (c *ACPClient) initializeWithTimeout(timeout time.Duration) error {
 // binds one session per process; this call establishes the protocol-level
 // association and receives the available-commands catalog.)
 func (c *ACPClient) NewSession() (string, error) {
+	return c.newSessionWithTimeout(acpHandshakeTimeout)
+}
+
+func (c *ACPClient) newSessionWithTimeout(timeout time.Duration) (string, error) {
 	var raw json.RawMessage
-	if err := c.request("session/new", map[string]any{}, &raw); err != nil {
+	if err := c.requestWithTimeout("session/new", map[string]any{}, &raw, timeout); err != nil {
 		return "", err
 	}
 	var result struct {
@@ -206,6 +210,44 @@ func ConnectACP(conn Conn) (*ACPClient, string, error) {
 		return nil, "", err
 	}
 	return c, sid, nil
+}
+
+// ConnectACPResilient dials and performs the ACP handshake, retrying with a
+// fresh connection when an attempt fails or times out. A backend that has
+// just bound its socket may accept a connection before its request dispatcher
+// is ready and then never service it (#552): the handshake on that connection
+// hangs forever, so retrying in place cannot recover — every attempt must
+// reconnect from scratch. perTryTimeout bounds each handshake; dial errors
+// (backend not listening yet) are retried the same way.
+func ConnectACPResilient(dial func() (Conn, error), attempts int, perTryTimeout time.Duration) (*ACPClient, string, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(500 * time.Millisecond)
+		}
+		conn, err := dial()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		c := NewACPClient(conn)
+		if err := c.initializeWithTimeout(perTryTimeout); err != nil {
+			c.Close()
+			lastErr = err
+			continue
+		}
+		sid, err := c.newSessionWithTimeout(perTryTimeout)
+		if err != nil {
+			c.Close()
+			lastErr = err
+			continue
+		}
+		return c, sid, nil
+	}
+	return nil, "", fmt.Errorf("acp handshake failed after %d attempt(s): %w", attempts, lastErr)
 }
 
 const acpHandshakeTimeout = 60 * time.Second
