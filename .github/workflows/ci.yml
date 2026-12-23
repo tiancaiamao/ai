@@ -49,9 +49,24 @@ jobs:
   # 6/ tinyactor 侧门禁（W15）：checkout pinned ref 的 tinyactor 并构建工具链，
   # 再跑 6/ 的 vendor + 单测 + 场景门 + 离线 smoke。
   # check-real / test-e2e / test-corpus 不进 CI（真实模型 / 真实 HOME 语料）。
+  #
+  # 耗时拆解（PR #550，2026-12-23 三次 run 实测）：单 job 13m35s–22m0s 里
+  # `make test`（39 个 *_test.ta，各自独立全图编译+运行，4 核 runner 4 worker）
+  # 占 8m51s–16m15s，其余是工具链自举 ~2m、scenarios ~20s、smoke ~1-2m。
+  # 优化（纯并行化/增量，无任何测试删减/跳过）：
+  #   1. `make test` 按 SHARD=i/n 三分片，matrix 起三个 runner 并行吃
+  #      （总 CPU 功不变，wall 从 ~9-16min → ~3-6min；每分片多付一份 ~2m 自举）；
+  #   2. scenarios/smoke/vendor 自举门移入并行 gates job；
+  #   3. build 改文件规则（6/Makefile），gates job 里 smoke 复用 Verify 步
+  #      编出的 build/ai6.tabc，不再全量重编一遍（省 ~40-60s）。
   ta-tests:
-    name: Tinyactor (6/) Tests
+    name: Tinyactor (6/) Tests ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    strategy:
+      # 不取消其余分片：一次红灯看全三片结果，省一轮「修一个漏一个」的往返。
+      fail-fast: false
+      matrix:
+        shard: ['1/3', '2/3', '3/3']
 
     steps:
       - name: Checkout ai
@@ -91,6 +106,48 @@ jobs:
       - name: Vendor pinned deps
         run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
+      - name: Run ta tests (shard ${{ matrix.shard }})
+        # SHARD 轮转均分 $(TESTS)：新文件必然落入某一片，无清单可漏跑；
+        # SHARD 选出 0 文件会在 Makefile 里显式失败。
+        run: make -C 6 test SHARD=${{ matrix.shard }} TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
+
+  # 与分片并行的第二道工序：vendor 树自举门 + build 产物 + L2 场景 + 离线
+  # smoke。smoke 的 `build` 依赖改文件规则后直接复用 Verify 步编出的
+  # build/ai6.tabc（ta-gate 保证同 lock sha，字节码可复用）。
+  ta-gates:
+    name: Tinyactor (6/) Gates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout ai
+        uses: actions/checkout@v4
+
+      - name: Checkout tinyactor (main, then pin to 6/tinyactor.lock sha)
+        uses: actions/checkout@v4
+        with:
+          repository: tiancaiamao/tinyactor
+          ref: main
+          # lock sha 是 main 历史上的祖先，浅克隆（depth=1）取不到，需要全历史。
+          fetch-depth: 0
+          path: tinyactor
+
+      - name: Pin tinyactor to 6/tinyactor.lock sha
+        run: |
+          sha=$(awk '$1 == "tinyactor" { print $4 }' 6/tinyactor.lock)
+          test -n "$sha" || { echo "6/tinyactor.lock: no tinyactor sha" >&2; exit 1; }
+          echo "pinning tinyactor to $sha"
+          git -C tinyactor checkout --detach "$sha"
+
+      - name: Build tinyactor toolchain
+        run: make -C tinyactor
+
+      - name: Install toolchain into install root (ta-home)
+        # 安装根契约同 ta-tests 注释（#573 / PR #575）。
+        run: make -C tinyactor install PREFIX=$GITHUB_WORKSPACE/ta-home
+
+      - name: Vendor pinned deps
+        run: make -C 6 vendor TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
+
       - name: Verify vendored toolchain bootstrap
         # Cover the local/vendor TA path: a fresh vendor tree has sources only.
         # Without an explicit `all`, the pinned Makefile's default goal built
@@ -101,9 +158,6 @@ jobs:
           done
           make -C 6 build TA=$GITHUB_WORKSPACE/6/vendor/tinyactor/tinyactor
           make -C 6 trace-decode TA=$GITHUB_WORKSPACE/6/vendor/tinyactor/tinyactor
-
-      - name: Run ta tests
-        run: make -C 6 test TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
       - name: Run scenario tests
         run: make -C 6 test-scenarios TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home

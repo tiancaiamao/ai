@@ -55,6 +55,12 @@ ta-gate: | toolchain
 	exit 1
 
 BUILD := build/ai6.tabc
+# 编译输入全集：src 入口 + modules 全图；tinyactor.lock 也算（工具链升级必须
+# 重编，防止旧 tavm 的字节码配新 lib）。build 原是 phony——同一棵树每次调用
+# 都全量重编，CI 的 smoke 步因此每次多付一遍 ai6 树编译。改成文件规则后，
+# `make build`（及 smoke/test-acp/test-e2e 等）只在输入变化时重编；ta-gate
+# 保证 TA 与 lock 同 sha，字节码跨入口复用是安全的。
+BUILD_SRCS := src/main.ta tinyactor.lock $(shell find src modules -name '*.ta' 2>/dev/null)
 TESTS := $(wildcard tests/*_test.ta)
 # 负例演练可覆盖：make origin-check ORIGIN_MD=/tmp/ai6-origin-neg.md
 ORIGIN_MD ?= tests/ORIGIN.md
@@ -76,6 +82,11 @@ TIMEOUT ?= $(shell command -v timeout || command -v gtimeout)
 # `make test NWORKERS=8`（tinyactor 自身的口径：确定性显式选，并行度是默认值）。
 NWORKERS ?= 1
 
+# CI 分片（SHARD=i/n，i 从 1 起）：把 $(TESTS) 按字母序轮转均分成 n 份取第 i 份。
+# 空 = 全量（本地默认，行为不变）。轮转而非连续切块：文件增删时各片负载大致
+# 均匀，且新文件必然落入某一片——不存在「CI 清单没更新就漏跑」。分片选出
+# 0 个文件属配置错误，显式失败而非静默全绿。
+SHARD ?=
 # tests/pool.sh（test target）的 worker 契约：靠环境传达，不用命令行拼接。
 # TEST_JOBS 未定义时 pool.sh 自取核数（封顶 8）；显式 TEST_JOBS=1 退回串行。
 # 注意：export 指令会把未定义变量定格成空变量，必须放在上述定义之后。
@@ -111,11 +122,15 @@ trace-decode: | vendor toolchain ta-gate
 vendor: | toolchain ta-gate
 	@$(TA) vendor
 
-build: vendor | toolchain ta-gate
+	@mkdir -p build
+$(BUILD): $(BUILD_SRCS) | vendor toolchain ta-gate
 	@mkdir -p build
 	@$(TA) build src/main.ta $(BUILD)
 	@chmod +x bin/ai
 	@echo "build: $(BUILD) + bin/ai"
+
+# 便捷入口（phony）：真正产物是 $(BUILD)，输入没变就不重编。
+build: $(BUILD)
 
 # 每个向量必须有必填字段，并在 ORIGIN.md 中有同 ID 条目；
 # 另跑 W9-1 双向门（tests/origin_check.ta，W15 起为 ta 实现）：
@@ -142,6 +157,10 @@ test: vendor origin-check test-e2e-skip-gate | toolchain ta-gate
 	fi; \
 	mkdir -p tests/tmp; \
 	files="$(TESTS)"; \
+	if [ -n "$(SHARD)" ]; then \
+	  files=$$(echo $$files | tr ' ' '\n' | awk -v i="$(word 1,$(subst /, ,$(SHARD)))" -v n="$(word 2,$(subst /, ,$(SHARD)))" 'NF && NR % n == i - 1' | tr '\n' ' '); \
+	  [ -n "$$files" ] || { echo "FAIL - test: SHARD=$(SHARD) 选出 0 个文件" >&2; exit 1; }; \
+	fi; \
 		if [ -z "$$files" ]; then echo "test: 未发现 tests/*_test.ta，跳过"; exit 0; fi; \
 	bash tests/pool.sh tests/tmp/pool $$files; \
 	echo "test: PASS"
