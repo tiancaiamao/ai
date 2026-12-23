@@ -1319,7 +1319,7 @@ B2 附属断言调整（同一撤销）：
 | `ctl/context-usage` | 原源码 + 已定裁定 | `/Users/genius/project/ai/pkg/protocol/acp.go:673-685`（`usage_update.used = Usage.TotalTokens`、`size = ContextWindow()`，assistant + size>0 才发）；`.pge/w3-decisions.md` D19 | 无 | `tests/ctl_test.ta#run_context_usage`；`tests/vectors/ctl/context-usage.json` | 断言 `ContextUsage{used,size}` 的 ACP 帧字节形状为 `{"sessionUpdate":"usage_update","size":...,"used":...}`，解码/回环保持字段；同时断言旧 `TokenUsage` 的 ctl 字面行仍是 `{"input":...,"output":...,"type":"TokenUsage"}`。**非等价**：W3-4a 只在 ADT 与编解码层引入独立语义，生产 stdout 行仍由旧 `TokenUsage` 路径产生，切字面留 W3-4b；此处不宣称已与原版 stdout 等价。 |
 | `acp/turn-end-error-visible` | 实测缺陷 + 原源码 | `.pge/eval-W3-1.md` P1-1（LLM 失败 trace `reason=error`，stdout 却 `TurnEnd(done)`、WAL 只有 user）；`/Users/genius/project/ai/pkg/protocol/acp.go:760-789`（`AgentEnd(error)` → `_turn_end.success/error`）；任务书 W3-4a 目标 3 | 无 | `tests/acp_server_test.ta#run_error_visible`、`tests/acp_client_test.ta#case_error_visible`；`tests/vectors/acp/turn-end-error-visible.json` | 假 agent 注入 `Error("rate limit exceeded","rate_limit")` + `TurnEnd("error")`：server 必须发恰好一个 `_error` + 一个 `_turn_end`，后者 `_meta.success=false` 且 `_meta.error` 带原文；client 映射后 stdout 出现 `TurnEnd("error: rate limit exceeded")`，不再是 `done`。**非等价**：原版由 app 层直接结束并写 AgentEnd(error)；ai6 把 agent 的 `TurnEnd(reason)` 与 `Error` 事件翻进 ACP 扩展帧，是设计推导的 wire 映射，不宣称与原版内部路径一致。 |
 | `acp/client-error-visible` | 原源码 + 实测缺陷 | `/Users/genius/project/ai/pkg/protocol/acp.go:760-789`（`_turn_end._meta.error`）；`tests/vectors/acp/client-compat-map.json` 既有 failed `_turn_end` 映射；`.pge/eval-W3-1.md` P1-1 | 无 | `tests/acp_client_test.ta#case_error_visible`；`tests/vectors/acp/client-error-visible.json` | server 扩展帧 `_error` 不产生 stdout 行（本棒不新增字面行），携带原文的 `_turn_end` 映射为 `TurnEnd("error: rate limit exceeded")` 并清 pending。**非等价**：原版 UI 直接消费 `AgentEnd(error)`，ai6 经 `_turn_end._meta.error` 中转，是 wire 映射推导；旧 `done` 行在正常路径一字不变。 |
-| `acp/watch-exit-code` | 实测（busy run 上 `ai watch --follow` 拿 exit 2 且无输出）+ 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:577-589`（`followWatchExitCode`：timedOut=2、!ended=1、endReason=="error"→3、否则 0）、`:626-633`（`LoadSession` 失败只打 `warning: session replay failed (%v); showing live updates only` 后继续只收 live 更新）、`:553-558` `turnEndReason`；`docs/modules/07-ctl-subagent.md` §5 R7.8 | 无 | `tests/vectors/acp/watch-exit-code.json`；`tests/acp_client_test.ta#case_watch_exit_code` | watch 收到 `_turn_end(reason=error: …)` 后以 **3** 退出（旧实现一律 0，agent 把 error turn 当成功）；`session/load` 失败（busy run 的 `cannot load session while a prompt is in flight`）**不再映射 exit 2**：stderr 打一行与原版同形的 warning 后继续跟 live 更新，`_turn_end` 照常决定退出码。**非等价**：①TA 的 reason 词表多一层，failed turn 在 `map_update_value` 里已归一成 `error: <msg>`，故两者都判 3；②非 `--follow` 时 load 失败仍以 1 退出（原版 ACP 客户端无该路径）——回放是唯一输出，拿不到就不冒充成功；③`cancelled` 归 0（原版 `_turn_end` 不带 reason，`followWatch` 对取消同样返回 0）。 |
+| `acp/watch-exit-code` | 实测（busy run 上 `ai watch --follow` 拿 exit 2 且无输出）+ 原源码 | `/Users/genius/project/ai/subcommand/run/watch_model.go:577-589`（`followWatchExitCode`：timedOut=2、!ended=1、endReason=="error"→3、否则 0）、`:626-633`（`LoadSession` 失败只打 `warning: session replay failed (%v); showing live updates only` 后继续只收 live 更新）、`:553-558` `turnEndReason`；`docs/modules/07-ctl-subagent.md` §5 R7.8 | 无 | `tests/vectors/acp/watch-exit-code.json`；`tests/acp_client_test.ta#case_watch_exit_code` | watch 收到 `_turn_end(reason=error: …)` 后以 **3** 退出（旧实现一律 0，agent 把 error turn 当成功）；`session/load` 失败（busy run 的 `cannot load session while a prompt is in flight`）**不再映射 exit 2**：stderr 打一行与原版同形的 warning 后继续跟 live 更新，`_turn_end` 照常决定退出码。**非等价**：①TA 的 reason 词表多一层，failed turn 在 `map_update_value` 里已归一成 `error: <msg>`，故两者都判 3；#544 后非 `--follow` 与 `--follow` 同生命周期：load 失败同样 warn 后继续收 live 更新（原版 TUI attach 分支语义：回放后持续刷新，见 `watch_model.go` TUI 分支）；③`cancelled` 归 0（原版 `_turn_end` 不带 reason，`followWatch` 对取消同样返回 0）。 |
 | `ctl/serve-model-l1-propagation` | 实测缺陷 + 原源码 | `.pge/eval-W3-1.md` P1-2（`--model` 只到 legacy wrapper，ACP turn 用 build 快照的默认模型）；`cmd/ai/usage.go:33,46`；`pkg/app/rpc_app.go:516`；任务书 W3-4a 目标 4 | 无 | `tests/acp_replay_test.ta#run_serve_model_l1`；`tests/vectors/ctl/serve-model-l1-propagation.json` | 假 wrapper 接 `SetAgentModel` 并回答 `AgentDepsAsk`，真实 `main.acp_runtime` 从 wrapper 取当前 deps；假 LLM 的请求体 `"model"` 必须是 `serve --model p2/m2` 指定的模型而不是 build 默认 `m1`。回退 `src/deps.ta` 的 `agent_deps_current`（改用 build 快照）或 `src/main.ta` `acp_runtime` 的取 deps 行时此 L1 变红。**非等价**：原版是真实进程启动 + 网络请求取证；ai6 用 fake LLM + 假 wrapper 在 L1 复现同一条装配链，不断言真实凭据/网络行为。 |
 | `acp/context-usage-update` | 原源码 + 已定裁定 | `/Users/genius/project/ai/pkg/protocol/acp.go:673-685`；`.pge/w3-decisions.md` D19 | 无 | `tests/acp_server_test.ta#run_context_usage_update`；`tests/vectors/acp/context-usage-update.json` | 假 agent 注入 `ContextUsage(123,456)`，ACP server 必须写出恰好一条 `session/update`，其 update 字节为 `{"sessionUpdate":"usage_update","size":456,"used":123}`。**非等价**：W3-4a 只在 ADT/server 映射层引入该语义，agent 仍发 `TokenUsage`、stdout 消费者未切；不宣称与原版 stdout 等价。 |
 
@@ -2224,9 +2224,9 @@ use_when 做 OR 单 token 匹配，rank 1/2/3/4）在 ai6 缺了后半：`6/` �
   断言零改动。tests/sudo_env_smoke.sh 的 watch-nopw 与 send 对调（原顺序依赖
   legacy fromSeq 过滤，ACP 全量回放会把 pw turn 的 TurnEnd 误当完成信号），
   事件流断言逐字不变。
-- **仍开放**（后续任务）：第三方 ACP 连接 attach 到**进行中** session 的 live
-  fanout——事件已在 ctl 总线（本轮镜像），ACP server 侧订阅 + fanout 未做；
-  现由 smoke 侧「等收口再 watch」规避。
+- **已收口**（#544，见下方「fix/watch-live-fanout」条目）：ACP server 侧 live fanout
+  已实现——legacy turn 事件由 `holder_loop.forward_acp` 同步转发 acp_server（经 hub
+  广播给所有已 attach 连接），smoke 侧「等收口再 watch」规避不再必要。
 
 ## FIX-OBSERVED — connect 重试与 trace 落盘时机（运行事故 run a1796471943638 驱动）
 
@@ -3439,3 +3439,43 @@ label/detail 匹配改为携带 arity 的构造子模式。实机验收（tmux�
 auto 与 manual 两路）见 PR 描述；trace 镜像 `compaction_start`/`compaction_end`
 （`loop.ta` `emit_event_mirror`）不携带 CompactionInfo 字段，与原版
 `pkg/agent/agent.go:235-262` 一致（仅 event_at）。
+## fix/watch-live-fanout — #544 watch TUI 事件流停摆（legacy turn 事件接入 ACP live 面）
+
+根因（实测冻结现场 run `a1798005012749-32492-1` + 沙箱复现）：watch TUI（非 follow）
+对**非本连接发起**的 turn 只拿 replay 快照后即退——两层缺陷叠加：①legacy turn 事件
+（`serve --input-file` 首轮、legacy `send`）的唯一汇入点是 `holder_loop` → ctl 总线，
+acp_server actor 永远收不到，hub 的 `route_update`/`broadcast_all` 因此没有 live 数据源
+（W15-fix4 条目的「仍开放」项）；②`watch_loop` 非 follow 在 load result 即
+`watch_finish`（登记过的偏差「回放完即退」，正是停摆表象的代码化）。
+
+修法（原源码 + 规格推导，Go anchor `subcommand/run/watch_model.go` TUI attach 分支
+「回放后持续刷新」+ W15-fix4 镜像的对偶面）：
+
+1. **holder → acp_server live fanout**（`src/deps.ta` `forward_acp` + `SetEventAcp` +
+   `wire_acp_event_fanout`；`src/main.ta` `serve_acp_socket`/`acp_register_and_listen`
+   各一行装配）：holder 每条 legacy 事件在投 ctl 总线（`deliver_event`）的同时转发
+   已登记的 acp_server pid；acp_server 走既有 `handle_agent_event` 适配并经 hub 广播
+   `session/update` 给所有 slot（无 slot 时零开销）。holder pid 不进 RealDeps（W8-1
+   窄值纪律），由 wrapper 新增 `EventHolderAsk/Reply` 一问一答取得。ACP 自身发起的
+   turn 不经 holder（W15-fix4 mirror 直投），无双份。
+2. **非 follow 与 follow 同生命周期**（`modules/acp/client.ta` `watch_loop`）：load
+   result / load error 后不再退出，统一继续收 live update 到 turn 收口（turn_end 分支
+   本就与 follow 无关地收口，退出码沿用 followWatchExitCode）。原「回放完即退」偏差
+   条目随之解除（`acp/watch-exit-code` 来源与断言已更新）。
+
+思考链 parity（issue 附带项）：已在树——`modules/llm/sse.ta` `reasoning_content` →
+`types.ThinkingDelta` → mirror → ctl 广播（legacy watch 原样可见）→ `modules/acp/
+protocol.ta` `agent_thought_chunk` → watch 客户端 `ThinkingDelta` + `--pretty` 渲染
+thinking 块，无新改动。
+
+模块级回归：`tests/deps_test.ta#holder_fanout_vector`（双投断言：ctl `ServerEvent` 面 +
+acp `TurnEventValue` 面；`wire_acp_event_fanout` 登记；未登记 acp pid 时旧行为不回归）；
+`tests/vectors/acp/watch-exit-code.json` 新增两条非 follow 用例（load 失败继续 live、
+load result 后 live 到 turn 收口，均 exit 0）。
+
+实测（沙箱 `/tmp/ta544`，fake LLM `reasoning_content`+`sleep 25` 工具，2026-12）：
+非 follow `ai watch --id ta544c` 先 attach（replay 3 条）再 `ai send` 起 turn——
+全程持续刷新：`ThinkingDelta("let me think about this task", seq 4)`、`ToolStart(bash
+sleep 25, seq 5)`、`ToolEnd(seq 6)`、`TextDelta("sleep finished", seq 7)`、
+`TurnEnd(done, seq 8)`，`ctl: __seq:8`，EXIT=0（修前：mid-turn attach 得 `ctl: __seq:0`
+立即退出且无 live 事件）。

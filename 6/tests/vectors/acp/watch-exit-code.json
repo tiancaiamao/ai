@@ -1,7 +1,7 @@
 {
   "id": "acp/watch-exit-code",
   "module": "acp",
-  "source": "实测（busy run 上 `ai watch --follow` 拿到 exit 2 且无输出）+ 原源码 /Users/genius/project/ai/subcommand/run/watch_model.go:577-589（followWatchExitCode：timedOut=2、!ended=1、endReason==\"error\"→3、否则 0）与 :626-633（LoadSession 失败只打 warning、继续只收 live 更新）；docs/modules/07-ctl-subagent.md §5 R7.8",
+  "source": "实测（busy run 上 `ai watch --follow` 拿到 exit 2 且无输出）+ 原源码 /Users/genius/project/ai/subcommand/run/watch_model.go:577-589（followWatchExitCode：timedOut=2、!ended=1、endReason==\"error\"→3、否则 0）与 :626-633（LoadSession 失败只打 warning、继续只收 live 更新）+ TUI attach 分支（回放后持续刷新）；docs/modules/07-ctl-subagent.md §5 R7.8；#544：非 follow 与 follow 同生命周期（回放完不再即退，收 live 直到 turn 收口）",
   "normalize": [],
   "input": {
     "session_id": "sid",
@@ -32,13 +32,30 @@
         ]
       },
       {
-        "name": "load failure without --follow exits 1",
+        "name": "load failure without --follow keeps live updates (#544)",
         "load": "error",
         "follow": false,
-        "exit_code": 1,
+        "turn_end_success": true,
+        "turn_end_reason": "end_turn",
+        "turn_end_error": "",
+        "exit_code": 0,
         "lines": [
           "warning: session replay failed (session/load failed: cannot load session while a prompt is in flight); showing live updates only",
-          "__seq:0"
+          "{\"method\":\"update\",\"params\":{\"event\":{\"reason\":\"end_turn\",\"type\":\"TurnEnd\"},\"seq\":1}}",
+          "__seq:1"
+        ]
+      },
+      {
+        "name": "load result without --follow streams live until turn end (#544)",
+        "load": "result",
+        "follow": false,
+        "turn_end_success": true,
+        "turn_end_reason": "end_turn",
+        "turn_end_error": "",
+        "exit_code": 0,
+        "lines": [
+          "{\"method\":\"update\",\"params\":{\"event\":{\"reason\":\"end_turn\",\"type\":\"TurnEnd\"},\"seq\":1}}",
+          "__seq:1"
         ]
       }
     ]

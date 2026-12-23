@@ -342,7 +342,7 @@ fn finish_watch(deps, c, timer_ms, code, printed) {
   printed
 }
 
-// ---- watch actor：load 回放 → follow 实时 update；退出码沿用 ctl/client 的 ADT ----
+// ---- watch actor：load 回放 → live 实时 update（follow/非 follow 同生命周期，#544）；退出码沿用 ctl/client 的 ADT ----
 
 
 fn watch_finish(deps, c, timer_ms, follow, seq, code, printed, r) {
@@ -374,26 +374,21 @@ fn watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, 
       if done {
         watch_loop(deps, c, follow, timer_ms, seq, printed, code, done, replay_done, r)
       } else if is_result_for(line, LOAD_REQUEST_ID) {
-                // load result 之前的 update 都是历史回放；不 follow 时到此停止。
-        if follow {
-          // summary：回放结束也提交一次「最终文本」（原版 stopOnReplay 分支）。
-          let r_commit = render_commit(r)
-          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true, r_commit)
-        } else {
-          watch_finish(deps, c, timer_ms, follow, seq, 0, printed, r)
-        }
+        // 回放结束即切 live。#544：非 follow 与 follow 同生命周期——原版 TUI attach
+        // 模式是「回放后持续刷新」（watch_model.go TUI 分支）；ta 此前回放完即退，
+        // live 事件再不到达（登记过的偏差，被 #544 判定为停摆缺陷，已对齐）。
+        // ta 无交互面，「用户退出」不可达，取 turn 收口即退（map_update 的 turn_end
+        // 分支统一收口，退出码同 followWatchExitCode）。
+        // summary：回放结束也提交一次「最终文本」（原版 stopOnReplay 分支）。
+        let r_commit = render_commit(r)
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true, r_commit)
       } else if is_error_for(line, LOAD_REQUEST_ID) {
         // 对齐原版 followWatch（Go subcommand/run/watch_model.go:626-633）：load 失败
         // 不是致命错误——prompt 已在飞行时 server 必然拒绝回放，此时只收 live 更新。
-        // 不再以 exit 2 结束（exit 2 只留给 --timeout 到期）。
+        // 不再以 exit 2 结束（exit 2 只留给 --timeout 到期）。#544：非 follow 同样
+        // 继续——回放拿不到不代表没有 live 事件，warn 后与 follow 同路。
         let _ = ctl.ops_warn(ctl.deps_ops(deps), replay_failed_text(error_message(line)))
-        if follow {
-          watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true, r)
-        } else {
-          // 非 follow 只有回放一种输出：回放拿不到就是没拿到状态，以 1 结束
-          // （原版 ACP 客户端无此路径，非等价，登记 tests/ORIGIN.md）。
-          watch_finish(deps, c, timer_ms, follow, seq, 1, printed, r)
-        }
+        watch_loop(deps, c, follow, timer_ms, seq, printed, code, false, true, r)
       } else {
                 match map_update(line, seq, replay_done == false) {
           Mapped(lines, turn_end) -> {

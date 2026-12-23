@@ -2763,6 +2763,134 @@ fn w82_refresh_vector(path) {
     json.bool_value(json.object_get(e, "missing_run_id_unchanged")))
 }
 
+// ---- #544 回归（模块级）：holder → acp_server live fanout ----
+// watch TUI 停摆根因：legacy turn 事件（serve --input-file / ai send）只进 ctl 总线，
+// 已 attach 的 ACP 连接拿不到 live 更新。修复后 holder 双投：ctl ServerEvent（legacy
+// 总线不变）+ acp_server TurnEventValue（hub 广播给所有 slot）。ACP 自身发起的 turn
+// 走 W15-fix4 mirror 直投，不经 holder，无双份。
+
+type FanoutFetch { FanoutFetch(reply : Pid) }
+type FanoutEvents { FanoutEvents(events : List(agent_types.TurnEvent)) }
+type FanoutPidsFetch { FanoutPidsFetch(reply : Pid) }
+type FanoutPids { FanoutPids(pids : List(Pid)) }
+
+// ctl server 面记录器：收 ServerEvent、回 ServerAck（holder 的 ack 分支必须能吃掉）。
+fn fanout_ctl_loop(acc) {
+  receive {
+    ctl_server.ServerEvent(e, reply) -> {
+      let _ = send(reply, ctl_server.ServerAck(0))
+      fanout_ctl_loop(cons(e, acc))
+    }
+    FanoutFetch(reply) -> {
+      let _ = send(reply, FanoutEvents(list.reverse(acc)))
+      fanout_ctl_loop(acc)
+    }
+  }
+}
+
+// acp server 面记录器：收 TurnEventValue（与真 acp_server loop 的入队同形）。
+fn fanout_acp_loop(acc) {
+  receive {
+    agent_types.TurnEventValue(e) -> fanout_acp_loop(cons(e, acc))
+    FanoutFetch(reply) -> {
+      let _ = send(reply, FanoutEvents(list.reverse(acc)))
+      fanout_acp_loop(acc)
+    }
+  }
+}
+
+// wire_acp_event_fanout 的登记记录器：收 SetEventAcp(pid)。
+fn fanout_set_loop(acc) {
+  receive {
+    deps.SetEventAcp(pid) -> fanout_set_loop(cons(pid, acc))
+    FanoutPidsFetch(reply) -> {
+      let _ = send(reply, FanoutPids(list.reverse(acc)))
+      fanout_set_loop(acc)
+    }
+  }
+}
+
+// wire 的 stub agent：只应 EventHolderAsk（真实 wrapper 的 #544 新分支同形）。
+fn holder_stub_loop(holder) {
+  receive {
+    deps.EventHolderAsk(reply) -> {
+      let _ = send(reply, deps.EventHolderReply(holder))
+      holder_stub_loop(holder)
+    }
+    _ -> holder_stub_loop(holder)
+  }
+}
+
+fn fanout_events(pid) {
+  let _ = send(pid, FanoutFetch(self()))
+  match recv() { FanoutEvents(es) -> es }
+}
+
+fn fanout_wait(pid, want, deadline) {
+  if list.length(fanout_events(pid)) >= want { true }
+  else if time.monotonic_ms() >= deadline { false }
+  else { let _ = time.sleep(10); fanout_wait(pid, want, deadline) }
+}
+
+fn fanout_wait_pids(pid, want, deadline) {
+  let _ = send(pid, FanoutPidsFetch(self()))
+  match recv() { FanoutPids(p) -> if list.length(p) >= want { true }
+    else if time.monotonic_ms() >= deadline { false }
+    else { let _ = time.sleep(10); fanout_wait_pids(pid, want, deadline) } }
+}
+
+// TurnEvent → 断言用字符串（TextDelta 取文本，其余归 "other"）。
+fn fanout_texts(events) {
+  let folded = list.foldl(fn(acc, e) {
+    match e {
+      agent_types.TextDelta(s) -> cons(s, acc)
+      _ -> cons("other", acc)
+    }
+    }, nil, events)
+  list.reverse(folded)
+}
+
+fn holder_fanout_vector() {
+  let ctl_rec = spawn(fn { fanout_ctl_loop(nil) })
+  let acp_rec = spawn(fn { fanout_acp_loop(nil) })
+  let set_rec = spawn(fn { fanout_set_loop(nil) })
+  let sref = deps.server_ref_new(nil)
+  let holder = deps.holder_start(sref, acp_rec)
+  let _ = send(sref, deps.SetServer(ctl_rec))
+  let _ = time.sleep(50)
+  // 1) 已登记 acp pid：legacy 事件双投（ctl 总线 + acp live 面）。
+  let _ = send(holder, agent_types.TurnEventValue(agent_types.TextDelta("legacy")))
+  let got_ctl = fanout_wait(ctl_rec, 1, time.monotonic_ms() + 2000)
+  let got_acp = fanout_wait(acp_rec, 1, time.monotonic_ms() + 2000)
+  // 2) wire_acp_event_fanout：stub agent 应 EventHolderAsk，登记后再投一条事件，
+  //    acp 面计数 +1 即证明登记的 pid 正确（不比较 Pid 相等，走行为断言）。
+  let stub = spawn(fn { holder_stub_loop(set_rec) })
+  let rd = deps.RealDeps(nil, nil, stub, nil, nil, "", nil, nil, nil, nil, nil, nil)
+  let _ = deps.wire_acp_event_fanout(rd, acp_rec)
+  let wired = fanout_wait_pids(set_rec, 1, time.monotonic_ms() + 2000)
+  let _ = send(holder, agent_types.TurnEventValue(agent_types.TextDelta("after-wire")))
+  let got_acp2 = fanout_wait(acp_rec, 2, time.monotonic_ms() + 2000)
+  let got_ctl2 = fanout_wait(ctl_rec, 2, time.monotonic_ms() + 2000)
+  // 3) 未登记 acp（nil）：事件只进 ctl 总线（旧行为不回归）。
+  let holder2 = deps.holder_start(sref, nil)
+  let _ = send(holder2, agent_types.TurnEventValue(agent_types.TextDelta("plain")))
+  let got_ctl3 = fanout_wait(ctl_rec, 3, time.monotonic_ms() + 2000)
+  let acp_texts = fanout_texts(fanout_events(acp_rec))
+  let ctl_texts = fanout_texts(fanout_events(ctl_rec))
+  let acp_n = list.length(fanout_events(acp_rec))
+  harness.expect_bool("544/holder: ctl 总线收到 legacy 事件", got_ctl, true) +
+    harness.expect_bool("544/holder: acp live 面收到 legacy 事件", got_acp, true) +
+    harness.expect_bool("544/wire: SetEventAcp 已登记", wired, true) +
+    harness.expect_bool("544/wire: 登记后事件到达 acp 面", got_acp2, true) +
+    harness.expect_bool("544/wire: 登记后事件仍进 ctl 总线", got_ctl2, true) +
+    harness.expect_bool("544/nil: 未登记时事件仍进 ctl 总线", got_ctl3, true) +
+    harness.expect_list_str("544/holder: acp 面事件序列", acp_texts,
+      ["legacy", "after-wire"]) +
+    harness.expect_list_str("544/holder: ctl 面事件序列", ctl_texts,
+      ["legacy", "after-wire", "plain"]) +
+    harness.expect_bool("544/nil: 未登记时 acp 面不再增长", acp_n == 2, true)
+}
+
 // W16 回归（W15 probe5 挂死根因）：once_get / meta_cwd_get 必须是带标签
 // 回应 + 选择性 receive。调用方邮箱里预先排队的外来消息不得被当作回应
 // 吞掉 —— 旧裸 match recv() 会把它当头弹掉且无缓冲丢弃。
@@ -3269,6 +3397,7 @@ pub fn main() {
 
 
   let n = messages_output_vector() +
+    holder_fanout_vector() +
     w16_tagged_recv_vector() +
     session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +
     run_vector("tests/vectors/deps/bash-timeout-process-group.json") +
