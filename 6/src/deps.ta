@@ -3716,6 +3716,25 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let provider = match resolved {
             config.Model(_, p, _, _, _, _, _, _, _) -> p
           }
+          // #543 顺手修：serve 启动即校验所选模型的 baseUrl。models.json 缺
+          // baseUrl 的原症状是请求静默打到 ://127.0.0.1:80（llm/client.ta
+          // connect_target 对空 URL 的回退 Target("", "127.0.0.1", 80, "")）。
+          // 只在 serve_mode==1 校验：send/acp 等客户端命令不直连 LLM。
+          let base_err = if serve_mode == 1 {
+            match resolved {
+              config.Model(_, _, b, _, _, _, _, _, _) ->
+                if str.length(b) == 0 {
+                  result.Err(str.concat("config: model ",
+                    str.concat(match resolved {
+                      config.Model(id, _, _, _, _, _, _, _, _) -> id
+                    }, str.concat(" (provider ", str.concat(provider,
+                      ") has empty baseUrl; set baseUrl in models.json (e.g. https://host/v1)")))))
+                } else { result.Ok(0) }
+            }
+          } else { result.Ok(0) }
+          match base_err {
+            result.Err(msg) -> result.Err(msg)
+            result.Ok(_) -> {
           let api_key = resolve_api_key(home, provider, warn_sink)
           let fs = ctl.Fs(file_read, file_write, file_mkdir, file_rename, file_list_dir)
 
@@ -4105,6 +4124,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let _ = send(holder, SetServer(server))
               result.Ok(RealDeps(ctl_deps, t, wrapper, server, stop, home,
               agent_deps, cfg, sid_box, run_id, cmd_deps, store))
+          }
+          }
             }
           }
         }

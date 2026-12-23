@@ -1,0 +1,98 @@
+{
+  "id": "agent/steer-cancel-tool",
+  "module": "agent",
+  "source": "#543 P0 回归：turn 内长工具执行中收到 steer（ai send 打断在飞工具）→ 在飞工具落 \"Command canceled.\" 的 cancelled turn → agent 存活并继续执行排队的 steer turn。链路 send → steer_agent → steer_inner → cancel_inner → cancelled_result → InnerDone → 队列回放 outer_start。",
+  "normalize": [
+    "drop:ts",
+    "sort:fields"
+  ],
+  "input": {
+    "prompt": {
+      "sessionId": "s-steer-cancel",
+      "text": "long tool",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "user"
+    },
+    "system": "sys",
+    "now": "2026-11-21T00:00:00Z",
+    "known_tools": [
+      "bash"
+    ],
+    "tools": [
+      {
+        "name": "bash",
+        "ok": true,
+        "output": "should-not-run"
+      }
+    ],
+    "hold_tools": true,
+    "llm_script": [
+      [
+        "start",
+        "tool_call_delta:c1|bash|{}",
+        "done:1:1"
+      ],
+      [
+        "start",
+        "text_delta:STEER-OK",
+        "done:2:2"
+      ]
+    ],
+    "enqueue_after_events": 2,
+    "enqueue_prompt": {
+      "sessionId": "s-steer-cancel",
+      "text": "不用等了,直接回复 ok",
+      "role": "user",
+      "maxTurns": 0,
+      "source": "steer"
+    }
+  },
+  "expect": {
+    "events": [
+      "TurnStart",
+      "ToolStart",
+      "TurnEnd(cancelled)",
+      "TurnStart",
+      "TextDelta",
+      "TokenUsage",
+      "TurnEnd(done)"
+    ],
+    "event_details": [
+      "TurnStart",
+      "ToolStart:c1|bash",
+      "TurnEnd:cancelled",
+      "TurnStart",
+      "TextDelta:STEER-OK",
+      "TokenUsage:2|2",
+      "TurnEnd:done"
+    ],
+    "wal_messages": [
+      "user",
+      "assistant",
+      "toolResult",
+      "user",
+      "assistant"
+    ],
+    "wal_details": [
+      "user|long tool||",
+      "assistant|||c1:bash:{}",
+      "toolResult|Command canceled.\n\nOutput:\n|c1|",
+      "user|不用等了,直接回复 ok||",
+      "assistant|STEER-OK||"
+    ],
+    "llm_calls": 2,
+    "tool_calls": [
+      "bash|{}"
+    ],
+    "cancel_records": [
+      "tool"
+    ],
+    "turn_start_count": 2,
+    "turn_end_count": 2,
+    "turn_end_reasons": [
+      "cancelled",
+      "done"
+    ]
+  }
+}
