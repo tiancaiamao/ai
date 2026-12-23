@@ -593,6 +593,35 @@ fn run_vector(path, run) {
   fails + run(v, path)
 }
 
+// #516：decide_check/decide_ask 进目录、默认开、随 event 组开关（config.go:237-238,
+// 276-277, 322-323）。
+fn run_decide_catalog() {
+  let v = json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr("trace/decide-catalog"))]))
+  let path = "tests/trace_test.ta"
+  let d = trace_config.default_state()
+  let disabled = match trace_config.apply(d, "disable event") {
+    trace_config.Applied(next, _) -> next
+    trace_config.Bad(_) -> d
+  }
+  let reenabled = match trace_config.apply(disabled, "enable event") {
+    trace_config.Applied(next, _) -> next
+    trace_config.Bad(_) -> d
+  }
+  vec_bool(v, path, "decide_check known", trace_config.is_known("compact_llm_decide_check"), true) +
+    vec_bool(v, path, "decide_ask known", trace_config.is_known("compact_llm_decide_ask"), true) +
+    vec_bool(v, path, "decide_check default on",
+      trace_config.is_enabled(d, "compact_llm_decide_check"), true) +
+    vec_bool(v, path, "decide_ask default on",
+      trace_config.is_enabled(d, "compact_llm_decide_ask"), true) +
+    vec_bool(v, path, "event group disables both",
+      trace_config.is_enabled(disabled, "compact_llm_decide_check") ||
+        trace_config.is_enabled(disabled, "compact_llm_decide_ask"), false) +
+    vec_bool(v, path, "event group re-enables both",
+      trace_config.is_enabled(reenabled, "compact_llm_decide_check") &&
+        trace_config.is_enabled(reenabled, "compact_llm_decide_ask"), true)
+}
+
 fn main() {
   let failures =
     run_vector("tests/vectors/trace/round-trip.json", run_events) +
@@ -617,7 +646,8 @@ fn main() {
     run_vector("tests/vectors/trace/events-toggle.json", run_toggle) +
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events) +
-    run_delta_fields()
+    run_delta_fields() +
+    run_decide_catalog()
   if failures == 0 {
     print("trace: PASS (22 vectors)")
     0

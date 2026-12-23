@@ -2511,16 +2511,8 @@ pub fn llm_request_for_summary(req, shape, model, specs) {
 
 fn ask_expected(msgs) { compact.find_canary(list.map(llm_message_to_ctx, msgs)) }
 
-fn ask_accept(answer, expected) {
-  if str.length(expected) == 0 {
-    let first = str.lower(compact.strip_answer(car(str.split(str.trim(answer), "\n"))))
-    str.index_of(first, "confirm") >= 0
-  } else {
-    match compact.canary_verdict(answer, expected) {
-      compact.CanaryVerdict(kind, _) -> kind == "yes" || kind == "forced"
-    }
-  }
-}
+// ask_bool 内部判定结果（decision + check reason）。
+type AskVerdict { AskVerdict(decision : Bool, reason : String) }
 
 fn ask_answer(spec, shape, model, ctx_build, system, hard_limit, emit) {
   match spec {
@@ -2632,13 +2624,96 @@ pub fn recompute_deps(d, model, spec) {
             count
           }
 
+          // #516：LLM-decide ask 的 trace 可观测性（Go 锚点 pkg/compact/compact.go:657-727,
+          // 809-972）。每次 ask 发一对 compact_llm_decide_ask B/E span（category=llm：
+          // B 带 tokens/budget_pct/canary_expected(有 canary 才带)，E 带 response/
+          // decision/canary_ok(有 canary 才带)/error(仅失败)），加一条 compact_llm_decide_check
+          // instant（category=event：decision/reason/tokens/tier/interval）。事件名随
+          // trace 目录默认开、归 event 组（modules/trace/config.ta）。
           let ask_bool = fn() {
             match ask_ctx_get(askCtx) {
-              AskCtxSnapshot(messages, _) -> {
+              AskCtxSnapshot(messages, tokens) -> {
                 let expected = ask_expected(messages)
-                match ask_answer(spec, shape, model, ctxBuild, system, hard_limit, traceEmit) {
-                  result.Ok(answer) -> ask_accept(answer, expected)
-                  result.Err(_) -> true
+                let has_canary = str.length(expected) > 0
+                let span_id = str.concat("compact-llm-decide-ask-", newId())
+                let budget_pct = str.concat(str.from_int(tokens * 100 / hard_limit),
+                  str.concat("% (", str.concat(str.from_int(tokens),
+                    str.concat(" / ", str.concat(str.from_int(hard_limit), " tokens)")))))
+                let begin_fields = if has_canary {
+                  dict.insert(dict.str_from_list([
+                    dict.Entry("tokens", json.JInt(tokens)),
+                    dict.Entry("budget_pct", json.JStr(budget_pct)),
+                  ]), "canary_expected", json.JStr(expected))
+                } else {
+                  dict.str_from_list([
+                    dict.Entry("tokens", json.JInt(tokens)),
+                    dict.Entry("budget_pct", json.JStr(budget_pct)),
+                  ])
+                }
+                let _ = traceEmit(trace_types.event(now(), "compact_llm_decide_ask",
+                  "B", sid, span_id, "", "llm", begin_fields))
+                // 判定与旧 ask_accept 逐字同源：无 canary 首行 confirm；有 canary 走
+                // canary_verdict（forced ⇒ 强压缩且 canary_ok=false）。
+                let verdict = match ask_answer(spec, shape, model, ctxBuild, system,
+                  hard_limit, traceEmit) {
+                  result.Ok(answer) -> {
+                    let kind = if has_canary {
+                      match compact.canary_verdict(answer, expected) {
+                        compact.CanaryVerdict(k, _) -> k
+                      }
+                    } else {
+                      let first = str.lower(compact.strip_answer(
+                        car(str.split(str.trim(answer), "\n"))))
+                      if str.index_of(first, "confirm") >= 0 { "yes" } else { "no" }
+                    }
+                    let decision = kind == "yes" || kind == "forced"
+                    let end_fields = if has_canary {
+                      dict.insert(dict.str_from_list([
+                        dict.Entry("response", json.JStr(answer)),
+                        dict.Entry("decision", json.JBool(decision)),
+                      ]), "canary_ok", json.JBool(kind == "yes"))
+                    } else {
+                      dict.str_from_list([
+                        dict.Entry("response", json.JStr(answer)),
+                        dict.Entry("decision", json.JBool(decision)),
+                      ])
+                    }
+                    let _ = traceEmit(trace_types.event(now(),
+                      "compact_llm_decide_ask", "E", sid, span_id, "", "llm",
+                      end_fields))
+                    AskVerdict(decision,
+                      if kind == "forced" { "canary_forced" } else {
+                        if decision { "ask_yes" } else { "ask_no" }
+                      })
+                  }
+                  result.Err(e) -> {
+                    // 流失败 ⇒ 回退压缩（Go compact.go:872-874 ask_fallback）。
+                    let _ = traceEmit(trace_types.event(now(),
+                      "compact_llm_decide_ask", "E", sid, span_id, "", "llm",
+                      dict.str_from_list([dict.Entry("error", json.JStr(e))])))
+                    AskVerdict(true, "ask_fallback")
+                  }
+                }
+                match verdict {
+                  AskVerdict(decision, reason) -> {
+                    let tier = match budget_cfg {
+                      ctx_types.BudgetCfg(_, _, tierMedium, tierHigh, _, _, _, _) ->
+                        if tokens >= tierHigh { "high" } else {
+                          if tokens >= tierMedium { "medium" } else { "low" }
+                        }
+                    }
+                    let _ = traceEmit(trace_types.event(now(),
+                      "compact_llm_decide_check", "I", sid, span_id, "", "event",
+                      dict.str_from_list([
+                        dict.Entry("decision", json.JBool(decision)),
+                        dict.Entry("reason", json.JStr(reason)),
+                        dict.Entry("tokens", json.JInt(tokens)),
+                        dict.Entry("tier", json.JStr(tier)),
+                        dict.Entry("interval",
+                          json.JInt(budget.interval_for(tokens, budget_cfg))),
+                      ])))
+                    decision
+                  }
                 }
               }
             }

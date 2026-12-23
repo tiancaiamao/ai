@@ -1341,6 +1341,154 @@ fn f3a_ask_verdict_vector() {
   })
 }
 
+// #516：decide_ask span + decide_check 事件的字段可观测性。
+// 断言四条分支（ask_yes / ask_no(经 reject) / canary_forced / ask_fallback）的
+// span 字段与 check 字段：B 带 tokens/budget_pct/canary_expected(有 canary 才带)，
+// E 带 response/decision/canary_ok(有 canary 才带)/error，check 带
+// decision/reason/tokens/tier/interval（锚点 pkg/compact/compact.go:700-727, 809-972）。
+fn f3a_field_has(e, key) {
+  match dict.get(trace_types.fields(e), key) {
+    option.Some(_) -> true
+    option.None -> false
+  }
+}
+
+fn f3a_field_int(e, key) {
+  match dict.get(trace_types.fields(e), key) {
+    option.Some(json.JInt(v)) -> v
+    _ -> -1
+  }
+}
+
+fn f3a_field_bool(e, key) {
+  match dict.get(trace_types.fields(e), key) {
+    option.Some(json.JBool(v)) -> v
+    _ -> false
+  }
+}
+
+fn f3a_field_str(e, key) {
+  match dict.get(trace_types.fields(e), key) {
+    option.Some(json.JStr(v)) -> v
+    _ -> ""
+  }
+}
+
+fn f3a_nth(l, n) { if n == 0 { car(l) } else { f3a_nth(cdr(l), n - 1) } }
+
+// 与 f3a_base_deps 同源，仅把 traceEmit 换成 W6g 收集器以便断言事件流。
+fn f3a_trace_deps(model, system, cfg, stream, collector) {
+  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+    fn(_sys, msgs) {
+      cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs)
+    },
+    fn(msgs, _ctx) { compact.CompactResult("", 0, 0, 0, 0, "noop", msgs) },
+    budget.decide, fn(_) { 0 },
+    fn(e) { let _ = send(collector, W6gTraceMsg(e)); 0 },
+    fn() { "0" }, fn() { "id" },
+    model, system, f3a_tool_names(),
+    tools.ExecCtx("/w", 10, 1000, f3a_tool_names(), ["/w"], "/home", f3a_fs(), nil,
+      tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
+    cfg, fn(_) { 0 },
+    compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
+      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { 0 }, 0),
+    fn() { false }, fn(_, _) { 0 }, nil,
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" })
+}
+
+fn f3a_ask_trace_vector() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let sid_box = deps.sid_box_new("s1")
+  let sid_fn = fn() { deps.sid_box_get_safe(sid_box) }
+  let collector = w6g_trace_new()
+  let ask_ctx = deps.ask_ctx_new()
+  let spec = f3a_spec(stream, sid_fn, deps.prefix_cache_new(), ask_ctx, "seed-1")
+  let m1 = f3a_model("m1", 1000, false)
+  let cfg = f3a_budget(1000)
+  let d = deps.recompute_deps(f3a_trace_deps(m1, "BASE", cfg, stream, collector), m1, spec)
+  let ask = deps.deps_ctx_ask(d)
+  let tokens_fn = deps.deps_ctx_tokens(d)
+  let toks = tokens_fn(cons(f3a_llm_message("s1"), nil))
+  let _ = ask()
+  let events = w6g_trace_events(collector)
+  let asks = list.filter(fn(e) { trace_types.name(e) == "compact_llm_decide_ask" }, events)
+  let checks = list.filter(fn(e) { trace_types.name(e) == "compact_llm_decide_check" }, events)
+  let b = f3a_nth(asks, 0)
+  let ev = f3a_nth(asks, 1)
+  let chk = car(checks)
+  let hard = f3a_budget_hard(cfg)
+  let pct = str.concat(str.from_int(toks * 100 / hard),
+    str.concat("% (", str.concat(str.from_int(toks),
+      str.concat(" / ", str.concat(str.from_int(hard), " tokens)")))))
+  let n = harness.expect_int("F3a ask trace: B/E pair + one check per ask",
+    list.length(asks) * 100 + list.length(checks), 201) +
+  harness.expect_str("F3a ask trace: ask span name/phase B",
+    str.concat(trace_types.name(b), str.concat(":", trace_types.phase(b))),
+    "compact_llm_decide_ask:B") +
+  harness.expect_str("F3a ask trace: ask span category llm",
+    trace_types.category(b), "llm") +
+  harness.check("F3a ask trace: B span id prefixed",
+    str.index_of(trace_types.span_id(b), "compact-llm-decide-ask-") >= 0) +
+  harness.expect_int("F3a ask trace: B carries tokens", f3a_field_int(b, "tokens"), toks) +
+  harness.expect_str("F3a ask trace: B carries budget_pct",
+    f3a_field_str(b, "budget_pct"), pct) +
+  harness.expect_bool("F3a ask trace: no canary_expected without canary",
+    f3a_field_has(b, "canary_expected"), false) +
+  harness.expect_str("F3a ask trace: E phase", trace_types.phase(ev), "E") +
+  harness.check("F3a ask trace: E carries response",
+    str.index_of(f3a_field_str(ev, "response"), "confirm") >= 0) +
+  harness.expect_bool("F3a ask trace: E decision true", f3a_field_bool(ev, "decision"), true) +
+  harness.expect_bool("F3a ask trace: no canary_ok without canary",
+    f3a_field_has(ev, "canary_ok"), false) +
+  harness.expect_str("F3a ask trace: check reason ask_yes",
+    f3a_field_str(chk, "reason"), "ask_yes") +
+  harness.expect_bool("F3a ask trace: check decision true",
+    f3a_field_bool(chk, "decision"), true) +
+  harness.expect_int("F3a ask trace: check tokens", f3a_field_int(chk, "tokens"), toks) +
+  harness.expect_str("F3a ask trace: check tier low", f3a_field_str(chk, "tier"), "low") +
+  harness.expect_int("F3a ask trace: check interval from tier",
+    f3a_field_int(chk, "interval"), budget.interval_for(toks, cfg))
+
+  // canary 分支：种 canary 后首行报错 → forced；B 带 canary_expected，E 带 canary_ok=false。
+  let expected = compact.canary_value(compact.make_canary("seed-1:s1"))
+  let canary_text = ctx_messages.message_text(compact.canary_message(
+    compact.make_canary("seed-1:s1")))
+  let _ = tokens_fn(cons(llm.Message("user", canary_text, "", nil, ""), nil))
+  let _ = f3a_probe_answer(probe, cons(llm.TextDelta("wrong\nconfirm"),
+    cons(f3a_done(), nil)))
+  let forced = ask()
+  let events2 = w6g_trace_events(collector)
+  let asks2 = list.filter(fn(e) { trace_types.name(e) == "compact_llm_decide_ask" }, events2)
+  let checks2 = list.filter(fn(e) { trace_types.name(e) == "compact_llm_decide_check" }, events2)
+  let b2 = f3a_nth(asks2, 2)
+  let ev2 = f3a_nth(asks2, 3)
+  let chk2 = f3a_nth(checks2, 1)
+  let n2 = harness.expect_bool("F3a ask trace: canary mismatch forces compact", forced, true) +
+  harness.expect_str("F3a ask trace: B carries canary_expected",
+    f3a_field_str(b2, "canary_expected"), expected) +
+  harness.expect_bool("F3a ask trace: E canary_ok false",
+    f3a_field_bool(ev2, "canary_ok"), false) +
+  harness.expect_str("F3a ask trace: check reason canary_forced",
+    f3a_field_str(chk2, "reason"), "canary_forced")
+
+  // fallback 分支：流错误 → 决策仍为 compact，E 带 error，check reason=ask_fallback。
+  let _ = f3a_probe_answer(probe, cons(llm.Error("transport", "boom", ""), nil))
+  let fallback = ask()
+  let events3 = w6g_trace_events(collector)
+  let asks3 = list.filter(fn(e) { trace_types.name(e) == "compact_llm_decide_ask" }, events3)
+  let checks3 = list.filter(fn(e) { trace_types.name(e) == "compact_llm_decide_check" }, events3)
+  let ev3 = f3a_nth(asks3, 5)
+  let chk3 = f3a_nth(checks3, 2)
+  n + n2 + harness.expect_bool("F3a ask trace: error falls back to compact", fallback, true) +
+  harness.check("F3a ask trace: E carries error",
+    str.length(f3a_field_str(ev3, "error")) > 0) +
+  harness.expect_str("F3a ask trace: check reason ask_fallback",
+    f3a_field_str(chk3, "reason"), "ask_fallback") +
+  harness.expect_bool("F3a ask trace: fallback decision true",
+    f3a_field_bool(chk3, "decision"), true)
+}
+
 fn f3a_request_shape_vector() {
   let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
   let stream = f3a_probe_stream(probe)
@@ -3432,6 +3580,7 @@ pub fn main() {
     f3a_compact_usage_vector() +
     f3a_reason_collector_vector() +
     f3a_ask_verdict_vector() +
+    f3a_ask_trace_vector() +
     f3a_request_shape_vector() +
         f3a_summary_wire_roles_vector() +
     f3a_summary_prefix_matches_turn_vector() +
