@@ -3,6 +3,40 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## `ai watch` live fanout: legacy-turn events reach attached ACP clients; TUI (non-follow) watch streams until turn end (#544) (2026-12)
+
+**What changed**: Two TinyActor changes fixing issue #544 (watch TUI event
+stream stalls on long tasks). (1) Legacy-turn events (first `serve
+--input-file` round, legacy `ai send`) now fan out to the ACP live surface:
+`holder_loop` (the single sink for legacy turn events) additionally forwards
+each event to the serve-side `acp_server` actor (`deps.ta#forward_acp`, wired
+by `deps.wire_acp_event_fanout` from `serve_acp_socket` /
+`acp_register_and_listen`), which adapts and broadcasts `session/update` to
+every attached ACP connection via the hub. ACP-initiated turns keep their
+W15-fix4 mirror path and never pass through the holder, so no event is
+delivered twice. (2) `ai watch` without `--follow` no longer exits right
+after the replay snapshot: it keeps streaming live updates until the turn
+ends, sharing the follow-mode exit-code contract
+(`modules/acp/client.ta#watch_loop`) — aligning with the Go TUI attach branch
+(attach, replay, keep refreshing).
+
+**Why**: A watch attached mid-turn got only the frozen replay snapshot (`__seq:0`,
+no live events, exit 0) while the agent kept producing events for hours — the
+freeze reported in #544 (frozen TUI at seq 527 on run `a1798005012749-32492-1`
+while the server trace kept growing). The previously registered deviation
+("non-follow exits after replay", `tests/ORIGIN.md`) was the bug's codification;
+issue acceptance requires continuous refresh, so the deviation is now resolved:
+W15-fix4's "third-party attach live fanout open item" is closed, and the
+smoke workaround (wait for `agent_end` before watching) is no longer needed.
+
+**Contracts**: `6/docs/modules/07-ctl-subagent.md` R7.8 (rewritten),
+`6/tests/ORIGIN.md` new `fix/watch-live-fanout` entry + updated
+`acp/watch-exit-code` source/assertions (two new non-follow cases).
+Module-level regression: `tests/deps_test.ta#holder_fanout_vector`.
+Thinking-delta parity (issue rider) verified already-present end-to-end:
+`reasoning_content` → `ThinkingDelta` → ctl bus + ACP `agent_thought_chunk` →
+watch output / `--pretty` thinking block.
+
 ## Trace: default event set aligned with Go, oversized `llm_request_json` becomes a structured digest (2026-12)
 
 **What changed**: Two TinyActor trace changes. (1) The factory default event set

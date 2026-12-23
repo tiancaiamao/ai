@@ -1485,6 +1485,9 @@ fn serve_acp_socket(rd, dir, cdep, run_id) {
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
+      // #544：legacy turn 事件接入 ACP live 面（watch TUI 停摆根因修复，见
+      // deps.wire_acp_event_fanout / holder_loop.forward_acp）。
+      let _ = deps.wire_acp_event_fanout(rd, acp_pid)
       let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
         core_on_crash(rd, cdep, run_id, acp_reg), crash_logger(dir),
         core_watches(rd, h, s, acp_pid))
@@ -2739,6 +2742,8 @@ fn acp_register_and_listen(rd) {
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
       let acp_pid = acp_server.start(rt, hub.conn_of(h))
+      // #544：同 serve_acp_socket —— legacy 事件接入 ACP live 面。
+      let _ = deps.wire_acp_event_fanout(rd, acp_pid)
       let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
         core_on_crash(rd, cdep, id, acp_reg), crash_logger(dir),
         core_watches(rd, h, s, acp_pid))

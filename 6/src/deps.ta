@@ -90,6 +90,20 @@ pub fn ctl_server_pid_of(rd) {
   match rd { RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> server }
 }
 
+// #544：serve/ai acp 启动 ACP socket 后调用——把 legacy turn 事件面接到 acp_server。
+// 取回 holder pid（经 wrapper 一问一答）并登记 acp pid；此后 holder 每条 legacy
+// 事件在投 ctl 总线的同时转发 acp_server，hub 广播给所有已 attach 的连接。
+// 调用方运行在 serve owner actor，此处选择性 receive 只匹配 EventHolderReply；
+// 并发到达的 Closed/'stopped 留在邮箱里，由后续 wait_stop 正常消费。
+pub fn wire_acp_event_fanout(rd, acp_pid) {
+  let _ = send(agent_of(rd), EventHolderAsk(self()))
+  receive {
+    EventHolderReply(pid) -> {
+      if null?(pid) { 0 } else { let _ = send(pid, SetEventAcp(acp_pid)); 0 }
+    }
+  }
+}
+
 // llm socket 适配器：scheme 选择 TLS/明文；读写都经 LLMDeps 注入，
 // client 模块与 agent loop 均不直接触碰 tcp/tls。
 // read 带 chunk deadline（R2.11）：ms > 0 → read_timeout，
@@ -1180,7 +1194,7 @@ fn socket_for(actor, key) {
   match recv() { sid -> sid }
 }
 
-type SetServer { SetServer(pid : Pid) }
+pub type SetServer { SetServer(pid : Pid) }
 type GetServer { GetServer(reply : Pid) }
 type ServerRef { ServerRef(pid : Pid) }
 fn serverref_loop(cur) {
@@ -1207,28 +1221,46 @@ fn deliver_event(srv, event) {
   0
 }
 
-fn holder_loop(sref, pending) {
+// #544：holder 是 legacy turn 事件（serve --input-file / ai send）的唯一汇入点。
+// 除投递 ctl 总线外，若已登记 ACP server pid（SetEventAcp，serve/ai acp 启动 ACP
+// socket 后经 wire_acp_event_fanout 装配），同步转发一份——acp_server 经 hub 把
+// session/update 广播给所有已 attach 的连接（watch TUI 的 live 数据源）。
+// ACP 自身发起的 turn 不经 holder（W15-fix4 mirror 直投 acp_server + ctl），无双份。
+fn forward_acp(acp, event) {
+  if null?(acp) { 0 } else { let _ = send(acp, agent_types.TurnEventValue(event)); 0 }
+}
+
+fn holder_loop(sref, acp, pending) {
   receive {
     agent_types.TurnEventValue(event) -> {
       let srv = current_server(sref)
 
       if null?(srv) {
-        holder_loop(sref, list.append(pending, cons(event, nil)))
+        holder_loop(sref, acp, list.append(pending, cons(event, nil)))
       } else {
         let _ = deliver_event(srv, event)
-        holder_loop(sref, pending)
+        let _ = forward_acp(acp, event)
+        holder_loop(sref, acp, pending)
       }
     }
-    ctl_server.ServerAck(_) -> holder_loop(sref, pending)
+    ctl_server.ServerAck(_) -> holder_loop(sref, acp, pending)
+    SetEventAcp(pid) -> holder_loop(sref, pid, pending)
     SetServer(_) -> {
       let srv = current_server(sref)
-      if null?(srv) { holder_loop(sref, pending) } else {
-        list.each(fn(e) { deliver_event(srv, e); 0 }, pending)
-        holder_loop(sref, nil)
+      if null?(srv) { holder_loop(sref, acp, pending) } else {
+        list.each(fn(e) {
+          let _ = deliver_event(srv, e)
+          let _ = forward_acp(acp, e)
+          0
+        }, pending)
+        holder_loop(sref, acp, nil)
       }
     }
   }
 }
+
+// W8-1 同款：pub 供测试构造 holder（生产 build_common 走同一入口）。
+pub fn holder_start(sref, acp) { spawn(fn { holder_loop(sref, acp, nil) }) }
 
 type AgentBusyAsk { AgentBusyAsk(reply : Pid) }
 type AgentFollowAsk { AgentFollowAsk(reply : Pid) }
@@ -1253,6 +1285,13 @@ pub type IdleConfig { IdleConfig(arm, cancel, note, tokens, run, release) }
 pub type IdlePromptRelease { IdlePromptRelease(text : String) }
 // W8-1：pub 供装配层/测试给 wrapper 注入事件 sink（生产 build_common 已发送）。
 pub type SetEventHolder { SetEventHolder(pid : Pid) }
+// #544：装配层（main.ta serve/ai acp）登记 ACP server pid；holder 收到后把后续
+// legacy turn 事件同步转发给 acp_server（见 holder_loop/forward_acp）。
+pub type SetEventAcp { SetEventAcp(pid : Pid) }
+// #544：wire_acp_event_fanout 需要先取回 holder pid；holder pid 不进 RealDeps
+// （W8-1 窄值纪律，RealDeps 持 wrapper），经 wrapper 一问一答取得。
+pub type EventHolderAsk { EventHolderAsk(reply : Pid) }
+pub type EventHolderReply { EventHolderReply(pid : Pid) }
 
 
 type IdleAgentPidSet { IdleAgentPidSet(pid : Pid) }
@@ -1716,6 +1755,12 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
         next, cfg, agentBox)
     }
     // prompt 在压缩进行中由 idle.ta 排队，finish 后才回到这里真正入队。
+    // #544：装配层问询 holder pid（wire_acp_event_fanout）；只回不改状态。
+    EventHolderAsk(reply) -> {
+      let _ = send(reply, EventHolderReply(holder))
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
     SetEventHolder(pid) -> wrapper_loop(deps, pid, active, key_holder, busy, pendingFollow,
       recompute, idleState, cfg, agentBox)
     // 手工 /compact（空闲路径）与 idle 压缩在 wrapper 自身 actor 里同步执行；
@@ -4071,7 +4116,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
 
               let settings = spawn(fn { cmd_state_loop(settings_seed(model, thinking, compactor)) })
               let model_box = spawn(fn { cmd_model_loop(resolved) })
-              let holder = spawn(fn { holder_loop(sref, nil) })
+              let holder = holder_start(sref, nil)
               let wrapper = wrapper_start_idle_with_box(agent_deps_flagged, key_holder,
                 fn(current, next) {
                   with_manual_compact_flag(recompute_deps(current, next, recompute_spec),
