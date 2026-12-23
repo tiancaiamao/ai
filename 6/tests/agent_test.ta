@@ -1370,6 +1370,7 @@ fn main() {
     run_vector("tests/vectors/agent/empty-response.json") +
     run_vector("tests/vectors/agent/cancel-stream.json") +
     run_vector("tests/vectors/agent/cancel-tool.json") +
+    run_vector("tests/vectors/agent/steer-cancel-tool.json") +
     run_vector("tests/vectors/agent/queue.json") +
         run_vector("tests/vectors/agent/compaction.json") +
         run_compaction_failure_case("tests/vectors/agent/compaction.json") +
