@@ -708,9 +708,10 @@ func (m runModel) View() string {
 }
 
 func connectACP(path string) (*protocol.ACPClient, string, error) {
-	conn, err := transport.DialUnix(path)
-	if err != nil {
-		return nil, "", err
-	}
-	return protocol.ConnectACP(conn)
+	// #552: a backend that just bound its socket may accept the handshake
+	// connection before its dispatcher is ready and then never service it.
+	// Reconnect from scratch instead of hanging on a stranded connection.
+	return protocol.ConnectACPResilient(func() (protocol.Conn, error) {
+		return transport.DialUnix(path)
+	}, 3, 10*time.Second)
 }
