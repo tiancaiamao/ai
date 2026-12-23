@@ -58,6 +58,8 @@ TA 依赖升级 `tinyactor vendor --update` + 提交新 lock；`ta-gate` 漂移�
 CI `ta-tests` 跑 vendor/build/trace-decode/test/test-scenarios/smoke（`AI6_SMOKE_SLOW=8`）；`check-real`/`test-e2e`/`test-corpus` 手工按需要跑。无发布流程，不打 tag/加版本号。
 本地闭环：`make build` → `bin/ai --help` → `bin/ai serve --id <id> --id-file <path>`（`--role coder`/`--input-file f`）→ `bin/ai watch --id <id> [--follow --pretty]` / `send --id <id> --wait "text"` / `kill <id>`；`bin/ai acp` 是 stdio NDJSON。
 
+**沙箱现场必须用本工作树的 `bin/ai`**：wrapper exec 的是自身 `$root/build/ai6.tabc`（tavm 解析顺序 TINYACTOR_HOME → PATH → 本树 vendor）。拿主仓 wrapper（或 PATH 上的 tavm）跑场景 = 测主仓 build 的字节码——它可能属于别的分支或陈旧产物，症状会被错归因到当前分支（实例：#543 重开的「f78a25a 40s 确定性复现」实为主仓 scratch1 陈旧 build 的现场；干净 f78a25a 多场景均不可复现）。场景前先 `make build`，并用 `tavm --version` + `build/ai6.tabc` 的 mtime 核对被测产物。
+
 ## Subagent / 风格
 
 并发 ≤ 5；`ai serve` 用 tmux 后台，spawn 登记 `~/.ai/runs/$RUN_ID/subagent`，结束/失败都 `ai kill`，只清 `agent-$RUN_ID-*`。长输出指定结果文件路径。审计/核对类只读，可写独立报告，禁改设计/ORIGIN/实现。子 agent 不得自派孙 agent（除非明确授权）。
