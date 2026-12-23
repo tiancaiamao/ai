@@ -542,6 +542,10 @@ pub fn check(messages, tokens, toolCalls, state, deps) {
   match decision {
     types.None -> CheckOutcome(state, "None", "none", messages)
     types.Force -> from_result(compact(messages, deps), with_forced(state, false), "Force")
+    // ForceManual 只经 deps 层 decide 包装注入（生产），不经过本函数的
+    // canary 决策；此处兜底保持 match 穷尽，语义同 Force。
+    types.ForceManual ->
+      from_result(compact(messages, deps), with_forced(state, false), "Force")
     types.Ask -> ask_branch(messages, tokens, toolCalls, state, deps)
   }
 }

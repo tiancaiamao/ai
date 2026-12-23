@@ -290,6 +290,7 @@
         "ToolEnd",
         "TokenUsage",
         "CompactionStart",
+        "CompactionEnd",
         "TextDelta",
         "TokenUsage",
         "TurnEnd(done)"
@@ -300,6 +301,7 @@
         "ToolEnd:c1|true|OLD-TOOL-RESULT",
         "TokenUsage:1|1",
         "CompactionStart",
+        "CompactionEnd:compact-llm-failed",
         "TextDelta:FINAL-ANSWER",
         "TokenUsage:2|2",
         "TurnEnd:done"

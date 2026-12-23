@@ -109,7 +109,7 @@ fn event_label(event) {
         types.TokenUsage(_, _) -> "TokenUsage"
     types.ContextUsage(_, _) -> "ContextUsage"
     types.CompactionAsk -> "CompactionAsk"
-    types.CompactionStart -> "CompactionStart"
+    types.CompactionStart(_) -> "CompactionStart"
     types.CompactionEnd(_) -> "CompactionEnd"
     types.LlmRetry(_) -> "LlmRetry"
     types.Error(_, _) -> "Error"
@@ -130,8 +130,12 @@ fn event_detail(event) {
     types.ContextUsage(u, s) ->
       str.concat("ContextUsage:", str.concat(str.from_int(u), str.concat("|", str.from_int(s))))
     types.CompactionAsk -> "CompactionAsk"
-    types.CompactionStart -> "CompactionStart"
-    types.CompactionEnd(summary) -> str.concat("CompactionEnd:", summary)
+    types.CompactionStart(_) -> "CompactionStart"
+    // 失败终态的 info 带 error（无 summary）；成功反之。detail 取有值的一边。
+    types.CompactionEnd(info) ->
+      str.concat("CompactionEnd:",
+        if str.length(js(info, "error", "")) > 0 { js(info, "error", "") }
+        else { js(info, "summary", "") })
     types.LlmRetry(meta) -> str.concat("LlmRetry:", json.write(meta))
     types.Error(msg, _) -> str.concat("Error:", msg)
   }

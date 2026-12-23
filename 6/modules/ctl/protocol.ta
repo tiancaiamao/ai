@@ -101,10 +101,15 @@ pub fn event_to_json(event) {
       dict.Entry("size", json.JInt(size))
     ])
     types.CompactionAsk -> obj([dict.Entry("type", json.JStr("CompactionAsk"))])
-    types.CompactionStart -> obj([dict.Entry("type", json.JStr("CompactionStart"))])
-    types.CompactionEnd(summary) -> obj([
+    // CompactionStart/End（issue #518）：info 是 agent 层按 CompactionInfo
+    // 形状构造的 JSON，这里无损透传（同 LlmRetry 的 meta）。
+    types.CompactionStart(info) -> obj([
+      dict.Entry("type", json.JStr("CompactionStart")),
+      dict.Entry("info", info)
+    ])
+    types.CompactionEnd(info) -> obj([
       dict.Entry("type", json.JStr("CompactionEnd")),
-      dict.Entry("summary", json.JStr(summary))
+      dict.Entry("info", info)
     ])
     types.Error(msg, stack) -> obj([
       dict.Entry("type", json.JStr("Error")),
@@ -142,9 +147,9 @@ pub fn event_from_json(v) {
   } else if t == "CompactionAsk" {
     result.Ok(types.CompactionAsk)
   } else if t == "CompactionStart" {
-    result.Ok(types.CompactionStart)
+    result.Ok(types.CompactionStart(json.object_get(v, "info")))
   } else if t == "CompactionEnd" {
-    result.Ok(types.CompactionEnd(js(v, "summary", "")))
+    result.Ok(types.CompactionEnd(json.object_get(v, "info")))
   } else if t == "Error" {
     result.Ok(types.Error(js(v, "message", ""), js(v, "stack", "")))
   } else if t == "LlmRetry" {

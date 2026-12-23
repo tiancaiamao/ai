@@ -55,6 +55,7 @@
       "ToolEnd",
       "TokenUsage",
       "CompactionStart",
+      "CompactionEnd",
       "Error",
       "TurnEnd(error)"
     ],
@@ -64,10 +65,11 @@
       "ToolEnd:c1|true|OLD-TOOL-RESULT",
       "TokenUsage:1|1",
       "CompactionStart",
+      "CompactionEnd:compact-llm-failed",
       "Error:compact-llm-failed",
       "TurnEnd:error"
     ],
-        "wal_types": [
+    "wal_types": [
       "msg",
       "msg",
       "msg",

@@ -1324,7 +1324,9 @@ pub fn with_manual_compact_flag(d, flag) {
       now, newId, model, system, toolNames, execCtx, budgetCfg, ctxTokens,
       ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs, runtimeIdentity, runtimeLookup) -> {
       let decide = fn(tokens, since, cfg) {
-        if compact_flag_take(flag) { ctx_types.Force } else {
+        // ForceManual：手工 flag 的压缩 trigger/auto 与自动路径不同
+        // （loop.go:280 manual_command/auto=false），agent loop 据此发事件。
+        if compact_flag_take(flag) { ctx_types.ForceManual } else {
           ctxDecide(tokens, since, cfg)
         }
       }
@@ -1453,11 +1455,28 @@ fn idle_with_sinks(ctx, d, emit, append, archived) {
   }
 }
 
-pub fn idle_compact_with(d, messages, emit, append) {
+pub fn idle_compact_with(d, messages, emit, append, emitEvent) {
+  // 原版 idle 压缩走 compactNow("idle", auto=true)（pkg/app/idle_compact.go:120），
+  // start/end 事件同构（end 为 compactNow 稀疏形状，见 compact_info_end 注释）。
+  let before = list.length(messages)
+  let _ = emitEvent(agent_types.CompactionStart(
+    agent_loop.compact_info_start("idle", before)))
   let ctxMsgs = list.map(llm_message_to_ctx, messages)
-  compact.idle_compact(ctxMsgs,
+  let res = compact.idle_compact(ctxMsgs,
     idle_with_sinks(deps_compact_ctx(d), d, emit, append,
       compact_archived_shard(d, messages)))
+  match res {
+    compact.CompactResult(_, _, _, _, _, kind, output) -> {
+      let error = if kind == "success" { "" } else {
+        agent_loop.compact_error_text(kind)
+      }
+      let after = if kind == "success" { list.length(output) } else { 0 }
+      let _ = emitEvent(agent_types.CompactionEnd(
+        agent_loop.compact_info_end("idle", before, after, error)))
+      0
+    }
+  }
+  res
 }
 
 // W6-GATEFIX/P2：自动压缩路径的 ContextDeps emit 之前被 fn(_){0} 吞掉，
@@ -1553,30 +1572,45 @@ pub fn manual_compact_reply(res) {
 }
 
 // 手工命令执行体：只在 idle 调用；成功才 hydrate 新上下文，失败保持旧上下文且无 WAL。
-pub fn manual_compact_run(d, askCtx, emit, append, hydrate) {
+// 事件对齐原版 compactNow("manual_command", auto=false)
+// （pkg/app/rpc_message_handlers.go:27-114）：start → Compact → end（成功也发）。
+pub fn manual_compact_run(d, askCtx, emit, append, hydrate, emitEvent) {
   match ask_ctx_get(askCtx) {
     AskCtxSnapshot(messages, _) -> {
+      let before = list.length(messages)
+      let _ = emitEvent(agent_types.CompactionStart(
+        agent_loop.compact_info_start("manual_command", before)))
       let res = manual_compact_with(d, messages, emit, append)
-      let reply = manual_compact_reply(res)
       match res {
-        compact.CompactResult(_, _, _, _, _, kind, output) ->
+        compact.CompactResult(_, _, _, _, _, kind, output) -> {
+          let error = if kind == "success" { "" } else {
+            agent_loop.compact_error_text(kind)
+          }
+          let after = if kind == "success" { list.length(output) } else { 0 }
+          let _ = emitEvent(agent_types.CompactionEnd(
+            agent_loop.compact_info_end("manual_command", before, after, error)))
+          let reply = manual_compact_reply(res)
           if kind == "success" && match reply { result.Ok(_) -> true; _ -> false } {
             let _ = hydrate(output)
             0
           } else { 0 }
+          reply
+        }
       }
-      reply
     }
   }
 }
 
 // busy 时只置位 queued；ctx_decide 在下一工具步边界消费 flag 并触发真压缩。
-pub fn cmd_compact_manual(d, askCtx, busy, flag, hydrate) {
+// emitEvent：命令闭包运行所在 actor（acp server / ctl server）的 TurnEventValue
+// 回投——acp 层原生处理成 _compaction 帧，ctl 层汇入 ring + broadcast。
+pub fn cmd_compact_manual(d, askCtx, busy, flag, hydrate, emitEvent) {
   if busy() {
     let _ = compact_flag_set(flag)
     result.Ok(status_json("queued"))
   } else {
-    manual_compact_run(d, askCtx, deps_trace_emit(d), deps_wal_append(d), hydrate)
+    manual_compact_run(d, askCtx, deps_trace_emit(d), deps_wal_append(d), hydrate,
+      emitEvent)
   }
 }
 
@@ -1678,6 +1712,14 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
     // prompt 在压缩进行中由 idle.ta 排队，finish 后才回到这里真正入队。
     SetEventHolder(pid) -> wrapper_loop(deps, pid, active, key_holder, busy, pendingFollow,
       recompute, idleState, cfg, agentBox)
+    // 手工 /compact（空闲路径）与 idle 压缩在 wrapper 自身 actor 里同步执行；
+    // 压缩事件以 TurnEventValue(self()) 回投，转发 holder 汇入 ctl 总线
+    // （holder_loop 负责解析 server 并吞 ServerAck）。
+    agent_types.TurnEventValue(ev) -> {
+      let _ = send(holder, agent_types.TurnEventValue(ev))
+      wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
+        idleState, cfg, agentBox)
+    }
     IdlePromptRelease(text) ->
       wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
         recompute, idleState, cfg, agentBox)
@@ -3574,9 +3616,12 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
       fn(_args) {
         // wrapper 持有当前 deps（模型/会话切换后仍最新）；ask_ctx 是最近一次
         // tokens_fn 写入的消息快照，手工压缩只读它，不另开摘要路径。
+        // 压缩事件以 TurnEventValue 回投当前命令 actor（acp server → _compaction
+        // 帧；ctl server → ring + broadcast），对齐原版 compactNow 的事件流。
         let _ = send(agent, AgentDepsAsk(self()))
         let current = match recv() { d -> d }
-        cmd_compact_manual(current, ask_ctx, busy, manual_flag, manual_hydrate)
+        cmd_compact_manual(current, ask_ctx, busy, manual_flag, manual_hydrate,
+          fn(ev) { let _ = send(self(), agent_types.TurnEventValue(ev)); 0 })
       },
       fn(args) {
         // W11-3a T1：/set（含 /trace-events 转发）后把 settings 里的启用集 CSV
@@ -3965,7 +4010,10 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 fn(d) {
                   let result = match ask_ctx_get(ask_ctx) {
                     AskCtxSnapshot(messages, _) ->
-                      idle_compact_with(d, messages, deps_trace_emit(d), wal_append)
+                      idle_compact_with(d, messages, deps_trace_emit(d), wal_append,
+                        // idle 压缩在 wrapper 自身 actor 里同步执行（IdleTimerFire）；
+                        // 事件回投 wrapper，由 wrapper 转发 holder → ctl 总线。
+                        fn(ev) { let _ = send(self(), agent_types.TurnEventValue(ev)); 0 })
                   }
                   match result {
                     compact.CompactResult(_, _, _, _, _, kind, output) -> {

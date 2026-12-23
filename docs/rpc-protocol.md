@@ -88,7 +88,13 @@ clients may ignore them.
 ### Custom update payloads
 
 The five diagnostic updates carry the corresponding agent event data in
-`_meta`. `_compaction` additionally includes `status` (`start` or `end`).
+`_meta`. `_compaction` additionally includes `status` (`start` or `end`) and
+`info`: a CompactionInfo-shaped JSON object (`pkg/agent/event.go:77-92`; fields
+`type`/`auto`/`before`/`after`/`error`/`trigger`/`summary`/`tokens_before`/
+`tokens_after`/`truncated_count`, all `omitempty`). Failure ends carry `error`;
+in-loop successes carry `type`/`after`/`summary`/`tokens_*`; manual/idle
+successes use the sparse `{auto?,before,after,trigger}` shape of `compactNow`
+(`pkg/app/rpc_message_handlers.go:36-56,87`).
 `_turn_end` carries the completed turn metadata used by local clients to know
 when a live prompt has finished. Its live `_meta.reason` is `cancelled` for a cancelled turn, `error` for a failed
 turn, and `end_turn` for normal completion (TinyActor extension; Go carries no

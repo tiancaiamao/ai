@@ -1650,7 +1650,8 @@ fn f3b_real_config(rec, msgs) {
         },
         fn(semantic) {
           f3b_note(rec, "wal", json.string_value(json.object_get(semantic, "op")))
-        })
+        },
+        fn(_) { 0 })
     },
     fn(text) { f3b_note(rec, "release", text) })
 }
@@ -1696,6 +1697,8 @@ fn f3c_decide_name(v) {
     ctx_types.None -> "none"
     ctx_types.Ask -> "ask"
     ctx_types.Force -> "force"
+    // 手工 flag 投 ForceManual（trigger/auto 与自动路径区分，issue #518）。
+    ctx_types.ForceManual -> "force-manual"
   }
 }
 
@@ -1738,13 +1741,15 @@ fn f3c_flag_vector(exp) {
   let boundary = f3c_decide_name(decide(0, 0, cfg))
   let after = f3c_decide_name(decide(0, 0, cfg))
   let want = json.object_get(exp, "flag_boundary")
-  let reply = f3c_reply_text(deps.cmd_compact_manual(d, askCtx, fn() { true }, flag, fn(_) { 0 }))
+  let reply = f3c_reply_text(deps.cmd_compact_manual(d, askCtx, fn() { true }, flag,
+    fn(_) { 0 }, fn(_) { 0 }))
   // 命令置位后，下一次边界必须强制压缩；不被上一次消费的 flag 影响。
   let set_by_command = f3c_decide_name(decide(0, 0, cfg))
   harness.expect_list_str("F3c queued boundary", cons(before,
     cons(boundary, cons(after, nil))), strings(want)) +
   harness.expect_str("F3c queued reply", reply, js(exp, "queued_reply", "")) +
-  harness.expect_str("F3c command sets queued flag", set_by_command, "force")
+  // 手工 flag 投 ForceManual（trigger/auto 与自动路径区分，issue #518）。
+  harness.expect_str("F3c command sets queued flag", set_by_command, "force-manual")
 }
 
 fn f3c_auto_off_vector(exp) {
@@ -1766,8 +1771,9 @@ fn f3c_auto_off_vector(exp) {
   let _ = send(wrapper, deps.AgentDepsAsk(self()))
   let d = match recv() { v -> v }
   let _ = deps.compact_flag_set(flag)
+  // 手工 flag 投 ForceManual（trigger/auto 与自动路径区分，issue #518）。
   harness.expect_str("F3c manual ignores auto_compaction=false",
-    f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d))), "force") +
+    f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d))), "force-manual") +
   harness.check("F3c auto-off has no idle compaction",
     list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, f3b_calls(rec))) == 0)
 }
@@ -2222,7 +2228,7 @@ fn w11_compaction_phase_vector() {
   // idle 路：idle_compact_with 换发 idle_trace_event（同一 compact ctx）。
   let idleCol = w6g_trace_new()
   let ri = w6g_result_parts(deps.idle_compact_with(d, w6g_messages(60),
-    fn(event) { let _ = send(idleCol, W6gTraceMsg(event)); 0 }, fn(_) { 0 }))
+    fn(event) { let _ = send(idleCol, W6gTraceMsg(event)); 0 }, fn(_) { 0 }, fn(_) { 0 }))
   let idleEvents = w6g_trace_events(idleCol)
 
   // manual 路：manual_compact_with 换发 manual_trace_event（同一 compact ctx）。
@@ -2478,7 +2484,8 @@ fn w6g_reset_vector() {
   let sink = fake_agent.sink(ff)
   let req = agent_types.Prompt("s-w6g-reset", "go", "user", 0, "user")
   let _ = agent_loop.run_turn(req, d, sink)
-  let ready = fake_agent.wait_events(ff, 7, 3000)
+  // 失败分支现在也发 CompactionEnd（issue #518），事件序列整体后移一格。
+  let ready = fake_agent.wait_events(ff, 8, 3000)
   let obs = fake_agent.observations(ff)
   harness.check("W6G A4 loop completed", ready) +
   harness.expect_int("W6G A4 ask called once", list.length(list.filter(fn(s) {
@@ -2553,7 +2560,7 @@ fn w6g_request_text(reqs) {
 fn w6g_sink_labels(events) {
   str.join(list.filter(fn(s) { str.length(s) > 0 }, list.map(fn(e) {
     match e {
-      agent_types.CompactionStart -> "CompactionStart"
+      agent_types.CompactionStart(_) -> "CompactionStart"
       agent_types.CompactionEnd(_) -> "CompactionEnd"
       _ -> ""
     }
@@ -2710,7 +2717,7 @@ fn w6g_idle_archive_cap_vector() {
   let sink = w6g_semantic_new()
     let _ = deps.idle_compact_with(d, w6g_messages(200), fn(_) { 0 },
 
-    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 })
+    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 }, fn(_) { 0 })
   let semantics = w6g_semantics(sink)
   let entry = if null?(semantics) { json.JNull } else { car(semantics) }
   let archived = json.object_get(entry, "archived")
@@ -3151,7 +3158,7 @@ fn w6g_compact_kept_vector() {
   let d = w6g_prod_deps(probe, stream, 20000)
   let sink = w6g_semantic_new()
   let _ = deps.idle_compact_with(d, w6g_messages(60), fn(_) { 0 },
-    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 })
+    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 }, fn(_) { 0 })
   let semantics = w6g_semantics(sink)
   let entry = if null?(semantics) { json.JNull } else { car(semantics) }
   let keptArr = json.object_get(entry, "kept")

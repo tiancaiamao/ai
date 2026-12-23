@@ -28,8 +28,12 @@ pub type TurnEvent {
   TokenUsage(input : Int, output : Int)
   ContextUsage(used : Int, size : Int)
   CompactionAsk
-  CompactionStart
-  CompactionEnd(summary : String)
+  CompactionStart(info)
+  CompactionEnd(info)
+    // CompactionInfo 形状 JSON（原版 pkg/agent/event.go:77-92，全字段 omitempty：
+    // false/0/"" 不落键；成功带 type/after/summary/tokens_*，失败带 error）。
+    // 由 loop 在 compact 边界构造，acp/ctl 层只透传不重拼字段（同 LlmRetry，
+    // 避免两处命名漂移）。ai6 无 mini 压缩，truncated_count 恒缺省。
   Error(msg : String, stack : String)
     // LlmRetry：整流重试的可观察事件（issue #514）。meta 是 ACP update 的 _meta
     // 形状 JSON（attempt/maxRetries/delay/errorType/error + provider/model/api/
