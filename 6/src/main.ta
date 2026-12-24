@@ -37,6 +37,7 @@ import "ai6:modules/transport/unix" as unix
 
 import "tinyactor:lib/file" as file
 import "tinyactor:lib/fs" as fs_lib
+import "tinyactor:lib/inspect" as inspect
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -1366,7 +1367,7 @@ fn route_of_file(cdep, fpath) {
   let acp_path = js(meta, "acpSocket", "")
   let exists = if str.length(acp_path) > 0 { file.exists(acp_path) > 0 } else { false }
   acpclient.route_of(text, alive, exists,
-    fn() { acpclient.open(acp_path, ACP_HANDSHAKE_MS) })
+        fn() { acpclient.open_retry(acp_path, ACP_HANDSHAKE_MS, 3) })
 }
 
 fn read_flags(args) {
@@ -1580,6 +1581,10 @@ fn real_serve_started(f, rd, args, run_id) {
               let _ = deps.set_session_id(rd, session_id)
               let _ = servectl.record_session(cdep, run_id, session_id)
               acp_io.log(str.concat("serving ", str.concat(run_id, str.concat(" ", socket))))
+              // 运行时内窥（TA 专属，原版无）：serve 起来就开 inspect socket，
+              // `tinyactor attach <dir>/inspect.sock` 可活体观测（ps/mem/flame）。
+              // best-effort：开失败只牺牲观测通道，绝不阻塞 serve 业务路径。
+              let _ = inspect.serve_unix(paths.inspect_socket(dir))
               serve_acp_socket(rd, dir, cdep, run_id)
             }
           }

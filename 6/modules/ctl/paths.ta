@@ -38,6 +38,12 @@ pub fn status_path(dir) {
   str.concat(dir, "/status.json")
 }
 
+// 运行时内窥（inspect）socket 文件名：`tinyactor attach <dir>/inspect.sock`
+// 的唯一入口（TA 专属观测通道；原版无此项，见 tests/ORIGIN.md）。
+pub fn inspect_socket(dir) {
+  str.concat(dir, "/inspect.sock")
+}
+
 // W3-2：events.jsonl 镜像路径（原版 tui.EventsPath=RunDir/events.jsonl，meta.go:54-67）。
 pub fn events_path(dir) {
   str.concat(dir, "/events.jsonl")

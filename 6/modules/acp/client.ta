@@ -16,6 +16,7 @@ import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 import "tinyactor:lib/timer" as timer
+import "tinyactor:lib/time" as time
 
 pub type Route {
   Acp(conn : conn.Conn, sid : String, path : String)
@@ -147,6 +148,21 @@ pub fn cancel_line(sid) {
 }
 
 // ---- 握手：连接与首帧都有界；错误可读，不静默挂起 ----
+
+// #547/#552 同源竞态：serve 刚 bind、dispatcher 未就绪的窗口里 accept 的连接会
+// 被搁浅——同一条连接上等再久都无效，必须弃连重拨（Go 侧 #554 同思路）。
+// attempts 次 × timeout_ms，次间 500ms 退避；全败才交还错误，调用方走 legacy 回退。
+pub fn open_retry(path, timeout_ms, attempts) {
+  match open(path, timeout_ms) {
+    result.Ok(c) -> result.Ok(c)
+    result.Err(e) -> if attempts <= 1 {
+      result.Err(e)
+    } else {
+      let _ = time.sleep(500)
+      open_retry(path, timeout_ms, attempts - 1)
+    }
+  }
+}
 
 fn is_result_for(line, id) {
   match json.try_parse(str.trim(line)) {

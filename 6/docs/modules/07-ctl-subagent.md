@@ -15,6 +15,7 @@
 | 输出 2 | id-file 内容 + run registry 目录文件 | `/tmp/n.id` → JSON |
 | 输出 3 | Unix socket 上的 JSONL 消息（由 fake client 记录） | `{"id":7,"method":"prompt","params":{...}}` |
 | 输出 3b | UDS 上的 ACP JSON-RPC 帧（由 fake Conn 记录） | `{"jsonrpc":"2.0","method":"session/prompt",...}` |
+| 输出 3c | run 目录 `inspect.sock`（TA 专属，原版无）：运行时内窥服务 | `tinyactor attach <dir>/inspect.sock ps` |
 | 输出 4 | 子进程调用（由 fake `proc` 记录） | serve 不发子进程调用；kill 只按 PID 操作 |
 | 退出码 | 进程退出状态 | kill 后 PID 不存在；watch 在 TurnEnd 后 0 |
 | 不依赖 | llm / tools 的具体实现（通过 agent 注入） | — |
