@@ -3479,3 +3479,23 @@ load result 后 live 到 turn 收口，均 exit 0）。
 sleep 25, seq 5)`、`ToolEnd(seq 6)`、`TextDelta("sleep finished", seq 7)`、
 `TurnEnd(done, seq 8)`，`ctl: __seq:8`，EXIT=0（修前：mid-turn attach 得 `ctl: __seq:0`
 立即退出且无 live 事件）。
+
+## 运行时内窥 socket（TA 专属新增；原版无此项，不称「等价」）
+
+来源：实测（2026-12，feat/ta-inspect-serve 分支）+ 规格推导（tinyactor feat/inspect
+`docs/inspect-design.md` §5.5/§5.7；上游 main 尚未合入，vendor pin 到 feat/inspect
+@0a00cbe）。
+
+**行为**：`ai serve` 启动成功后在 run 目录开 `inspect.sock`
+（`paths.inspect_socket`，与 control.sock 同级），入口 `src/main.ta`
+`real_serve_started`：`inspect.serve_unix(...)`，best-effort——开失败不阻塞 serve。
+观测入口：`tinyactor attach <run-dir>/inspect.sock ps|where|mem|vm|flame`。
+原版（Go）无此通道（Go 侧无对应物），属 TA 专属能力增量，不是行为等价项；
+Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
+`feat/inspect@0a00cbe`（inspect 合入上游 main 后应改指 main）。
+
+实测向量：serve 起来后 `ls ~/.ai/runs/<id>/` 可见 `inspect.sock`；
+`tinyactor attach ... ps` 列出全部 actor（39 procs，wait_recv 态、mbox 0）；
+`vm` 返回 active_procs/nworkers/rq_count；`mem --top 3` 返回 peak RSS +
+arena sum + top actors；`where 7` 返回栈帧 `deps.prefix_freeze_loop`（D11
+prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace 反推的路径从此可直视）。
