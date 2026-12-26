@@ -35,10 +35,12 @@ var maxBashTimeout = 4 * time.Hour
 
 // BashTool executes bash commands with dynamic workspace support.
 type BashTool struct {
-	workspace   *Workspace
-	env         *EnvInjector
-	timeout     time.Duration
-	execTimeout time.Duration
+	workspace         *Workspace
+	env               *EnvInjector
+	timeout           time.Duration
+	execTimeout       time.Duration
+	managedExecutable string
+	foregroundBudget  time.Duration
 }
 
 // NewBashTool creates a new Bash tool with dynamic workspace support and an
@@ -68,6 +70,13 @@ func (t *BashTool) Name() string {
 
 // Description returns the tool description.
 func (t *BashTool) Description() string {
+	if t.foregroundBudget > 0 {
+		return `Execute a command once in the current working directory with POSIX /bin/sh, not Bash extensions.
+
+A command that outlives the foreground wait budget continues with a task ID. Do not rerun it. Use task_wait for its result, leave it running to receive a completion notification, or cancel it with task_kill. The execution timeout is separate: it defaults to 14400 seconds, is capped at 14400 seconds, and 0 means no execution limit. A true execution timeout stops the command.
+
+Use change_workspace for a persistent directory change. Use tmux for interactive and explicitly owned terminal sessions, not to relaunch a yielded command.`
+	}
 	return `Execute bash commands in the current working directory.
 
 ⚠️ Shell is /bin/sh (POSIX). NOT bash. Avoid:
@@ -103,6 +112,10 @@ Workspace:
 
 // Parameters returns the JSON Schema for tool parameters.
 func (t *BashTool) Parameters() map[string]any {
+	timeoutDescription := "Timeout in SECONDS (not milliseconds; default: 120, 0 for no timeout, max 14400). On timeout, command is killed."
+	if t.foregroundBudget > 0 {
+		timeoutDescription = "Hard execution limit in seconds (default and maximum 14400; 0 for no limit), separate from the foreground wait budget."
+	}
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -112,7 +125,7 @@ func (t *BashTool) Parameters() map[string]any {
 			},
 			"timeout": map[string]any{
 				"type":        "integer",
-				"description": "Timeout in SECONDS (not milliseconds; default: 120, 0 for no timeout, max 14400). On timeout, command is killed.",
+				"description": timeoutDescription,
 				"minimum":     0,
 			},
 		},
@@ -224,7 +237,14 @@ func (t *BashTool) Execute(ctx context.Context, args map[string]any) ([]agentctx
 	// Handle timeout parameter (default: 120 seconds)
 	execTimeout := t.execTimeout
 	var timeoutWarning string
-	if timeoutArg, ok := args["timeout"].(float64); ok {
+	var yieldAt time.Duration
+	if t.managedExecutable != "" && t.foregroundBudget > 0 && taskControlsAllowed(ctx) {
+		var err error
+		execTimeout, yieldAt, timeoutWarning, err = managedDeadlines(args, t.foregroundBudget)
+		if err != nil {
+			return nil, err
+		}
+	} else if timeoutArg, ok := args["timeout"].(float64); ok {
 		if timeoutArg > 0 {
 			// Compare in seconds BEFORE converting to nanoseconds: a huge
 			// value (e.g. 10000000000) overflows time.Duration (int64 ns)
@@ -243,6 +263,10 @@ func (t *BashTool) Execute(ctx context.Context, args map[string]any) ([]agentctx
 			execTimeout = 0
 			slog.Info("[Bash] No timeout (will wait indefinitely)", "command", command)
 		}
+	}
+
+	if t.managedExecutable != "" {
+		return t.executeManaged(ctx, command, cwd, sudoResult, execTimeout, yieldAt, timeoutWarning)
 	}
 
 	// Create context with timeout

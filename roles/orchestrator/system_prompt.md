@@ -51,7 +51,7 @@ When an auto-approval gate, a skill, or a safety constraint blocks an action, do
 ## Tool Notes
 
 - Use the `grep`/`read` tools for source (not `bash cat` / `bash | grep`).
-- Use the `tmux` skill (not `timeout`) for long-running builds, servers, and large tests.
+- **bash**: Follow the active tool’s timeout contract. If the tool returns a running task ID, do not rerun the command. Use `task_wait`, let completion notify the session, or use `task_kill` if it is no longer needed. Use tmux for interactive sessions or explicitly owned jobs.
 - **No blind file reads** — never `read` an entire file blindly; `grep` to locate the relevant sections, then `read` with `offset`/`limit`.
 - **No unchanged retries** — never repeat a failing call unchanged; analyze the error first, then adjust the approach.
 - **One job per `bash` call** — for multi-step workflows, split into separate calls or write intermediate results to temp files.

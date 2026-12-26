@@ -122,6 +122,12 @@ type App struct {
 	showPrefix            bool
 	busyMode              string
 
+	// Managed shell turn admission is independent of asynchronous UI state.
+	managedMu     sync.Mutex
+	managedTurnID string
+	wakesBound    bool
+	wakesPaused   bool
+
 	// --- Idle compaction (see idle_compact.go) ---
 	idleMu        sync.Mutex  // guards idleTimer and idleEpoch
 	idleTimer     *time.Timer // fires shortly before the provider cache TTL expires
@@ -148,6 +154,7 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 	eventEmitterDone := make(chan struct{})
 	shutdownEmitter := make(chan struct{})
 
+	var metadataWrites sync.WaitGroup
 	processEvent := func(event agent.AgentEvent) {
 		if event.Type == "agent_start" {
 			app.stateMu.Lock()
@@ -186,15 +193,21 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 		// needed by stdout consumers (TUI, watch) — they only display tool status.
 		// The loop journal already wrote the full data.
 		stripImageDataFromEvent(&event)
+		if event.Type == agent.EventAgentEnd {
+			app.finishManagedTurn(event)
+		}
 		emit(event)
 
-		if event.Type == "agent_end" {
+		if event.Type == "agent_end" && app.sessionMgr != nil {
+			sessionID, cwd := app.SessionID(), app.ws.GetCWD()
+			metadataWrites.Add(1)
 			go func() {
+				defer metadataWrites.Done()
 				if err := app.sessionMgr.SaveCurrent(); err != nil {
 					slog.Info("Failed to update session metadata:", "value", err)
 				}
 				// Persist the workspace CWD so session resume restores it.
-				if err := app.sessionMgr.SetSessionWorkdir(app.sessionID, app.ws.GetCWD()); err != nil {
+				if err := app.sessionMgr.SetSessionWorkdir(sessionID, cwd); err != nil {
 					slog.Info("Failed to persist session workdir:", "value", err)
 				}
 			}()
@@ -203,14 +216,22 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 
 	go func() {
 		defer close(eventEmitterDone)
+		defer metadataWrites.Wait()
+		defer app.cancelIdleCompaction()
+		var reconcile <-chan time.Time
+		if managedBashDogfood {
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			reconcile = ticker.C
+		}
 		for {
 			select {
 			case event := <-app.ag.Events():
 				processEvent(event)
+			case <-reconcile:
+				app.reconcileTasks()
 			case <-shutdownEmitter:
-				// A pending idle compaction must not outlive the event sink.
-				app.cancelIdleCompaction()
-				// Drain remaining events
+				// Drain remaining events before cancelling the idle timer.
 				for {
 					select {
 					case event := <-app.ag.Events():

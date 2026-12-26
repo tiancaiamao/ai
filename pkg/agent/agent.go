@@ -79,6 +79,8 @@ type Agent struct {
 	streamMu      sync.RWMutex
 	// 	ctx             context.Context
 	cancel        context.CancelFunc
+	turnMu        sync.Mutex // Serializes correlated admission and cancellation.
+	activeTurn    *correlatedTurn
 	wg            sync.WaitGroup
 	followUpQueue chan string // Queue for follow-up messages
 	runLoopFn     func(ctx context.Context, prompts []agentctx.AgentMessage, agentCtx *agentctx.AgentContext, config *LoopConfig) *llm.EventStream[AgentEvent, []agentctx.AgentMessage]
@@ -222,6 +224,10 @@ func (a *Agent) Prompt(message string) error {
 
 // processPrompt handles a single prompt (shared by Prompt and follow-up).
 func (a *Agent) processPrompt(ctx context.Context, message string) {
+	a.processTurn(ctx, message, nil)
+}
+
+func (a *Agent) processTurn(ctx context.Context, message string, turn *correlatedTurn) {
 	hadError := false
 	promptErrorMessage := ""
 	promptErrorStack := ""
@@ -239,7 +245,10 @@ func (a *Agent) processPrompt(ctx context.Context, message string) {
 		traceevent.Field{Key: "turn_count", Value: len(a.context.RecentMessages)})
 	defer eventLoopSpan.End()
 
-	prompts := []agentctx.AgentMessage{agentctx.NewUserMessage(message)}
+	var prompts []agentctx.AgentMessage
+	if message != "" {
+		prompts = []agentctx.AgentMessage{agentctx.NewUserMessage(message)}
+	}
 
 	slog.Info("[Agent] Starting RunLoop")
 	stream := a.runLoopFn(ctx, prompts, a.context, &a.LoopConfig)
@@ -362,7 +371,16 @@ func (a *Agent) processPrompt(ctx context.Context, message string) {
 			a.ctxMu.Unlock()
 		}
 
-		// Send to event channel
+		// A correlated end is emitted once, after cancellation drain and
+		// admission release. Legacy prompts still forward stream ends.
+		if turn != nil {
+			event.Value.TurnID = turn.id
+			event.Value.TurnOrigin = turn.origin
+			if event.Value.Type == EventAgentEnd {
+				turn.end = event.Value
+				return
+			}
+		}
 		a.emitEvent(event.Value)
 	}
 
@@ -403,6 +421,12 @@ func (a *Agent) processPrompt(ctx context.Context, message string) {
 		if promptErrorStack != "" {
 			span.AddField("error_stack", promptErrorStack)
 		}
+	}
+
+	if turn != nil && hadError {
+		turn.end.IsError = true
+		turn.end.Error = promptErrorMessage
+		turn.end.ErrorStack = promptErrorStack
 	}
 
 	slog.Info("[Agent] Prompt completed")
@@ -525,6 +549,13 @@ func (a *Agent) Steer(message string) {
 
 // Abort stops the current execution.
 func (a *Agent) Abort() {
+	a.turnMu.Lock()
+	if turn := a.activeTurn; turn != nil {
+		turn.cancel()
+		a.turnMu.Unlock()
+		return
+	}
+	a.turnMu.Unlock()
 	slog.Info("[Agent] Abort called, canceling context")
 	if a.cancel != nil {
 		a.cancel()

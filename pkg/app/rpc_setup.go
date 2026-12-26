@@ -31,6 +31,11 @@ func (app *App) ModelCatalog() ([]config.ModelSpec, config.ModelInfo, error) {
 
 // LoadSession loads and activates a persisted session.
 func (app *App) LoadSession(id string) (*session.Session, string, error) {
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return nil, "", err
+	}
+	defer unlock()
 	if _, err := app.sessionMgr.GetMeta(id); err != nil {
 		return nil, "", err
 	}
@@ -184,7 +189,7 @@ func NewApp(sessionPath string, params AppSetupParams) (*App, error) {
 	}
 
 	// --- Workspace & Tools ---
-	ws, registry, envInjector, err := createWorkspaceAndRegistry(cwd, cfg)
+	ws, registry, envInjector, err := createWorkspaceAndRegistry(cwd, agentCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -399,8 +404,24 @@ func loadOrCreateSession(sessionPath string, cwd string) (*session.Session, stri
 	return sess, sessionID, sessionName, sessionMgr, nil
 }
 
+func allowsTaskHandoff(role *agentconfig.AgentConfig) bool {
+	if role == nil {
+		return true
+	}
+	enabled := role.GetEnabledTools()
+	if enabled == nil {
+		return true
+	}
+	var wait, kill bool
+	for _, name := range enabled {
+		wait = wait || name == "task_wait"
+		kill = kill || name == "task_kill"
+	}
+	return wait && kill
+}
+
 // createWorkspaceAndRegistry creates the workspace and tool registry.
-func createWorkspaceAndRegistry(cwd string, cfg *config.Config) (*tools.Workspace, *tools.Registry, *tools.EnvInjector, error) {
+func createWorkspaceAndRegistry(cwd string, role *agentconfig.AgentConfig) (*tools.Workspace, *tools.Registry, *tools.EnvInjector, error) {
 	ws, err := tools.NewWorkspace(cwd)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create workspace: %w", err)
@@ -412,7 +433,9 @@ func createWorkspaceAndRegistry(cwd string, cfg *config.Config) (*tools.Workspac
 	envInjector := tools.NewEnvInjector()
 
 	registry.Register(readTool)
-	registry.Register(tools.NewBashToolWithEnv(ws, envInjector))
+	if err := registerSessionBashTools(registry, ws, envInjector, allowsTaskHandoff(role)); err != nil {
+		return nil, nil, nil, err
+	}
 	registry.Register(tools.NewWriteTool(ws))
 	registry.Register(tools.NewGrepTool(ws))
 	registry.Register(editTool)

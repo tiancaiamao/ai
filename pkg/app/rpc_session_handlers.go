@@ -83,6 +83,11 @@ func SetRunSessionUpdater(f func(baseDir, runID, sessionID string) error) {
 }
 
 func (app *App) handleNewSession(args string) (any, error) {
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if current := app.Session(); current != nil {
 		release, err := current.LockTurn()
 		if err != nil {
@@ -143,6 +148,11 @@ func (app *App) handleResume(args string) (any, error) {
 		return map[string]any{"sessions": sessions}, nil
 	}
 
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	app.stateMu.Lock()
 	streaming := app.isStreaming
 	app.stateMu.Unlock()
@@ -205,6 +215,11 @@ func (app *App) handleResume(args string) (any, error) {
 }
 
 func (app *App) handleRewind(args string) (any, error) {
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	var jsonData struct {
 		EntryID string `json:"entryId"`
 	}
@@ -298,6 +313,11 @@ func resolveMessageIndex(ag messageIndexResolver, sess *session.Session, arg str
 }
 
 func (app *App) handleFork(args string) (any, error) {
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	var jsonData struct {
 		EntryID string `json:"entryId"`
 	}

@@ -35,12 +35,15 @@ const (
 )
 
 type Result struct {
-	ID         string    `json:"-"`
-	Status     Status    `json:"status"`
-	ExitCode   *int      `json:"exit_code,omitempty"`
-	Reason     string    `json:"reason,omitempty"`
-	FinishedAt time.Time `json:"finished_at,omitempty"`
-	Tail       string    `json:"-"`
+	ID         string     `json:"-"`
+	CallID     string     `json:"-"`
+	LaunchedAt time.Time  `json:"-"`
+	Deadline   *time.Time `json:"-"`
+	Status     Status     `json:"status"`
+	ExitCode   *int       `json:"exit_code,omitempty"`
+	Reason     string     `json:"reason,omitempty"`
+	FinishedAt time.Time  `json:"finished_at,omitempty"`
+	Tail       string     `json:"-"`
 }
 
 func (r Result) terminal() bool {
@@ -49,6 +52,7 @@ func (r Result) terminal() bool {
 
 type Command struct {
 	Source, Dir string
+	CallID      string
 	Env         []string
 	Stdin       *os.File
 
@@ -64,7 +68,9 @@ func NewRegistry(sessionDir, executable string) *Registry {
 }
 
 type intent struct {
-	Deadline *time.Time `json:"deadline,omitempty"`
+	CallID     string     `json:"call_id,omitempty"`
+	LaunchedAt time.Time  `json:"launched_at,omitempty"`
+	Deadline   *time.Time `json:"deadline,omitempty"`
 }
 
 // Start reserves storage before invoking the worker. On ambiguous start, the
@@ -127,9 +133,9 @@ func (r *Registry) Start(c Command) (string, error) {
 	failed := func(err error) (string, error) {
 		return id, errors.Join(err, putResult(dir, Result{Status: StartFailed, Reason: err.Error()}))
 	}
-	var meta intent
+	meta := intent{CallID: c.CallID, LaunchedAt: time.Now()}
 	if c.Limit > 0 {
-		deadline := time.Now().Add(c.Limit)
+		deadline := meta.LaunchedAt.Add(c.Limit)
 		meta.Deadline = &deadline
 	}
 	if err := writeJSON(dir, "meta.json", meta); err != nil {
@@ -193,6 +199,19 @@ func (r *Registry) Start(c Command) (string, error) {
 
 // Snapshot queries a task using only its session's records.
 func (r *Registry) Snapshot(id string) (Result, error) {
+	result, err := r.snapshotState(id)
+	if err != nil {
+		return Result{}, err
+	}
+	tail, err := os.ReadFile(filepath.Join(r.root, id, "output.log"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Result{}, err
+	}
+	result.Tail = string(tail)
+	return result, nil
+}
+
+func (r *Registry) snapshotState(id string) (Result, error) {
 	if !validID(id) {
 		return Result{}, os.ErrNotExist
 	}
@@ -208,11 +227,9 @@ func (r *Registry) Snapshot(id string) (Result, error) {
 		return Result{}, err
 	}
 	result.ID = id
-	tail, err := os.ReadFile(filepath.Join(dir, "output.log"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := attachIntent(dir, &result); err != nil {
 		return Result{}, err
 	}
-	result.Tail = string(tail)
 	return result, nil
 }
 
@@ -224,9 +241,16 @@ func (r *Registry) Cancel(id string) (Result, error) {
 		return result, err
 	}
 	dir := filepath.Join(r.root, id)
+	lock, err := lockFile(filepath.Join(dir, "route.lock"), false)
+	if err != nil {
+		return Result{}, err
+	}
 	f, err := os.OpenFile(filepath.Join(dir, "cancel"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err == nil {
 		err = f.Close()
+	}
+	if closeErr := lock.Close(); closeErr != nil {
+		return Result{}, closeErr
 	}
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		return Result{}, err
@@ -237,29 +261,38 @@ func (r *Registry) Cancel(id string) (Result, error) {
 // Wait returns the ready results from the requested IDs once any one is ready.
 // Unknown is returned for inspection, but never releases registry capacity.
 func (r *Registry) Wait(ctx context.Context, ids []string) ([]Result, error) {
+	results, _, err := r.WaitWithDuration(ctx, ids)
+	return results, err
+}
+
+// WaitWithDuration also reports time spent awaiting changes, excluding reads.
+func (r *Registry) WaitWithDuration(ctx context.Context, ids []string) ([]Result, time.Duration, error) {
 	if len(ids) == 0 {
-		return nil, errors.New("wait needs at least one task ID")
+		return nil, 0, errors.New("wait needs at least one task ID")
 	}
 	tick := time.NewTicker(pollEvery)
 	defer tick.Stop()
+	var waited time.Duration
 	for {
 		var ready []Result
 		for _, id := range ids {
 			result, err := r.Snapshot(id)
 			if err != nil {
-				return nil, err
+				return nil, waited, err
 			}
 			if result.terminal() || result.Status == Unknown {
 				ready = append(ready, result)
 			}
 		}
 		if len(ready) > 0 {
-			return ready, nil
+			return ready, waited, nil
 		}
+		start := time.Now()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, waited + time.Since(start), ctx.Err()
 		case <-tick.C:
+			waited += time.Since(start)
 		}
 	}
 }
@@ -339,6 +372,11 @@ func readResult(dir string) (Result, error) {
 }
 
 func putResult(dir string, result Result) error {
+	lock, err := lockFile(filepath.Join(dir, "route.lock"), false)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	result.FinishedAt = time.Now()
 	return writeJSON(dir, "result.json", result)
 }

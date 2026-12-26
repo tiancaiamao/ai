@@ -89,6 +89,8 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] ORCHESTRATOR | Spawn gen-jwt (coder)" >> .p
 
 ## Step 3: Watch Generator
 
+若 `bash` 返回运行中的 task ID，按 `subagent` 技能等待原来的 watch 或 send 客户端，不要重复启动客户端或重发 prompt。
+
 ```bash
 ai watch --id "$CHILD_ID" --follow --pretty
 # 等待输出中出现 "DONE: src/middleware/auth.go, src/routes/router.go"

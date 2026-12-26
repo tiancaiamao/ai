@@ -66,7 +66,7 @@ mkdir -p "$TARGET_PROJECT/explorer"
 
 ### Step 3: 等待并收集
 
-遵循 `subagent` 技能 Watch 阶段，等待所有子 agent 完成。
+遵循 `subagent` 技能 Watch 阶段，等待所有子 agent 完成。若 `bash` 返回运行中的 task ID，等待原来的 watch 客户端，不要重复启动。
 
 结果由 explorer agent 写入 `$TARGET_PROJECT/explorer/<target>.md`。
 

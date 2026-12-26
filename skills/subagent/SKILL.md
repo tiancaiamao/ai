@@ -97,16 +97,16 @@ echo "$CHILD_ID" >> ~/.ai/runs/$RUN_ID/subagent
 
 **子 agent 没有死，turn 仍在跑**。这两行就是多轮 watch 的设计信号：照 retry 提示重新 watch 即可。`--timeout 0` = 无上限，不推荐（丧失决策点）。
 
-**标准一轮**（`--timeout` 是决策周期；bash tool `timeout` 是保险丝，必须 **> `--timeout` + 60~120s margin**——bash 默认 120s < watch 默认 600s，会先硬杀 watch、吞掉 exit code 和优雅退出消息）：
+**标准一轮**（`--timeout` 控制客户端的观察窗口；如果 `bash` 有硬执行上限，给客户端留足退出时间）：
 
 ```bash
 ai watch --id "$CHILD_ID" --follow --pretty --timeout 10m > /tmp/watch-$CHILD_ID.log 2>&1
-#    ↑ 本次 bash 调用传 timeout: 700（秒）
+#    ↑ 若需要设置 bash 硬执行上限，可传 timeout: 700（秒）
 WATCH_EXIT=$?; tail -10 /tmp/watch-$CHILD_ID.log
 # 轮间决策：exit code + 输出结尾 + git diff → 继续下一轮 / kill / 收结果
 ```
 
-若 bash 保险丝真的触发（`Command timed out ... terminated`）：被杀的只是 watch 客户端进程组，子 agent 在独立 tmux/serve 里继续跑——重新 watch 即可。
+若 `bash` 返回运行中的 task ID，原来的客户端还在运行。用 `task_wait` 等待该 ID，或结束当前轮让完成事件通知你；不要因交接重新 watch，更不要重发 `send --wait` 的 prompt。取消该 task 只会停止本地客户端，不会停止被观察的子 agent。真正的硬超时或断线后，可以重新 watch，但不能据此判定远端失败或重发 prompt。
 
 **⛔ 禁止 sleep 轮询。** `sleep N` + 检查文件/状态的循环是在用整轮 LLM 调用模拟 wait（实测一个 session 烧掉 ~1030 轮）。等待一律走 watch 轮；sleep 只允许在单条命令内部（如 `sleep 2` 再探测）。
 **⛔ 禁止 pipe**：`2>&1 | tail -5` 会丢上下文、让 `$?` 取到 tail 的 exit code、bash 超时时 partial output 全丢。重定向到文件 + `tail` 分开做。

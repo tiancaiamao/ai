@@ -341,6 +341,16 @@ On crash or restart:
 2. Restore the workspace CWD from `meta.json` (`SessionMeta.CurrentWorkdir`)
 3. Continue; the remaining AgentState is recomputed from messages
 
+## Managed task completions (Go dogfood)
+
+The session journal remains the source of tool-call pairing across compaction.
+`tasks/<id>/route.json` distinguishes foreground from handed-off results.
+Handed-off results on a fully paired branch can be included in a model turn;
+completion context uses message metadata kind `taskCompletion`. The registry
+writes `tasks/<id>/receipt.json` with `event_id`, `input_entry` and
+`response_entry` after a successful durable response. Compaction snapshots are
+not receipts, and a failed model response does not acknowledge delivery.
+
 ## Compaction Persistence Flow
 
 When `Compact()` succeeds:
