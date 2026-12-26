@@ -63,14 +63,14 @@ fn raw_input_text(v) {
 
 fn present(v) { null?(v) == false && json.is_null(v) == false }
 
-// ---- 纯路由判定：真值表见 .pge/w2-4-investigation.md §4 ----
+// ---- 纯路由判定：真值表见 docs/modules/07-ctl-subagent.md §11 ----
 
 fn legacy_route(addr, reason) {
   if str.length(addr) > 0 { Legacy(addr) }
   else { Unusable(reason) }
 }
 
-pub fn route_of(meta_text, alive, sock_exists, probe) {
+pub fn route_of(meta_text, alive, sock_exists, for_kill, probe) {
   let meta = match json.try_parse(meta_text) {
     result.Err(_) -> json.JObj(dict.str_new())
     result.Ok(v) -> v
@@ -78,17 +78,21 @@ pub fn route_of(meta_text, alive, sock_exists, probe) {
   let acp_path = js(meta, "acpSocket", "")
   let addr = js(meta, "socket", "")
   let sid = js(meta, "session", "")
-  if str.length(acp_path) == 0 || str.length(sid) == 0 {
+  // 已声明 ACP 时，只有 kill 可以在故障时改走旧控制面清理进程。
+  let fallback = if for_kill { addr } else { "" }
+  if str.length(acp_path) == 0 {
     legacy_route(addr, "bad id file")
+  } else if str.length(sid) == 0 {
+    legacy_route(fallback, "bad id file: missing acp session")
   } else if alive == false {
     // pid 已死时 socket 文件可能是 stale，不做握手。
     Unusable("pid not alive")
   } else if sock_exists == false {
-    legacy_route(addr, "bad id file")
+    legacy_route(fallback, str.concat("missing acp socket: ", acp_path))
   } else {
     match probe() {
       result.Ok(c) -> Acp(c, sid, acp_path)
-      result.Err(_) -> legacy_route(addr, "acp handshake failed")
+      result.Err(e) -> legacy_route(fallback, str.concat("acp ", str.concat(acp_path, str.concat(": ", e))))
     }
   }
 }
@@ -149,9 +153,8 @@ pub fn cancel_line(sid) {
 
 // ---- 握手：连接与首帧都有界；错误可读，不静默挂起 ----
 
-// #547/#552 同源竞态：serve 刚 bind、dispatcher 未就绪的窗口里 accept 的连接会
-// 被搁浅——同一条连接上等再久都无效，必须弃连重拨（Go 侧 #554 同思路）。
-// attempts 次 × timeout_ms，次间 500ms 退避；全败才交还错误，调用方走 legacy 回退。
+// 启动期间 dispatcher 可能尚未就绪；弃连重拨只处理短暂失败。
+// attempts 次 × timeout_ms，次间 500ms 退避；全败时返回最后一次错误。
 pub fn open_retry(path, timeout_ms, attempts) {
   match open(path, timeout_ms) {
     result.Ok(c) -> result.Ok(c)

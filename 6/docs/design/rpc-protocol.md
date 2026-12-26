@@ -185,7 +185,7 @@ catalog 是**一个 select 类型的 config option**，不是裸字符串列表�
 1. **response 按 id 回原连接**：每条 request 记住来源 conn 与原始 id；server 回的响应只写回该连接（`pkg/transport/hub.go:17-21`、`pkg/transport/hub.go:144-166`、`pkg/transport/hub.go:192-205`）。
 2. **notification 广播**：`session/update`（含 `_turn_end`）发给所有当前附着连接，包括发 prompt 的那个与 `watch` 那个（`pkg/transport/hub.go:159`、`pkg/transport/hub.go:247-259`）。
 3. **load replay 只缓冲给请求连接**：`session/load` 期间的 update 先按请求连接暂存；load response 成功才广播给所有连接，response 失败或连接断开则丢弃（`pkg/transport/hub.go:129-132`、`pkg/transport/hub.go:172-188`、`pkg/transport/hub.go:207-235`）。
-4. 连接断开时清理其 route；若断的是 load 请求方，replay 立即作废（`pkg/transport/hub.go:272-282`）。
+4. 连接断开时清理其 route；若断的是 load 请求方，replay 立即作废（`pkg/transport/hub.go:272-282`）。关闭单条连接不得消费 Hub 的其他消息或阻断后续连接读写。
 
 > 结论：两个客户端同时连 `serve` 时，文本/工具/`_turn_end` 两边都看得到；`session/prompt` 的 result 只回发 prompt 的那一边。
 

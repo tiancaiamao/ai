@@ -1,7 +1,7 @@
 {
   "id": "acp/client-route",
   "module": "acp",
-  "source": ".pge/tasks/task-W2-4-acp-client.md §目标 2 + .pge/w2-4-investigation.md §4 真值表；docs/modules/07-ctl-subagent.md:193（D15）裁定 session 字段",
+  "source": "规格推导：docs/upstream/DECISIONS.md Q2；docs/modules/07-ctl-subagent.md §11",
   "normalize": [],
   "input": {
     "cases": [
@@ -16,13 +16,13 @@
         "sid": "session-r1-t0"
       },
       {
-        "name": "handshake failure falls back to legacy TCP",
+        "name": "handshake failure does not switch protocols",
         "meta": {"id": "r2", "pid": 4243, "socket": "127.0.0.1:47002", "acpSocket": "/tmp/r2/control.sock", "session": "session-r2-t0"},
         "alive": true,
         "sock_exists": true,
         "probe": "err",
-        "want": "legacy",
-        "addr": "127.0.0.1:47002"
+        "want": "unusable",
+        "msg": "acp /tmp/r2/control.sock: handshake failed"
       },
       {
         "name": "handshake failure without legacy addr is unusable",
@@ -31,7 +31,7 @@
         "sock_exists": true,
         "probe": "err",
         "want": "unusable",
-        "msg": "acp handshake failed"
+        "msg": "acp /tmp/r3/control.sock: handshake failed"
       },
       {
         "name": "old run stays legacy",
@@ -51,23 +51,33 @@
         "want": "unusable",
         "msg": "pid not alive"
       },
-            {
-        "name": "acp run without session field falls back when legacy exists",
+      {
+        "name": "acp run without session is unusable",
         "meta": {"id": "r6", "pid": 4247, "socket": "127.0.0.1:47005", "acpSocket": "/tmp/r6/control.sock"},
         "alive": true,
         "sock_exists": true,
         "probe": "ok",
-        "want": "legacy",
-        "addr": "127.0.0.1:47005"
+        "want": "unusable",
+        "msg": "bad id file: missing acp session"
       },
       {
-        "name": "acp path missing socket file falls back to legacy",
+        "name": "missing acp socket does not switch protocols",
         "meta": {"id": "r7", "pid": 4248, "socket": "127.0.0.1:47006", "acpSocket": "/tmp/r7/control.sock", "session": "session-r7-t0"},
         "alive": true,
         "sock_exists": false,
         "probe": "ok",
+        "want": "unusable",
+        "msg": "missing acp socket: /tmp/r7/control.sock"
+      },
+      {
+        "name": "kill retains cleanup path on handshake failure",
+        "kill": true,
+        "meta": {"socket": "127.0.0.1:47002", "acpSocket": "/tmp/r2/control.sock", "session": "session-r2-t0"},
+        "alive": true,
+        "sock_exists": true,
+        "probe": "err",
         "want": "legacy",
-        "addr": "127.0.0.1:47006"
+        "addr": "127.0.0.1:47002"
       }
     ],
     "ls_marks": [

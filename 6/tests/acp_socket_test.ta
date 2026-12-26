@@ -228,9 +228,49 @@ fn case_close_removes() {
   }
 }
 
+// #547：Hub 在 fail_slot 内同步关连接时，ReadReq 可能已在邮箱中。
+// 用真实 UDS Conn 和预先入队的帧固定这个顺序，不依赖断开与广播的竞速。
+fn case_close_mailbox() {
+  let v = harness.load_vector("tests/vectors/unix/close-mailbox.json")
+  let input = json.object_get(v, "input")
+  let expect = json.object_get(v, "expect")
+  let path = rand_path("mailbox")
+  let h = hub.new()
+  match unix.listen(path, h) {
+    result.Err(e) -> {
+      let _ = cleanup(path)
+      harness.expect_str("mailbox: listen", e, "")
+    }
+    result.Ok(s) -> {
+      let failed = match unix.connect(path, 1000) {
+        result.Err(e) -> harness.expect_str("mailbox: connect", e, "")
+        result.Ok(c) -> {
+          let _ = send(self(), conn.Line(jstr(input, "before", "")))
+          let code = conn.close(c)
+          let _ = send(self(), conn.Line(jstr(input, "after", "")))
+          let first = recv()
+          let second = recv()
+          harness.expect_int("mailbox: close result", code, 0) +
+            harness.check("mailbox: pending frame preserved", match first {
+              conn.Line(text) -> text == jstr(expect, "first", "")
+              _ -> false
+            }) +
+            harness.check("mailbox: no stray close reply", match second {
+              conn.Line(text) -> text == jstr(expect, "second", "")
+              _ -> false
+            })
+        }
+      }
+      let _ = unix.close(s)
+      let _ = cleanup(path)
+      failed
+    }
+  }
+}
+
 fn main() {
   let failed = case_path() + case_mode() + case_stale() + case_live() +
-    case_accept_eof() + case_close_removes()
+    case_accept_eof() + case_close_removes() + case_close_mailbox()
 
   if failed != 0 { harness.finish("acp_socket", failed) } else { print("acp_socket: PASS") }
 }

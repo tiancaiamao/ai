@@ -9,6 +9,8 @@ The same ACP protocol is available over two transports:
 - **stdio**: `ai acp` reads from stdin and writes to stdout. This is intended for editor and external ACP clients.
 - **Unix socket**: `ai serve` listens at `~/.ai/runs/<id>/control.sock`. `ai run`, `ai watch`, and `ai send` connect to this socket as ACP clients.
 
+A live `send` or `watch` must report an ACP connection or initialization failure, not silently switch to a different protocol. In the TinyActor client, a nonempty `acpSocket` in `run.json` selects ACP even if the session or socket file is missing. This does not affect offline `watch --since` replay.
+
 Transport framing is one JSON-RPC message per line. ACP message handling lives
 in `pkg/protocol`, application lifecycle and runtime capabilities live in
 `pkg/app`, and transport implementations live in `pkg/transport`.

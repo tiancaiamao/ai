@@ -306,6 +306,14 @@ func TestHubLoadDisconnectDropsReplay(t *testing.T) {
 	if _, err := clientB.ReadMessage(); err == nil {
 		t.Fatal("B received replay after A disconnected")
 	}
+
+	// B must still be able to issue a request after A's route was removed.
+	if err := clientB.WriteMessage(json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`)); err != nil {
+		t.Fatalf("B write: %v", err)
+	}
+	if msg, ok := readWithTimeout(t, hub, time.Second); !ok || requestMethod(msg) != "initialize" {
+		t.Fatalf("hub did not deliver B's initialize: %s", msg)
+	}
 }
 
 // TestHubBroadcastNotification verifies notifications (no id) fan out to every

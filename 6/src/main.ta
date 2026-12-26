@@ -1351,10 +1351,10 @@ fn ji(v, key, default) {
   } else { default }
 }
 
-// W2-4：按 run.json 自动选路；legacy JSONL 仍是原路径，ACP 握手失败才降级。
+// run.json 声明 ACP 后，send/watch 连接失败直接报错，kill 保留清理通道。
 const ACP_HANDSHAKE_MS = 1000
 
-fn route_of_file(cdep, fpath) {
+fn route_of_file(cdep, fpath, for_kill) {
   let text = ctl.fs_read(ctl.deps_fs(cdep), fpath)
   let meta = match json.try_parse(text) {
     result.Err(_) -> json.JObj(dict.str_new())
@@ -1366,7 +1366,7 @@ fn route_of_file(cdep, fpath) {
   }
   let acp_path = js(meta, "acpSocket", "")
   let exists = if str.length(acp_path) > 0 { file.exists(acp_path) > 0 } else { false }
-  acpclient.route_of(text, alive, exists,
+  acpclient.route_of(text, alive, exists, for_kill,
         fn() { acpclient.open_retry(acp_path, ACP_HANDSHAKE_MS, 3) })
 }
 
@@ -1679,7 +1679,7 @@ fn real_watch(args) {
               flags.string(f, "timeout", "")
             } else { "10m" }
             let deadline = deadline_for(timeout_text, "watch")
-            match route_of_file(cdep, fpath) {
+            match route_of_file(cdep, fpath, false) {
               acpclient.Acp(c, sid, _) -> {
                 let from_seq = servectl.read_watch_seq(cdep, rid)
                                 let pid = acpclient.watch_render(c, sid, flags.bool(f, "follow"),
@@ -1733,7 +1733,7 @@ fn real_send(args) {
               flags.string(f, "timeout", "")
             } else { "4m" }
             let deadline = deadline_for(timeout_text, "send")
-            match route_of_file(cdep, fpath) {
+            match route_of_file(cdep, fpath, false) {
               acpclient.Acp(c, sid, _) -> {
                 let pid = acpclient.send_start(c, sid, positional_text(args),
                   flags.bool(f, "wait"), flags.bool(f, "summary"), rid, cdep)
@@ -1814,7 +1814,7 @@ fn real_kill(args) {
             match resolve.resolve(cdep, target, explicit) {
               resolve.Failed(code, msg) -> fail_with(code, msg)
                                           resolve.Resolved(rid, fpath) -> {
-                let code = match route_of_file(cdep, fpath) {
+                let code = match route_of_file(cdep, fpath, true) {
                   acpclient.Acp(c, sid, _) -> {
                                                             let cancel = fn() { acpclient.cancel(c, sid, cdep) }
                     killctl.run_file_acp(cdep, rid, fpath, flags.bool(f, "force"), cancel)

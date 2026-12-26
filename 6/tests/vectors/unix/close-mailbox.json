@@ -1,0 +1,8 @@
+{
+  "id": "transport/unix-close-mailbox",
+  "module": "transport",
+  "source": "实测：#547 隔离复现中，Hub 同步关闭 UDS 时取走了排队的 ReadReq；docs/design/rpc-protocol.md §6",
+  "normalize": [],
+  "input": {"before": "pending", "after": "after"},
+  "expect": {"first": "pending", "second": "after"}
+}
