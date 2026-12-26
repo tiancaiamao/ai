@@ -12,6 +12,10 @@
 
 两棵运行时共用 [设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)：完整有序的批次写入一条普通 assistant 消息，成功确认才可启动 worker。确认失败不重试执行，不把被拒绝的批次加入内存上下文。TA 沿用 session actor 的同步回执，不新增记录类型。S14 的非阻塞 turn 锁由 session actor 持有，覆盖压缩可见历史刷新、缺失结果修复和 turn 落盘；独立压缩用同一把锁刷新 WAL 并写入；压缩条目确认后才发布新上下文和成功结果。`/new` 只在 session owner 确认切换后通知 agent 与观察端。
 
+## #558：任务启动许可与名额
+
+采用 [会话契约 S15](../design/session-and-resume.md#1-不变量) 的 Go 兼容标记。TA 的 registry 恢复和 worker 通过同目录 rename 竞争，不用进程 PID 或进程内状态猜测是否启动。终态与撤销标记都保留，扫描失败不得以部分名额继续。结果读取按 worker 实际写出的字段名和时间格式验证，不承诺接受 Go JSON 解码器宽容处理的手写变体。TA 默认执行路径不变；启用托管执行前须更新到包含目录扫描错误传播和独立启动的 TinyActor pin。
+
 ## ✅ 用户已拍板（2026-11-27，以此为准）
 
 | # | 决定 | 备注 |

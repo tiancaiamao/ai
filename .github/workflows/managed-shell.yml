@@ -18,6 +18,9 @@ on:
       - 'pkg/app/rpc_*.go'
       - 'pkg/app/tool_batch_test.go'
       - 'cmd/ai/*.go'
+      - '6/modules/tools/task_launch.ta'
+      - '6/tests/task_launch_test.ta'
+      - '6/tinyactor.*'
       - '.github/workflows/managed-shell.yml'
 
 jobs:
@@ -38,3 +41,45 @@ jobs:
       - run: go test -race ./pkg/tasks -count=1 -timeout=30s
       - run: go test -race -tags managed_bash_dogfood ./pkg/tools ./pkg/app ./pkg/agent ./pkg/context ./pkg/protocol ./pkg/session ./pkg/transport ./subcommand/send ./subcommand/run -run '^(TestManaged|TestTask|TestWaitDuration|TestToolBatch|TestWhitelist|TestRegistry_AllInRegistrationOrder|TestACP|TestHub|TestSend|TestWatch|TestQuitAfterTimeout)' -count=1 -timeout=60s
       - run: go build -tags managed_bash_dogfood ./cmd/ai
+
+  task-store-interop:
+    name: Go/TA task store (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - uses: actions/checkout@v4
+        with:
+          repository: tiancaiamao/tinyactor
+          ref: main
+          fetch-depth: 0
+          path: tinyactor
+      - name: Build and install pinned TinyActor
+        run: |
+          sha=$(awk '$1 == "tinyactor" { print $4 }' 6/tinyactor.lock)
+          test -n "$sha"
+          git -C tinyactor checkout --detach "$sha"
+          make -C tinyactor
+          make -C tinyactor install PREFIX="$GITHUB_WORKSPACE/ta-home"
+          make -C 6 vendor TINYACTOR_HOME="$GITHUB_WORKSPACE/ta-home"
+      - name: Check task records and registry lock across runtimes
+        env:
+          AI_TEST_TINYACTOR: ${{ github.workspace }}/ta-home/tinyactor
+        run: |
+          go test -race ./pkg/tasks -run '^TestLaunchInterop$' -count=1 -timeout=45s
+      - name: Run TA capacity and recovery tests
+        env:
+          TINYACTOR_HOME: ${{ github.workspace }}/ta-home
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && ! command -v gtimeout >/dev/null && ! command -v timeout >/dev/null; then
+            brew install coreutils
+          fi
+          make -C 6 test-module M=task_launch
