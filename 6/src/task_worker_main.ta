@@ -1,0 +1,19 @@
+// 私有预编译入口，仅由托管任务启动方直接交给 tavm。
+import "ai6:src/task_worker" as worker
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+
+fn finish(outcome) {
+  match outcome {
+    result.Ok(_) -> os.exit(0)
+    result.Err(e) -> { print(e); os.exit(1) }
+  }
+}
+
+fn main() {
+  match os.args() {
+    [_, "stdin", dir, source] -> finish(worker.run_from_stdin(dir, source))
+    [_, "no-stdin", dir, source] -> finish(worker.run(dir, source))
+    _ -> os.exit(2)
+  }
+}

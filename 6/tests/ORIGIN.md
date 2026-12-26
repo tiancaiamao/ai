@@ -32,6 +32,14 @@ S14（规格推导）：`session/wal/interrupted-tool-batch` 覆盖锁占用时�
 
 本切片不接入运行中的 `bash`。目录读取中途报错的覆盖依赖上游 TinyActor #684；独立执行、终态发布和路由不在上述向量的验证范围内。
 
+## #558：托管 shell 收尾
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-worker/shell` | 规格推导 | S16、共享设计 §2；保留管道、重定向、退出码、cwd 和继承环境，同一许可不重跑；合并 stderr 并截留日志尾部，区分真实信号与普通 137 | 不比较完成时间戳的具体值 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
+| `task-worker/stop` | 规格推导 | S16、共享设计 §3；已关闭输出的活进程仍受 deadline 与取消约束；到期意图不执行命令 | 时限断言只取宽界限 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
+| `task-worker/offline-stdin` | 规格推导 | S16、共享设计 §2.2；启动 VM 退出后独立 `tavm` 运行私有 worker 映像，命令仍能读取已交付的 stdin 并收到 EOF；cwd 由启动方传入 | 只记录校验和与文件标记，不落盘输入内容 | `tests/task_worker_offline.sh` |
+
 ## 统一 trace 事件流迁移（2026-12，规则状态）
 
 来源：`docs/design/observability.md` + tinyactor #614（`lib/trace.ta` /

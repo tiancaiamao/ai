@@ -1,6 +1,6 @@
 # Session-owned tasks and asynchronous completion
 
-**Status:** Tool-batch durability implemented in both runtimes; managed execution and completion delivery in Go dogfood only. No production rollout before TinyActor parity. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
+**Status:** Tool-batch durability is implemented in both runtimes. Go dogfood has managed execution and completion delivery; TinyActor has a private worker prototype but no live `bash` integration. No production rollout before TinyActor parity. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
 
 ## Delivery phases
 
@@ -51,6 +51,8 @@ The shell's exit, not stdout EOF, ends the invocation. Bound the final pipe drai
 PID metadata alone cannot recover an exit status after the original parent dies. A permanent supervisor adds a service lifecycle and a second control surface. Use a fixed, per-invocation shell wrapper that exits after publishing the result. There is no daemon, new binary or private control protocol. The wrapper starts **before** user code, even for short calls. At yield only the waiter changes; no reparenting or relaunch occurs at 120 seconds.
 
 The wrapper must survive loss of the tool worker, its output pipes and the VM. Separate the writer from the command group it may have to terminate. Any timer and bounded output collector must have the same independent lifetime and be reaped on completion. Never pass the harness's ACP descriptors to the command. When approved input is available, make it available only on the command's stdin via an anonymous pipe that the launcher closes after feeding it. The wrapper must not require the launcher to survive after that input is handed over. A shell status such as 137 alone is not proof of a signal, timeout or operator action.
+
+The Go worker uses a group guardian; the TA worker can retain the shell group leader without reaping it. TA launches a private precompiled worker image with the matching `tavm`; it does not compile at command launch or expose a new CLI command. Both keep group identity until the last signal, probe only for absence after reaping, and leave the reservation active when closure cannot be confirmed. A signal probe's permission error is not confirmation. TA does not signal a group from persisted PID metadata.
 
 **Feasibility gate:** demonstrate detached launch, cancellation, output bounds and an offline hard deadline on macOS and Linux for both runtimes before enabling automatic yield. TA's owned `Proc` alone is insufficient. Do not assume GNU `timeout` or a `setsid` executable on macOS. If an upstream process primitive is necessary, resolve that dependency first. Measure the short-command launch and IO overhead against the direct path. Do not silently ship PID-only recovery.
 

@@ -1,6 +1,7 @@
 // src/deps.ta — P5-T2a：CLI/组装层的真实 deps 工厂。
 // 所有文件/进程/网络/时钟副作用集中在 adapters；modules/* 继续只经注入函数使用它们。
 
+import "ai6:src/task_clock" as task_clock
 import "tinyactor:lib/file" as file
 import "ai6:modules/agent/hydrate" as hydrate
 import "ai6:modules/agent/loop" as agent_loop
@@ -136,42 +137,13 @@ fn runtime_state_lookup(store) {
 // session 时钟来源：原版 pkg/session/entries.go:80 的 header/entry timestamp
 // 用 time.RFC3339Nano；timestampToMillis 只按该格式解析，失败会回退 now。
 // 只在注入层格式化；trace 仍用 epoch-ms（ORIGIN:467 已登记的偏离），agent 不做转换。
-fn stamp_pad2(n) {
-  str.pad_start(str.from_int(n), 2, 48)
-}
-
-pub fn session_timestamp_from_ms(ms) {
-  let sec = ms / 1000
-  let millis = ms - sec * 1000
-  let days = sec / 86400
-  let sod = sec - days * 86400
-  // Howard Hinnant 的 civil_from_days，1970-01-01 起算，全部为正整数除法。
-  let z = days + 719468
-  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
-  let doe = z - era * 146097
-  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-  let y = yoe + era * 400
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-  let mp = (5 * doy + 2) / 153
-  let d = doy - (153 * mp + 2) / 5 + 1
-  let m = mp + if mp < 10 { 3 } else { -9 }
-  let year = y + if m <= 2 { 1 } else { 0 }
-  let ymd = str.concat(str.concat(str.pad_start(str.from_int(year), 4, 48), "-"),
-    str.concat(stamp_pad2(m), str.concat("-", stamp_pad2(d))))
-  let hms = str.concat(str.concat(stamp_pad2(sod / 3600), ":"),
-    str.concat(stamp_pad2(sod / 60 % 60), str.concat(":", stamp_pad2(sod % 60))))
-  let frac = str.pad_start(str.from_int(millis), 3, 48)
-  str.concat(str.concat(str.concat(ymd, "T"), hms),
-    str.concat(".", str.concat(frac, str.concat("000000", "Z"))))
-}
-
 pub fn session_now() {
-  session_timestamp_from_ms(time.now_ms())
+  task_clock.timestamp_from_ms(time.now_ms())
 }
 
 // agent 语义 payload 里的 timestamp 是 epoch-ms 字符串；格式化仍只在注入层做。
 pub fn session_stamp(ms_text) {
-  session_timestamp_from_ms(str.to_int(ms_text))
+  task_clock.timestamp_from_ms(str.to_int(ms_text))
 }
 
 // connect 失败原因映射：vendor tcp.ta NetErr 携带可区分失败符号
@@ -884,17 +856,6 @@ fn month_number(name) {
   }
 }
 
-// Howard Hinnant days_from_civil：把公历年月日转成 epoch 天数。
-fn days_from_civil(year, month, day) {
-  let shifted_year = year - if month <= 2 { 1 } else { 0 }
-  let era = (if shifted_year >= 0 { shifted_year } else { shifted_year - 399 }) / 400
-  let year_of_era = shifted_year - era * 400
-  let shifted_month = month + if month > 2 { -3 } else { 9 }
-  let day_of_year = (153 * shifted_month + 2) / 5 + day - 1
-  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
-  era * 146097 + day_of_era - 719468
-}
-
 fn ps_line_epoch(line) {
   let fields = non_empty_fields(str.split(str.trim(line), " "))
   if list.length(fields) != 5 { 0 } else {
@@ -906,7 +867,7 @@ fn ps_line_epoch(line) {
       let hour = int_or_zero(list.nth(clock, 0))
       let minute = int_or_zero(list.nth(clock, 1))
       let second = int_or_zero(list.nth(clock, 2))
-      days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+      task_clock.days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
     }
   }
 }

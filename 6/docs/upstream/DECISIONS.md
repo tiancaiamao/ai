@@ -16,6 +16,10 @@
 
 采用 [会话契约 S15](../design/session-and-resume.md#1-不变量) 的 Go 兼容标记。TA 的 registry 恢复和 worker 通过同目录 rename 竞争，不用进程 PID 或进程内状态猜测是否启动。终态与撤销标记都保留，扫描失败不得以部分名额继续。结果读取按 worker 实际写出的字段名和时间格式验证，不承诺接受 Go JSON 解码器宽容处理的手写变体。worker 持有 `owner.lock` 时读取意图、认领及执行，终态在 `route.lock` 下提交；失败不补发许可。TA 默认执行路径不变；启用托管执行前须更新到包含目录扫描错误传播和独立启动的 TinyActor pin。
 
+## #558：托管命令的进程组收尾
+
+按 [会话契约 S16](../design/session-and-resume.md#1-不变量)，TA 独立 worker 持有命令组长的 `Proc`，用 `process.exited` 观察退出但不回收，先 TERM 后 KILL，再用 `process.wait_group` 确认组消失。Go 的 guardian 与 TA 直接保留组长共用磁盘终态，不共用进程能力。stdout 与 stderr 合为一条最多保留 64 KiB 的日志，不以 EOF 判断完成；无法确认收尾则不写终态。用同一安装根的 `tavm` 启动私有预编译 worker 映像；不在启动时编译，不新增公开命令，不接默认 `bash`。
+
 ## #558：托管命令的 stdin
 
 独立启动时把已批准的 stdin（含 sudo 输入）经匿名管道传入；输入不进入 argv、环境或任务记录。不需要输入时仍接 `/dev/null`。父端关闭写端后提供 EOF，worker 读取及收尾不依赖启动 VM 存活。独立启动 API 只增加写端能力，不把观察用 PID 变成可发信号的能力。
