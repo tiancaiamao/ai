@@ -24,13 +24,13 @@ import (
 	"github.com/tiancaiamao/ai/pkg/session"
 )
 
-type batchProbeTool struct{ run func() error }
+type batchProbeTool struct{ run func(context.Context) error }
 
 func (batchProbeTool) Name() string               { return "probe" }
 func (batchProbeTool) Description() string        { return "Check committed tool calls" }
 func (batchProbeTool) Parameters() map[string]any { return map[string]any{"type": "object"} }
-func (p batchProbeTool) Execute(context.Context, map[string]any) ([]agentctx.ContentBlock, error) {
-	return nil, p.run()
+func (p batchProbeTool) Execute(ctx context.Context, _ map[string]any) ([]agentctx.ContentBlock, error) {
+	return nil, p.run(ctx)
 }
 
 func TestToolBatchDispatchBarrier(t *testing.T) {
@@ -44,9 +44,14 @@ func TestToolBatchDispatchBarrier(t *testing.T) {
 			var requests, started atomic.Int32
 			results := make(chan error, 2)
 			want := []string{"c1", "c2"}
-			app.registry.Register(batchProbeTool{run: func() error {
+			app.registry.Register(batchProbeTool{run: func(ctx context.Context) error {
 				started.Add(1)
+				dir := agentctx.ToolExecutionSessionDir(ctx)
+				callID := agentctx.ToolExecutionCallID(ctx)
 				got, err := diskToolBatch(app.sess.GetDir())
+				if dir != app.sess.GetDir() || (callID != "c1" && callID != "c2") {
+					err = fmt.Errorf("tool entry bound to directory %q and call ID %q", dir, callID)
+				}
 				if _, loadErr := app.handleResume("s-batch"); loadErr == nil || !strings.Contains(loadErr.Error(), "busy") {
 					err = fmt.Errorf("resume while a worker is active: %v, want busy", loadErr)
 				}

@@ -5,9 +5,10 @@ Not a git log mirror — focus on what changed at the design level, not just wha
 
 ## Managed shell execution prototype (#558)
 
-The test-only Go runner exercises per-session launch permits, bounded output,
-recorded results, and independent wait and cancellation. Production `bash`
-behavior is unchanged while macOS and Linux CI verify the process boundary.
+The Go runner exercises per-session launch permits, bounded output, recorded
+results, and independent wait and cancellation. The isolated Go dogfood
+build uses it for real foreground `bash` calls without changing normal builds
+or enabling automatic handoff. macOS and Linux CI cover the process boundary.
 
 ## Session tool-call durability (#558)
 

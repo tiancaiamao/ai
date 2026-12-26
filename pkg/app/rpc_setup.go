@@ -412,7 +412,11 @@ func createWorkspaceAndRegistry(cwd string, cfg *config.Config) (*tools.Workspac
 	envInjector := tools.NewEnvInjector()
 
 	registry.Register(readTool)
-	registry.Register(tools.NewBashToolWithEnv(ws, envInjector))
+	bashTool, err := newSessionBashTool(ws, envInjector)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	registry.Register(bashTool)
 	registry.Register(tools.NewWriteTool(ws))
 	registry.Register(tools.NewGrepTool(ws))
 	registry.Register(editTool)

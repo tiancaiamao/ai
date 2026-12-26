@@ -267,8 +267,12 @@ func (s *loopState) processToolCalls(
 		return false, nil
 	}
 
-	// Dispatch tool calls to the executor.
+	// Dispatch under the same session that committed the batch, even if the
+	// application's selected session changes while this turn is running.
 	var sessionDir string
+	if journal, ok := s.journal.(interface{ GetDir() string }); ok {
+		ctx = agentctx.WithToolExecutionSessionDir(ctx, journal.GetDir())
+	}
 	if s.config.GetSessionDir != nil {
 		sessionDir = s.config.GetSessionDir()
 	}

@@ -44,6 +44,18 @@ type Tool interface {
 
 type toolExecutionAgentContextKey struct{}
 type toolExecutionCallIDKey struct{}
+type toolExecutionSessionDirKey struct{}
+
+// WithToolExecutionSessionDir binds tools to the journal of the active turn.
+func WithToolExecutionSessionDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, toolExecutionSessionDirKey{}, dir)
+}
+
+// ToolExecutionSessionDir returns the persisted turn's directory, if any.
+func ToolExecutionSessionDir(ctx context.Context) string {
+	dir, _ := ctx.Value(toolExecutionSessionDirKey{}).(string)
+	return dir
+}
 
 // WithToolExecutionAgentContext stores the current loop AgentContext in ctx so
 // tools can mutate the active turn state instead of stale outer pointers.

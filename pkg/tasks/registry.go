@@ -49,6 +49,7 @@ func (r Result) terminal() bool {
 
 type Command struct {
 	Source, Dir string
+	CallID      string
 	Env         []string
 	Stdin       *os.File
 
@@ -64,6 +65,7 @@ func NewRegistry(sessionDir, executable string) *Registry {
 }
 
 type intent struct {
+	CallID   string     `json:"call_id,omitempty"`
 	Deadline *time.Time `json:"deadline,omitempty"`
 }
 
@@ -127,7 +129,7 @@ func (r *Registry) Start(c Command) (string, error) {
 	failed := func(err error) (string, error) {
 		return id, errors.Join(err, putResult(dir, Result{Status: StartFailed, Reason: err.Error()}))
 	}
-	var meta intent
+	meta := intent{CallID: c.CallID}
 	if c.Limit > 0 {
 		deadline := time.Now().Add(c.Limit)
 		meta.Deadline = &deadline

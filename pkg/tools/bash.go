@@ -35,10 +35,11 @@ var maxBashTimeout = 4 * time.Hour
 
 // BashTool executes bash commands with dynamic workspace support.
 type BashTool struct {
-	workspace   *Workspace
-	env         *EnvInjector
-	timeout     time.Duration
-	execTimeout time.Duration
+	workspace         *Workspace
+	env               *EnvInjector
+	timeout           time.Duration
+	execTimeout       time.Duration
+	managedExecutable string
 }
 
 // NewBashTool creates a new Bash tool with dynamic workspace support and an
@@ -243,6 +244,10 @@ func (t *BashTool) Execute(ctx context.Context, args map[string]any) ([]agentctx
 			execTimeout = 0
 			slog.Info("[Bash] No timeout (will wait indefinitely)", "command", command)
 		}
+	}
+
+	if t.managedExecutable != "" {
+		return t.executeManaged(ctx, command, cwd, sudoResult, execTimeout, timeoutWarning)
 	}
 
 	// Create context with timeout
