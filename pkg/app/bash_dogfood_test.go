@@ -34,7 +34,7 @@ func TestManagedBashFollowsSessionSwitch(t *testing.T) {
 	app.compactorConfig = &compact.Config{}
 	app.compactor = compact.NewCompactor(app.compactorConfig, llm.Model{}, "", "", 0, "")
 	var err error
-	app.ws, app.registry, _, err = createWorkspaceAndRegistry(t.TempDir(), app.cfg)
+	app.ws, app.registry, _, err = createWorkspaceAndRegistry(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestManagedBashFollowsSessionSwitch(t *testing.T) {
 				switch event.Type {
 				case agent.EventError:
 					t.Fatal(event.Error)
-								case agent.EventAgentEnd:
+				case agent.EventAgentEnd:
 					ag.Wait()
 					return
 				}

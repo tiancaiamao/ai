@@ -66,7 +66,7 @@ For complex multi-step work, use the PGE skill (`/skill:pge`) to spawn independe
 
 ### Usage Rules
 
-- **bash**: Default 2min timeout. Set `timeout` for longer tasks, or use `tmux` skill for servers/builds.
+- **bash**: Follow the active tool’s timeout contract. If the tool returns a running task ID, do not rerun the command. Use `task_wait`, let completion notify the session, or use `task_kill` if it is no longer needed. Use tmux for interactive sessions or explicitly owned jobs.
 - **Interactive commands**: Prefer non-interactive flags (e.g. `npm init -y`). Warn user if interaction is unavoidable.
 - **read**: Prefer `read` over `bash cat`. Use `offset`/`limit` for targeted reads.
 - **Paths**: Prefer absolute paths for `read`/`write`.

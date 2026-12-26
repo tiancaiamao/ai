@@ -12,16 +12,8 @@ import (
 
 // SetupAgent wires the agent loop and its session journal. The caller owns Shutdown.
 func (app *App) SetupAgent() *agent.Agent {
-	// --- Create agent context ---
+	// Build the context with the role's tool permissions.
 	agentCtx := app.createBaseContext()
-
-	// Apply tool filtering from agent.yaml (after skills are loaded & registered).
-	if app.agentConfig != nil {
-		if enabled := app.agentConfig.GetEnabledTools(); enabled != nil {
-			agentCtx.SetAllowedTools(enabled)
-			slog.Info("Applied tool whitelist from agent config", "tools", enabled)
-		}
-	}
 
 	// --- Pre-config: sessionComp, executor, toolOutputConfig ---
 	sessionComp := &sessionCompactor{
@@ -64,6 +56,7 @@ func (app *App) SetupAgent() *agent.Agent {
 	loopCfg.GetStartupPath = app.ws.GetInitialCWD
 	loopCfg.RunID = app.runID
 	loopCfg.Role = app.role
+	loopCfg.TaskCompletions = managedBashDogfood
 	loopCfg.AgentContextPrefix = app.agentContextPrefix
 	loopCfg.GetSessionDir = func() string {
 		if app.sess != nil {

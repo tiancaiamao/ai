@@ -3,12 +3,14 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
-## Managed shell execution prototype (#558)
+## Managed shell dogfood (#558)
 
-The Go runner exercises per-session launch permits, bounded output, recorded
-results, and independent wait and cancellation. The isolated Go dogfood
-build uses it for real foreground `bash` calls without changing normal builds
-or enabling automatic handoff. macOS and Linux CI cover the process boundary.
+The isolated Go dogfood build can return a session task ID instead of
+terminating long-running `bash` work at the foreground budget. Session-scoped
+wait and cancel controls and durable completion receipts let the model pick
+up the result without repeating the command. ACP clients distinguish an
+internal task wake from their own prompts. Normal builds are unchanged;
+production rollout requires TinyActor parity.
 
 ## Session tool-call durability (#558)
 

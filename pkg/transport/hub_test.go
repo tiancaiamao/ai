@@ -430,3 +430,127 @@ func TestStdioCloseUnblocksRead(t *testing.T) {
 		t.Fatal("Close did not unblock ReadMessage")
 	}
 }
+
+func TestHubCancelOwnedPromptOnly(t *testing.T) {
+	hub := NewHub()
+	defer hub.Close()
+	aServer, aClient := net.Pipe()
+	bServer, bClient := net.Pipe()
+	defer aClient.Close()
+	defer bClient.Close()
+	hub.AddConn(NewNetConn(aServer))
+	hub.AddConn(NewNetConn(bServer))
+	a := NewNetConn(aClient)
+	b := NewNetConn(bClient)
+	go a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{}}`))
+	prompt, err := hub.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := extractRequestID(prompt)
+	go func() {
+		_ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/cancel","params":{}}`))
+		_ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":2,"method":"other"}`))
+	}()
+	msg, err := hub.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestMethod(msg) != "other" {
+		t.Fatalf("foreign cancellation reached server: %s", msg)
+	}
+	go a.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/cancel","params":{}}`))
+	msg, err = hub.ReadMessage()
+	if err != nil || requestMethod(msg) != "session/cancel" {
+		t.Fatalf("owner cancellation: %s %v", msg, err)
+	}
+	go func() { _, _ = a.ReadMessage() }()
+	if err := hub.WriteMessage([]byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"result":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = a.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/cancel","params":{}}`))
+		_ = a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":3,"method":"other"}`))
+	}()
+	msg, err = hub.ReadMessage()
+	if err != nil || requestMethod(msg) != "other" {
+		t.Fatalf("stale cancellation reached server: %s %v", msg, err)
+	}
+}
+
+func TestHubWakeOptIn(t *testing.T) {
+	hub := NewHub()
+	defer hub.Close()
+	aServer, aClient := net.Pipe()
+	bServer, bClient := net.Pipe()
+	defer aClient.Close()
+	defer bClient.Close()
+	hub.AddConn(NewNetConn(aServer))
+	hub.AddConn(NewNetConn(bServer))
+	a := NewNetConn(aClient)
+	b := NewNetConn(bClient)
+	go a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{"turn_correlation":true}}}`))
+	m, err := hub.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := extractRequestID(m)
+	readDone := make(chan struct{})
+	go func() { _, _ = a.ReadMessage(); close(readDone) }()
+	if err := hub.WriteMessage([]byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"result":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-readDone
+	go b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	if _, err := hub.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- hub.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"_task_wake_end","_meta":{"turn_id":"w","origin":"task_wake"}}}}`))
+	}()
+	if msg := readJSON(t, a); !json.Valid(msg) {
+		t.Fatalf("bad update %s", msg)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("legacy peer received wake or broadcast blocked")
+	}
+	_ = b
+}
+
+func TestHubRejectedPromptCannotAcquireCancelOwnership(t *testing.T) {
+	hub := NewHub()
+	defer hub.Close()
+	as, ac := net.Pipe()
+	bs, bc := net.Pipe()
+	defer ac.Close()
+	defer bc.Close()
+	hub.AddConn(NewNetConn(as))
+	hub.AddConn(NewNetConn(bs))
+	a, b := NewNetConn(ac), NewNetConn(bc)
+	go a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt"}`))
+	first, _ := hub.ReadMessage()
+	firstID, _ := extractRequestID(first)
+	go b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt"}`))
+	second, _ := hub.ReadMessage()
+	secondID, _ := extractRequestID(second)
+	responseRead := make(chan struct{})
+	go func() { _, _ = a.ReadMessage(); close(responseRead) }()
+	if err := hub.WriteMessage([]byte(`{"jsonrpc":"2.0","id":` + string(firstID) + `,"result":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-responseRead
+	go func() {
+		_ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/cancel","params":{}}`))
+		_ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":3,"method":"other"}`))
+	}()
+	msg, _ := hub.ReadMessage()
+	if requestMethod(msg) != "other" {
+		t.Fatalf("rejected prompt claimed cancellation: %s (id %s)", msg, secondID)
+	}
+}

@@ -196,6 +196,11 @@ On session reload, the loader follows `snapshotRef` to restore the post-compacti
 
 See [session-format.md](./session-format.md) for the full session format specification.
 
+In Go dogfood, a compaction snapshot does not acknowledge a task completion.
+The agent checks original tool-batch pairing and task receipts before
+regenerating pending completion context. Tool schema estimation and compaction
+use the same permission-filtered schemas as ordinary model requests.
+
 ## 7. Compaction Flow in the Agent Loop
 
 **File:** `pkg/agent/loop_state.go` — `performCompaction()`

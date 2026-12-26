@@ -11,6 +11,10 @@ type AgentEvent struct {
 	// EventAt is when event was created (UnixNano).
 	EventAt int64 `json:"eventAt,omitempty"`
 
+	// Turn identity is set by the outer admission path, not individual model steps.
+	TurnID     string `json:"turn_id,omitempty"`
+	TurnOrigin string `json:"origin,omitempty"`
+
 	// error
 	Error      string `json:"error,omitempty"`
 	ErrorStack string `json:"errorStack,omitempty"`

@@ -19,6 +19,13 @@ type Config struct {
 }
 ```
 
+## Managed shell dogfood
+
+The `managed_bash_dogfood` Go build tag is not a runtime setting. Role tool
+allowlists must permit `bash`, `task_wait`, and `task_kill` for handoff; a
+missing control keeps shell calls foreground-only. See the
+[dogfood guide](../tasks/README.md).
+
 ## Model Configuration
 
 ```go

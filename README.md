@@ -169,6 +169,10 @@ Config file: `~/.ai/config.json`
 | `change_workspace` | Change working directory |
 | `find_skill` | Search and discover available skills |
 
+An isolated [Go dogfood build](pkg/tasks/README.md) also provides session-owned
+shell tasks, explicit wait/cancel controls, and completion notifications.
+Normal builds retain direct `bash`; TinyActor parity is required before rollout.
+
 ## Skills System
 
 Skills are Markdown files (with optional YAML frontmatter) loaded from:

@@ -4,6 +4,9 @@ package app
 
 import "github.com/tiancaiamao/ai/pkg/tools"
 
-func newSessionBashTool(ws *tools.Workspace, env *tools.EnvInjector) (*tools.BashTool, error) {
-	return tools.NewBashToolWithEnv(ws, env), nil
+const managedBashDogfood = false
+
+func registerSessionBashTools(registry *tools.Registry, ws *tools.Workspace, env *tools.EnvInjector, _ bool) error {
+	registry.Register(tools.NewBashToolWithEnv(ws, env))
+	return nil
 }

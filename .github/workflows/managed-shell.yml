@@ -1,14 +1,21 @@
-name: Managed shell prototype
+name: Managed shell dogfood
 
 on:
   pull_request:
     paths:
       - 'pkg/tasks/**'
       - 'pkg/tools/bash*.go'
-      - 'pkg/agent/loop_state.go'
+      - 'pkg/tools/task_control*.go'
+      - 'pkg/agent/**'
+      - 'pkg/protocol/**'
+      - 'pkg/session/**'
+      - 'pkg/transport/**'
+      - 'subcommand/run/watch*.go'
+      - 'subcommand/send/**'
       - 'pkg/context/context.go'
       - 'pkg/app/bash*.go'
-      - 'pkg/app/rpc_setup.go'
+      - 'pkg/app/task_scheduler*.go'
+      - 'pkg/app/rpc_*.go'
       - 'pkg/app/tool_batch_test.go'
       - 'cmd/ai/*.go'
       - '.github/workflows/managed-shell.yml'
@@ -29,5 +36,5 @@ jobs:
           go-version: '1.26'
           cache: true
       - run: go test -race ./pkg/tasks -count=1 -timeout=30s
-      - run: go test -race -tags managed_bash_dogfood ./pkg/tools ./pkg/app -run '^(TestManagedBash|TestToolBatchDispatchBarrier)' -count=1 -timeout=30s
+      - run: go test -race -tags managed_bash_dogfood ./pkg/tools ./pkg/app ./pkg/agent ./pkg/context ./pkg/protocol ./pkg/session ./pkg/transport ./subcommand/send ./subcommand/run -run '^(TestManaged|TestTask|TestWaitDuration|TestToolBatch|TestWhitelist|TestRegistry_AllInRegistrationOrder|TestACP|TestHub|TestSend|TestWatch|TestQuitAfterTimeout)' -count=1 -timeout=60s
       - run: go build -tags managed_bash_dogfood ./cmd/ai

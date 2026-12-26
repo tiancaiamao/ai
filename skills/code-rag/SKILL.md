@@ -221,7 +221,7 @@ echo "$EXPERT_ID" >> ~/.ai/runs/$RUN_ID/subagent
 ```
 
 **超时建议**：expert agent 遇到 wiki 未覆盖的问题时会用 semble 搜源码补充，
-这需要额外时间。建议统一使用 `--timeout 10m`，避免深度问题被截断。
+这需要额外时间。建议统一使用 `--timeout 10m`，避免深度问题被截断。若 `bash` 返回运行中的 task ID，按 `subagent` 技能等待原客户端，不要重复提交问题。
 
 **长回答技巧**：如果预期回答会很长（如"全面梳理 XX 的全部资料"），
 让 expert 写入文件而不是流式输出，避免截断：

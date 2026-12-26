@@ -1,5 +1,13 @@
 # Test Strategy
 
+## Managed shell dogfood
+
+The [managed shell workflow](../.github/workflows/managed-shell.yml) runs
+race-enabled task tests and focused tagged Go integration tests on macOS and
+Linux. The app tests use an offline fake model and isolated sessions to check
+handoff, wake, explicit wait and retry after a failed model response without
+re-executing the shell. ACP and socket tests cover peer isolation and EOF.
+
 ## Overview
 
 This document outlines the testing strategy for the `ai` project, covering unit tests, integration tests, regression tests, and E2E benchmark tests. ACP is the public protocol; direct protocol tests use `ai acp`, while Unix-socket lifecycle tests use `ai serve`, `ai watch`, and `ai send`.

@@ -4,6 +4,14 @@
 
 The `ai` project is a Go-based AI coding agent with an ACP-first architecture, optimized for editor integration and multi-agent orchestration. The system uses a subcommand-based CLI, code-driven task scheduling, and focused agent workers.
 
+## Managed shell dogfood
+
+The optional Go dogfood build separates shell execution (`pkg/tasks`) from
+foreground waiting (`pkg/tools`) and model delivery (`pkg/agent`, `pkg/app`).
+The session journal prevents command replay; the task registry stores launch,
+route, outcome and delivery records. See the
+[shared design](design-bash-task-lifecycle.md) for the ownership boundaries.
+
 ## Architecture Philosophy
 
 **Core Principle:** Code-driven infrastructure, focused agent workers
