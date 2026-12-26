@@ -19,6 +19,27 @@
 
 S14（规格推导）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 验证手工压缩拒绝活跃会话且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。
 
+## #558：任务启动许可
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-launch/permit` | 原源码 | `pkg/tasks/launch_test.go` 的 `TestReserveTaskDir`、`TestLaunchPermitRevokedBeforeLateClaim`、`TestLaunchPermitClaimRacesRecovery`、`TestRecoverUnusedLaunch` | — | `tests/task_launch_test.ta`（内联） |
+| `task-launch/capacity-scan` | 规格推导 | `docs/design/session-and-resume.md` S15；按 Go 同名锁和终态字段扫描十个可撤销许可，重复恢复不重新授权；未知状态仍占用；无效记录使扫描失败 | 忽略目录枚举顺序 | `tests/task_launch_test.ta`（内联） |
+| `task-launch/cross-runtime` | 规格推导 | S15；TA 读取 Go worker 真实写入的结果、拒绝 Go 持有的锁，然后撤销 Go 创建的许可；Go 重新打开后读取撤销事实 | — | `tests/task_launch_test.ta`、`pkg/tasks/launch_interop_test.go`（`AI_TEST_TINYACTOR` 显式启用） |
+| `task-worker/claim-and-publish` | 原源码 | `pkg/tasks/worker.go` 的 `runWorker`、`pkg/tasks/registry.go` 的 `putResult`；坏意图不消耗许可，撤销或已有属主时不执行，回调在属主锁内只执行一次，Go 能读取 TA 写入的终态 | 本向量注入收尾结果；实际命令另验 | `tests/task_launch_test.ta`、`pkg/tasks/launch_interop_test.go` |
+| `task-worker/detached-stdin`（候选） | 规格推导 | `docs/design-bash-task-lifecycle.md` §2.1–2.2、Go `pkg/tools/bash_managed.go`：已批准输入仅经匿名管道传递，关闭写端后子进程在启动 VM 退出后仍可读取，随后得到 EOF | 上游 primitive 先验收，再用真实任务端到端验收 | TinyActor `test/run_detached_process_tests.sh` |
+| `task-launch/result-fields` | 原源码 | `pkg/tasks/registry.go` 的 `Result`、`readResult`；带偏移的时间和空可选字段可读；错误字段类型、错误时间及无效日历日阻止回收 | 只覆盖 writer 的字段名与时间格式，不模拟 Go 对手写变体的宽容解析 | `tests/task_launch_test.ta`（内联） |
+
+本切片不接入运行中的 `bash`。目录读取中途报错的覆盖依赖上游 TinyActor #684；独立执行、终态发布和路由不在上述向量的验证范围内。
+
+## #558：托管 shell 收尾
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-worker/shell` | 规格推导 | S16、共享设计 §2；保留管道、重定向、退出码、cwd 和继承环境，同一许可不重跑；合并 stderr 并截留日志尾部，区分真实信号与普通 137 | 不比较完成时间戳的具体值 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
+| `task-worker/stop` | 规格推导 | S16、共享设计 §3；已关闭输出的活进程仍受 deadline 与取消约束；到期意图不执行命令 | 时限断言只取宽界限 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
+| `task-worker/offline-stdin` | 规格推导 | S16、共享设计 §2.2；启动 VM 退出后独立 `tavm` 运行私有 worker 映像，命令仍能读取已交付的 stdin 并收到 EOF；cwd 由启动方传入 | 只记录校验和与文件标记，不落盘输入内容 | `tests/task_worker_offline.sh` |
+
 ## 统一 trace 事件流迁移（2026-12，规则状态）
 
 来源：`docs/design/observability.md` + tinyactor #614（`lib/trace.ta` /

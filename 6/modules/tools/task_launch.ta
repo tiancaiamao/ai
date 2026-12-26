@@ -1,0 +1,243 @@
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+// 不创建父目录，不复用已存在的 ID。
+pub fn reserve_task_dir(dir : String) -> result.Result(Int, String) {
+  match process.run("/bin/mkdir", ["-m", "700", "--", dir]) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(p) -> {
+      let code = process.wait(p)
+      let _ = process.close(p)
+      if code == 0 { result.Ok(0) } else { result.Err("cannot reserve task directory") }
+    }
+  }
+}
+
+pub fn claim(dir) {
+  fs.rename(path.join(dir, "launch"), path.join(dir, "claimed"))
+}
+
+pub fn revoke(dir) {
+  fs.rename(path.join(dir, "launch"), path.join(dir, "revoked"))
+}
+
+// run 必须在确认进程组收尾后才返回终态；Err 保留已认领的名额。
+pub fn run_worker(dir, run) {
+  match fs.try_lock(path.join(dir, "owner.lock")) {
+    result.Err(_) -> result.Err("cannot acquire owner.lock")
+    result.Ok(owner) -> {
+      let outcome = run_claimed(dir, run)
+      let _ = fs.unlock(owner)
+      outcome
+    }
+  }
+}
+
+fn run_claimed(dir, run) {
+  match json.try_load(path.join(dir, "meta.json")) {
+    result.Err(_) -> result.Err("cannot read task intent")
+    result.Ok(meta) -> if !valid_intent(meta) { result.Err("invalid task intent") } else {
+      match claim(dir) {
+        result.Err(_) -> result.Err("cannot claim launch permit")
+        result.Ok(_) -> match run(meta) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(row) -> publish_result(dir, row)
+        }
+      }
+    }
+  }
+}
+
+fn valid_intent(meta) {
+  if !json.is_object(meta) { false } else {
+    let call = json.object_get(meta, "call_id")
+    let launched = json.object_get(meta, "launched_at")
+    let deadline = json.object_get(meta, "deadline")
+            let call_ok = absent(call) || json.is_string(call)
+    let launched_ok = absent(launched) || (json.is_string(launched) && valid_finish_time(json.string_value(launched)))
+    let deadline_ok = absent(deadline) || (json.is_string(deadline) && valid_finish_time(json.string_value(deadline)))
+    call_ok && launched_ok && deadline_ok
+  }
+}
+
+fn publish_result(dir, row) {
+  match decode_result(row) {
+    result.Ok(Recorded(status, _)) -> if !terminal(status) { result.Err("worker did not confirm a terminal result") } else {
+      match fs.lock(path.join(dir, "route.lock")) {
+        result.Err(_) -> result.Err("cannot acquire route.lock")
+        result.Ok(route) -> {
+          let stored = fs.write_sync(path.join(dir, "result.json"), json.write(row))
+          let _ = fs.unlock(route)
+          stored
+        }
+      }
+    }
+    _ -> result.Err("invalid worker result")
+  }
+}
+
+fn hex_digits(id, i) {
+  if i == 32 { true } else {
+    let c = str.char_at(id, i)
+    let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    hex && hex_digits(id, i + 1)
+  }
+}
+
+fn valid_id(id) {
+  str.length(id) == 32 && hex_digits(id, 0)
+}
+
+// 调用方在同一次 .registry.lock 持有期内扫描、预留并发出许可。
+// 失败时不要使用部分结果；已撤销的标记仍然有效。
+pub fn recover_active_reservations(root) {
+  match fs.list_dir(root) {
+    result.Ok(ids) -> recover_reservations(root, ids, nil)
+    result.Err(e) -> result.Err(e)
+  }
+}
+
+fn recover_reservations(root, ids, active) {
+  match ids {
+    [] -> result.Ok(active)
+    [".registry.lock" | rest] -> recover_reservations(root, rest, active)
+    [id | rest] -> if valid_id(id) {
+      let dir = path.join(root, id)
+      match reservation_released(dir) {
+        result.Ok(released) -> recover_reservations(root, rest, if released { active } else { cons(id, active) })
+        result.Err(e) -> result.Err(str.concat(id, str.concat(": ", e)))
+      }
+    } else { result.Err(str.concat("invalid task store entry: ", id)) }
+  }
+}
+
+pub type TaskResult { Missing; Recorded(String, json.Json) }
+
+fn read_result_in(dir, names) {
+  if !list.member("result.json", names) { result.Ok(Missing) } else {
+    match file.read(path.join(dir, "result.json")) {
+      nil -> result.Err("cannot read result.json")
+      text -> match json.try_parse(text) {
+        result.Err(_) -> result.Err("invalid result.json")
+        result.Ok(row) -> decode_result(row)
+      }
+    }
+  }
+}
+
+fn decode_result(row) {
+  if !json.is_object(row) { result.Err("invalid result.json") } else {
+    let code = json.object_get(row, "exit_code")
+    let reason = json.object_get(row, "reason")
+    let finished = json.object_get(row, "finished_at")
+    if !(absent(code) || json.is_int(code)) { result.Err("invalid stored exit_code") }
+    else if !(absent(reason) || json.is_string(reason)) { result.Err("invalid stored reason") }
+    else if !(absent(finished) || (json.is_string(finished) && valid_finish_time(json.string_value(finished)))) {
+      result.Err("invalid stored finished_at")
+    } else {
+      match json.object_get(row, "status") {
+        json.JStr(status) ->
+          if terminal(status) || status == "unknown" { result.Ok(Recorded(status, row)) }
+          else { result.Err("invalid stored task status") }
+        _ -> result.Err("invalid stored task status")
+      }
+    }
+  }
+}
+
+fn absent(v) { null?(v) || json.is_null(v) }
+
+fn decimal(s, i, end, n) {
+  if i == end { n } else {
+    let c = str.char_at(s, i)
+    if c < '0' || c > '9' { -1 } else { decimal(s, i + 1, end, n * 10 + (c - '0')) }
+  }
+}
+
+fn number(s, i, len) { decimal(s, i, i + len, 0) }
+
+fn in_range(n, min, max) { n >= min && n <= max }
+
+fn month_days(year, month) {
+  if month == 2 {
+    if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) { 29 } else { 28 }
+  } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+  else { 31 }
+}
+
+// 验证 Go writer 输出的 RFC3339Nano：可选小数及 Z 或带符号的偏移。
+fn valid_finish_time(s) {
+  let n = str.length(s)
+  if n < 20 { false } else {
+    let z = if str.char_at(s, n - 1) == 'Z' { n - 1 } else { n - 6 }
+    let zone_ok = z >= 19 && (z == n - 1 ||
+      ((str.char_at(s, z) == '+' || str.char_at(s, z) == '-') && str.char_at(s, z + 3) == ':' &&
+       in_range(number(s, z + 1, 2), 0, 23) && in_range(number(s, z + 4, 2), 0, 59)))
+    let fraction_ok = z == 19 || (z >= 21 && z <= 29 && str.char_at(s, 19) == '.' && decimal(s, 20, z, 0) >= 0)
+    let year = number(s, 0, 4)
+    let month = number(s, 5, 2)
+    zone_ok && fraction_ok && year >= 0 && in_range(month, 1, 12) &&
+      in_range(number(s, 8, 2), 1, month_days(year, month)) &&
+      str.char_at(s, 4) == '-' && str.char_at(s, 7) == '-' && str.char_at(s, 10) == 'T' &&
+      str.char_at(s, 13) == ':' && str.char_at(s, 16) == ':' &&
+      in_range(number(s, 11, 2), 0, 23) && in_range(number(s, 14, 2), 0, 59) &&
+      in_range(number(s, 17, 2), 0, 59)
+  }
+}
+
+pub fn read_result(dir) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> read_result_in(dir, names)
+  }
+}
+
+fn terminal(status) {
+  status == "exited" || status == "timed_out" || status == "cancelled" || status == "start_failed"
+}
+
+fn reservation_released(dir) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> match read_result_in(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(stored) -> match stored {
+        Recorded(status, _) -> if terminal(status) { result.Ok(true) } else { recover_markers(dir, names) }
+        Missing -> recover_markers(dir, names)
+      }
+    }
+  }
+}
+
+// worker 不持有 registry 锁，仍可与恢复竞争认领许可。
+pub fn recover_unused(dir) {
+  match fs.list_dir(dir) {
+    result.Ok(names) -> recover_markers(dir, names)
+    result.Err(e) -> result.Err(e)
+  }
+}
+
+fn recover_markers(dir, names) {
+  let pending = list.member("launch", names)
+  let claimed = list.member("claimed", names)
+  let revoked = list.member("revoked", names)
+  if claimed || (pending && revoked) { result.Ok(false) }
+  else if revoked { result.Ok(true) }
+  else if pending {
+    match revoke(dir) {
+      result.Ok(_) -> result.Ok(true)
+      result.Err(e) -> match fs.list_dir(dir) {
+        result.Ok(after) ->
+          if list.member("claimed", after) && !list.member("launch", after) && !list.member("revoked", after) {
+            result.Ok(false)
+          } else { result.Err(e) }
+        result.Err(_) -> result.Err(e)
+      }
+    }
+  } else { result.Ok(false) }
+}

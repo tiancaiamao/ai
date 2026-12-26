@@ -1,0 +1,173 @@
+import "ai6:src/task_clock" as clock
+import "ai6:src/task_worker" as worker
+import "ai6:modules/tools/task_launch" as launch
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/io" as io
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn ok(reply) {
+  match reply { result.Ok(_) -> true; result.Err(e) -> { print(e); false } }
+}
+
+fn setup(base, name, meta) {
+  let dir = path.join(base, name)
+  let made = ok(launch.reserve_task_dir(dir)) && ok(fs.write_sync(path.join(dir, "meta.json"), meta)) &&
+    ok(fs.write_sync(path.join(dir, "launch"), ""))
+  let _ = harness.finish("task worker fixture", harness.check(name, made))
+  dir
+}
+
+fn clean(dir) {
+  let _ = fs.remove(path.join(dir, "result.json"))
+  let _ = fs.remove(path.join(dir, "output.log"))
+  let _ = fs.remove(path.join(dir, "claimed"))
+  let _ = fs.remove(path.join(dir, "launch"))
+  let _ = fs.remove(path.join(dir, "owner.lock"))
+  let _ = fs.remove(path.join(dir, "route.lock"))
+  let _ = fs.remove(path.join(dir, "meta.json"))
+  let _ = fs.remove(path.join(dir, "cancel"))
+  let _ = fs.remove(path.join(dir, "once"))
+  let _ = fs.remove(path.join(dir, "redirected"))
+  fs.remove(dir)
+}
+
+fn puts(dir, status, code) {
+  match launch.read_result(dir) {
+    result.Ok(launch.Recorded(got, row)) -> {
+      let stored = json.object_get(row, "exit_code")
+      let same_code = if null?(code) { null?(stored) } else { json.is_int(stored) && json.int_value(stored) == code }
+      got == status && same_code && json.is_string(json.object_get(row, "finished_at"))
+    }
+    _ -> false
+  }
+}
+
+fn shell(base) {
+  let dir = setup(base, "shell", "{}")
+  // 固定的测试路径由临时目录生成，不含 shell 元字符。
+  let source = "cd '" <> dir <> "'; printf '%s' 'a | b' | tr a-z A-Z >redirected; " <>
+    "printf 'one\\n' >>once; printf x | head -c 0; " <>
+    "awk 'BEGIN {for(i=0;i<70000;i++) printf \"x\"}'; printf '尾部'; printf 'stderr' >&2; exit 137"
+  let ran = ok(worker.run(dir, source))
+  let twice = match worker.run(dir, source) { result.Ok(_) -> true; _ -> false }
+  let output = file.read(path.join(dir, "output.log"))
+  let failed = harness.check("ordinary exit 137 is not a signal", ran && puts(dir, "exited", 137)) +
+    harness.check("shell redirects normally and is never replayed", !twice &&
+      file.read(path.join(dir, "redirected")) == "A | B" && file.read(path.join(dir, "once")) == "one\n") +
+    harness.check("bounded merged tail preserves final output", match output {
+      nil -> false
+      text -> str.length(text) <= 65536 && str.length(text) >= 64000 &&
+        str.substr(text, str.length(text) - str.length("尾部stderr"), str.length("尾部stderr")) == "尾部stderr"
+    })
+  let _ = clean(dir)
+  failed
+}
+
+fn signaled(base) {
+  let dir = setup(base, "signal", "{}")
+  let ran = ok(worker.run(dir, "kill -KILL $$"))
+  let reason = match launch.read_result(dir) {
+    result.Ok(launch.Recorded(_, row)) -> json.string_value(json.object_get(row, "reason"))
+    _ -> ""
+  }
+  let failed = harness.check("actual SIGKILL has no shell exit code", ran && puts(dir, "exited", nil) && reason == "signal 9")
+  let _ = clean(dir)
+  failed
+}
+
+fn expired(base) {
+  let dir = setup(base, "expired", "{\"deadline\":\"2000-01-01T08:00:00.125+08:00\"}")
+  let ran = ok(worker.run(dir, "printf oops > '" <> path.join(dir, "once") <> "'"))
+  let failed = harness.check("expired intent never runs", ran && puts(dir, "timed_out", nil) &&
+    file.read(path.join(dir, "once")) == nil)
+  let _ = clean(dir)
+  failed
+}
+
+fn cancel_after_start(dir, end) {
+  if file.read(path.join(dir, "once")) == "ready" {
+    fs.write_sync(path.join(dir, "cancel"), "")
+  } else if time.monotonic_ms() >= end {
+    result.Err("shell did not start")
+  } else {
+    let _ = time.sleep(20)
+    cancel_after_start(dir, end)
+  }
+}
+
+fn cancel(base) {
+  let dir = setup(base, "cancel", "{}")
+  let caller = self()
+  let _ = spawn(fn { send(caller, cancel_after_start(dir, time.monotonic_ms() + 3000)) })
+  let start = time.monotonic_ms()
+  let ran = ok(worker.run(dir, "trap '' TERM; exec >&- 2>&-; printf ready > '" <>
+    path.join(dir, "once") <> "'; exec /bin/sleep 8"))
+  let asked = receive { reply -> ok(reply) }
+  let failed = harness.check("cancel works after EOF and escalates TERM", asked && ran &&
+    puts(dir, "cancelled", nil) && time.monotonic_ms() - start < 5000)
+  let _ = clean(dir)
+  failed
+}
+
+fn launch_offline(ta, image, dir, mode) {
+  let deadline = if mode == "deadline" {
+    "{\"deadline\":\"" <> clock.timestamp_from_ms(time.now_ms() + 3000) <> "\"}"
+  } else { "{}" }
+  let made = setup(path.dirname(dir), path.basename(dir), deadline)
+  let source = if mode == "input" {
+    "i=0; while [ ! -f go ] && [ \"$i\" -lt 400 ]; do i=$((i+1)); sleep .025; done; " <>
+    "test -f go && test \"$PWD\" = '" <> made <> "' && " <>
+    "test \"$AI6_TASK_TEST_ENV\" = 'inherited value' && exec /usr/bin/cksum"
+  } else {
+    "trap '' TERM; printf ready >ready; exec >&- 2>&-; exec /bin/sleep 12"
+  }
+  let input_mode = if mode == "input" { "stdin" } else { "no-stdin" }
+  let args = ["-q", image, input_mode, made, source]
+  let launched = if mode == "input" {
+    match process.launch_detached_stdin(ta, args, made) {
+      result.Err(e) -> ok(result.Err(e))
+      result.Ok(writer) -> {
+        let written = match io.write_after(writer, "private test input!\n", 1000) {
+          result.Ok(20) -> true
+          _ -> false
+        }
+        match io.close(writer) { result.Ok(_) -> written; _ -> false }
+      }
+    }
+  } else { ok(process.launch_detached(ta, args, made)) }
+  harness.finish("offline launch", harness.check("launcher handed off before terminal result", launched))
+}
+
+fn verify_offline(dir, mode) {
+  let expected = if mode == "input" {
+    puts(dir, "exited", 0) && file.read(path.join(dir, "output.log")) == "4158624869 20\n"
+  } else {
+    puts(dir, "timed_out", nil) && file.read(path.join(dir, "ready")) == "ready"
+  }
+  harness.finish("offline task", harness.check("worker finished after launcher exit: " <> mode, expected))
+}
+
+fn suite() {
+  let base = "/tmp/ai6-task-worker-" <> str.from_int(time.now_ms()) <> "-" <> str.from_int(time.monotonic_ms())
+  let _ = harness.finish("task worker fixture", harness.check("private test root", ok(launch.reserve_task_dir(base))))
+  let failed = shell(base) + signaled(base) + expired(base) + cancel(base)
+  let _ = fs.remove(base)
+  harness.finish("task worker", failed)
+}
+
+fn main() {
+  match os.args() {
+    [_] -> suite()
+    [_, "launch", tavm, image, dir, mode] -> launch_offline(tavm, image, dir, mode)
+    [_, "verify", dir, mode] -> verify_offline(dir, mode)
+    _ -> os.exit(2)
+  }
+}

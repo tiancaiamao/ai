@@ -18,6 +18,12 @@ on:
       - 'pkg/app/rpc_*.go'
       - 'pkg/app/tool_batch_test.go'
       - 'cmd/ai/*.go'
+      - '6/modules/tools/task_launch.ta'
+      - '6/src/deps.ta'
+      - '6/src/task_*.ta'
+      - '6/tests/task_launch_test.ta'
+      - '6/tests/task_worker*'
+      - '6/tinyactor.*'
       - '.github/workflows/managed-shell.yml'
 
 jobs:
@@ -38,3 +44,102 @@ jobs:
       - run: go test -race ./pkg/tasks -count=1 -timeout=30s
       - run: go test -race -tags managed_bash_dogfood ./pkg/tools ./pkg/app ./pkg/agent ./pkg/context ./pkg/protocol ./pkg/session ./pkg/transport ./subcommand/send ./subcommand/run -run '^(TestManaged|TestTask|TestWaitDuration|TestToolBatch|TestWhitelist|TestRegistry_AllInRegistrationOrder|TestACP|TestHub|TestSend|TestWatch|TestQuitAfterTimeout)' -count=1 -timeout=60s
       - run: go build -tags managed_bash_dogfood ./cmd/ai
+
+  task-store-interop:
+    name: Go/TA task store (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - uses: actions/checkout@v4
+        with:
+          repository: tiancaiamao/tinyactor
+          ref: main
+          fetch-depth: 0
+          path: tinyactor
+      - name: Build and install pinned TinyActor
+        run: |
+          sha=$(awk '$1 == "tinyactor" { print $4 }' 6/tinyactor.lock)
+          test -n "$sha"
+          git -C tinyactor checkout --detach "$sha"
+          make -C tinyactor
+          make -C tinyactor install PREFIX="$GITHUB_WORKSPACE/ta-home"
+          make -C 6 vendor TINYACTOR_HOME="$GITHUB_WORKSPACE/ta-home"
+      - name: Check task records and registry lock across runtimes
+        env:
+          AI_TEST_TINYACTOR: ${{ github.workspace }}/ta-home/tinyactor
+        run: |
+          go test -race ./pkg/tasks -run '^TestLaunchInterop$' -count=1 -timeout=45s
+      - name: Run TA capacity and recovery tests
+        env:
+          TINYACTOR_HOME: ${{ github.workspace }}/ta-home
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && ! command -v gtimeout >/dev/null && ! command -v timeout >/dev/null; then
+            brew install coreutils
+          fi
+          make -C 6 test-module M=task_launch
+
+  task-worker-preview:
+    name: TA detached worker preview (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: tiancaiamao/tinyactor
+          ref: main
+          fetch-depth: 0
+          path: tinyactor-worker-preview
+          persist-credentials: false
+      # Draft-only: exercise the exact pending upstream patches without changing
+      # the production lock. Replace this setup with the pinned toolchain once
+      # the dependencies land on TinyActor main.
+      - name: Build worker preview toolchain
+        run: |
+          git -C tinyactor-worker-preview fetch origin refs/pull/682/head refs/pull/684/head refs/pull/685/head refs/pull/686/head
+          git -C tinyactor-worker-preview checkout --detach 0dc50afbc3234995e04295986dc92c19f6965503
+          git -C tinyactor-worker-preview -c user.name=CI -c user.email=ci@example.invalid cherry-pick \
+            11865c9281952c2f9e320edf661e203d0657ef0d
+          # Keep the stdin branch's spawn headers and module table shape; the
+          # two wait-group functions must then be registered in that table.
+          git -C tinyactor-worker-preview -c user.name=CI -c user.email=ci@example.invalid cherry-pick -X ours \
+            6395ca3b35bcaa01d80a96e2dd4763a0485ab365 \
+            564be6f5ae37f65828b360dd9f43949df51a3711
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = Path('tinyactor-worker-preview/lib/process.c')
+          text = source.read_text()
+          row = '    {"raw_wait", process_raw_wait, 1},\n'
+          assert text.count(row) == 1
+          assert '{"raw_wait_group",' not in text and '{"raw_exited",' not in text
+          source.write_text(text.replace(row, row +
+              '    {"raw_wait_group", process_raw_wait_group, 1},\n'
+              '    {"raw_exited", process_raw_exited, 1},\n'))
+          PY
+          make -C tinyactor-worker-preview -j4 install PREFIX="$GITHUB_WORKSPACE/ta-worker-home"
+          mkdir -p 6/vendor
+          ln -s "$GITHUB_WORKSPACE/6" 6/vendor/ai6
+          ln -s "$GITHUB_WORKSPACE/ta-worker-home" 6/vendor/tinyactor
+      - name: Run worker tests and offline entry point
+        working-directory: 6
+        env:
+          NWORKERS: '1'
+          TA_ACTOR_HEAP: '134217728'
+        run: |
+          vendor/tinyactor/tinyactor run tests/task_worker_preview.ta
+          sh tests/task_worker_offline.sh
+          vendor/tinyactor/tinyactor build src/main.ta "$RUNNER_TEMP/ai6.tabc"

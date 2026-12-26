@@ -1,0 +1,239 @@
+// 私有 worker 的实进程适配器；会话和默认 bash 路径不调用它。
+import "ai6:modules/tools/task_launch" as launch
+import "ai6:src/task_clock" as clock
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/io" as io
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/net" as net
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+const TAIL_LIMIT = 65536
+const POLL_MS = 25
+const GRACE_MS = 100
+
+fn numeric(text, from, len) { str.to_int(str.substr(text, from, len)) }
+
+// 意图已校验 RFC3339Nano。墙钟精度为毫秒，亚毫秒向上取整。
+fn deadline_ms(meta) {
+  match json.object_get(meta, "deadline") {
+    json.JStr(s) -> {
+      let len = str.length(s)
+      let utc = str.char_at(s, len - 1) == 'Z'
+      let zone = if utc { len - 1 } else { len - 6 }
+      let offset = if utc { 0 } else {
+        let sign = if str.char_at(s, zone) == '-' { -1 } else { 1 }
+        sign * (numeric(s, zone + 1, 2) * 3600 + numeric(s, zone + 4, 2) * 60)
+      }
+      let days = clock.days_from_civil(numeric(s, 0, 4), numeric(s, 5, 2), numeric(s, 8, 2))
+      let seconds = days * 86400 + numeric(s, 11, 2) * 3600 + numeric(s, 14, 2) * 60 + numeric(s, 17, 2)
+      let nanos = if zone == 19 { 0 } else {
+        numeric(str.pad_end(str.substr(s, 20, zone - 20), 9, '0'), 0, 9)
+      }
+      json.JInt((seconds - offset) * 1000 + (nanos + 999999) / 1000000)
+    }
+    _ -> json.JNull
+  }
+}
+
+fn stop_requested(dir, deadline) {
+  let due = match deadline { json.JInt(ms) -> time.now_ms() >= ms; _ -> false }
+  if due { result.Ok("timed_out") } else {
+    match fs.list_dir(dir) {
+      result.Err(e) -> result.Err("cannot inspect cancel marker: " <> e)
+      result.Ok(names) -> result.Ok(if list.member("cancel", names) { "cancelled" } else { "" })
+    }
+  }
+}
+
+fn terminal(status, code, reason) {
+  let fields = [dict.Entry("status", json.JStr(status)), dict.Entry("finished_at", json.JStr(clock.timestamp_from_ms(time.now_ms())))]
+  let with_code = match code { json.JInt(_) -> cons(dict.Entry("exit_code", code), fields); _ -> fields }
+  result.Ok(json.JObj(dict.str_from_list(if reason == "" { with_code } else {
+    cons(dict.Entry("reason", json.JStr(reason)), with_code)
+  })))
+}
+
+// 原始尾部保留字节；写入时跳过被截断的 UTF-8 续字节。
+fn rune_start(text, i) {
+  if i >= str.length(text) { i } else {
+    let b = str.char_at(text, i)
+    if b >= 128 && b < 192 { rune_start(text, i + 1) } else { i }
+  }
+}
+
+fn add_tail(tail, chunk) {
+  let s = tail <> chunk
+  let n = str.length(s)
+  if n <= TAIL_LIMIT { s } else { str.substr(s, n - TAIL_LIMIT, TAIL_LIMIT) }
+}
+
+fn write_tail(log, tail) {
+  let start = rune_start(tail, 0)
+  fs.write_sync(log, str.substr(tail, start, str.length(tail) - start))
+}
+
+type Output { Output(tail : String, ended : Bool, error : String, flushed : Int) }
+
+fn collect(p, output, wait_ms) {
+  match output { Output(tail, ended, err, last) -> if ended {
+    let _ = time.sleep(wait_ms)
+    output
+  } else {
+    match net.read_timeout(process.stdout_r(p), 4096, wait_ms) {
+      'timeout -> output
+      'eof -> Output(tail, true, err, last)
+      -1 -> Output(tail, true, "cannot read command output", last)
+      nil -> output
+      chunk -> Output(add_tail(tail, chunk), false, err, last)
+    }
+  } }
+}
+
+fn flush(log, output, force) {
+  match output { Output(tail, ended, err, last) -> {
+    let now = time.monotonic_ms()
+    if !force && now - last < 250 { output } else {
+      let issue = match write_tail(log, tail) {
+        result.Err(e) -> if err == "" { "cannot write command output: " <> e } else { err }
+        result.Ok(_) -> err
+      }
+      Output(tail, ended, issue, now)
+    }
+  } }
+}
+
+fn drain_until(p, output, until) {
+  let left = until - time.monotonic_ms()
+  if left <= 0 { output } else { drain_until(p, collect(p, output, left), until) }
+}
+
+fn finish(p, log, output, request) {
+  let _ = process.kill_tree(p, 15)
+  let after_term = drain_until(p, output, time.monotonic_ms() + GRACE_MS)
+  let killed = process.kill_tree(p, 9)
+  let after_kill = match after_term { Output(_, ended, _, _) -> if ended { after_term } else {
+    drain_until(p, after_term, time.monotonic_ms() + GRACE_MS)
+  } }
+  let issue = match flush(log, after_kill, true) { Output(_, _, e, _) -> e }
+  // 信号失败时只允许回收已退出的组长，不能在活进程上无限 wait。
+  let can_wait = killed == 0 || match process.exited(p) { result.Ok(true) -> true; _ -> false }
+  if !can_wait { result.Err("cannot terminate owned command group") } else {
+    match process.wait_group(p) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(status) -> match request {
+        result.Err(e) -> result.Err(e)
+        result.Ok(stop) -> if stop != "" { terminal(stop, json.JNull, issue) } else {
+          match status {
+            process.Exited(code) -> terminal("exited", json.JInt(code), issue)
+            process.Signaled(sig) -> {
+              let reason = "signal " <> str.from_int(sig)
+              terminal("exited", json.JNull, if issue == "" { reason } else { reason <> "; " <> issue })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+type Input { NoInput; PipeInput(io.Fd, String) }
+
+// 输入始终经匿名管道。每轮最多处理一块，写满时仍须排空输出并检查停止条件。
+fn pump(p, input) {
+  match input {
+    NoInput -> result.Ok(NoInput)
+    PipeInput(fd, pending) -> if pending != "" {
+      match net.write_timeout(process.stdin_w(p), pending, 1) {
+        'timeout -> result.Ok(input)
+        nil -> result.Ok(input)
+        -1 -> {
+          // 命令可正常提前关闭 stdin，例如 head 只读一行。
+          let _ = process.close_stdin(p)
+          result.Ok(NoInput)
+        }
+        n -> result.Ok(PipeInput(fd, str.substr(pending, n, str.length(pending) - n)))
+      }
+    } else {
+      match io.read_after(fd, 4096, 1) {
+        result.Err(io.IoTimedOut(_)) -> result.Ok(input)
+        result.Err(_) -> result.Err("cannot read approved task input")
+        result.Ok(value) -> match value {
+          option.Some(data) -> result.Ok(PipeInput(fd, data))
+          option.None -> {
+            let _ = process.close_stdin(p)
+            result.Ok(NoInput)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn running(p, dir, log, deadline, output, input) {
+  match process.exited(p) {
+    result.Err(e) -> finish(p, log, output, result.Err(e))
+    result.Ok(true) -> finish(p, log, output, result.Ok(""))
+    result.Ok(false) -> match stop_requested(dir, deadline) {
+      result.Ok(stop) -> if stop == "" {
+        match pump(p, input) {
+          result.Err(e) -> finish(p, log, output, result.Err(e))
+          result.Ok(next) -> running(p, dir, log, deadline, flush(log, collect(p, output, POLL_MS), false), next)
+        }
+      } else { finish(p, log, output, result.Ok(stop)) }
+      result.Err(e) -> finish(p, log, output, result.Err(e))
+    }
+  }
+}
+
+fn execute(dir, source, meta, input) {
+  let log = path.join(dir, "output.log")
+  let deadline = deadline_ms(meta)
+  match fs.write_sync(log, "") {
+    result.Err(e) -> terminal("start_failed", json.JNull, e)
+    result.Ok(_) -> match stop_requested(dir, deadline) {
+      result.Err(e) -> terminal("start_failed", json.JNull, e)
+      result.Ok("") -> {
+        // 外层脚本固定，只合并继承的输出并 exec；用户文本从单个参数传给内层 shell。
+        let script = match input {
+          NoInput -> "exec /bin/sh -c \"$1\" </dev/null 2>&1"
+          PipeInput(_, _) -> "exec /bin/sh -c \"$1\" 2>&1"
+        }
+        match process.run("/bin/sh", ["-c", script, "task-shell", source]) {
+          result.Err(e) -> terminal("start_failed", json.JNull, e)
+          result.Ok(p) -> {
+            let _ = match input { NoInput -> process.close_stdin(p); _ -> 0 }
+            running(p, dir, log, deadline, Output("", false, "", time.monotonic_ms()), input)
+          }
+        }
+      }
+      result.Ok(stop) -> terminal(stop, json.JNull, "")
+    }
+  }
+}
+
+fn run_with(dir, source, input) {
+  if str.char_at(dir, 0) != '/' { result.Err("task directory must be absolute") } else {
+    launch.run_worker(dir, fn(meta) { execute(dir, source, meta, input) })
+  }
+}
+
+pub fn run(dir, source) { run_with(dir, source, NoInput) }
+
+// 专供独立 worker：接管启动时交付的匿名管道，不读取 harness 的 ACP stdin。
+pub fn run_from_stdin(dir, source) {
+  match io.from_fd(0) {
+    result.Err(_) -> result.Err("cannot open approved task input")
+    result.Ok(fd) -> {
+      let outcome = run_with(dir, source, PipeInput(fd, ""))
+      let _ = io.close(fd)
+      outcome
+    }
+  }
+}

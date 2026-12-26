@@ -1,0 +1,337 @@
+import "ai6:modules/tools/task_launch" as launch
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn ok(reply) {
+  match reply { result.Ok(_) -> true; result.Err(_) -> false }
+}
+
+type Outcome { Outcome(String, Bool) }
+
+fn contest(dir) {
+  let caller = self()
+  let claim = spawn(fn {
+    receive { "go" -> send(caller, Outcome("claim", ok(launch.claim(dir)))) }
+  })
+  let revoke = spawn(fn {
+    receive { "go" -> send(caller, Outcome("revoke", ok(launch.revoke(dir)))) }
+  })
+  let _ = send(claim, "go")
+  let _ = send(revoke, "go")
+  let first = receive { Outcome(_, won) -> won }
+  let second = receive { Outcome(_, won) -> won }
+  first != second
+}
+
+fn recovered(dir) {
+  match launch.recover_unused(dir) { result.Ok(true) -> true; _ -> false }
+}
+
+fn recover_ten(base, n) {
+  if n == 0 { true } else {
+    let dir = str.concat(base, str.concat("/unused-", str.from_int(n)))
+    let _ = fs.mkdir_p(dir)
+    let permit = str.concat(dir, "/launch")
+    let made = ok(fs.write_sync(permit, ""))
+    let first = recovered(dir)
+    let again = recovered(dir)
+    let late = ok(launch.claim(dir))
+    let _ = fs.remove(str.concat(dir, "/revoked"))
+    let _ = fs.remove(permit)
+    let _ = fs.remove(dir)
+    let rest = recover_ten(base, n - 1)
+    made && first && again && !late && rest
+  }
+}
+
+fn fixture(base, id, marker) {
+  let dir = str.concat(base, str.concat("/", id))
+  let _ = fs.mkdir_p(dir)
+  marker == "" || ok(fs.write_sync(str.concat(dir, str.concat("/", marker)), ""))
+}
+
+fn pending_id(n) {
+  str.concat("1000000000000000000000000000000", str.from_int(n - 1))
+}
+
+fn pending_reservations(base, n) {
+  if n == 0 { true } else {
+    fixture(base, pending_id(n), "launch") && pending_reservations(base, n - 1)
+  }
+}
+
+fn retained_revocations(base, n) {
+  if n == 0 { true } else {
+    let dir = str.concat(base, str.concat("/", pending_id(n)))
+    let retained = recovered(dir) && !ok(launch.claim(dir))
+    let _ = fs.remove(str.concat(dir, "/revoked"))
+    let _ = fs.remove(str.concat(dir, "/launch"))
+    let _ = fs.remove(dir)
+    retained_revocations(base, n - 1) && retained
+  }
+}
+
+const CLAIMED = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const UNKNOWN = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const FINISHED = "cccccccccccccccccccccccccccccccc"
+const INVALID = "dddddddddddddddddddddddddddddddd"
+
+fn active_is_expected(reply) {
+  match reply {
+    result.Ok(ids) -> list.length(ids) == 2 && list.member(CLAIMED, ids) && list.member(UNKNOWN, ids)
+    result.Err(_) -> false
+  }
+}
+
+fn recover_reservations(base) {
+  let root = str.concat(base, "/reservations")
+  let claimed = str.concat(root, str.concat("/", CLAIMED))
+  let unknown = str.concat(root, str.concat("/", UNKNOWN))
+  let finished = str.concat(root, str.concat("/", FINISHED))
+  let invalid = str.concat(root, str.concat("/", INVALID))
+  let lock_path = str.concat(root, "/.registry.lock")
+  let made = pending_reservations(root, 10) && fixture(root, CLAIMED, "claimed") &&
+    fixture(root, UNKNOWN, "") && fixture(root, FINISHED, "claimed") &&
+    ok(fs.write_sync(str.concat(unknown, "/result.json"), "{\"status\":\"unknown\"}")) &&
+    ok(fs.write_sync(str.concat(finished, "/result.json"), "{\"status\":\"exited\",\"exit_code\":7,\"finished_at\":\"2026-12-26T08:00:00Z\"}"))
+  let passed = match fs.try_lock(lock_path) {
+    result.Err(_) -> false
+    result.Ok(lock) -> {
+      let first = active_is_expected(launch.recover_active_reservations(root))
+      let again = active_is_expected(launch.recover_active_reservations(root))
+      let _ = fs.unlock(lock)
+      first && again
+    }
+  }
+  let retained = retained_revocations(root, 10)
+  let scan_failed = match fs.try_lock(lock_path) {
+    result.Err(_) -> false
+    result.Ok(lock) -> {
+      let not_dir = ok(fs.write_sync(invalid, "")) && !ok(launch.recover_active_reservations(root))
+      let _ = fs.remove(invalid)
+      let added = fixture(root, INVALID, "")
+      let malformed = ok(fs.write_sync(str.concat(invalid, "/result.json"), "{\"status\":\"running\"}")) &&
+        !ok(launch.recover_active_reservations(root))
+      let _ = fs.remove(str.concat(invalid, "/result.json"))
+      let _ = fs.remove(invalid)
+      let _ = fs.unlock(lock)
+      not_dir && added && malformed
+    }
+  }
+  let _ = fs.remove(str.concat(unknown, "/result.json"))
+  let _ = fs.remove(str.concat(finished, "/result.json"))
+  let _ = fs.remove(str.concat(finished, "/claimed"))
+  let _ = fs.remove(str.concat(claimed, "/claimed"))
+  let _ = fs.remove(claimed)
+  let _ = fs.remove(unknown)
+  let _ = fs.remove(finished)
+  let _ = fs.remove(lock_path)
+  let _ = fs.remove(root)
+  harness.expect_bool("recovery counts only claimed and unknown Go-compatible records", made && passed, true) +
+    harness.expect_bool("revoked directories remain and reject late claims", retained, true) +
+    harness.expect_bool("failed scan does not return partial capacity", scan_failed, true)
+}
+
+fn reserve(dir) {
+  let caller = self()
+  let first = spawn(fn { send(caller, Outcome("reserve", ok(launch.reserve_task_dir(dir)))) })
+  let second = spawn(fn { send(caller, Outcome("reserve", ok(launch.reserve_task_dir(dir)))) })
+  let a = receive { Outcome("reserve", won) -> won }
+  let b = receive { Outcome("reserve", won) -> won }
+  let private_mode = match process.run("/bin/sh", ["-c", "test -n \"$(/usr/bin/find \"$1\" -prune -type d -perm 700 -print)\"", "check-mode", dir]) {
+    result.Err(_) -> false
+    result.Ok(p) -> {
+      let code = process.wait(p)
+      let _ = process.close(p)
+      code == 0
+    }
+  }
+  let missing = ok(launch.reserve_task_dir(str.concat(dir, "/missing/task")))
+  let _ = fs.remove(dir)
+  harness.expect_bool("exactly one exclusive directory reservation", a != b, true) +
+    harness.expect_bool("reserved directory is private", private_mode, true) +
+    harness.expect_bool("reservation does not create missing parents", missing, false)
+}
+
+fn no_active(reply) {
+  match reply {
+    result.Ok(ids) -> list.length(ids) == 0
+    result.Err(e) -> { print(e); false }
+  }
+}
+
+fn rejects_record(root, file, text) {
+  ok(fs.write_sync(file, text)) && !ok(launch.recover_active_reservations(root))
+}
+
+fn result_fields(base) {
+  let root = str.concat(base, "/records")
+  let dir = str.concat(root, str.concat("/", FINISHED))
+  let file = str.concat(dir, "/result.json")
+  let made = fixture(root, FINISHED, "")
+  let exit_code = rejects_record(root, file, "{\"status\":\"exited\",\"exit_code\":\"7\"}")
+  let reason = rejects_record(root, file, "{\"status\":\"cancelled\",\"reason\":42}")
+  let time_type = rejects_record(root, file, "{\"status\":\"exited\",\"finished_at\":0}")
+  let time_value = rejects_record(root, file, "{\"status\":\"exited\",\"finished_at\":\"2026-02-29T08:00:00Z\"}")
+  let offset = ok(fs.write_sync(file, "{\"status\":\"exited\",\"exit_code\":null,\"reason\":null,\"finished_at\":\"2024-02-29T08:00:00.000000001+08:00\"}")) &&
+    no_active(launch.recover_active_reservations(root))
+  let _ = fs.remove(file)
+  let _ = fs.remove(dir)
+  let _ = fs.remove(root)
+  harness.expect_bool("malformed exit code stops recovery", made && exit_code, true) +
+    harness.expect_bool("malformed reason stops recovery", reason, true) +
+    harness.expect_bool("malformed finish time stops recovery", time_type && time_value, true) +
+    harness.expect_bool("Go offset and null optionals allow recovery", offset, true)
+}
+
+fn worker_fixture(dir) {
+  ok(launch.reserve_task_dir(dir)) && ok(fs.write_sync(str.concat(dir, "/launch"), ""))
+}
+
+fn worker_result(dir) {
+  match fs.try_lock(str.concat(dir, "/owner.lock")) {
+    result.Ok(unexpected) -> {
+      let _ = fs.unlock(unexpected)
+      result.Err("worker did not hold owner.lock")
+    }
+    result.Err(_) -> json.try_parse("{\"status\":\"exited\",\"exit_code\":7,\"finished_at\":\"2026-12-26T08:00:00Z\"}")
+  }
+}
+
+fn never_run(_) {
+  print("worker ran without owning the launch permit")
+  os.exit(1)
+  result.Err("unexpected worker execution")
+}
+
+fn worker_tests(base) {
+  let dir = str.concat(base, "/worker")
+  let made = worker_fixture(dir)
+  let meta = str.concat(dir, "/meta.json")
+  let run = fn(_) { worker_result(dir) }
+  let bad_intent = ok(fs.write_sync(meta, "[]")) && !ok(launch.run_worker(dir, run))
+  let fixed = ok(fs.write_sync(meta, "{\"call_id\":\"worker-call\"}"))
+  let blocked = match fs.try_lock(str.concat(dir, "/owner.lock")) {
+    result.Err(_) -> false
+    result.Ok(owner) -> {
+      let denied = !ok(launch.run_worker(dir, never_run))
+      let _ = fs.unlock(owner)
+      denied
+    }
+  }
+  let ran = ok(launch.run_worker(dir, run))
+  let denied_twice = !ok(launch.run_worker(dir, never_run))
+  let recorded = match launch.read_result(dir) {
+    result.Ok(launch.Recorded("exited", row)) -> json.int_value(json.object_get(row, "exit_code")) == 7
+    _ -> false
+  }
+  let late = str.concat(base, "/worker-revoked")
+  let revoked = worker_fixture(late) && ok(fs.write_sync(str.concat(late, "/meta.json"), "{}")) &&
+    ok(launch.revoke(late)) && !ok(launch.run_worker(late, never_run))
+  let mutdir = str.concat(base, "/worker-unverified")
+  let unverified = worker_fixture(mutdir) && ok(fs.write_sync(str.concat(mutdir, "/meta.json"), "{}")) &&
+    !ok(launch.run_worker(mutdir, fn(_) { result.Err("group closure not verified") })) && !recovered(mutdir)
+  harness.expect_bool("bad intent does not use the launch permit", made && bad_intent && fixed && ran, true) +
+    harness.expect_bool("owner blocks duplicate workers", blocked && denied_twice, true) +
+    harness.expect_bool("TA worker publishes terminal result", recorded, true) +
+    harness.expect_bool("revoked permit never runs", revoked, true) +
+    harness.expect_bool("unverified closure retains its reservation", unverified, true)
+}
+
+fn interop(args) {
+  let mode = list.nth(args, 1)
+  let root = list.nth(args, 2)
+  let finished = list.nth(args, 3)
+  let pending = list.nth(args, 4)
+  let lock_path = str.concat(root, "/.registry.lock")
+  if mode == "ta-publish" {
+    let dir = str.concat(root, str.concat("/", pending))
+    harness.finish("TA/Go worker interop", harness.expect_bool("TA publishes Go-compatible result",
+      ok(launch.run_worker(dir, fn(_) { worker_result(dir) })), true))
+  } else if mode == "go-lock-held" {
+    let blocked = match fs.try_lock(lock_path) {
+      result.Ok(lock) -> { let _ = fs.unlock(lock); false }
+      result.Err(_) -> true
+    }
+    harness.finish("Go/TA task interop", harness.expect_bool("Go owns the registry lock", blocked, true))
+  } else {
+    let stored = launch.read_result(str.concat(root, str.concat("/", finished)))
+    let correct_result = match stored {
+      result.Ok(launch.Recorded(status, row)) -> status == "exited" && json.int_value(json.object_get(row, "exit_code")) == 7
+      result.Err(e) -> { print(e); false }
+      _ -> false
+    }
+    let released = match fs.try_lock(lock_path) {
+      result.Err(_) -> false
+      result.Ok(lock) -> {
+        let first = launch.recover_active_reservations(root)
+        let again = launch.recover_active_reservations(root)
+        let _ = fs.unlock(lock)
+        no_active(first) && no_active(again)
+      }
+    }
+    let late = ok(launch.claim(str.concat(root, str.concat("/", pending))))
+    harness.finish("Go/TA task interop",
+      harness.expect_bool("TA reads Go worker's exit status", correct_result, true) +
+      harness.expect_bool("TA releases only terminal or revoked reservations", released, true) +
+      harness.expect_bool("Go permit stays revoked", late, false))
+  }
+}
+
+fn main() {
+  let args = os.args()
+  if list.length(args) == 5 { interop(args) } else { run_local() }
+}
+
+fn run_local() {
+  let base = str.concat("tests/tmp/permit-", str.from_int(time.monotonic_ms()))
+  let late = str.concat(base, "/late")
+  let race = str.concat(base, "/race")
+  let _ = fs.mkdir_p(late)
+  let _ = fs.mkdir_p(race)
+  let pending = fs.write_sync(str.concat(late, "/launch"), "")
+  let revoked = launch.revoke(late)
+  let late_claim = launch.claim(late)
+  let racing = fs.write_sync(str.concat(race, "/launch"), "")
+  let one_winner = contest(race)
+  let missing = str.concat(base, "/missing")
+  let claimed = str.concat(base, "/already-claimed")
+  let _ = fs.mkdir_p(missing)
+  let _ = fs.mkdir_p(claimed)
+  let made_claimed = ok(fs.write_sync(str.concat(claimed, "/launch"), "")) && ok(launch.claim(claimed))
+  let ten = recover_ten(base, 10)
+  let conflict = str.concat(base, "/conflict")
+  let _ = fs.mkdir_p(conflict)
+  let both = ok(fs.write_sync(str.concat(conflict, "/launch"), "")) &&
+    ok(fs.write_sync(str.concat(conflict, "/revoked"), ""))
+  let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) + worker_tests(base) +
+    harness.expect_bool("permit fixtures created", ok(pending) && ok(racing), true) +
+    harness.expect_bool("recovery revokes unused permit", ok(revoked), true) +
+    harness.expect_bool("late launcher cannot claim", ok(late_claim), false) +
+    harness.expect_bool("exactly one claim or revoke wins", one_winner, true) +
+    harness.expect_bool("ten unused permits stay releasable after retry", ten, true) +
+    harness.expect_bool("claimed permit is not releasable", made_claimed && !recovered(claimed), true) +
+    harness.expect_bool("missing permit is not releasable", !recovered(missing), true) +
+    harness.expect_bool("conflicting permits are not releasable", both && !recovered(conflict), true) +
+    harness.expect_bool("unreadable directory returns an error", !ok(launch.recover_unused(str.concat(base, "/absent"))), true)
+  let _ = fs.remove(str.concat(conflict, "/launch"))
+  let _ = fs.remove(str.concat(conflict, "/revoked"))
+  let _ = fs.remove(conflict)
+  let _ = fs.remove(str.concat(claimed, "/claimed"))
+  let _ = fs.remove(claimed)
+  let _ = fs.remove(missing)
+  let _ = fs.remove(str.concat(late, "/revoked"))
+  let _ = fs.remove(str.concat(race, "/claimed"))
+  let _ = fs.remove(str.concat(race, "/revoked"))
+  let _ = fs.remove(late)
+  let _ = fs.remove(race)
+  let _ = fs.remove(base)
+  harness.finish("task launch", failed)
+}

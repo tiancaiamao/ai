@@ -26,6 +26,8 @@
 | S12 | **大文件只从尾部加载**：加载不得读取整个 `messages.jsonl`；从文件末尾以 256KB 窗口向后扫描，找最后一次 `compaction` entry，只重建「快照 + 其后的 entry」。 | `pkg/session/lazy.go:102-273` |
 | S13 | **工具启动前确认落盘**：完整且有序的 assistant 工具调用批次以一条普通消息追加，所有 worker 等待成功确认。失败结束 turn，不发布被拒绝的批次、不启动任何调用。按调用 ID 保留已提交结果，从压缩可见历史中按原顺序补齐缺失结果，标记结果未知，绝不重跑。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery) |
 | S14 | **会话 turn 独占**：Go 和 TA 共用非阻塞 `messages.jsonl.turn.lock`；从刷新和修复 WAL 持有到 turn 持久化结束。独立手工/idle 压缩在锁内刷新 WAL，写入确认后才发布摘要上下文和成功结果。竞争失败不切会话、不修复历史；`/new` 被拒绝时保留原会话；纯历史读取不做修复。释放时不删除锁文件。 | `pkg/session/turn.go`、`modules/session/actor.ta` |
+| S15 | **许可只用一次**：任务目录以不同的 ID 独占创建；共享 `tasks/.registry.lock` 下回收名额。`launch` 只允许 rename 成 `claimed` 或 `revoked` 一次；恢复保留撤销标记，迟到 worker 不执行。worker 在持有 `owner.lock` 时读取意图并认领许可，启动失败或确认收尾后才可在 `route.lock` 下原子发布终态。仅解码通过的终态释放名额；结果的退出码、原因及完成时间必须符合 Go 写入的类型和 RFC3339Nano 格式，缺失及 `null` 保持可选字段的语义。无许可或标记矛盾且无终态的记录保守占用名额。目录或记录读取失败不得用部分扫描结果启动新任务。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/registry.go`、`pkg/tasks/launch.go`、`pkg/tasks/worker.go` |
+| S16 | **收尾后才发布退出事实**：独立 TA worker 以自有句柄启动一个独立命令组，整个命令作为一次 `/bin/sh -c` 的单个参数。观察 shell 退出但不回收组长；属主向该组发送 TERM、必要时升级 KILL，回收后只做存在性探测。仅在组已消失时才发布终态；普通 `exit 137` 不是 SIGKILL。已启动后的错误若无法确认收尾，保留名额且不重跑。输出 EOF 不是完成信号，最终排空有时间界限。带输入的独立启动只将匿名管道传给命令的 stdin；启动 VM 可在写完并关闭管道后退出。 | [#558 设计 §2](../../../docs/design-bash-task-lifecycle.md#2-shell-execution-boundary) |
 
 ## 2. 目录布局（磁盘现实，非示意）
 
