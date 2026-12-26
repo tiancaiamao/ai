@@ -1213,10 +1213,10 @@ fn deps_with_failing_compact(ff, input) {
   match fake_agent.deps(ff, input) {
     types.Deps(llmS, toolE, ctxB, _, decideF, walA, traceE, nowF, idF,
       model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
-      toolSpecs, identF, lookupF) ->
+      toolSpecs, identF, lookupF, journal) ->
       types.Deps(llmS, toolE, ctxB, failing_compact, decideF, walA, traceE, nowF, idF,
         model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
-        toolSpecs, identF, lookupF)
+        toolSpecs, identF, lookupF, types.no_turn_journal)
   }
 }
 
@@ -1362,7 +1362,9 @@ fn main() {
     run_vector("tests/vectors/agent/tool-loop.json") +
     run_vector("tests/vectors/agent/tool-call-fragments.json") +
     run_vector("tests/vectors/agent/tool-call-fragments-multi.json") +
-    run_vector("tests/vectors/agent/tool-concurrent.json") +
+        run_vector("tests/vectors/agent/tool-concurrent.json") +
+        run_vector("tests/vectors/agent/tool-result-wal-failure.json") +
+    run_vector("tests/vectors/agent/tool-batch-wal-failure.json") +
     run_vector("tests/vectors/agent/malformed-tool-args.json") +
     run_vector("tests/vectors/agent/unknown-tool.json") +
         run_vector("tests/vectors/agent/single-turn-end.json") +

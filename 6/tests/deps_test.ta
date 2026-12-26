@@ -1208,9 +1208,9 @@ fn f3a_base_deps(model, system, cfg, stream) {
       tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
     cfg, fn(_) { 0 },
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
-      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { 0 }, 0),
+      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" })
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
 }
 
 fn f3a_spec(stream, sid_fn, prefix_cache, ask_ctx, seed) {
@@ -1391,9 +1391,9 @@ fn f3a_trace_deps(model, system, cfg, stream, collector) {
       tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
     cfg, fn(_) { 0 },
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
-      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { 0 }, 0),
+      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" })
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
 }
 
 fn f3a_ask_trace_vector() {
@@ -1797,7 +1797,8 @@ fn f3b_real_config(rec, msgs) {
               json.string_value(json.object_get(fields, "source")))))))
         },
         fn(semantic) {
-          f3b_note(rec, "wal", json.string_value(json.object_get(semantic, "op")))
+          let _ = f3b_note(rec, "wal", json.string_value(json.object_get(semantic, "op")))
+          result.Ok(0)
         },
         fn(_) { 0 })
     },
@@ -1889,7 +1890,7 @@ fn f3c_flag_vector(exp) {
   let boundary = f3c_decide_name(decide(0, 0, cfg))
   let after = f3c_decide_name(decide(0, 0, cfg))
   let want = json.object_get(exp, "flag_boundary")
-  let reply = f3c_reply_text(deps.cmd_compact_manual(d, askCtx, fn() { true }, flag,
+  let reply = f3c_reply_text(deps.cmd_compact_manual(d, nil, fn() { true }, flag,
     fn(_) { 0 }, fn(_) { 0 }))
   // 命令置位后，下一次边界必须强制压缩；不被上一次消费的 flag 影响。
   let set_by_command = f3c_decide_name(decide(0, 0, cfg))
@@ -1898,6 +1899,71 @@ fn f3c_flag_vector(exp) {
   harness.expect_str("F3c queued reply", reply, js(exp, "queued_reply", "")) +
   // 手工 flag 投 ForceManual（trigger/auto 与自动路径区分，issue #518）。
   harness.expect_str("F3c command sets queued flag", set_by_command, "force-manual")
+}
+
+fn f3c_compact_refuses_live_turn() {
+  let sid = "compact-busy"
+  let home = "/home/compact-busy"
+  let hfs = fake_session.new_fs(dict.str_new(), nil)
+  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
+    fn() { sid }, fn() { "e1" }, fake_session.fs(hfs), fn() { home },
+    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
+  let store = session_actor.new(sd)
+  let rival = session_actor.new(sd)
+  let _ = session_actor.activate(rival, sid, true)
+  let model = f3a_model("m", 10000, false)
+  let d = f3a_base_deps(model, "BASE", f3a_budget(10000), f3a_stream(nil))
+  let events = f3b_recorder()
+  let reply = deps.cmd_compact_manual(d, store, fn() { false }, deps.compact_flag_new(),
+    fn(_) { f3b_note(events, "compact", "hydrate"); 0 },
+    fn(_) { f3b_note(events, "compact", "event"); 0 })
+  let _ = session_actor.end_turn(rival)
+  harness.expect_bool("F3c active WAL owner rejects manual compaction",
+    str.index_of(f3c_reply_text(reply), "busy") >= 0, true) +
+    harness.expect_int("F3c rejected compaction emits no events", list.length(f3b_calls(events)), 0)
+}
+
+fn new_session_refuses_active_turn() {
+  let home = "/home/new-busy"
+  let sid = "new-busy"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let store = rr_store(ff, home, sid, rr_id_gen("entry-"))
+  let sid_box = deps.sid_box_new(sid)
+  let model = f3a_model("m", 10000, false)
+  let compactor = config.Compactor(1000, 20000, 16384, 0, "", 0, true)
+  let role = config.Role("default", "", "", dict.str_new(), nil, nil, "")
+  let cfg = config.Config(model, "medium", compactor,
+    config.Concurrency(4, 60), config.ToolOutput(1000), config.Log("", ""),
+    cons(model, nil), nil, role, "", "", nil)
+  let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
+    sid_box, w81_agent_new(), deps.server_ref_new(w81_server_new()), nil,
+    fn() { "next" }, "", nil, fn() { false },
+    nil, fn(_) { 0 }, fn(_) { 0 }, fn() { home }, env_lib.box_new(), nil,
+    fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
+  let _ = session_actor.activate(store, sid, true)
+  let reply = commands.run(cdeps, "/new")
+  let _ = session_actor.end_turn(store)
+  harness.expect_bool("/new rejects active turn", match reply {
+    commands.Fail(text) -> str.index_of(text, "busy") >= 0
+    _ -> false
+  }, true) + harness.expect_str("/new leaves sid unchanged", deps.sid_box_get(sid_box), sid)
+}
+
+fn f3c_compaction_append_failure() {
+  let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
+  let stream = f3a_probe_stream(probe)
+  let d = w6g_prod_deps(probe, stream, 20000)
+  let msgs = w6g_messages(60)
+  let out = f3b_recorder()
+  let append = fn(_) { let _ = f3b_note(out, "wal", "rejected"); result.Err("disk full") }
+  let manual = deps.manual_compact_with(d, msgs, fn(_) { 0 }, append)
+  let idle = deps.idle_compact_with(d, msgs, fn(_) { 0 }, append, fn(_) { 0 })
+  harness.expect_list_str("independent compaction attempts both WAL writes",
+    f3b_calls(out), ["wal|rejected", "wal|rejected"]) +
+  harness.expect_str("manual compaction reports WAL failure", w6g_kind(w6g_result_parts(manual)),
+    "persist compaction: disk full") +
+  harness.expect_str("idle compaction reports WAL failure", w6g_kind(w6g_result_parts(idle)),
+    "persist compaction: disk full")
 }
 
 fn f3c_auto_off_vector(exp) {
@@ -1960,7 +2026,7 @@ fn f3c_manual_compact_vector(success, exp) {
   let _ = deps.deps_ctx_tokens(d)(msgs)
   let res = deps.manual_compact_with(d, msgs,
     fn(event) { let _ = f3b_note(rec, "trace", f3c_trace_detail(event)); 0 },
-    fn(_entry) { f3b_note(rec, "wal", "compaction") })
+    fn(_entry) { let _ = f3b_note(rec, "wal", "compaction"); result.Ok(0) })
   let calls = f3b_calls(rec)
   let traces = list.filter(fn(s) { common.starts_with(s, "trace|") }, calls)
   let wals = list.filter(fn(s) { common.starts_with(s, "wal|") }, calls)
@@ -2063,9 +2129,9 @@ fn w6g_base_deps(model, system, cfg, stream, emit) {
       tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
     cfg, fn(_) { 0 },
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
-      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { 0 }, 0),
+      fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" })
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
 }
 
 fn w6g_pair(i) {
@@ -2296,11 +2362,14 @@ fn w6g_manual_archive_vector() {
   let store = session_actor.new(sd)
   let captured = w6g_semantic_new()
   let r = deps.manual_compact_with(d, msgs, fn(_) { 0 }, fn(semantic) {
-    let _ = session_actor.append_compaction(store, js(semantic, "summary", ""),
+    let reply = session_actor.append_compaction(store, js(semantic, "summary", ""),
       json.JArr(nil), json.object_get(semantic, "archived"),
       json.int_value(json.object_get(semantic, "tokensBefore")))
     let _ = send(captured, W6gSemanticMsg(semantic))
-    0
+    match reply {
+      session_actor.Appended(seq, _) -> result.Ok(seq)
+      _ -> result.Err("append failed")
+    }
   })
   let semantics = w6g_semantics(captured)
   let semantic = if null?(semantics) { json.JNull } else { car(semantics) }
@@ -2376,13 +2445,13 @@ fn w11_compaction_phase_vector() {
   // idle 路：idle_compact_with 换发 idle_trace_event（同一 compact ctx）。
   let idleCol = w6g_trace_new()
   let ri = w6g_result_parts(deps.idle_compact_with(d, w6g_messages(60),
-    fn(event) { let _ = send(idleCol, W6gTraceMsg(event)); 0 }, fn(_) { 0 }, fn(_) { 0 }))
+    fn(event) { let _ = send(idleCol, W6gTraceMsg(event)); 0 }, fn(_) { result.Ok(0) }, fn(_) { 0 }))
   let idleEvents = w6g_trace_events(idleCol)
 
   // manual 路：manual_compact_with 换发 manual_trace_event（同一 compact ctx）。
   let manCol = w6g_trace_new()
   let rm = w6g_result_parts(deps.manual_compact_with(d, w6g_messages(60),
-    fn(event) { let _ = send(manCol, W6gTraceMsg(event)); 0 }, fn(_) { 0 }))
+    fn(event) { let _ = send(manCol, W6gTraceMsg(event)); 0 }, fn(_) { result.Ok(0) }))
   let manEvents = w6g_trace_events(manCol)
 
       harness.expect_str("W11T3B auto kind", w6g_kind(r), "failed") +
@@ -2447,7 +2516,7 @@ fn w11_prod_filter_vector() {
 fn w6g_fail_compact_kind(d) {
   match d {
     agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup) ->
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _) ->
       agent_types.Deps(stream, tool, build,
         fn(msgs, c) {
           match compactFn(msgs, c) {
@@ -2456,7 +2525,7 @@ fn w6g_fail_compact_kind(d) {
           }
         },
         decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
-        ask, mirror, specs, identity, lookup)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
   }
 }
 
@@ -2467,12 +2536,12 @@ fn w6g_fail_compact_kind(d) {
 fn w6g_with_real_compact(fakeD, realD) {
   match fakeD {
     agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup) ->
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _) ->
       agent_types.Deps(stream, tool,
         fn(_sys, msgs) { list.append(w6g_messages(60), msgs) },
         deps.deps_ctx_compact(realD), decide, wal, trace, now, newId,
         model, system, names, exec, cfg, tokens, deps.deps_compact_ctx(realD),
-        ask, mirror, specs, identity, lookup)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
   }
 }
 
@@ -2655,12 +2724,12 @@ fn w6g_reset_vector() {
 fn w6g_with_real_compact_no_prefix(fakeD, realD) {
   match fakeD {
     agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup) ->
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _) ->
       match realD {
         agent_types.Deps(_, _, build, compactFn, _, _, _, _, _, _, _, _, _, _, _, ctx,
-          _, _, _, _, _) ->
+          _, _, _, _, _, _) ->
           agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup)
+            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
       }
   }
 }
@@ -2668,7 +2737,7 @@ fn w6g_with_real_compact_no_prefix(fakeD, realD) {
 fn w6g_noop_compact_kind(d) {
   match d {
     agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup) ->
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _) ->
       agent_types.Deps(stream, tool, build,
         fn(msgs, c) {
           match compactFn(msgs, c) {
@@ -2677,7 +2746,7 @@ fn w6g_noop_compact_kind(d) {
           }
         },
         decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
-        ask, mirror, specs, identity, lookup)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
   }
 }
 
@@ -2865,7 +2934,7 @@ fn w6g_idle_archive_cap_vector() {
   let sink = w6g_semantic_new()
     let _ = deps.idle_compact_with(d, w6g_messages(200), fn(_) { 0 },
 
-    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 }, fn(_) { 0 })
+    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); result.Ok(0) }, fn(_) { 0 })
   let semantics = w6g_semantics(sink)
   let entry = if null?(semantics) { json.JNull } else { car(semantics) }
   let archived = json.object_get(entry, "archived")
@@ -3184,8 +3253,8 @@ fn session_ai_cwd_vector(path) {
   let store = session_actor.new(sd)
   let sink = spawn(fn { receive { _ -> 0 } })
   let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
-    deps.sid_box_new(sid), sink, sink, sink, nil, "", nil, fn() { false },
-    nil, fn(_) { false }, fn(_) { false },
+    deps.sid_box_new(sid), sink, sink, sink, fn() { "unused" }, "", nil, fn() { false },
+    nil, fn(_) { false },
     fn(_cwd) { 0 }, fn() { deps.meta_cwd_cell_get(cwd_cell) },
     env_lib.box_new(), nil, fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
   let cwd_field = fn(s) {
@@ -3226,8 +3295,8 @@ fn messages_output_vector() {
     cons(model, nil), nil, role, "", "", nil)
   let sink = spawn(fn { receive { _ -> 0 } })
   let cdeps = deps.command_deps(home, cfg, deps.model_box_new(model), store,
-    deps.sid_box_new(sid), sink, sink, sink, nil, "", nil, fn() { false },
-    nil, fn(_) { false }, fn(_) { false },
+    deps.sid_box_new(sid), sink, sink, sink, fn() { "unused" }, "", nil, fn() { false },
+    nil, fn(_) { false },
     fn(_cwd) { 0 }, fn() { home },
     env_lib.box_new(), nil, fn(_) { 0 }, fn(_) { 0 }, deps.trace_filter_box_new())
   let text = outcome_text_of(commands.run(cdeps, "/messages"))
@@ -3434,7 +3503,7 @@ fn w6g_compact_kept_vector() {
   let d = w6g_prod_deps(probe, stream, 20000)
   let sink = w6g_semantic_new()
   let _ = deps.idle_compact_with(d, w6g_messages(60), fn(_) { 0 },
-    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); 0 }, fn(_) { 0 })
+    fn(entry) { let _ = send(sink, W6gSemanticMsg(entry)); result.Ok(0) }, fn(_) { 0 })
   let semantics = w6g_semantics(sink)
   let entry = if null?(semantics) { json.JNull } else { car(semantics) }
   let keptArr = json.object_get(entry, "kept")
@@ -3586,6 +3655,9 @@ pub fn main() {
     f3a_summary_prefix_matches_turn_vector() +
     f3a_recompute_vector() +
     f3b_prod_idle_vector() +
+        f3c_compaction_append_failure() +
+    f3c_compact_refuses_live_turn() +
+    new_session_refuses_active_turn() +
     f3c_flag_vector(json.object_get(json.object_get(json.object_get(
       harness.load_vector("tests/vectors/ctl/set-config-auto-compaction.json"),
       "production"), "f3c"), "expect")) +
@@ -3941,7 +4013,7 @@ fn w81_tool_cwd_base(rec) {
   match f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), f3a_stream(nil)) {
     agent_types.Deps(stream, _, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
       now, newId, model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx,
-      askBool, eventsMirror, llmSpecs, identity, lookup) ->
+      askBool, eventsMirror, llmSpecs, identity, lookup, _) ->
       agent_types.Deps(stream,
         fn(_name, _args, ctx) {
           match ctx {
@@ -3953,7 +4025,7 @@ fn w81_tool_cwd_base(rec) {
           tools.ToolResult("", true, "")
         }, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit, now, newId,
         model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx, askBool,
-        eventsMirror, llmSpecs, identity, lookup)
+        eventsMirror, llmSpecs, identity, lookup, agent_types.no_turn_journal)
   }
 }
 
@@ -3982,7 +4054,7 @@ fn w81_resume_tool_cwd_vector() {
   let next = deps.recompute_deps(w81_tool_cwd_base(rec), f3b_model("anthropic"), spec)
   match next {
     agent_types.Deps(_, toolExec, _, _, _, _, _, _, _, _, _, _, ctx,
-      _, _, _, _, _, _, _, _) -> {
+      _, _, _, _, _, _, _, _, _) -> {
       let _ = toolExec("bash", json.JObj(dict.str_new()), ctx)
       0
     }
@@ -4486,7 +4558,7 @@ fn rr_store(ff, home, sid, gen) {
 // run fixture）。字段对齐与 tests/history_cli_test.ta 的 ctl_fs_of 同口径。
 fn rr_ctl_fs(ff) {
   match fake_session.fs(ff) {
-    session_actor.Fs(read, write, mkdir_p, _, _, _, _, _, _, list_dir) ->
+    session_actor.Fs(read, write, mkdir_p, _, _, _, _, _, _, list_dir, _) ->
       ctl.Fs(read, write, mkdir_p, fn(_a, _b) { 0 }, list_dir)
   }
 }

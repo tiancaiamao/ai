@@ -313,7 +313,10 @@ pub fn sid_box_of(rd) {
 // set_session_id 的窄版：box/store/agent 由调用方先取好。
 pub fn session_switch(sid_box, store, agent, sid) {
   let switched = switch_session_id(sid_box, store, sid)
-  let _ = send(agent, AgentSessionSwitch(sid))
+    if switched {
+    let _ = send(agent, AgentSessionSwitch(sid))
+    0
+  } else { 0 }
   switched
 }
 // agent_deps_current 的窄版。
@@ -353,18 +356,18 @@ pub fn commands_set_model(cd, model) {
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
 pub fn model_of(adeps) {
-  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _) -> m }
+  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _) -> m }
 }
 pub fn with_model(adeps, model) {
   match adeps {
     agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
       wal_append, trace_emit, now, new_id, _, system, tool_names, exec_ctx,
       budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
-      tool_specs, runtime_identity, runtime_state_lookup) ->
+      tool_specs, runtime_identity, runtime_state_lookup, turnJournal) ->
       agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
         wal_append, trace_emit, now, new_id, model, system, tool_names, exec_ctx,
         budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
-        tool_specs, runtime_identity, runtime_state_lookup)
+        tool_specs, runtime_identity, runtime_state_lookup, turnJournal)
   }
 }
 // W6-F3a：deps 派生字段的只读观察面；生产装配与测试共用同一口径。
@@ -373,27 +376,27 @@ type DepsParts {
     walAppend, traceEmit, now, newId, model : config.Model, system : String,
     toolNames : List(String), execCtx : tools.ExecCtx, budgetCfg : ctx_types.BudgetCfg,
     ctxTokens, ctxCompactCtx, ctxAsk, eventsMirror,
-    toolSpecs : List(llm.ToolSpec), runtimeIdentity, runtimeStateLookup)
+    toolSpecs : List(llm.ToolSpec), runtimeIdentity, runtimeStateLookup, turnJournal)
 }
 
 fn deps_parts(d) {
   match d {
-    agent_types.Deps(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u) ->
-      DepsParts(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
+    agent_types.Deps(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, turnJournal) ->
+      DepsParts(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, turnJournal)
   }
 }
 
-pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _) -> m } }
-pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _) -> s } }
-pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _) -> b } }
-pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _) -> c } }
-pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _) -> t } }
-pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _) -> a } }
-pub fn deps_ctx_compact(d) { match deps_parts(d) { DepsParts(_, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
-pub fn deps_ctx_decide(d) { match deps_parts(d) { DepsParts(_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
-pub fn deps_wal_append(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a } }
-pub fn deps_trace_emit(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, e, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> e } }
-pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, _, _, _, _, _, _, _, _, _, _, _, _, _) -> n } }
+pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _) -> m } }
+pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _, _) -> s } }
+pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _, _) -> b } }
+pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _, _) -> c } }
+pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _, _) -> t } }
+pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _) -> a } }
+pub fn deps_ctx_compact(d) { match deps_parts(d) { DepsParts(_, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
+pub fn deps_ctx_decide(d) { match deps_parts(d) { DepsParts(_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
+pub fn deps_wal_append(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a } }
+pub fn deps_trace_emit(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, e, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> e } }
+pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> n } }
 
 // 只更新 wrapper 持有的 agent deps；wrapper 自身处理 model/凭据切换消息。
 
@@ -496,6 +499,12 @@ fn file_lock(path) {
     result.Err(_) -> -1
   }
 }
+fn file_try_lock(path) {
+  match fs_lib.try_lock(path) {
+    result.Ok(fd) -> fd
+    result.Err(_) -> -1
+  }
+}
 fn file_unlock(fd) {
   match fs_lib.unlock(fd) {
     result.Ok(_) -> 0
@@ -532,7 +541,7 @@ fn clear_stale_trace_files(dir) {
 // G8.2：列表快照只读 meta.json 与 WAL header 窗口；复用 session Fs seam。
 fn session_catalog_fs() {
   session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,
-    file_write_sync, file_append, file_lock, file_unlock, file_list_dir)
+    file_write_sync, file_append, file_lock, file_unlock, file_list_dir, file_try_lock)
 }
 
 // H3：run.json 的 session 刷新；非 serve run（无 run_id）不写。
@@ -1070,9 +1079,9 @@ pub fn sid_box_get_safe(box) {
 }
 
 pub fn switch_session_id(sid_box, store, sid) {
-  let _ = send(sid_box, CmdSidSet(sid))
-  let _ = session_actor.switch_session(store, sid)
-  0
+  let switched = session_actor.switch_session(store, sid)
+  let _ = if switched { sid_box_set(sid_box, sid) } else { 0 }
+  switched
 }
 
 // W6-F3a：只切 sid_box 的测试/装配入口（不触碰 session actor）。
@@ -1361,7 +1370,7 @@ pub fn with_manual_compact_flag(d, flag) {
   match deps_parts(d) {
     DepsParts(stream, toolExec, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
       now, newId, model, system, toolNames, execCtx, budgetCfg, ctxTokens,
-      ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs, runtimeIdentity, runtimeLookup) -> {
+      ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs, runtimeIdentity, runtimeLookup, turnJournal) -> {
       let decide = fn(tokens, since, cfg) {
         // ForceManual：手工 flag 的压缩 trigger/auto 与自动路径不同
         // （loop.go:280 manual_command/auto=false），agent loop 据此发事件。
@@ -1372,7 +1381,7 @@ pub fn with_manual_compact_flag(d, flag) {
       agent_types.Deps(stream, toolExec, ctxBuild, ctxCompact, decide, walAppend,
         traceEmit, now, newId, model, system, toolNames, execCtx, budgetCfg,
         ctxTokens, ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs,
-        runtimeIdentity, runtimeLookup)
+        runtimeIdentity, runtimeLookup, turnJournal)
     }
   }
 }
@@ -1486,11 +1495,11 @@ fn idle_with_sinks(ctx, d, emit, append, archived) {
     compact.ContextDepsWithShape(system, tools, cfg, ask, summary, _, _, chars, shape) ->
       compact.ContextDepsWithShape(system, tools, cfg, ask, summary,
         fn(event) { let _ = emit(idle_trace_event(d, event)); 0 },
-        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars, shape)
+        fn(entry) { append(json.JObj(idle_wal_semantic(entry, archived))) }, chars, shape)
     compact.ContextDeps(system, tools, cfg, ask, summary, _, _, chars) ->
       compact.ContextDeps(system, tools, cfg, ask, summary,
         fn(event) { let _ = emit(idle_trace_event(d, event)); 0 },
-        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars)
+        fn(entry) { append(json.JObj(idle_wal_semantic(entry, archived))) }, chars)
   }
 }
 
@@ -1583,11 +1592,11 @@ fn manual_with_sinks(ctx, d, emit, append, archived) {
     compact.ContextDepsWithShape(system, tools, cfg, ask, summary, _, _, chars, shape) ->
       compact.ContextDepsWithShape(system, tools, cfg, ask, summary,
         fn(event) { let _ = emit(manual_trace_event(d, event)); 0 },
-        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars, shape)
+        fn(entry) { append(json.JObj(idle_wal_semantic(entry, archived))) }, chars, shape)
     compact.ContextDeps(system, tools, cfg, ask, summary, _, _, chars) ->
       compact.ContextDeps(system, tools, cfg, ask, summary,
         fn(event) { let _ = emit(manual_trace_event(d, event)); 0 },
-        fn(entry) { let _ = append(json.JObj(idle_wal_semantic(entry, archived))); 0 }, chars)
+        fn(entry) { append(json.JObj(idle_wal_semantic(entry, archived))) }, chars)
   }
 }
 
@@ -1613,49 +1622,67 @@ pub fn manual_compact_reply(res) {
 // 手工命令执行体：只在 idle 调用；成功才 hydrate 新上下文，失败保持旧上下文且无 WAL。
 // 事件对齐原版 compactNow("manual_command", auto=false)
 // （pkg/app/rpc_message_handlers.go:27-114）：start → Compact → end（成功也发）。
-pub fn manual_compact_run(d, askCtx, emit, append, hydrate, emitEvent) {
-  match ask_ctx_get(askCtx) {
-    AskCtxSnapshot(messages, _) -> {
-      let before = list.length(messages)
-      let startEvent = agent_types.CompactionStart(
-        agent_loop.compact_info_start("manual_command", before))
-      let res = manual_compact_with(d, messages, emit, append)
-      match res {
-        compact.CompactResult(_, _, _, _, _, kind, output) -> {
-          let error = if kind == "success" { "" } else {
-            agent_loop.compact_error_text(kind)
-          }
-          let after = if kind == "success" { list.length(output) } else { 0 }
-          // Start+End 必须在此处一起回投：压缩中途（摘要 LLM 往返、成功路径的
-          // hydrate→registry 查询）会在命令 actor 上多次进入 receive，actor 语言
-          // 的 receive 不保留不匹配消息，压缩开始时就投递的 Start 事件会被吞掉
-          // （run11 实证：只有 End 到达观察面）。压缩完成后投递，Start/End 成对
-          // 且有序到达；idle ctl 路径不受影响（wrapper 全程不重入 receive）。
-          let _ = emitEvent(startEvent)
-          let _ = emitEvent(agent_types.CompactionEnd(
-            agent_loop.compact_info_end("manual_command", before, after, error)))
-          let reply = manual_compact_reply(res)
-          if kind == "success" && match reply { result.Ok(_) -> true; _ -> false } {
-            let _ = hydrate(output)
-            0
-          } else { 0 }
-          reply
-        }
+fn manual_compact_run(d, messages, emit, append, hydrate, emitEvent) {
+  let before = list.length(messages)
+  let startEvent = agent_types.CompactionStart(
+    agent_loop.compact_info_start("manual_command", before))
+  let res = manual_compact_with(d, messages, emit, append)
+  match res {
+    compact.CompactResult(_, _, _, _, _, kind, output) -> {
+      let error = if kind == "success" { "" } else {
+        agent_loop.compact_error_text(kind)
       }
+      let after = if kind == "success" { list.length(output) } else { 0 }
+      // Start+End 必须在此处一起回投：压缩中途（摘要 LLM 往返、成功路径的
+      // hydrate→registry 查询）会在命令 actor 上多次进入 receive，actor 语言
+      // 的 receive 不保留不匹配消息，压缩开始时就投递的 Start 事件会被吞掉
+      // （run11 实证：只有 End 到达观察面）。压缩完成后投递，Start/End 成对
+      // 且有序到达；idle ctl 路径不受影响（wrapper 全程不重入 receive）。
+      let _ = emitEvent(startEvent)
+      let _ = emitEvent(agent_types.CompactionEnd(
+        agent_loop.compact_info_end("manual_command", before, after, error)))
+      let reply = manual_compact_reply(res)
+      if kind == "success" && match reply { result.Ok(_) -> true; _ -> false } {
+        let _ = hydrate(output)
+        0
+      } else { 0 }
+      reply
     }
+  }
+}
+
+// 独立压缩与 turn 使用同一把锁；输入取锁内恢复后的可见 WAL。
+fn with_compaction_turn(store, run) {
+  match session_actor.activate(store, "", true) {
+    session_actor.Replay(state) -> {
+      let reply = match hydrate.decode_history(state) {
+        result.Ok(hs) -> result.Ok(run(hydrate.llm_messages(hs)))
+        result.Err(err) -> result.Err(hydrate.error_kind(err))
+      }
+      let _ = session_actor.end_turn(store)
+      reply
+    }
+    session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
+    _ -> result.Err("unexpected session turn reply")
   }
 }
 
 // busy 时只置位 queued；ctx_decide 在下一工具步边界消费 flag 并触发真压缩。
 // emitEvent：命令闭包运行所在 actor（acp server / ctl server）的 TurnEventValue
 // 回投——acp 层原生处理成 _compaction 帧，ctl 层汇入 ring + broadcast。
-pub fn cmd_compact_manual(d, askCtx, busy, flag, hydrate, emitEvent) {
+pub fn cmd_compact_manual(d, store, busy, flag, hydrate, emitEvent) {
   if busy() {
     let _ = compact_flag_set(flag)
     result.Ok(status_json("queued"))
   } else {
-    manual_compact_run(d, askCtx, deps_trace_emit(d), deps_wal_append(d), hydrate,
-      emitEvent)
+    match with_compaction_turn(store, fn(messages) {
+      let _ = deps_ctx_tokens(d)(messages)
+      manual_compact_run(d, messages, deps_trace_emit(d), deps_wal_append(d), hydrate,
+        emitEvent)
+    }) {
+      result.Ok(reply) -> reply
+      result.Err(err) -> result.Err(err)
+    }
   }
 }
 
@@ -2582,7 +2609,7 @@ pub fn recompute_deps(d, model, spec) {
       match deps_parts(d) {
         DepsParts(stream, toolExec, ctxBuild, _, ctxDecide, walAppend, traceEmit,
           now, newId, _, _, _, execCtx, _, _, _, _, eventsMirror, _, runtimeIdentity,
-          runtimeLookup) -> {
+          runtimeLookup, turnJournal) -> {
           let system = system_with_thinking(model, baseSystem, thinking)
           let window = model_window(model)
           let budget_cfg = budget.default_budget(window)
@@ -2616,7 +2643,7 @@ pub fn recompute_deps(d, model, spec) {
               // 自动路径的成功 WAL 由 agent loop 的 append_compact_wal 写，这里不重复。
               // A1（run a1796906 修复）：toolResultChars 传真实 maxChars（原为 0 →
               // truncate_text 原样返回，摘要输入无界）。
-              fn(_) { 0 }, exec_ctx_max_chars(execCtx)), shape)
+              fn(_) { result.Ok(0) }, exec_ctx_max_chars(execCtx)), shape)
           let tokens_fn = fn(messages) {
             let count = budget.estimate_tokens(system, toolDefs,
               list.map(llm_message_to_ctx, messages))
@@ -2732,7 +2759,7 @@ pub fn recompute_deps(d, model, spec) {
           agent_types.Deps(stream, toolExec, ctxBuild, compact_fn, ctxDecide, walAppend,
             traceEmit, now, newId, model, system, toolNames, nextExecCtx, budget_cfg,
             tokens_fn, compact_ctx, ask_bool, eventsMirror, llmSpecs,
-            runtimeIdentity, runtimeLookup)
+            runtimeIdentity, runtimeLookup, turnJournal)
         }
       }
   }
@@ -3520,32 +3547,34 @@ pub fn cmd_resume(home, sid_box, store, sref, agent, busy, cwd_set, session_set,
     match resolve_resume_id(home, id) {
       result.Err(msg) -> result.Err(msg)
       result.Ok(sid) -> {
-        // S5 ①：切 session（sid_box + store + server 同步；W4-6 唯一切换入口）。
-        let _ = switch_session_id(sid_box, store, sid)
-        // H3：只在 sid 校验通过、切换成功后刷新 run.json；busy/未命中分支不写。
-        let _ = session_set(sid)
-        // S5 ②：恢复 CWD 到 meta_cwd cell（后续工具 cwd 与 prefix cwd 都读它）。
-        let cwd = resume_meta_cwd(home, sid)
-        if str.length(cwd) > 0 { cwd_set(cwd) } else { 0 }
-        // S5 ③④：wrapper 内 recompute（新 sid+cwd）+ 压缩口径的可见上下文
-        // （context_state，不是 ensure_fully_loaded：全量状态含压缩前的旧历史，
-        // 拿去水合会把被压掉的整段复活 → 首请求 337 条 / 592KB）→
-        // decode_history → hydrate_full（复用 W4-5 ACP 链路）。
-        let state = session_actor.context_state(store)
-        let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
-        let note = match hydrate.decode_history(state) {
-          result.Err(err) -> {
-            // 解码失败不回切：WAL 目标已定；wrapper 走旧消息只重算 deps（新 sid）。
-            let _ = send(agent, AgentSessionSwitch(sid))
-            str.concat("; hydrate decode failed: ", hydrate.error_kind(err))
+        // 先修复目标 WAL；失败时不切 sid_box、wrapper 或 server。
+        match session_actor.activate(store, sid, false) {
+          session_actor.Replay(state) -> {
+            let _ = sid_box_set(sid_box, sid)
+            let _ = session_set(sid)
+            let cwd = resume_meta_cwd(home, sid)
+            if str.length(cwd) > 0 { cwd_set(cwd) } else { 0 }
+            let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
+            let note = match hydrate.decode_history(state) {
+              result.Err(err) -> {
+                let _ = send(agent, AgentSessionSwitch(sid))
+                str.concat("; hydrate decode failed: ", hydrate.error_kind(err))
+              }
+              result.Ok(hs) -> {
+                let _ = send(agent, AgentResumeHydrated(hs, seq))
+                ""
+              }
+            }
+            let _ = send(current_server(sref), ctl_server.ServerSession(sid))
+            result.Ok(str.concat(str.concat("Resumed session: ", sid), note))
           }
-          result.Ok(hs) -> {
-            let _ = send(agent, AgentResumeHydrated(hs, seq))
-            ""
+          session_actor.Error(kind, detail) -> {
+            result.Err(str.concat("recover session tool batch: ", str.concat(kind, str.concat(": ", detail))))
+          }
+          _ -> {
+            result.Err("unexpected session recovery reply")
           }
         }
-        let _ = send(current_server(sref), ctl_server.ServerSession(sid))
-        result.Ok(str.concat(str.concat("Resumed session: ", sid), note))
       }
     }
   }
@@ -3587,15 +3616,15 @@ fn resolve_resume_id(home, id) {
   }
 }
 
-fn cmd_new_session(home, sid_box, store, sref, agent, ids) {
-
-  let id = new_id(ids)
+fn cmd_new_session(sid_box, store, sref, agent, next_id) {
+  let id = next_id()
   // W4-6：/new 必须与 /resume / ACP session/load 共用唯一切换入口；
   // 不再另建一个未回接 rd.store 的孤儿 actor，否则后续 prompt 仍写旧 WAL。
-  let _ = switch_session_id(sid_box, store, id)
-  let _ = send(agent, AgentSessionSwitch(id))
-  let _ = send(current_server(sref), ctl_server.ServerSession(id))
-  result.Ok(str.concat("New session: ", id))
+    if switch_session_id(sid_box, store, id) {
+    let _ = send(agent, AgentSessionSwitch(id))
+    let _ = send(current_server(sref), ctl_server.ServerSession(id))
+    result.Ok(str.concat("New session: ", id))
+    } else { result.Err("session busy: turn is active") }
 }
 
 fn cmd_export_html(home, sid_box) {
@@ -3689,8 +3718,8 @@ pub fn env_effect(box, base, log, op) {
   }
 }
 
-pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings, ids,
-  system, tool_defs, busy, ask_ctx, manual_flag, manual_hydrate, resume_cwd_set,
+pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings, next_id,
+  system, tool_defs, busy, manual_flag, manual_hydrate, resume_cwd_set,
   cwd_get, env_box, env_base, env_log, resume_session_set, trace_filter) {
   let current_id = cmd_model_id(cmd_model_get(model_box))
   let models = fn() {
@@ -3740,13 +3769,12 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
     commands.Effects(
       fn(args) { cmd_model_switch(home, cfg, model_box, agent, args) },
       fn(_args) {
-        // wrapper 持有当前 deps（模型/会话切换后仍最新）；ask_ctx 是最近一次
-        // tokens_fn 写入的消息快照，手工压缩只读它，不另开摘要路径。
+        // wrapper 持有当前 deps；持锁后从 WAL 刷新压缩输入。
         // 压缩事件以 TurnEventValue 回投当前命令 actor（acp server → _compaction
         // 帧；ctl server → ring + broadcast），对齐原版 compactNow 的事件流。
         let _ = send(agent, AgentDepsAsk(self()))
         let current = match recv() { d -> d }
-        cmd_compact_manual(current, ask_ctx, busy, manual_flag, manual_hydrate,
+        cmd_compact_manual(current, store, busy, manual_flag, manual_hydrate,
           fn(ev) { let _ = send(self(), agent_types.TurnEventValue(ev)); 0 })
       },
       fn(args) {
@@ -3764,7 +3792,7 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
         let _ = sync_trace_settings(settings, trace_filter)
         r
       },
-      fn(_args) { cmd_new_session(home, sid_box, store, sref, agent, ids) },
+      fn(_args) { cmd_new_session(sid_box, store, sref, agent, next_id) },
       fn(args) { cmd_resume(home, sid_box, store, sref, agent, busy, resume_cwd_set,
         resume_session_set, args) },
       fn(_args) { result.Err("rewind is not supported by ai6 session model") },
@@ -3979,7 +4007,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           session_now,
           fn() { once_get(sid_box) }, fn() { new_id(ids) },
           session_actor.Fs(file_read, file_write, file_mkdir, file_read_range, file_size,
-            file_write_sync, file_append, file_lock, file_unlock, file_list_dir),
+            file_write_sync, file_append, file_lock, file_unlock, file_list_dir, file_try_lock),
           fn() { session_repo_root }, meta_ctx, traced_warn, session_stamp))
           let _ = trace_spawn(trace_emit_prod, store, "session")
 
@@ -4054,29 +4082,44 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                 fn(_) { result.Err("deps not assembled") },
                 fn(_) { result.Err("deps not assembled") },
                 // A1：同源取真实 maxChars；此占位 ctx 的 ask/summary 恒 Err，压缩不可达。
-                fn(_) { 0 }, fn(_) { 0 }, exec_ctx_max_chars(exec_ctx))
+                fn(_) { 0 }, fn(_) { result.Ok(0) }, exec_ctx_max_chars(exec_ctx))
 
               let manual_compact_flag = compact_flag_new()
               let wal_pressure_latch = wal_pressure_latch_new()
+              let turn_journal = fn(sid, begin) {
+                if begin {
+                  match session_actor.activate(store, sid, true) {
+                    session_actor.Replay(state) -> result.Ok(state)
+                    session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
+                    _ -> result.Err("unexpected session turn reply")
+                  }
+                } else {
+                  let _ = session_actor.end_turn(store)
+                  result.Ok(json.JNull)
+                }
+              }
               let wal_append = fn(semantic) {
-                if semantic_str(semantic, "op", "") == "compaction" {
-                  let _ = session_actor.append_compaction(store,
+                let compaction = semantic_str(semantic, "op", "") == "compaction"
+                let reply = if compaction {
+                  session_actor.append_compaction(store,
                     semantic_str(semantic, "summary", ""), compact_kept_of(semantic),
                     json.object_get(semantic, "archived"),
                     json.int_value(json.object_get(semantic, "tokensBefore")))
-                  0
                 } else {
-                  let _ = session_actor.append_message(store,
-                    session_actor.message(semantic))
-                  // Token pressure alone can miss very long histories with a large
-                  // model window. A WAL anchor also keeps lazy loading bounded.
-                  // Claim once: a failed summary must not re-arm every append.
-                  if wal_pressure_pending(store) {
-                    if wal_pressure_latch_claim(wal_pressure_latch) {
+                  session_actor.append_message(store, session_actor.message(semantic))
+                }
+                match reply {
+                  session_actor.Appended(seq, _) -> {
+                    // WAL 锚点使 lazy load 有界。压缩失败后不在每次追加时重新置位。
+                    if !compaction && wal_pressure_pending(store) &&
+                        wal_pressure_latch_claim(wal_pressure_latch) {
                       let _ = compact_flag_set(manual_compact_flag)
+                      0
                     } else { 0 }
-                  } else { 0 }
-                  0
+                    result.Ok(seq)
+                  }
+                  session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
+                  _ -> result.Err("unexpected session append reply")
                 }
               }
               let key_holder = spawn(fn { api_key_loop(api_key) })
@@ -4124,7 +4167,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               }, llm_specs,
               fn() { agent_types.RuntimeIdentity(run_id, role,
                 meta_cwd_get(meta_cwd), session_repo_root) },
-              fn() { runtime_state_lookup(store) })
+              fn() { runtime_state_lookup(store) }, turn_journal)
               let agent_deps = recompute_deps(initial_deps, resolved, recompute_spec)
               // W6-F3c: queued manual compaction is consumed by ctx_decide at the next tool boundary.
               // WAL pressure reuses the same flag to create one anchor at that boundary.
@@ -4134,6 +4177,19 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               // note 走日志；run 复用 recompute 出的 ask/summary/shape + wal_append + trace。
               let idle_agent_box = idle_agent_box_new()
               let idle_wrapper_box = idle_agent_box_new()
+              let hydrate_compacted = fn(output) {
+                let pid = idle_agent_box_get(idle_agent_box)
+                if null?(pid) {
+                  0
+                } else {
+                  let seq = json.int_value(json.object_get(
+                    session_actor.replay(store), "lastSeq"))
+                  let _ = agent_loop.hydrate(pid,
+                    list.map(agent_loop.to_llm_message,
+                      list.filter(ctx_messages.visible, output)), seq)
+                  0
+                }
+              }
               let idle_cfg = IdleConfig(
                 fn(epoch, ms) {
                   let _ = send(timers, IdleTimerAdd(ms, self(), epoch))
@@ -4153,30 +4209,23 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                   }
                 },
                 fn(d) {
-                  let result = match ask_ctx_get(ask_ctx) {
-                    AskCtxSnapshot(messages, _) ->
-                      idle_compact_with(d, messages, deps_trace_emit(d), wal_append,
-                        // idle 压缩在 wrapper 自身 actor 里同步执行（IdleTimerFire）；
-                        // 事件回投 wrapper，由 wrapper 转发 holder → ctl 总线。
+                  match with_compaction_turn(store, fn(messages) {
+                    if deps_ctx_tokens(d)(messages) < compact.soft_limit(deps_compact_ctx(d)) {
+                      compact.CompactResult("", 0, 0, 0, 0, "below-threshold", nil)
+                    } else {
+                      let outcome = idle_compact_with(d, messages, deps_trace_emit(d), wal_append,
                         fn(ev) { let _ = send(self(), agent_types.TurnEventValue(ev)); 0 })
-                  }
-                  match result {
-                    compact.CompactResult(_, _, _, _, _, kind, output) -> {
-                      if kind == "success" {
-                        let pid = idle_agent_box_get(idle_agent_box)
-                        if null?(pid) {
-                          0
-                        } else {
-                          let seq = json.int_value(json.object_get(
-                            session_actor.replay(store), "lastSeq"))
-                          let _ = agent_loop.hydrate(pid,
-                            list.map(agent_loop.to_llm_message,
-                              list.filter(ctx_messages.visible, output)), seq)
-                          0
+                      match outcome {
+                        compact.CompactResult(_, _, _, _, _, "success", output) -> {
+                          let _ = hydrate_compacted(output)
+                          outcome
                         }
-                      } else { 0 }
-                      result
+                        _ -> outcome
+                      }
                     }
+                  }) {
+                    result.Ok(outcome) -> outcome
+                    result.Err(err) -> compact.CompactResult("", 0, 0, 0, 0, err, nil)
                   }
                 },
                 fn(text) {
@@ -4204,23 +4253,11 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let _ = trace_spawn(trace_emit_prod, settings, "settings")
 
               let cmd_deps = command_deps(home, cfg, model_box, store, sid_box,
-                wrapper, sref, settings, ids, system, tool_defs, fn() {
+                wrapper, sref, settings, fn() { new_id(ids) }, system, tool_defs, fn() {
                   let _ = send(wrapper, AgentBusyAsk(self()))
                   match recv() { state -> state }
-                }, ask_ctx, manual_compact_flag,
-                fn(output) {
-                  let pid = idle_agent_box_get(idle_agent_box)
-                  if null?(pid) {
-                    0
-                  } else {
-                    let seq = json.int_value(json.object_get(
-                      session_actor.replay(store), "lastSeq"))
-                    let _ = agent_loop.hydrate(pid,
-                      list.map(agent_loop.to_llm_message,
-                        list.filter(ctx_messages.visible, output)), seq)
-                    0
-                  }
-                },
+                }, manual_compact_flag,
+                hydrate_compacted,
                 // W8-1：/resume 恢复 meta.currentWorkdir 的写入缝（S5 ②）；
                 // 与 change_workspace 共用同一 meta_cwd cell。
                 fn(cwd) { meta_cwd_set(meta_cwd, cwd) },

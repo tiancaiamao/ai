@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -91,6 +92,41 @@ func TestCompactionSnapshot_PreservesHistoryAndReconstructs(t *testing.T) {
 		if compactionEntry.SnapshotRef == "" {
 			t.Error("SnapshotRef is empty after reload")
 		}
+	}
+}
+
+func TestCompactionAppendFailurePreservesHistory(t *testing.T) {
+	dir := t.TempDir()
+	sess := NewSession(dir)
+	if _, err := sess.AppendMessage(agentctx.NewUserMessage("before")); err != nil {
+		t.Fatal(err)
+	}
+	wal := sess.GetPath()
+	if err := os.Rename(wal, wal+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(wal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.AppendCompaction("failed compaction", nil); err == nil {
+		t.Fatal("compaction append unexpectedly succeeded")
+	}
+	if err := os.Remove(wal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(wal+".saved", wal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.AppendMessage(agentctx.NewUserMessage("after")); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadSession(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := loaded.GetMessages()
+	if len(msgs) != 2 || firstTextContent(msgs[0]) != "before" || firstTextContent(msgs[1]) != "after" {
+		t.Fatalf("reloaded history = %+v, want both messages", msgs)
 	}
 }
 

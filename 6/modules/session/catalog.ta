@@ -33,15 +33,15 @@ pub fn row_messages(r) {
 }
 
 fn fs_read(fs, p) {
-  match fs { actor.Fs(read, _, _, _, _, _, _, _, _, _) -> read(p) }
+  match fs { actor.Fs(read, _, _, _, _, _, _, _, _, _, _) -> read(p) }
 }
 
 fn fs_read_range(fs, p, offset, length) {
-  match fs { actor.Fs(_, _, _, read_range, _, _, _, _, _, _) -> read_range(p, offset, length) }
+  match fs { actor.Fs(_, _, _, read_range, _, _, _, _, _, _, _) -> read_range(p, offset, length) }
 }
 
 fn fs_list_dir(fs, p) {
-  match fs { actor.Fs(_, _, _, _, _, _, _, _, _, list_dir) -> list_dir(p) }
+  match fs { actor.Fs(_, _, _, _, _, _, _, _, _, list_dir, _) -> list_dir(p) }
 }
 
 fn text_field(v, key) {

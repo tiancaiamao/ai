@@ -2,12 +2,10 @@ package app
 
 import (
 	"context"
-	"log/slog"
 	"sync"
 
 	"github.com/tiancaiamao/ai/pkg/compact"
 	agentctx "github.com/tiancaiamao/ai/pkg/context"
-	"github.com/tiancaiamao/ai/pkg/session"
 )
 
 // sessionCompactor is a thin mutable wrapper around *compact.Compactor.
@@ -36,7 +34,7 @@ func (sc *sessionCompactor) ShouldCompact(ctx context.Context, agentCtx *agentct
 
 // Compact delegates directly to the underlying compactor.
 // The compactor modifies agentCtx.RecentMessages in place.
-// Session persistence is handled separately (via events or direct writer.Replace).
+// Session persistence is handled separately by the caller.
 func (sc *sessionCompactor) Compact(ctx context.Context, agentCtx *agentctx.AgentContext) (*agentctx.CompactionResult, error) {
 	sc.mu.Lock()
 	comp := sc.compactor
@@ -60,71 +58,4 @@ func (sc *sessionCompactor) PlantCanary(agentCtx *agentctx.AgentContext) string 
 		return compact.InsertCanary(agentCtx)
 	}
 	return ""
-}
-
-// --- sessionWriter: single-goroutine serializer for session writes ---
-
-type sessionWriteRequest struct {
-	sess    *session.Session
-	message *agentctx.AgentMessage
-}
-
-type sessionWriter struct {
-	mu     sync.Mutex
-	closed bool
-	ch     chan sessionWriteRequest
-	wg     sync.WaitGroup
-}
-
-func newSessionWriter(buffer int) *sessionWriter {
-	writer := &sessionWriter{
-		ch: make(chan sessionWriteRequest, buffer),
-	}
-	writer.wg.Add(1)
-	go func() {
-		defer writer.wg.Done()
-		for req := range writer.ch {
-			if req.sess == nil || req.message == nil {
-				continue
-			}
-			if _, err := req.sess.AppendMessage(*req.message); err != nil {
-				slog.Info("Failed to append session message:", "value", err)
-			}
-		}
-	}()
-	return writer
-}
-
-func (w *sessionWriter) Append(sess *session.Session, message agentctx.AgentMessage) {
-	if w == nil || sess == nil {
-		return
-	}
-	w.enqueue(sessionWriteRequest{sess: sess, message: &message})
-}
-
-func (w *sessionWriter) Close() {
-	if w == nil {
-		return
-	}
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return
-	}
-	w.closed = true
-	close(w.ch)
-	w.mu.Unlock()
-	w.wg.Wait()
-}
-
-func (w *sessionWriter) enqueue(req sessionWriteRequest) bool {
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return false
-	}
-	ch := w.ch
-	w.mu.Unlock()
-	ch <- req
-	return true
 }

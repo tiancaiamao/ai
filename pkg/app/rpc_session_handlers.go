@@ -23,12 +23,11 @@ var runSessionUpdater func(baseDir, runID, sessionID string) error
 // --- Session management handlers --@
 
 func (app *App) setSession(newSess *session.Session, newID, newName string) {
-	app.sess = newSess
-
 	// Switch the session ID before building anything session-scoped:
 	// createBaseContext keys the frozen agent-context prefix on it, and
 	// restores the session's workdir from its metadata.
 	app.stateMu.Lock()
+	app.sess = newSess
 	app.sessionID = newID
 	app.sessionName = newName
 	app.stateMu.Unlock()
@@ -84,6 +83,14 @@ func SetRunSessionUpdater(f func(baseDir, runID, sessionID string) error) {
 }
 
 func (app *App) handleNewSession(args string) (any, error) {
+	if current := app.Session(); current != nil {
+		release, err := current.LockTurn()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+
 	var name, title string
 	var jsonData struct {
 		Name  string `json:"name"`
@@ -136,6 +143,13 @@ func (app *App) handleResume(args string) (any, error) {
 		return map[string]any{"sessions": sessions}, nil
 	}
 
+	app.stateMu.Lock()
+	streaming := app.isStreaming
+	app.stateMu.Unlock()
+	if streaming {
+		return nil, fmt.Errorf("agent is busy; /resume rejected")
+	}
+
 	var targetID string
 	sessions, err := app.sessionMgr.ListSessions()
 	if err != nil {
@@ -172,6 +186,9 @@ func (app *App) handleResume(args string) (any, error) {
 		return nil, fmt.Errorf("failed to load session %s: %w", targetID, err)
 	}
 
+	if err := newSess.RecoverToolBatch(); err != nil {
+		return nil, err
+	}
 	if err := app.sessionMgr.SetCurrent(targetID); err != nil {
 		return nil, err
 	}

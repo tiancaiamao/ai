@@ -38,6 +38,9 @@ func (app *App) LoadSession(id string) (*session.Session, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	if err := sess.RecoverToolBatch(); err != nil {
+		return nil, "", err
+	}
 	if err := app.sessionMgr.SetCurrent(id); err != nil {
 		return nil, "", err
 	}
@@ -90,6 +93,10 @@ func NewApp(sessionPath string, params AppSetupParams) (*App, error) {
 
 	sess, sessionID, sessionName, sessionMgr, err := loadOrCreateSession(sessionPath, cwd)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := sess.RecoverToolBatch(); err != nil {
 		return nil, err
 	}
 

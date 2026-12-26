@@ -518,7 +518,7 @@ fn scenario_deps(ff, agent_input, port) {
   match fake_agent.deps(ff, agent_input) {
     types.Deps(_, toolExec, _, ctxCompact, decide, wal, tr, nowFn, idFn,
       model, system, names, execCtx, budget, tokens, compactCtx, ask, eventsMirror,
-      specs, runtimeIdentity, runtimeLookup) ->
+      specs, runtimeIdentity, runtimeLookup, journal) ->
     match model {
             config.Model(mid, provider, _, api, cw, mt, reasoning, minput, name) -> {
                 let model2 = config.Model(mid, provider,
@@ -534,7 +534,7 @@ fn scenario_deps(ff, agent_input, port) {
 
           ctxCompact, decide, wal, tr, nowFn, idFn, model2, system,
           names, execCtx, budget, tokens, compactCtx, ask, eventsMirror, specs,
-          runtimeIdentity, runtimeLookup)
+          runtimeIdentity, runtimeLookup, types.no_turn_journal)
       }
     }
   }

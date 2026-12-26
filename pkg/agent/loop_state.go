@@ -16,15 +16,18 @@ const maxCompactionRecoveries = 1
 // It replaces multiple local variables and repeated parameter passing
 // between the loop body and its extracted helper functions.
 type loopState struct {
+	releaseTurn    func()
 	config         *LoopConfig
 	agentCtx       *agentctx.AgentContext
 	stream         *llm.EventStream[AgentEvent, []agentctx.AgentMessage]
 	compactionRecs int
 	loopGuard      *toolLoopGuard
 
-	emptyRetries  int
-	malformedRecs int
-	newMessages   []agentctx.AgentMessage
+	emptyRetries      int
+	malformedRecs     int
+	newMessages       []agentctx.AgentMessage
+	journal           SessionJournal
+	persistenceFailed bool
 	// guardAbortRecovery tracks whether we've already given the LLM a
 	// recovery turn after a loop guard hard abort. Prevents re-triggering
 	// if the LLM continues the loop.
@@ -36,26 +39,35 @@ func newLoopState(
 	agentCtx *agentctx.AgentContext,
 	stream *llm.EventStream[AgentEvent, []agentctx.AgentMessage],
 	newMessages []agentctx.AgentMessage,
+	journal SessionJournal,
+	releaseTurn func(),
 ) *loopState {
 	return &loopState{
-		config:    config,
-		agentCtx:  agentCtx,
-		stream:    stream,
-		loopGuard: newToolLoopGuard(config),
+		journal:     journal,
+		releaseTurn: releaseTurn,
+		config:      config,
+		agentCtx:    agentCtx,
+		stream:      stream,
+		loopGuard:   newToolLoopGuard(config),
 
 		newMessages: newMessages,
 	}
 }
 
-// cleanup is a no-op now that the checkpoint manager holds no resources.
-func (s *loopState) cleanup() {}
+// Release after the last WAL write and before observers see the turn end.
+func (s *loopState) end() {
+	if s.releaseTurn != nil {
+		s.releaseTurn()
+	}
+	s.stream.Push(NewAgentEndEvent(s.agentCtx.RecentMessages))
+}
 
 // shouldStop checks for context cancellation.
 // Returns true if the loop should terminate. Pushes AgentEndEvent on stop.
 func (s *loopState) shouldStop(ctx context.Context) bool {
 	select {
 	case <-ctx.Done():
-		s.stream.Push(NewAgentEndEvent(s.agentCtx.RecentMessages))
+		s.end()
 		return true
 	default:
 	}
@@ -91,7 +103,8 @@ func (s *loopState) performCompaction(
 		return nil, nil
 	}
 
-	before := len(s.agentCtx.RecentMessages)
+	previous := append([]agentctx.AgentMessage(nil), s.agentCtx.RecentMessages...)
+	before := len(previous)
 	compactionSpan := traceevent.StartSpan(ctx, "compaction", traceevent.CategoryEvent,
 		traceevent.Field{Key: "source", Value: trigger},
 		traceevent.Field{Key: "auto", Value: auto},
@@ -155,13 +168,24 @@ func (s *loopState) performCompaction(
 		}
 	}
 
+	if s.journal != nil {
+		if _, err := s.journal.AppendCompaction(compacted.Summary, s.agentCtx.RecentMessages); err != nil {
+			s.agentCtx.RecentMessages = previous
+			s.persistenceFailed = true
+			err = fmt.Errorf("persist compaction: %w", err)
+			s.stream.Push(NewCompactionEndEvent(CompactionInfo{Auto: auto, Before: before, Error: err.Error(), Trigger: trigger}))
+			s.stream.Push(NewErrorEvent(err))
+			compactionSpan.End()
+			return nil, err
+		}
+	}
+	// A committed snapshot resets the request prefix.
+	s.agentCtx.AgentState.ResetLLMRequestFingerprint("compaction:" + trigger)
+
 	compactionSpan.AddField("after_messages", after)
 	compactionSpan.End()
 
-	// Carry the summary and a copy of post-compaction messages on the event.
-	// The event consumer (rpc_app) persists these to a compaction snapshot file
-	// and appends a compaction entry to messages.jsonl. We copy the slice to
-	// avoid sharing the backing array with the loop goroutine.
+	// Copy the committed snapshot for the outer agent context.
 	endEvent := NewCompactionEndEvent(CompactionInfo{
 		Type:           compacted.Type,
 		Auto:           auto,
@@ -187,57 +211,60 @@ func (s *loopState) performCompaction(
 	return compacted, nil
 }
 
-// processToolCalls handles the full tool call lifecycle within a single turn:
-// extract tool calls, check loop guard, dispatch to executor, collect results,
-// append to conversation state, and save checkpoints.
+// persistMessage runs before publishing the message or acting on its calls.
+func (s *loopState) persistMessage(msg agentctx.AgentMessage) bool {
+	if s.journal == nil {
+		return true
+	}
+	if _, err := s.journal.AppendMessage(msg); err != nil {
+		s.persistenceFailed = true
+		s.stream.Push(NewErrorEvent(fmt.Errorf("persist %s message: %w", msg.Role, err)))
+		return false
+	}
+	return true
+}
+
+func (s *loopState) endPersistenceFailure() {
+	s.stream.Push(NewTurnEndEvent(nil, nil))
+	s.end()
+}
+
+func (s *loopState) checkToolLoopGuard(msg *agentctx.AgentMessage) ObserveResult {
+	calls := msg.ExtractToolCalls()
+	if len(calls) == 0 || s.loopGuard == nil {
+		return ObserveResult{}
+	}
+	s.malformedRecs = 0
+	result := s.loopGuard.Observe(calls)
+	if result.HardAbort {
+		sanitizeMessageForToolLoopGuard(msg, result.Reason)
+	}
+	return result
+}
+
 func (s *loopState) processToolCalls(
 	ctx context.Context,
 	msg *agentctx.AgentMessage,
-) (hasMore bool, toolResults []agentctx.AgentMessage) {
-	toolCalls := msg.ExtractToolCalls()
-	hasMore = len(toolCalls) > 0
-
-	// Reset malformed recovery counter when we have valid tool calls.
-	if hasMore {
-		s.malformedRecs = 0
-	}
-
-	// Check loop guard for consecutive identical tool call patterns.
-	if hasMore && s.loopGuard != nil {
-		result := s.loopGuard.Observe(toolCalls)
-		if result.Blocked {
-			slog.Warn("[Loop] tool call loop guard triggered", "reason", result.Reason, "hardAbort", result.HardAbort, "feedbackAttempt", result.FeedbackAttempt)
-			s.stream.Push(NewLoopGuardTriggeredEvent(LoopGuardInfo{Reason: result.Reason}))
-			traceevent.Log(ctx, traceevent.CategoryEvent, "tool_loop_guard_triggered",
-				traceevent.Field{Key: "reason", Value: result.Reason},
-				traceevent.Field{Key: "call_count", Value: len(toolCalls)},
-				traceevent.Field{Key: "hard_abort", Value: result.HardAbort},
-				traceevent.Field{Key: "feedback_attempt", Value: result.FeedbackAttempt},
-			)
-
-			if result.HardAbort {
-				// Escalation limit reached: sanitize the message and abort.
-				sanitizeMessageForToolLoopGuard(msg, result.Reason)
-				s.agentCtx.RecentMessages[len(s.agentCtx.RecentMessages)-1] = *msg
-				s.newMessages = replaceLast(s.newMessages, *msg)
-				hasMore = false
-				return hasMore, nil
-			}
-
-			// Soft feedback: construct ToolResult messages for each blocked tool call
-			// and return them to the LLM so it can self-correct.
-			toolResults := buildLoopGuardToolResults(toolCalls, result, s.loopGuard.maxFeedbackAttempts)
-			for _, tr := range toolResults {
-				s.agentCtx.RecentMessages = append(s.agentCtx.RecentMessages, tr)
-				s.newMessages = append(s.newMessages, tr)
-			}
-			// hasMore stays true — the LLM will see the feedback results and get another turn.
-			return hasMore, toolResults
+	guard ObserveResult,
+) (bool, []agentctx.AgentMessage) {
+	calls := msg.ExtractToolCalls()
+	if guard.Blocked {
+		slog.Warn("[Loop] tool call loop guard triggered", "reason", guard.Reason, "hardAbort", guard.HardAbort, "feedbackAttempt", guard.FeedbackAttempt)
+		s.stream.Push(NewLoopGuardTriggeredEvent(LoopGuardInfo{Reason: guard.Reason}))
+		traceevent.Log(ctx, traceevent.CategoryEvent, "tool_loop_guard_triggered",
+			traceevent.Field{Key: "reason", Value: guard.Reason},
+			traceevent.Field{Key: "call_count", Value: len(calls)},
+			traceevent.Field{Key: "hard_abort", Value: guard.HardAbort},
+			traceevent.Field{Key: "feedback_attempt", Value: guard.FeedbackAttempt},
+		)
+		if guard.HardAbort {
+			return false, nil
 		}
+		results := buildLoopGuardToolResults(calls, guard, s.loopGuard.maxFeedbackAttempts)
+		return true, s.recordToolResults(results)
 	}
-
-	if !hasMore {
-		return hasMore, nil
+	if len(calls) == 0 {
+		return false, nil
 	}
 
 	// Dispatch tool calls to the executor.
@@ -245,7 +272,7 @@ func (s *loopState) processToolCalls(
 	if s.config.GetSessionDir != nil {
 		sessionDir = s.config.GetSessionDir()
 	}
-	toolResults = executeToolCalls(ctx, s.agentCtx, s.agentCtx.Tools, s.agentCtx.GetAllowedToolsMap(), msg, s.stream, s.config.Executor, s.config.ToolOutput, sessionDir, s.config.RunID)
+	toolResults := executeToolCalls(ctx, s.agentCtx, s.agentCtx.Tools, s.agentCtx.GetAllowedToolsMap(), msg, s.stream, s.config.Executor, s.config.ToolOutput, sessionDir, s.config.RunID)
 
 	// Run AfterTool hooks: chain-style, each hook's output feeds the next.
 	hookCtx := HookContext{
@@ -257,11 +284,7 @@ func (s *loopState) processToolCalls(
 		toolResults[i] = s.config.Hooks.RunAfterTool(hookCtx, toolResults[i].ToolName, toolResults[i])
 	}
 
-	// Append results to conversation state.
-	for _, result := range toolResults {
-		s.agentCtx.RecentMessages = append(s.agentCtx.RecentMessages, result)
-		s.newMessages = append(s.newMessages, result)
-	}
+	toolResults = s.recordToolResults(toolResults)
 
 	// Notify loop guard of tool output so it can detect polling patterns
 	// (same tool+args but changing output = legitimate polling, not stuck loop).
@@ -277,12 +300,35 @@ func (s *loopState) processToolCalls(
 	// Increment tool call counter for compactor trigger intervals.
 	s.agentCtx.AgentState.ToolCallsSinceLastTrigger += len(toolResults)
 
-	return hasMore, toolResults
+	return true, toolResults
 }
 
-// replaceLast replaces the last element of a slice with the given message.
-// Panics if the slice is empty.
-func replaceLast(msgs []agentctx.AgentMessage, msg agentctx.AgentMessage) []agentctx.AgentMessage {
-	msgs[len(msgs)-1] = msg
-	return msgs
+func (s *loopState) recordToolResults(results []agentctx.AgentMessage) []agentctx.AgentMessage {
+	for i, result := range results {
+		if !s.persistMessage(result) {
+			return results[:i]
+		}
+		s.agentCtx.RecentMessages = append(s.agentCtx.RecentMessages, result)
+		s.newMessages = append(s.newMessages, result)
+	}
+	return results
+}
+
+// Assign stable, distinct IDs once, before either the journal or workers see them.
+func ensureBatchCallIDs(msg *agentctx.AgentMessage) {
+	if len(msg.ExtractToolCalls()) == 0 {
+		return
+	}
+	msg.Content = append([]agentctx.ContentBlock(nil), msg.Content...)
+	seen := make(map[string]bool)
+	for i, block := range msg.Content {
+		if call, ok := block.(agentctx.ToolCallContent); ok {
+			call.ID = ensureToolCallID(call.ID)
+			for seen[call.ID] {
+				call.ID = ensureToolCallID("")
+			}
+			seen[call.ID] = true
+			msg.Content[i] = call
+		}
+	}
 }

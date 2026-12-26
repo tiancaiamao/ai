@@ -324,7 +324,11 @@ func streamAssistantResponse(
 					strings.TrimSpace(finalMessage.ExtractText()))))
 			}
 
-			stream.Push(NewMessageEndEvent(finalMessage))
+			if config.GetSessionJournal == nil {
+
+				stream.Push(NewMessageEndEvent(finalMessage))
+
+			}
 			return &finalMessage, nil
 
 		case ChunkError:
@@ -359,7 +363,9 @@ func streamAssistantResponse(
 			// Context canceled mid-stream (e.g. user steer/abort): salvage the
 			// partial response instead of dropping it.
 			if aborted := buildAbortedMessage(ctx, partialMessage, config); aborted != nil {
-				stream.Push(NewMessageEndEvent(*aborted))
+				if config.GetSessionJournal == nil {
+					stream.Push(NewMessageEndEvent(*aborted))
+				}
 				return aborted, nil
 			}
 			return nil, wrappedErr
@@ -372,7 +378,9 @@ func streamAssistantResponse(
 		// Context canceled mid-stream (e.g. user steer/abort): salvage the
 		// partial response instead of erroring out and dropping it.
 		if aborted := buildAbortedMessage(ctx, partialMessage, config); aborted != nil {
-			stream.Push(NewMessageEndEvent(*aborted))
+			if config.GetSessionJournal == nil {
+				stream.Push(NewMessageEndEvent(*aborted))
+			}
 			return aborted, nil
 		}
 		// Genuine truncation: return an error so the retry logic can kick in.

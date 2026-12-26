@@ -1,0 +1,24 @@
+{
+  "id": "agent/tool-batch-wal-failure",
+  "module": "agent",
+  "source": "规格推导 docs/design/session-and-resume.md S13、docs/modules/06-agent.md R6.8",
+  "normalize": ["drop:ts"],
+  "input": {
+    "prompt": {"sessionId": "s-wal-failure", "text": "read twice", "role": "user", "source": "user"},
+    "known_tools": ["read"],
+    "tools": [{"name": "read", "ok": true, "output": "unexpected"}],
+    "reject_tool_batch": true,
+    "expected_concurrency": 2,
+    "llm_script": [
+      ["start", "tool_call_delta:c1|read|{}", "tool_call_delta:c2|read|{}", "done:5:6"],
+      ["start", "text_delta:unexpected", "done:7:8"]
+    ]
+  },
+  "expect": {
+    "events": ["TurnStart", "Error", "TurnEnd(error)"],
+    "wal_messages": ["user"],
+    "llm_calls": 1,
+    "tool_calls": [],
+    "turn_end_count": 1
+  }
+}

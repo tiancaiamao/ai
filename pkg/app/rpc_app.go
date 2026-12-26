@@ -83,8 +83,7 @@ type App struct {
 	toolOutputConfig *config.ToolOutputConfig
 
 	// --- Session I/O ---
-	sessionWriter *sessionWriter
-	sessionComp   *sessionCompactor
+	sessionComp *sessionCompactor
 
 	// --- System prompt ---
 	systemPrompt string
@@ -141,7 +140,7 @@ func (app *App) parseJSONArgs(args string, target any) bool {
 }
 
 // initEventEmitter starts the goroutine that reads agent events and forwards
-// them to emit. It owns session state tracking and persistence; emit forwards
+// them to emit. It tracks streaming state; emit forwards
 // the events as ACP session/update notifications.
 func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, chan struct{}) {
 	app.emitEvent = emit
@@ -165,10 +164,6 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 			// The turn is over: start counting idle time for idle compaction.
 			app.scheduleIdleCompaction()
 
-			// Session persistence is handled incrementally:
-			// - message_end/tool_execution_end → sessionWriter.Append (per message)
-			// - compaction_end → sess.AppendCompaction (snapshot + entry)
-			// No Replace needed — messages.jsonl is append-only.
 		}
 		if event.Type == "compaction_start" {
 			app.stateMu.Lock()
@@ -179,27 +174,6 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 			app.stateMu.Lock()
 			app.isCompacting = false
 			app.stateMu.Unlock()
-
-			// Persist compaction: save snapshot file + append compaction entry
-			// to messages.jsonl. This is the loop-triggered compaction path.
-			if event.Compaction != nil && len(event.Messages) > 0 && app.sess != nil {
-				if _, err := app.sess.AppendCompaction(
-					event.Compaction.Summary, event.Messages,
-				); err != nil {
-					slog.Error("Failed to persist compaction entry", "error", err)
-				}
-			}
-		}
-
-		if event.Type == "message_end" && event.Message != nil {
-			if app.sessionWriter != nil {
-				app.sessionWriter.Append(app.sess, *event.Message)
-			}
-		}
-		if event.Type == "tool_execution_end" && event.Result != nil {
-			if app.sessionWriter != nil {
-				app.sessionWriter.Append(app.sess, *event.Result)
-			}
 		}
 
 		emitAt := time.Now()
@@ -210,7 +184,7 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 		// The base64-encoded image data can exceed the 1MB scanner buffer max
 		// in run.go, causing "token too long" errors. The image data is not
 		// needed by stdout consumers (TUI, watch) — they only display tool status.
-		// Session persistence (above) already wrote the full data.
+		// The loop journal already wrote the full data.
 		stripImageDataFromEvent(&event)
 		emit(event)
 
@@ -283,7 +257,7 @@ func stripImageDataFromEvent(event *agent.AgentEvent) {
 // stripImageDataFromMessage replaces base64 data in ImageContent blocks
 // with a short placeholder showing the original data length.
 // It deep-copies the Content slice to avoid mutating shared underlying arrays;
-// callers (sessionWriter, AgentContext) may hold value-copied AgentMessages
+// the session and agent context may hold value-copied AgentMessages
 // that share the same Content backing array.
 func stripImageDataFromMessage(msg *agentctx.AgentMessage) {
 	if msg == nil {
@@ -483,15 +457,6 @@ func (app *App) FormatCommandResult(command string, data any) string {
 	return FormatCommandResult(command, data)
 }
 
-// SetupAgent initializes the agent loop and session persistence.
-func (app *App) SetupAgent() (*agent.Agent, func(), error) {
-	writerAgent, writer, err := app.setupAgent()
-	if err != nil {
-		return nil, nil, err
-	}
-	return writerAgent, writer.Close, nil
-}
-
 // RegisterAllHandlers registers application slash commands.
 func (app *App) RegisterAllHandlers() { app.registerAllHandlers() }
 
@@ -513,7 +478,11 @@ func (app *App) SetSession(sess *session.Session, id, name string) { app.setSess
 func (app *App) SessionManager() *session.SessionManager { return app.sessionMgr }
 
 // Session returns the active session.
-func (app *App) Session() *session.Session { return app.sess }
+func (app *App) Session() *session.Session {
+	app.stateMu.Lock()
+	defer app.stateMu.Unlock()
+	return app.sess
+}
 
 func (app *App) ResolveModelOption(value string) (string, string, error) {
 	value = strings.TrimSpace(value)

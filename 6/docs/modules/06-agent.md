@@ -103,7 +103,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 - **R6.5** `maxTurns` 默认 **0 = 不限**（与原版 `LoopConfig.MaxTurns` 一致）：每次 LLM `Done` 后内层 `stepIndex+1`；**仅当 `maxTurns>0` 且达到上限且仍有 tool_call** 时才退出内层并返回 `LoopResult{reason=max_turns}`，由外层写截断说明并发 `TurnEnd(reason=max_turns)`。默认路径不会因轮数截断；仍可被 cancel / LLM error 结束。
 - **R6.6** 每次新的 LLM 请求前调用 `ctx_decide`；若 `Ask` 发 `CompactionAsk`，若 `Force`/问LLM同意则 `CompactionStart → ctx_compact → CompactionEnd → wal_append(compact entry)`。
 - **R6.7** `LLMEvent.Error`：除 `context_length`（按 R6.14 恢复）外不再内部重试（重试由 llm 层负责），发 `Error(msg, stack)` + `TurnEnd(reason=error)`；WAL 中不留 assistant message。**`stack` 由 llm 层在源头抓取（见 02-llm.md），agent 原样透传进 `types.Error(msg, stack)`，不重抓**——跨 actor 栈不同，消费点重抓会指错位置。`msg` 取 `llm.Error.message`（原 `kind` 诊断仅少数路径仍借第二槽承载，见 `tests/ORIGIN.md`）。
-- **R6.8** `TextDelta`/`ThinkingDelta` 直接转发到 sink；`Done` 时发 `TokenUsage` 并把完整 assistant message（含 toolCalls 或文本）写 WAL；内层不把 `Done` 变成 `TurnEnd`。
+- **R6.8** `TextDelta`/`ThinkingDelta` 直接转发到 sink；`Done` 时发 `TokenUsage` 并把完整 assistant message（含 toolCalls 或文本）写 WAL。整个工具调用批次按原顺序作为一条消息追加；收到 WAL 确认后，才启动 worker 或生成守卫软反馈。追加失败发 `Error` 与唯一的 `TurnEnd(error)`，不把被拒绝的调用写入上下文，不发 `ToolStart`，不请求下一轮模型。内层不把 `Done` 变成 `TurnEnd`。
 - **R6.9** cancel：外层向 LLM actor 与所有在途工具发 cancel；等待内层返回后由外层发 `TurnEnd(reason=cancelled)`；不写 assistant/tool message，user message 保留。
 - **R6.10** `send --wait` 入队的 prompt 在**外层**当前 TurnEnd 后启动新 turn，使用同一 session 的上下文（因此能看到上一轮结果）。
 - **R6.11** trace：`turn` 为 B/E span，`turn_start`/`turn_end` 为 I 镜像；工具调用为 `tool_execution` B/E + `tool_start`/`tool_end` I（#469 对齐原版）；`CompactionStart/End` 为 I 镜像；`TextDelta` 为 C 事件（见 08-trace.md）。
@@ -132,7 +132,8 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 | `agent/text-only` | Start, TextDelta("hi"), Done | `TurnStart,TextDelta,TokenUsage,TurnEnd(done)`；WAL=user+assistant |
 | `agent/tool-loop` | 第 1 轮 tool_call(read a.txt)，第 2 轮文本 | 事件序：TurnStart,ToolStart,ToolEnd,TextDelta,TurnEnd；第 2 轮 LLM 请求含 tool result |
 | `agent/single-turn-end` | 连续 3 轮工具调用后文本回答 | 恰好 1 个 TurnStart 与 1 个 TurnEnd(done)；中间有 3 组 ToolStart/ToolEnd；第 3 轮请求含前两轮 tool result |
-| `agent/tool-concurrent` | 一次 3 个 tool_call | 3 条 ToolStart 全部先于第一条 ToolEnd；WAL tool message 顺序 = call 顺序 |
+| `agent/tool-concurrent` | 一次 3 个 tool_call | 第一条 `tool_execute` 观察到包含完整 call 顺序的已确认批次；WAL tool message 顺序 = call 顺序 |
+| `agent/tool-batch-wal-failure` | 一次 2 个 tool_call；WAL 拒绝 assistant 批次 | `Error`、唯一 `TurnEnd(error)`；无 `ToolStart` 或 worker 执行；无第二轮模型请求 |
 | `agent/max-turns` | 每轮都返回 tool_call，显式 maxTurns=2 | 第 2 轮后 `TurnEnd(max_turns)`；WAL 有截断说明 |
 | `agent/max-turns-unlimited` | 默认 maxTurns=0，连续 30 轮工具调用后返回文本 | 无 `TurnEnd(max_turns)`；恰好 1 个 `TurnEnd(done)`；30 组 ToolStart/ToolEnd 全部配对 |
 | `agent/cancel-stream` | 无限 delta 流，中途 cancel | 无 WAL assistant message；`TurnEnd(cancelled)`；LLM actor 收到 cancel |
@@ -166,7 +167,7 @@ fn enqueue(agent: Pid, p: Prompt) -> Unit
 | R6.5 | `agent/max-turns`, `agent/max-turns-unlimited` |
 | R6.6 | `agent/compaction` |
 | R6.7 | `agent/llm-error`, `agent/context-limit-recovery` |
-| R6.8 | `agent/text-only`, `agent/empty-response` |
+| R6.8 | `agent/text-only`, `agent/empty-response`, `agent/tool-concurrent`, `agent/tool-batch-wal-failure` |
 | R6.9 | `agent/cancel-stream`, `agent/cancel-tool` |
 | R6.10 | `agent/queue` |
 | R6.11 | `agent/trace-order` |

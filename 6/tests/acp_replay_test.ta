@@ -311,7 +311,7 @@ fn fake_deps() {
   tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
   ctx_types.BudgetCfg(0, 0, 0, 0, 0, 0, 0, 0), fn(_a) { 0 }, fn() { 0 }, fn() { true },
   fn(_a, _b) { 0 }, nil,
-  fn() { agent_types.RuntimeIdentity("", "", "", "") }, fn() { "" })
+  fn() { agent_types.RuntimeIdentity("", "", "", "") }, fn() { "" }, agent_types.no_turn_journal)
 }
 
 fn fake_cfg() {

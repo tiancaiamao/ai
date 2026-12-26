@@ -22,7 +22,7 @@ It is implementation-aligned with the current codebase. If behavior changes, upd
 │           ▼                           ▼                       │
 │  ┌─────────────────────────────────────────────────────────┐ │
 │  │         sessionCompactor (thin wrapper)                  │ │
-│  │         cmd/ai/session_writer.go                         │ │
+│  │         pkg/app/session_compactor.go                     │ │
 │  │         delegates to ↓                                   │ │
 │  │                                                          │ │
 │  │         compact.Compactor                                │ │
@@ -306,7 +306,7 @@ During compaction, when the number of visible tool results exceeds `ToolCallCuto
 | `pkg/agent/checkpoint_manager.go` | AgentState persistence lifecycle |
 | `pkg/session/session.go` | Session persistence, `AppendCompaction` |
 | `pkg/session/entries.go` | `SessionEntry`, `SessionHeader`, entry types |
-| `cmd/ai/session_writer.go` | `sessionCompactor`: thread-safe compactor wrapper |
+| `pkg/app/session_compactor.go` | `sessionCompactor`: thread-safe compactor wrapper |
 | `pkg/prompt/builder.go` | System prompt construction |
 | `pkg/prompt/compact_check.md` | LLM ask prompt template |
 | `pkg/prompt/compact_summarize.md` | Summarization prompt (initial) |

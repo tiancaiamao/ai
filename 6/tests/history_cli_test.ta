@@ -166,7 +166,7 @@ fn test_dispatch() {
 
 fn ctl_fs_of(ff) {
   match fake_session.fs(ff) {
-    actor.Fs(read, write, mkdir_p, _, _, _, _, _, _, list_dir) ->
+    actor.Fs(read, write, mkdir_p, _, _, _, _, _, _, list_dir, _) ->
       ctl.Fs(read, write, mkdir_p, fn(a, b) { 0 }, list_dir)
   }
 }

@@ -1906,8 +1906,53 @@ fn run_resume_list(path) {
     list.member(4096, fake_session.fs_range_lengths(ff)), true)
 }
 
+fn run_interrupted_batch(path) {
+  let v = harness.load_vector(path)
+  let input = input_of(v)
+  let e = expect_of(v)
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let starter = lazy_store("/test", "/repo", "batch", ff, "entry-")
+  let resumed = lazy_store("/test", "/repo", "batch", ff, "recovered-")
+  let _ = list.each(fn(msg) { actor.append_message(starter, actor.message(msg)) },
+    arr_of(input, "messages"))
+  let wal = actor.messages_path("/test", "/repo", "batch")
+  let before = text_or_empty(fake_session.fs_content(ff, wal))
+  let locked_fs = fake_session.new_fs_locked(dict.str_from_list([dict.Entry(wal, before)]), nil,
+    str.concat(wal, ".turn.lock"))
+  let locked_store = lazy_store("/test", "/repo", "batch", locked_fs, "blocked-")
+  let blocked = actor.recover_context(locked_store)
+  let after = text_or_empty(fake_session.fs_content(locked_fs, wal))
+  let old = lazy_store("/test", "/repo", "current", locked_fs, "current-")
+  let refused = actor.activate(old, "batch", false)
+    let still_current = js(json.object_get(actor.replay(old), "header"), "id", "")
+  let _ = send(self(), 'unrelated_tool_message)
+  let first = actor.activate(resumed, "batch", true)
+  let unrelated_pending = match recv() { 'unrelated_tool_message -> true; _ -> false }
+  let live = actor.recover_context(starter)
+  let _ = actor.end_turn(resumed)
+  let again = actor.recover_context(lazy_store("/test", "/repo", "batch", ff, "again-"))
+  let signature = fn(r) {
+    match r {
+      actor.Replay(state) -> list.map(fn(msg) {
+        str.concat(js(msg, "toolCallId", ""), str.concat(":", msg_text(msg)))
+      }, list.filter(fn(msg) { js(msg, "role", "") == "toolResult" }, arr_of(state, "messages")))
+      _ -> ["recovery failed"]
+    }
+  }
+    let want = list.map(json.string_value, arr_of(e, "results"))
+  vec_str(v, path, "recovery refuses active turn owner", reply_error_kind(blocked), "busy") +
+  vec_bool(v, path, "busy recovery leaves WAL unchanged", after == before, true) +
+  vec_str(v, path, "busy target activation refuses switch", reply_error_kind(refused), "busy") +
+  vec_str(v, path, "busy activation preserves active session", still_current, "current") +
+  vec_str(v, path, "turn owns lock until release", reply_error_kind(live), "busy") +
+  vec_list(v, path, "first recovery", signature(first), want) +
+  vec_bool(v, path, "recovery leaves unrelated mailbox messages queued", unrelated_pending, true) +
+  vec_list(v, path, "reopen without duplicate results", signature(again), want)
+}
+
 fn main() {
   let failures =
+    run_vector("tests/vectors/session/wal/interrupted-tool-batch.json", run_interrupted_batch) +
     run_vector("tests/vectors/session/resume-list-g82.json", run_resume_list) +
     run_vector("tests/vectors/session/wal/bytes.json", run_bytes) +
     run_vector("tests/vectors/session/wal/partial-line.json", run_partial) +

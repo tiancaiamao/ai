@@ -237,8 +237,7 @@ func (s *Session) AppendCompaction(summary string, messages []agentctx.AgentMess
 		Summary:     summary,
 		SnapshotRef: snapshotRef,
 	}
-	s.addEntry(entry)
-	return entry.ID, s.persistEntry(entry)
+	return s.appendEntryLocked(entry)
 }
 
 // GetPath returns the messages.jsonl file path of the session.
@@ -364,6 +363,10 @@ func (s *Session) AppendMessage(message agentctx.AgentMessage) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	return s.appendMessageLocked(message)
+}
+
+func (s *Session) appendMessageLocked(message agentctx.AgentMessage) (string, error) {
 	entry := &SessionEntry{
 		Type:      EntryTypeMessage,
 		ID:        generateEntryID(s.byID),
@@ -371,9 +374,21 @@ func (s *Session) AppendMessage(message agentctx.AgentMessage) (string, error) {
 		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
 		Message:   &message,
 	}
+	return s.appendEntryLocked(entry)
+}
 
+func (s *Session) appendEntryLocked(entry *SessionEntry) (string, error) {
+	// The initial file rewrite includes this entry. Roll back the in-memory
+	// branch if persistence does not acknowledge it.
 	s.addEntry(entry)
-	return entry.ID, s.persistEntry(entry)
+	if err := s.persistEntry(entry); err != nil {
+		s.entries[len(s.entries)-1] = nil
+		s.entries = s.entries[:len(s.entries)-1]
+		delete(s.byID, entry.ID)
+		s.leafID = entry.ParentID
+		return "", err
+	}
+	return entry.ID, nil
 }
 
 // AppendSessionInfo appends a session info entry.

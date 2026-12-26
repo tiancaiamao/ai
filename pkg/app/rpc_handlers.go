@@ -10,10 +10,8 @@ import (
 	"github.com/tiancaiamao/ai/pkg/config"
 )
 
-// setupAgent wires the agent loop: agent context, session writer, tool
-// executor, compactor and LoopConfig. Shared by ACP.
-// The caller owns the returned sessionWriter (Close) and agent (Shutdown).
-func (app *App) setupAgent() (*agent.Agent, *sessionWriter, error) {
+// SetupAgent wires the agent loop and its session journal. The caller owns Shutdown.
+func (app *App) SetupAgent() *agent.Agent {
 	// --- Create agent context ---
 	agentCtx := app.createBaseContext()
 
@@ -25,12 +23,10 @@ func (app *App) setupAgent() (*agent.Agent, *sessionWriter, error) {
 		}
 	}
 
-	// --- Pre-config: sessionWriter, sessionComp, executor, toolOutputConfig ---
-	sessionWriter := newSessionWriter(256)
+	// --- Pre-config: sessionComp, executor, toolOutputConfig ---
 	sessionComp := &sessionCompactor{
 		compactor: app.compactor,
 	}
-	app.sessionWriter = sessionWriter
 	app.sessionComp = sessionComp
 
 	concurrencyConfig := app.cfg.Concurrency
@@ -76,6 +72,12 @@ func (app *App) setupAgent() (*agent.Agent, *sessionWriter, error) {
 		return ""
 	}
 	loopCfg.GetSessionID = app.SessionID
+	loopCfg.GetSessionJournal = func() agent.SessionJournal {
+		if sess := app.Session(); sess != nil {
+			return sess
+		}
+		return nil
+	}
 
 	// Apply agent config hooks if available
 	if app.agentConfig != nil {
@@ -93,7 +95,7 @@ func (app *App) setupAgent() (*agent.Agent, *sessionWriter, error) {
 	slog.Info("Concurrency control enabled", "maxConcurrentTools", concurrencyConfig.MaxConcurrentTools)
 	slog.Info("Tool output truncation", "maxChars", toolOutputConfig.MaxChars)
 
-	return ag, sessionWriter, nil
+	return ag
 }
 
 // registerAllHandlers registers all protocol + slash command handlers with

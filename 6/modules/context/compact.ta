@@ -404,6 +404,29 @@ fn append_session(deps, entry) {
   }
 }
 
+// 只有持久化确认后才发成功事件、发布摘要上下文。
+fn commit_compaction(deps, entry, old, keptCount, idle) {
+  match entry {
+    CompactEntry(summary, _, before, after, output) ->
+      match append_session(deps, entry) {
+        result.Ok(_) -> {
+          let event = if idle { CompactionEndSource(summary, before, after, "idle", "") }
+            else { CompactionEnd(summary, before, after) }
+          let _ = emit(deps, event)
+          CompactResult(summary, before, after, list.length(old), keptCount,
+            "success", output)
+        }
+        result.Err(err) -> {
+          let detail = str.concat("persist compaction: ", err)
+          let event = if idle { CompactionEndSource("", before, before, "idle", detail) }
+                        else { Error(detail) }
+          let _ = emit(deps, event)
+          CompactResult("", before, before, list.length(old), list.length(old), detail, old)
+        }
+      }
+  }
+}
+
 fn tool_result_chars(deps) {
   match parts(deps) {
     DepsParts(_, _, _, _, _, _, _, limit, _) -> limit
@@ -760,20 +783,14 @@ fn full_compact(msgs, deps, idle) {
               }
               let kept = list.append(cons(summary_message(summaryText), nil), paired)
               let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
-              if idle {
-                let _ = emit(deps, CompactionEndSource(summary, before, after, "idle", ""))
-              } else {
-                let _ = emit(deps, CompactionEnd(summary, before, after))
-              }
               let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
               let cleaned = messages.without_canaries(kept)
               let canary = make_canary(shape_seed(shape))
               let output = list.append(
                 list.append(cleaned, cons(messages.hint_message(COMPACTION_HINT), nil)),
                 cons(canary_message(canary), nil))
-              let _ = append_session(deps, CompactEntry(summary, ref, before, after, output))
-              CompactResult(summary, before, after, list.length(msgs), list.length(kept),
-                "success", output)
+              commit_compaction(deps, CompactEntry(summary, ref, before, after, output), msgs,
+                list.length(kept), idle)
             }
           }
         }
@@ -800,11 +817,9 @@ pub fn compact(msgs, deps) {
                   let paired = pair_recent(recent, old)
                   let kept = list.append(cons(summary_message(summary), nil), paired)
                   let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
-                  let _ = emit(deps, CompactionEnd(summary, before, after))
                   let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
-                  let _ = append_session(deps, CompactEntry(summary, ref, before, after, kept))
-                  CompactResult(summary, before, after, list.length(msgs),
-                    list.length(kept), "success", kept)
+                  commit_compaction(deps, CompactEntry(summary, ref, before, after, kept), msgs,
+                    list.length(kept), false)
                 }
               }
             }
@@ -835,11 +850,9 @@ pub fn idle_compact(msgs, deps) {
                   let paired = pair_recent(recent, old)
                   let kept = list.append(cons(summary_message(summary), nil), paired)
                   let after = budget.estimate_tokens(system_of(deps), tools_of(deps), kept)
-                  let _ = emit(deps, CompactionEndSource(summary, before, after, "idle", ""))
                   let ref = str.concat("snapshot-", str.concat(str.from_int(before), ".json"))
-                  let _ = append_session(deps, CompactEntry(summary, ref, before, after, kept))
-                  CompactResult(summary, before, after, list.length(msgs),
-                    list.length(kept), "success", kept)
+                  commit_compaction(deps, CompactEntry(summary, ref, before, after, kept), msgs,
+                    list.length(kept), true)
                 }
               }
             }
