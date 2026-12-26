@@ -3,6 +3,12 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Managed shell execution prototype (#558)
+
+The test-only Go runner exercises per-session launch permits, bounded output,
+recorded results, and independent wait and cancellation. Production `bash`
+behavior is unchanged while macOS and Linux CI verify the process boundary.
+
 ## Session tool-call durability (#558)
 
 Go and TinyActor persist each complete tool-call batch before dispatch and

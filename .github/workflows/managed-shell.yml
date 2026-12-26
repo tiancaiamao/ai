@@ -1,0 +1,24 @@
+name: Managed shell prototype
+
+on:
+  pull_request:
+    paths:
+      - 'pkg/tasks/**'
+      - '.github/workflows/managed-shell.yml'
+
+jobs:
+  managed-shell:
+    name: Go managed shell (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: true
+      - run: go test -race ./pkg/tasks -count=1 -timeout=30s

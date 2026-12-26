@@ -91,6 +91,7 @@ The `ai` project is a Go-based AI coding agent with an ACP-first architecture, o
 |---------|---------------|
 | `pkg/config` | Configuration loading, API key resolution, model specs |
 | `pkg/session` | Append-only JSONL session storage, fork support, lazy loading |
+| `pkg/tasks` | Go prototype for per-session shell execution and recorded results; test-only, not wired to the CLI |
 | `pkg/prompt` | System prompt construction, skill expansion, thinking instructions |
 | `pkg/skill` | Skill discovery, loading (frontmatter parsing), formatting |
 | `pkg/compact` | LLM-driven compaction with cache-friendly summarization (LLMDecide mode) |
