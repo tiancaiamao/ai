@@ -187,6 +187,8 @@ WAL 落最终消息 → 内部 TurnEnd(reason) → ACP `_turn_end` → session/p
 
 Q2 已拍板，迁移契约如下（协议面见 `rpc-protocol.md` §7）：
 
+> 当前过渡边界：`run.json` 的 `acpSocket` 非空即指定 ACP，在线 `send/watch` 不因缺 `session`、socket 不存在或握手失败切换到 TCP。未声明 ACP 的 run 和 `kill` 的故障清理仍保留既有兼容分支（见 `../modules/07-ctl-subagent.md` §11）。以下是退场目标。
+
 1. **新 run 只注册 ACP control socket**：不再提供 ctl 的 `prompt` / `cancel` / `subscribe` / `shutdown` 方法；`ai acp` 也一样（C1/C2）。
 2. **CLI 先握手**：`send/watch/kill` 连上 control.sock 后按 JSON-RPC 帧与 `initialize` 结果识别 ACP；识别成功才发 ACP 方法。`ls` 变 ACP-aware：按 run.json 区分新 ACP run 与旧 ctl run，但不通过 ctl 查询 agent。
 3. **旧 run 只读兼容（默认值，待确认）**：握手失败的历史 run 只支持 `ls` 展示（标 legacy）与 `watch --since` 读 `events.jsonl`；`send/kill` 返回明确错误并提示重启 run。兼容期**不**新增 ctl 方法、不向旧协议写数据。

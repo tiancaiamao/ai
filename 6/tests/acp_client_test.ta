@@ -70,7 +70,8 @@ fn case_route(path) {
     let name = js(case, "name", "")
     let meta = json.write(json.object_get(case, "meta"))
     let r = acpclient.route_of(meta, jb(case, "alive", true),
-      jb(case, "sock_exists", false), route_probe(js(case, "probe", "err")))
+      jb(case, "sock_exists", false), jb(case, "kill", false),
+      route_probe(js(case, "probe", "err")))
     acc + match r {
       acpclient.Acp(_, sid, sock) ->
         harness.expect_str(str.concat(name, ": acp route"),

@@ -2,7 +2,7 @@
 
 ## 1. 职责 / 非职责
 
-**职责**：提供 `serve/watch/send/kill/ls` 五个命令；新 run 通过 ACP UDS 注入 prompt / 收 update / cancel，旧 run 与握手失败仍通过 legacy loopback 上的 JSONL 控制协议；管理 run registry 与 id-file。生命周期只靠控制面 + PID，不创建/杀 tmux session。
+**职责**：提供 `serve/watch/send/kill/ls` 五个命令；新 run 通过 ACP UDS 注入 prompt / 收 update / cancel，未声明 ACP 的 run 和 `kill` 的故障清理仍可使用 legacy loopback 上的 JSONL 控制协议；管理 run registry 与 id-file。生命周期只靠控制面 + PID，不创建/杀 tmux session。
 
 **非职责**：不实现完整 ACP 语义：stdio 前端见模块 10；CLI 只做 transport/握手切换与受限事件兼容映射（`--since`/`__seq`、SIGTERM fallback、状态词收敛留 W3）；不实现 TUI（`--pretty` 接受但可忽略样式）；不做历史检索；不解释事件语义。
 
@@ -180,20 +180,20 @@ fn release_slot(reg: Registry, id: String) -> Unit
 - `serve` / `ai acp` 除 legacy loopback 控制面外，还在 `<run_dir>/control.sock` 开 ACP socket（D11）；同一套 framing + `Conn` + W2-2 Hub，wire 帧和错误码不变。
 - 磁盘形制：`run.json`（含 `acpSocket`）/`status.json`/`events.jsonl`/`error.log` + `control.sock(0600)`。`ai acp` 的 `socket` 字段为空（不监听 legacy TCP），但同样登记 run，`ai ls` 可见；`serve` 保留 legacy 地址供 `send/watch/kill` 使用（W2-4 才切换客户端）。
 - 生命周期：活 socket 报 `in_use` 不抢占；stale socket（如 kill -9 残留）下次 listen 清理重建；正常退出（`shutdown` → `wait_stop` → close）移除 socket 文件。stop actor 现在把 shutdown 回传 `wait_stop`，否则该清理路径永远等不到消息（旧实现靠 killctl 的 SIGKILL 兜底）。
-- `send/watch/kill/ls` 的连接方式与 stale 语义本棒未改；W2-4 在其上增加 ACP 优先与握手降级（见 §11）。
+- `send/watch/kill/ls` 的连接方式与 stale 语义本棒未改；W2-4 在其上增加 ACP 选路（见 §11）。
 
 ## 11. W2-4：ACP 优先与 legacy 降级
 
-`src/main.ta` 解析 run.json 后调用 `acpclient.route_of` 选路；`modules/ctl/kill.ta` 通过注入的 cancel 回调发 `session/cancel`，不反向依赖 ACP。legacy `send/watch/kill` 路径与 `modules/ctl/protocol.ta` 保留为旧 run 只读兼容分支（W2-5 已把新 run 活动链切到 ACP），完整收口留 W3。
+`src/main.ta` 解析 run.json 后调用 `acpclient.route_of` 选路。下表适用于在线 `send/watch`；非 follow 的 `watch --since` 直接读事件文件。`kill` 保留原有清理路径：缺 `session`、文件缺失或握手失败时仍可用已登记的 legacy 地址；ACP 路径通过注入的 cancel 回调发 `session/cancel`。
 
 | `acpSocket` | `socket` | pid | `control.sock` / 握手 | 判定 |
 | --- | --- | --- | --- | --- |
 | 非空 + `session` | 任意 | alive | 存在且 `initialize` 成功 | ACP |
-| 非空 + `session` | 非空 | alive | 文件缺失或握手失败 | Legacy（TCP 仍可用） |
-| 非空 + `session` | 空 | alive | 握手失败 | Unusable |
+| 非空 + `session` | 任意 | alive | 文件缺失或握手失败 | Unusable（报告 ACP 错误） |
+| 非空但缺 `session` | 任意 | 任意 | 不握手 | Unusable |
 | 缺 / 空 | 非空 | 任意 | — | Legacy |
 | 缺 / 空 | 空 | 任意 | — | Unusable（`bad id file`） |
-| 非空 | 非空 | dead | 不握手 | Unusable（stale 文件不当 live） |
+| 非空 + `session` | 任意 | dead | 不握手 | Unusable（stale 文件不当 live） |
 
 - `send --wait` / `watch --follow` 的 stdout 仍为既有 `{"type":"TurnStart|TextDelta|ToolStart|ToolEnd|TurnEnd",...}` JSONL；ACP `session/update` 在客户端映射成这些行，回放中的 user chunk 不输出，live prompt echo 合成 `TurnStart`。完整事件收敛和 `send --wait` 最终等待语义留 W3。
 - `kill` 在 ACP 路径只发 `session/cancel`（notification），保留 wait/kill/release/`stopped` 收尾；输出仍是 `"<id> stopped"`。SIGTERM fallback 留 W3 G3.5。
@@ -203,5 +203,4 @@ fn release_slot(reg: Registry, id: String) -> Unit
 ## 12. W2-5：两条控制路径现状（新 run ACP / 旧 run ctl）
 
 - **新 run 主路径**：`run.json` 有非空 `acpSocket` + `session`、pid 存活、`control.sock` 存在且 `initialize` 成功 → `send/watch/kill` 全走 ACP UDS（`session/new|load|prompt|cancel` + `session/update`）；新 run 活动链 0 条 ctl 请求帧。
-- **旧 run 兼容分支**：缺 `session` / socket 文件、握手失败、仅 legacy `socket` 可用时 → 退回 loopback TCP JSONL ctl（`prompt`/`subscribe`/`shutdown`/`cancel`），行为与原版一致；`modules/ctl/{protocol,server,client,send,kill}.ta` 保留只读参照。
-- **分支状态**：legacy 模块只服务旧 run；`--since`、`__seq`、SIGTERM fallback、完整事件词表与状态词收敛留 W3，本棒不改这些语义。
+- **兼容分支**：未声明 ACP 且有 legacy `socket` 时，仍可使用 loopback TCP JSONL ctl。已声明 ACP 时只有 `kill` 保留 §11 的清理例外。

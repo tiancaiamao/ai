@@ -6,7 +6,7 @@
 
 **非职责**：
 
-- `ai acp` 保留 stdio 入口；新 run 的 `send/watch/kill` 默认走 run 目录 `control.sock` 的 UDS ACP（§16/§17，W2-3/W2-4），stdio 与 UDS 是同一协议层下的两条 transport；旧 run / 握手失败仍走 legacy loopback TCP JSONL 的 ctl **兼容分支**，仅保留只读兼容供 W3 收口，不是并列前端；不实现 `ai run` TUI。
+- `ai acp` 保留 stdio 入口；新 run 的 `send/watch/kill` 默认走 run 目录 `control.sock` 的 UDS ACP（§16/§17，W2-3/W2-4），stdio 与 UDS 是同一协议层下的两条 transport；未声明 ACP 的 run 和 `kill` 的故障清理仍保留 legacy loopback TCP JSONL 兼容分支，已声明 ACP 的 `send/watch` 不降级，不是并列前端；不实现 `ai run` TUI。
 - 不实现原版 `ACPClient` 及其客户端内部标记 `_session_load_end` / `_request_error`；ai6 自身只使用 W2-4 的窄客户端 seam（§17），AionUi 仍是外部客户端。
 - 不实现 `ping`、`authenticate`、`fs/*`、`terminal/*`、MCP transport、image/audio，也不实现 schema 声明但原版代码未 emit 的 `plan`、`config_option_update`、`current_mode_update`、`session_info_update`。
 - 不做完整 JSON Schema validator；不用 `tcp.connect` / `os.read_file` / `process.run` / 裸 stdout 写日志。
@@ -87,7 +87,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 
 ## 16. W2-3：run 目录 `control.sock`（可观察边界）
 
-`serve` 与 `ai acp` 都在 `<run_dir>/control.sock`（D11 命名以 `control.sock` 为准）再开一条 ACP 入口；协议层仍是同一套 framing + Conn + W2-2 Hub，wire 帧形状不变。从 W2-4 起，新 run 的 `send/watch/kill` 默认走这条 ACP 入口，旧 run / 握手失败仍走 legacy loopback `socket` 的 ctl JSONL；两个控制面并存。
+`serve` 与 `ai acp` 都在 `<run_dir>/control.sock`（D11 命名以 `control.sock` 为准）再开一条 ACP 入口；协议层仍是同一套 framing + Conn + W2-2 Hub，wire 帧形状不变。从 W2-4 起，新 run 的 `send/watch/kill` 默认走这条 ACP 入口，legacy loopback `socket` 的 ctl JSONL 兼容边界见 R10.26。
 
 | 规则 | 内容 | 向量 |
 |---|---|---|
@@ -102,7 +102,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 
 | 规则 | 内容 | 向量 |
 |---|---|---|
-| R10.26 | 路径判定只读 `run.json`：有非空 `acpSocket` + `session`、pid 存活、`control.sock` 文件存在且 `initialize` 成功才走 ACP；缺 `session` 或 socket 文件、握手失败且 legacy `socket` 存在时降级 legacy；pid 已死且只有 ACP 声明时不可用 | `acp/client-route` |
+| R10.26 | 非空 `acpSocket` 指定 ACP：在线 `send/watch` 缺 `session`、pid 已死、socket 文件不存在或 `initialize` 失败均报错，不改走 TCP。未声明 ACP 时可用 legacy `socket`；`kill` 保留原有清理分支（见 07 §11） | `acp/client-route` |
 | R10.27 | 帧顺序固定 `initialize` → `session/new` / `session/load` / `session/prompt`；`session/cancel` 为无 id 的 notification；响应按 request id 关联；每收到一帧必须续读 | `acp/client-frames`, `acp/client-bounded-wait` |
 | R10.28 | 兼容映射覆盖现有消费者依赖的 `TurnStart/TextDelta/ThinkingDelta/ToolStart/ToolEnd/TurnEnd`；D19/W3-4b 起 `usage_update` 单独落成 `ContextUsage(used, size)` 字面行，不再借用 `TokenUsage(input, output)`；回放中的 `user_message_chunk` 不输出，live prompt echo 合成 `TurnStart`；`--since`/`__seq`/完整词表留 W3 | `acp/client-compat-map`, `acp/client-usage-update` |
 | R10.29 | 连接、握手、请求等待均有上限，超时返回可读错误并关闭连接，不静默挂起 | `acp/client-bounded-wait` |

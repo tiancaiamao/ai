@@ -66,6 +66,8 @@ ai6 现状：ACP 只有 stdio（`src/acp_io.ta:1-4`）；`serve/watch/send/kill`
 **建议：收敛为单协议**——ACP 为唯一协议，`Conn` 抽象出 stdio / Unix socket 两种；ctl 控制面（kill/ls/subscribe）也走 ACP（原版用 `_turn_end`、`__seq`、`run.json` 扫描实现）。**这是 D1/D2 的根因，也是「ACP 前端失忆」的一半原因。**
 影响：`modules/ctl/*` 大半重写或降级为薄 client；`ai ls/send/watch/kill` 的 CLI 语义要按原版重核。
 
+**#547 过渡决策**：非空 `acpSocket` 表示 run 已声明 ACP，不以握手结果重新判定协议。在线 `send/watch` 失败即报错；只在未声明 ACP 时沿用旧 ctl 路径。`kill` 保留既有清理分支，避免握手故障阻止清理。此步未移除 TCP 监听。
+
 ### Q3 `session/load` 是否 P0 做「真水合」
 
 原版（`pkg/app/rpc_session_handlers.go`、`rpc_helpers.go:99-140`）：`session/load` 会

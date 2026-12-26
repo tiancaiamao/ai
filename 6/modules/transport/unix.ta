@@ -20,6 +20,7 @@ pub type Server {
 }
 
 type CloseNow { CloseNow(reply : Pid) }
+type UnixCloseAck { UnixCloseAck }
 
 // fd 可能被多处要求关闭（EOF pump / Hub 写失败 / 进程退出）；closer 串行化并去重，
 // 避免重复 close 到一个已被复用的 fd 上。
@@ -30,7 +31,7 @@ fn closer_loop(fd, closed) {
         let _ = net.close(fd)
         0
       } else { 0 }
-      let _ = send(reply, 0)
+      let _ = send(reply, UnixCloseAck)
       closer_loop(fd, true)
     }
   }
@@ -38,7 +39,8 @@ fn closer_loop(fd, closed) {
 
 fn close_fd(closer) {
   let _ = send(closer, CloseNow(self()))
-  match recv() { _ -> 0 }
+  // Hub 的邮箱还会收到 ReadReq 等业务消息；同步关闭只取自己的确认。
+  receive { UnixCloseAck -> 0 }
 }
 
 // ---------- 单条 UDS 连接的 Conn ----------
