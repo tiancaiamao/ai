@@ -191,13 +191,71 @@ fn result_fields(base) {
     harness.expect_bool("Go offset and null optionals allow recovery", offset, true)
 }
 
+fn worker_fixture(dir) {
+  ok(launch.reserve_task_dir(dir)) && ok(fs.write_sync(str.concat(dir, "/launch"), ""))
+}
+
+fn worker_result(dir) {
+  match fs.try_lock(str.concat(dir, "/owner.lock")) {
+    result.Ok(unexpected) -> {
+      let _ = fs.unlock(unexpected)
+      result.Err("worker did not hold owner.lock")
+    }
+    result.Err(_) -> json.try_parse("{\"status\":\"exited\",\"exit_code\":7,\"finished_at\":\"2026-12-26T08:00:00Z\"}")
+  }
+}
+
+fn never_run(_) {
+  print("worker ran without owning the launch permit")
+  os.exit(1)
+  result.Err("unexpected worker execution")
+}
+
+fn worker_tests(base) {
+  let dir = str.concat(base, "/worker")
+  let made = worker_fixture(dir)
+  let meta = str.concat(dir, "/meta.json")
+  let run = fn(_) { worker_result(dir) }
+  let bad_intent = ok(fs.write_sync(meta, "[]")) && !ok(launch.run_worker(dir, run))
+  let fixed = ok(fs.write_sync(meta, "{\"call_id\":\"worker-call\"}"))
+  let blocked = match fs.try_lock(str.concat(dir, "/owner.lock")) {
+    result.Err(_) -> false
+    result.Ok(owner) -> {
+      let denied = !ok(launch.run_worker(dir, never_run))
+      let _ = fs.unlock(owner)
+      denied
+    }
+  }
+  let ran = ok(launch.run_worker(dir, run))
+  let denied_twice = !ok(launch.run_worker(dir, never_run))
+  let recorded = match launch.read_result(dir) {
+    result.Ok(launch.Recorded("exited", row)) -> json.int_value(json.object_get(row, "exit_code")) == 7
+    _ -> false
+  }
+  let late = str.concat(base, "/worker-revoked")
+  let revoked = worker_fixture(late) && ok(fs.write_sync(str.concat(late, "/meta.json"), "{}")) &&
+    ok(launch.revoke(late)) && !ok(launch.run_worker(late, never_run))
+  let mutdir = str.concat(base, "/worker-unverified")
+  let unverified = worker_fixture(mutdir) && ok(fs.write_sync(str.concat(mutdir, "/meta.json"), "{}")) &&
+    !ok(launch.run_worker(mutdir, fn(_) { result.Err("group closure not verified") })) && !recovered(mutdir)
+  harness.expect_bool("bad intent does not use the launch permit", made && bad_intent && fixed && ran, true) +
+    harness.expect_bool("owner blocks duplicate workers", blocked && denied_twice, true) +
+    harness.expect_bool("TA worker publishes terminal result", recorded, true) +
+    harness.expect_bool("revoked permit never runs", revoked, true) +
+    harness.expect_bool("unverified closure retains its reservation", unverified, true)
+}
+
 fn interop(args) {
   let mode = list.nth(args, 1)
   let root = list.nth(args, 2)
   let finished = list.nth(args, 3)
   let pending = list.nth(args, 4)
   let lock_path = str.concat(root, "/.registry.lock")
-  if mode == "go-lock-held" {
+  if mode == "ta-publish" {
+    let dir = str.concat(root, str.concat("/", pending))
+    harness.finish("TA/Go worker interop", harness.expect_bool("TA publishes Go-compatible result",
+      ok(launch.run_worker(dir, fn(_) { worker_result(dir) })), true))
+  } else if mode == "go-lock-held" {
     let blocked = match fs.try_lock(lock_path) {
       result.Ok(lock) -> { let _ = fs.unlock(lock); false }
       result.Err(_) -> true
@@ -253,7 +311,7 @@ fn run_local() {
   let _ = fs.mkdir_p(conflict)
   let both = ok(fs.write_sync(str.concat(conflict, "/launch"), "")) &&
     ok(fs.write_sync(str.concat(conflict, "/revoked"), ""))
-    let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) +
+  let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) + worker_tests(base) +
     harness.expect_bool("permit fixtures created", ok(pending) && ok(racing), true) +
     harness.expect_bool("recovery revokes unused permit", ok(revoked), true) +
     harness.expect_bool("late launcher cannot claim", ok(late_claim), false) +

@@ -43,9 +43,9 @@ func TestLaunchInterop(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "launch"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	runTA := func(mode string) {
+	runTA := func(mode, taskID string) {
 		t.Helper()
-		c := exec.CommandContext(ctx, ta, "run", "tests/task_launch_test.ta", mode, r.root, id, pending)
+		c := exec.CommandContext(ctx, ta, "run", "tests/task_launch_test.ta", mode, r.root, id, taskID)
 		c.Dir = "../../6"
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("TA %s: %v\n%s", mode, err, out)
@@ -56,11 +56,11 @@ func TestLaunchInterop(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	runTA("go-lock-held")
+	runTA("go-lock-held", pending)
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runTA("go-recover")
+	runTA("go-recover", pending)
 	reopened := NewRegistry(root, exe)
 	res, err := reopened.Snapshot(pending)
 	if err != nil || res.Status != StartFailed || res.CallID != "go-unused" || res.Reason != "launch permit revoked" {
@@ -68,5 +68,22 @@ func TestLaunchInterop(t *testing.T) {
 	}
 	if err := claimLaunch(dir); err == nil {
 		t.Fatal("Go launcher claimed a permit revoked by TA")
+	}
+
+	const published = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	publishedDir := filepath.Join(r.root, published)
+	if err := reserveTaskDir(publishedDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(publishedDir, "meta.json", intent{CallID: "ta-worker", LaunchedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(publishedDir, "launch"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runTA("ta-publish", published)
+	res, err = reopened.Snapshot(published)
+	if err != nil || res.Status != Exited || res.CallID != "ta-worker" || res.ExitCode == nil || *res.ExitCode != 7 || res.FinishedAt.IsZero() {
+		t.Fatalf("Go reading TA terminal result: %+v, %v", res, err)
 	}
 }

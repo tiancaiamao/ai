@@ -26,6 +26,61 @@ pub fn revoke(dir) {
   fs.rename(path.join(dir, "launch"), path.join(dir, "revoked"))
 }
 
+// run 必须在确认进程组收尾后才返回终态；Err 保留已认领的名额。
+pub fn run_worker(dir, run) {
+  match fs.try_lock(path.join(dir, "owner.lock")) {
+    result.Err(_) -> result.Err("cannot acquire owner.lock")
+    result.Ok(owner) -> {
+      let outcome = run_claimed(dir, run)
+      let _ = fs.unlock(owner)
+      outcome
+    }
+  }
+}
+
+fn run_claimed(dir, run) {
+  match json.try_load(path.join(dir, "meta.json")) {
+    result.Err(_) -> result.Err("cannot read task intent")
+    result.Ok(meta) -> if !valid_intent(meta) { result.Err("invalid task intent") } else {
+      match claim(dir) {
+        result.Err(_) -> result.Err("cannot claim launch permit")
+        result.Ok(_) -> match run(meta) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(row) -> publish_result(dir, row)
+        }
+      }
+    }
+  }
+}
+
+fn valid_intent(meta) {
+  if !json.is_object(meta) { false } else {
+    let call = json.object_get(meta, "call_id")
+    let launched = json.object_get(meta, "launched_at")
+    let deadline = json.object_get(meta, "deadline")
+            let call_ok = absent(call) || json.is_string(call)
+    let launched_ok = absent(launched) || (json.is_string(launched) && valid_finish_time(json.string_value(launched)))
+    let deadline_ok = absent(deadline) || (json.is_string(deadline) && valid_finish_time(json.string_value(deadline)))
+    call_ok && launched_ok && deadline_ok
+  }
+}
+
+fn publish_result(dir, row) {
+  match decode_result(row) {
+    result.Ok(Recorded(status, _)) -> if !terminal(status) { result.Err("worker did not confirm a terminal result") } else {
+      match fs.lock(path.join(dir, "route.lock")) {
+        result.Err(_) -> result.Err("cannot acquire route.lock")
+        result.Ok(route) -> {
+          let stored = fs.write_sync(path.join(dir, "result.json"), json.write(row))
+          let _ = fs.unlock(route)
+          stored
+        }
+      }
+    }
+    _ -> result.Err("invalid worker result")
+  }
+}
+
 fn hex_digits(id, i) {
   if i == 32 { true } else {
     let c = str.char_at(id, i)
