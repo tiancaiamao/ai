@@ -5,6 +5,7 @@ on:
     paths:
       - 'pkg/tasks/**'
       - 'pkg/tools/bash*.go'
+      - 'pkg/tools/task_control*.go'
       - 'pkg/agent/loop_state.go'
       - 'pkg/context/context.go'
       - 'pkg/app/bash*.go'
@@ -29,5 +30,5 @@ jobs:
           go-version: '1.26'
           cache: true
       - run: go test -race ./pkg/tasks -count=1 -timeout=30s
-      - run: go test -race -tags managed_bash_dogfood ./pkg/tools ./pkg/app -run '^(TestManagedBash|TestToolBatchDispatchBarrier)' -count=1 -timeout=30s
+      - run: go test -race -tags managed_bash_dogfood ./pkg/tools ./pkg/app -run '^(TestManagedBash|TestTaskControl|TestToolBatchDispatchBarrier)' -count=1 -timeout=30s
       - run: go build -tags managed_bash_dogfood ./cmd/ai

@@ -30,8 +30,10 @@ HOME="$dogfood" "$dogfood/ai" kill --id "$(cat "$dogfood/run.id")"
 
 The tagged build routes `bash` through a one-shot worker, but still waits
 for a terminal result. The existing hard timeout applies; abort requests
-cancellation. No tool schemas or model controls are added. Each invocation
-uses the session journal that committed its tool batch and records the
+cancellation. The tagged build adds session-scoped `task_wait` and `task_kill`.
+A wait timeout or abort does not stop a command; use `task_kill` to request
+termination. An empty-ID snapshot (`ids: [], timeout: 0`) pages task records.
+Each shell invocation uses the session journal that committed its tool batch and records the
 normalized call ID in `<session>/tasks/<id>/meta.json`. There is no retry
 when the outcome cannot be confirmed.
 

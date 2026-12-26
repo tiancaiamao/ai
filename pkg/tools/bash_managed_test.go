@@ -58,7 +58,7 @@ func TestManagedBashForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := managed.Execute(ctx, args)
-						if err != nil || len(got) != 1 || len(want) != 1 || got[0] != want[0] {
+			if err != nil || len(got) != 1 || len(want) != 1 || got[0] != want[0] {
 				t.Fatalf("managed = %v, %v; direct = %v", got, err, want)
 			}
 			id := onlyManagedTask(t, dir)

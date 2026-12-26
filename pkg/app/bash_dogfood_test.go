@@ -67,7 +67,7 @@ func TestManagedBashFollowsSessionSwitch(t *testing.T) {
 				switch event.Type {
 				case agent.EventError:
 					t.Fatal(event.Error)
-								case agent.EventAgentEnd:
+				case agent.EventAgentEnd:
 					ag.Wait()
 					return
 				}

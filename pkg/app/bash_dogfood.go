@@ -9,10 +9,13 @@ import (
 	"github.com/tiancaiamao/ai/pkg/tools"
 )
 
-func newSessionBashTool(ws *tools.Workspace, env *tools.EnvInjector) (*tools.BashTool, error) {
+func registerSessionBashTools(registry *tools.Registry, ws *tools.Workspace, env *tools.EnvInjector) error {
 	bin, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("locate managed bash executable: %w", err)
+		return fmt.Errorf("locate managed bash executable: %w", err)
 	}
-	return tools.NewManagedBashTool(ws, env, bin), nil
+	registry.Register(tools.NewManagedBashTool(ws, env, bin))
+	registry.Register(tools.NewTaskWaitTool())
+	registry.Register(tools.NewTaskKillTool())
+	return nil
 }
