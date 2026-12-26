@@ -14,6 +14,13 @@ The `agent` package is the runtime core of the `ai` system. It manages the agent
 - Manage checkpoints for session recovery
 - Coordinate compaction and context-limit recovery
 
+## Managed task delivery
+
+In Go dogfood, the loop offers ready completions at a paired tool-batch
+boundary. A persisted completion input and successful durable model response
+are both required before acknowledgment. Idle wakes use the same serialized
+turn slot as user prompts, without invoking steering.
+
 ## Core Types
 
 ### Agent

@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,20 +441,20 @@ func stripAnsi(s string) string {
 // --- TUI watch --timeout ---
 
 type fakeQuitter struct {
-	quitCalled bool
+	quitCalled atomic.Bool
 }
 
-func (f *fakeQuitter) Quit() { f.quitCalled = true }
+func (f *fakeQuitter) Quit() { f.quitCalled.Store(true) }
 
 func TestQuitAfterTimeout_FiresQuit(t *testing.T) {
 	fq := &fakeQuitter{}
 	quitAfterTimeout(fq, 20*time.Millisecond)
 
 	deadline := time.Now().Add(2 * time.Second)
-	for !fq.quitCalled && time.Now().Before(deadline) {
+	for !fq.quitCalled.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if !fq.quitCalled {
+	if !fq.quitCalled.Load() {
 		t.Fatal("expected Quit to be called after the timeout duration")
 	}
 }
@@ -462,7 +463,20 @@ func TestQuitAfterTimeout_ZeroDisables(t *testing.T) {
 	fq := &fakeQuitter{}
 	quitAfterTimeout(fq, 0)
 	time.Sleep(30 * time.Millisecond)
-	if fq.quitCalled {
+	if fq.quitCalled.Load() {
 		t.Fatal("Quit must not be called when timeout is 0")
+	}
+}
+
+func TestFollowWatchRecognizesTaskWake(t *testing.T) {
+	updates := make(chan protocol.ACPUpdate, 1)
+	updates <- protocol.ACPUpdate{SessionUpdate: "_task_wake_end", Meta: map[string]any{"origin": "task_wake", "turn_id": "w", "success": false, "error": "failed"}}
+	close(updates)
+	ended, reason := followWatchSummaryWithReason(updates, 0, false)
+	if !ended || reason != "error" {
+		t.Fatalf("wake end = %v, %q", ended, reason)
+	}
+	if evt := prettyEvent(protocol.ACPUpdate{SessionUpdate: "_task_wake_end", Meta: map[string]any{"success": true}}); evt == nil {
+		t.Fatal("wake not displayed")
 	}
 }

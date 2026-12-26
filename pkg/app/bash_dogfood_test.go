@@ -34,7 +34,7 @@ func TestManagedBashFollowsSessionSwitch(t *testing.T) {
 	app.compactorConfig = &compact.Config{}
 	app.compactor = compact.NewCompactor(app.compactorConfig, llm.Model{}, "", "", 0, "")
 	var err error
-	app.ws, app.registry, _, err = createWorkspaceAndRegistry(t.TempDir(), app.cfg)
+	app.ws, app.registry, _, err = createWorkspaceAndRegistry(t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

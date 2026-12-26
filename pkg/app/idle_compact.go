@@ -74,6 +74,11 @@ func (app *App) waitForIdleCompaction() {
 func (app *App) runIdleCompaction(epoch uint64) {
 	app.idleCompactMu.Lock()
 	defer app.idleCompactMu.Unlock()
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return
+	}
+	defer unlock()
 
 	app.idleMu.Lock()
 	current := app.idleEpoch

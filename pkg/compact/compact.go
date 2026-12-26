@@ -468,7 +468,7 @@ func (c *Compactor) Compact(goCtx context.Context, ctx *agentctx.AgentContext) (
 		"contextWindow", c.contextWindow)
 
 	// Generate summary of old messages (with previous summary for incremental update)
-	summary, err := c.GenerateSummary(goCtx, oldMessages, ctx.SystemPrompt, c.agentContextPrefix, ctx.Tools)
+	summary, err := c.GenerateSummary(goCtx, oldMessages, ctx.SystemPrompt, c.agentContextPrefix, ctx.ModelTools())
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate summary: %w", err)
 	}
@@ -854,7 +854,7 @@ func (c *Compactor) askLLM(ctx context.Context, agentCtx *agentctx.AgentContext,
 		agentCtx.RecentMessages,
 		agentCtx.SystemPrompt,
 		c.agentContextPrefix,
-		agentCtx.Tools,
+		agentCtx.ModelTools(),
 		askContent,
 		c.thinkingLevel,
 		c.model.SupportsVision,

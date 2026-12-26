@@ -28,14 +28,21 @@ HOME="$dogfood" "$dogfood/ai" send --wait --id "$(cat "$dogfood/run.id")" \
 HOME="$dogfood" "$dogfood/ai" kill --id "$(cat "$dogfood/run.id")"
 ```
 
-The tagged build routes `bash` through a one-shot worker, but still waits
-for a terminal result. The existing hard timeout applies; abort requests
-cancellation. The tagged build adds session-scoped `task_wait` and `task_kill`.
-A wait timeout or abort does not stop a command; use `task_kill` to request
-termination. An empty-ID snapshot (`ids: [], timeout: 0`) pages task records.
-Each shell invocation uses the session journal that committed its tool batch and records the
-normalized call ID in `<session>/tasks/<id>/meta.json`. There is no retry
-when the outcome cannot be confirmed.
+The tagged build runs each `bash` call once in a separate worker. When both
+`task_wait` and `task_kill` are permitted and the session is persistent,
+`bash` waits up to 120 seconds before returning a task ID. Omitting `timeout`
+sets a four-hour execution deadline. An explicit `timeout` is the execution
+limit in seconds (capped at four hours); `0` disables that limit. A shorter
+execution deadline takes precedence over handoff. If the controls are not
+both permitted, `bash` remains foreground-only with a hard deadline.
+
+Do not rerun a handed-off command. Use `task_wait` for a result, continue
+other work, or let completion wake the active session. A wait timeout or
+abort releases only the wait; use `task_kill` to request termination of the
+owned command group. An empty-ID snapshot (`ids: [], timeout: 0`) pages
+session task records. Each invocation records the normalized call ID in
+`<session>/tasks/<id>/meta.json`. There is no retry when the outcome cannot
+be confirmed.
 
 The worker owns the launch permit, bounded output tail (up to 64 KiB) and
 terminal result. A separate group leader runs one `/bin/sh -c`, handles the
@@ -45,9 +52,12 @@ unjoined child in the owned group can be terminated at shell exit. Reopen the
 same session's registry to read the recorded result. Cancelling a registry
 wait by itself does not stop the task.
 
-An unverified outcome retains its active slot. This build does not implement
-session log reclamation, automatic handoff, completion notifications, or TA
-parity. Use disposable sessions; the output records remain on disk.
+An unverified outcome retains its active slot. The active session delivers a
+handed-off result only after its original tool batch is fully paired. A
+successful, durable model response records a receipt; a failed response leaves
+the result available on the next valid request. The build does not reclaim
+session task logs or provide TinyActor parity. Use disposable sessions; output
+records remain on disk.
 
 The managed-shell CI job runs the task and integration tests on macOS and
 Linux.

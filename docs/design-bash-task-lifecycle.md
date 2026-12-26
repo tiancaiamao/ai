@@ -1,11 +1,11 @@
 # Session-owned tasks and asynchronous completion
 
-**Status:** Tool-batch durability implemented; managed shell tasks and completion delivery are follow-ups. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
+**Status:** Tool-batch durability implemented in both runtimes; managed execution and completion delivery in Go dogfood only. No production rollout before TinyActor parity. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
 
 ## Delivery phases
 
 1. **Tool-batch durability (Go and TA).** Persist the whole batch before dispatch, repair interrupted batches without replay, and serialize recovery and compaction with active turns. No changes to `bash` deadlines or tool schemas.
-2. **Managed shell execution (Go first, then TA).** Verify the wrapper, durable results, wait and cancel in Go first. The [Go dogfood build](../pkg/tasks/README.md) uses the runner for foreground `bash` calls in isolated sessions; normal builds still use the direct path. Keep automatic handoff disabled until the cross-platform execution gate and matching controls are ready in both runtimes.
+2. **Managed shell execution (Go first, then TA).** Verify the wrapper, durable results, wait and cancel in Go first. The [Go dogfood build](../pkg/tasks/README.md) runs managed `bash` in isolated sessions; normal builds still use the direct path. Cross-platform verification and matching controls are required before production rollout.
 3. **Completion delivery (Go and TA).** Add receipts, safe idle wakeups and ACP turn correlation; migrate bundled skills before enabling automatic handoff.
 
 A foreground wait limit must not destroy work. A normal `bash` call runs once. If the command outlives the foreground budget, the tool returns a handle to the running command. A session can finish its current turn, perform unrelated work, or wait explicitly. Completion is delivered to that session even if no user prompt arrives.

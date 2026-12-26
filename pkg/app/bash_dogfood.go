@@ -5,16 +5,28 @@ package app
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/tiancaiamao/ai/pkg/tools"
 )
 
-func registerSessionBashTools(registry *tools.Registry, ws *tools.Workspace, env *tools.EnvInjector) error {
+const managedBashDogfood = true
+
+// HandlePromptTurn is available only when correlated managed turns are enabled.
+func (app *App) HandlePromptTurn(message string, raw bool, _ string, id string) (any, error) {
+	return app.handleManagedPrompt(message, raw, id)
+}
+
+func registerSessionBashTools(registry *tools.Registry, ws *tools.Workspace, env *tools.EnvInjector, handoff bool) error {
 	bin, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate managed bash executable: %w", err)
 	}
-	registry.Register(tools.NewManagedBashTool(ws, env, bin))
+	bash := tools.NewManagedBashTool(ws, env, bin)
+	if handoff {
+		bash.SetForegroundBudget(120 * time.Second)
+	}
+	registry.Register(bash)
 	registry.Register(tools.NewTaskWaitTool())
 	registry.Register(tools.NewTaskKillTool())
 	return nil

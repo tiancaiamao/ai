@@ -67,8 +67,8 @@ func TestManagedBashForeground(t *testing.T) {
 				t.Fatal(err)
 			}
 			var intent map[string]any
-			if err := json.Unmarshal(meta, &intent); err != nil || intent["call_id"] != "normalized-call" || len(intent) != 2 {
-				t.Fatalf("metadata contains more than the deadline and tool ID: %s (%v)", meta, err)
+			if err := json.Unmarshal(meta, &intent); err != nil || intent["call_id"] != "normalized-call" || intent["launched_at"] == nil || intent["deadline"] == nil || len(intent) != 3 {
+				t.Fatalf("metadata should contain only launch timing and tool ID: %s (%v)", meta, err)
 			}
 			if _, err := tasks.NewRegistry(t.TempDir(), bin).Snapshot(id); !os.IsNotExist(err) {
 				t.Fatalf("different session can access task: %v", err)

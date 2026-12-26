@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	agentctx "github.com/tiancaiamao/ai/pkg/context"
 	"github.com/tiancaiamao/ai/pkg/llm"
@@ -28,6 +29,7 @@ type loopState struct {
 	newMessages       []agentctx.AgentMessage
 	journal           SessionJournal
 	persistenceFailed bool
+	waitClaims        map[string]string // task ID -> durable wait result entry
 	// guardAbortRecovery tracks whether we've already given the LLM a
 	// recovery turn after a loop guard hard abort. Prevents re-triggering
 	// if the LLM continues the loop.
@@ -276,6 +278,20 @@ func (s *loopState) processToolCalls(
 	if s.config.GetSessionDir != nil {
 		sessionDir = s.config.GetSessionDir()
 	}
+	var delivered map[string][]string
+	waitBlocked := false
+	if s.config.TaskCompletions {
+		if len(calls) == 1 {
+			ctx = agentctx.WithTaskWaitBlocked(ctx, func() { waitBlocked = true })
+		}
+		var mu sync.Mutex
+		delivered = make(map[string][]string)
+		ctx = agentctx.WithTaskWaitDelivery(ctx, func(callID, taskID string) {
+			mu.Lock()
+			defer mu.Unlock()
+			delivered[callID] = append(delivered[callID], taskID)
+		})
+	}
 	toolResults := executeToolCalls(ctx, s.agentCtx, s.agentCtx.Tools, s.agentCtx.GetAllowedToolsMap(), msg, s.stream, s.config.Executor, s.config.ToolOutput, sessionDir, s.config.RunID)
 
 	// Run AfterTool hooks: chain-style, each hook's output feeds the next.
@@ -289,7 +305,23 @@ func (s *loopState) processToolCalls(
 	}
 
 	toolResults = s.recordToolResults(toolResults)
+	for _, result := range toolResults {
+		if result.IsError || !result.IsAgentVisible() || result.EntryID == "" {
+			continue
+		}
+		for _, id := range delivered[result.ToolCallID] {
+			if s.waitClaims == nil {
+				s.waitClaims = make(map[string]string)
+			}
+			s.waitClaims[id] = result.EntryID
+		}
+	}
 
+	// A genuinely blocking wait in a one-call batch breaks rapid polling.
+	// Mixed batches still count so a wait cannot mask repeated side effects.
+	if waitBlocked {
+		s.loopGuard = newToolLoopGuard(s.config)
+	}
 	// Notify loop guard of tool output so it can detect polling patterns
 	// (same tool+args but changing output = legitimate polling, not stuck loop).
 	if s.loopGuard != nil {
@@ -309,9 +341,14 @@ func (s *loopState) processToolCalls(
 
 func (s *loopState) recordToolResults(results []agentctx.AgentMessage) []agentctx.AgentMessage {
 	for i, result := range results {
-		if !s.persistMessage(result) {
+		id, err := journalEntry(s.journal, result)
+		if err != nil {
+			s.persistenceFailed = true
+			s.stream.Push(NewErrorEvent(err))
 			return results[:i]
 		}
+		result.EntryID = id
+		results[i] = result
 		s.agentCtx.RecentMessages = append(s.agentCtx.RecentMessages, result)
 		s.newMessages = append(s.newMessages, result)
 	}

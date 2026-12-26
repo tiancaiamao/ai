@@ -1,15 +1,13 @@
 ---
 name: tmux
-description: Use tmux for background tasks, TUI testing, and debugging layouts. Philosophy: No background bash - use tmux for full observability and direct interaction.
+description: Use tmux for interactive terminals, TUI testing, debugging layouts, and explicitly owned jobs.
 ---
 
-# tmux - No Background Bash Philosophy
+# tmux for owned terminal sessions
 
-## Core Philosophy
+## When to use tmux
 
-> **No background bash.** Use tmux. Full observability, direct interaction.
-
-Instead of implementing complex background task management in your application:
+Use tmux when you need a terminal you can attach to, interact with, or explicitly keep alive. Do not launch a command with bare `&`. If managed `bash` returns a running task ID, the original command is still running: use `task_wait`, wait for completion notification, or use `task_kill`. Do not relaunch it in tmux. Where managed tasks are unavailable, tmux remains suitable for explicitly owned long-running jobs.
 
 | ❌ 应用内实现 | ✅ 用 tmux |
 |-------------|----------|
@@ -333,7 +331,9 @@ tmux send-keys -t ad-dev:0.1 "# shell for go test, git, etc." Enter
 tmux attach -t ad-dev
 ```
 
-## Checking Background Task Status
+## Checking an explicitly owned tmux job
+
+Use the following only for jobs launched in tmux, not for managed shell task IDs.
 
 When you've started a long-running task in tmux, use these commands to check status:
 
@@ -382,7 +382,7 @@ tmux attach -t build
 
 ## Summary
 
-**Don't implement background task management in your app. Use tmux.**
+**Use tmux for terminal interaction and jobs you explicitly own.**
 
 - ✅ Simple - no code to write
 - ✅ Observable - always see output

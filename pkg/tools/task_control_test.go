@@ -57,6 +57,37 @@ func TestTaskControlsScopedAndWaitDoesNotKill(t *testing.T) {
 	assertTaskText(t, got, err, id, "cancelled")
 }
 
+func TestTaskWaitReportsBlockingButNotSnapshot(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	r := tasks.NewRegistry(dir, bin)
+	id, err := r.Start(tasks.Command{Dir: dir, Source: "exec sleep 15", Limit: 15 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = r.Cancel(id)
+		ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		_, _ = r.Wait(ctx, []string{id})
+	})
+	ctx := agentctx.WithToolExecutionSessionDir(context.Background(), dir)
+	var blocked int
+	ctx = agentctx.WithTaskWaitBlocked(ctx, func() { blocked++ })
+	wait := NewTaskWaitTool()
+	for _, seconds := range []int{0, 1, 0} {
+		if _, err := wait.Execute(ctx, map[string]any{"ids": []any{id}, "timeout": seconds}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if blocked != 1 {
+		t.Fatalf("got %d blocking waits, want 1", blocked)
+	}
+}
+
 func TestTaskControlPages(t *testing.T) {
 	dir := t.TempDir()
 	r := tasks.NewRegistry(dir, "")

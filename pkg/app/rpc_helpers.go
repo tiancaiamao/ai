@@ -2,6 +2,7 @@ package app
 
 import (
 	"log/slog"
+	"slices"
 	"strings"
 
 	agentctx "github.com/tiancaiamao/ai/pkg/context"
@@ -9,6 +10,22 @@ import (
 	"github.com/tiancaiamao/ai/pkg/session"
 	"github.com/tiancaiamao/ai/pkg/skill"
 )
+
+func (app *App) shellPrompt(base string) string {
+	if !managedBashDogfood {
+		return base
+	}
+	if app.agentConfig != nil {
+		enabled := app.agentConfig.GetEnabledTools()
+		if enabled != nil && !slices.Contains(enabled, "bash") {
+			return base
+		}
+	}
+	if !allowsTaskHandoff(app.agentConfig) {
+		return base + "\n\nRuntime shell contract: bash is foreground-only for this role. Its execution timeout is a hard deadline; a timed-out command is not handed off."
+	}
+	return base + "\n\nRuntime shell contract: bash runs once. If it returns a task ID, the command was not killed. Do not retry or move it to tmux. Use task_wait, let the session receive completion, or cancel with task_kill. The execution deadline is separate. Follow this contract if older instructions disagree."
+}
 
 func (app *App) buildSystemPrompt(currentSess *session.Session) string {
 	// --system-prompt overrides everything (even role config).
@@ -110,7 +127,7 @@ func (app *App) createBaseContext() *agentctx.AgentContext {
 			}
 		}
 	}
-	app.systemPrompt = app.buildSystemPrompt(app.sess)
+	app.systemPrompt = app.shellPrompt(app.buildSystemPrompt(app.sess))
 	app.agentContextPrefix = app.ensureAgentContextPrefix()
 	// Keep loopCfg in sync if it has been constructed (createBaseContext
 	// may be re-invoked on session resume while loopCfg already exists).
@@ -133,6 +150,9 @@ func (app *App) createBaseContext() *agentctx.AgentContext {
 	ctx.AgentContextPrefix = app.agentContextPrefix
 	for _, tool := range app.registry.All() {
 		ctx.AddTool(tool)
+	}
+	if app.agentConfig != nil {
+		ctx.SetAllowedTools(app.agentConfig.GetEnabledTools())
 	}
 	if app.sess != nil {
 		ctx.RecentMessages = app.sess.GetMessages()

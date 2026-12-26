@@ -76,7 +76,7 @@ func TestSendAndWaitTurnEndExits0(t *testing.T) {
 			return
 		}
 		_ = conn.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess","update":{"sessionUpdate":"_turn_end"}}}`))
-		_ = conn.WriteMessage([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, env.ID)))
+		_ = conn.WriteMessage([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`, env.ID)))
 	}()
 
 	code := sendAndWait(client, "sess", "hello", true, 5*time.Second, "testrun")
@@ -107,5 +107,25 @@ func TestSendAndWaitStreamClosedExits1(t *testing.T) {
 	code := sendAndWait(client, "sess", "hello", true, 5*time.Second, "testrun")
 	if code != 1 {
 		t.Fatalf("sendAndWait exit code = %d, want 1 (stream closed without turn end)", code)
+	}
+}
+
+func TestSendAndWaitIgnoresUnrelatedTurnEnd(t *testing.T) {
+	server, clientConn := net.Pipe()
+	client := protocol.NewACPClient(transport.NewNetConn(clientConn))
+	defer client.Close()
+	keepOpen := make(chan struct{})
+	defer close(keepOpen)
+	go func() {
+		defer server.Close()
+		conn := transport.NewNetConn(server)
+		if _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess","update":{"sessionUpdate":"_turn_end","_meta":{"turn_id":"wake","origin":"task_wake"}}}}`))
+		<-keepOpen
+	}()
+	if code := sendAndWait(client, "sess", "hello", true, 100*time.Millisecond, "testrun"); code != 2 {
+		t.Fatalf("sendAndWait exit code = %d, want timeout for unrelated wake", code)
 	}
 }

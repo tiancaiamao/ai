@@ -41,7 +41,7 @@ tools: [bash]
 6. **超时恢复** - `watch` 超时不等于 reviewer 失败：检查结果文件和 `git diff --stat`，若有输出/变化就继续 watch 下一轮；至少连续两轮无进展才考虑 kill
 7. **读取结果** - 只有在 reviewer 已收到 `_turn_end` 且结果 JSON 文件存在并可解析后，才能读取结果并执行 cleanup
 
-`ai watch --follow` 的退出码是编排信号：0 表示收到当前 turn 的 `_turn_end`，2 表示观察窗口超时且 agent 可能仍在运行，1 表示连接在未收到完成事件时关闭。`_session_load_end` 只表示历史回放完成，不表示当前 turn 完成。退出码为 2 或 1 时不得直接 cleanup；先按 `subagent` 技能检查进展。
+`ai watch --follow` 的退出码是编排信号：0 表示收到当前 turn 的 `_turn_end`，2 表示观察窗口超时且 agent 可能仍在运行，1 表示连接在未收到完成事件时关闭。`_session_load_end` 只表示历史回放完成，不表示当前 turn 完成。退出码为 2 或 1 时不得直接 cleanup；先按 `subagent` 技能检查进展。若 `bash` 返回运行中的 task ID，先等原来的 watch 客户端，不要重复启动。
 
 ## Diff 策略
 

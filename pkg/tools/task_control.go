@@ -80,8 +80,19 @@ func (*TaskWaitTool) Execute(ctx context.Context, args map[string]any) ([]agentc
 		start := time.Now()
 		wait, stop := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
 		defer stop()
-		results, err := r.Wait(wait, ids)
+		results, waited, err := r.WaitWithDuration(wait, ids)
+		// Mere inspection, including a slow read of a ready result, is not a wait.
+		if ctx.Err() == nil && (err == nil || errors.Is(err, context.DeadlineExceeded)) && waited >= 250*time.Millisecond {
+			agentctx.MarkTaskWaitBlocked(ctx)
+		}
 		if err == nil {
+			if ctx.Err() == nil {
+				for _, result := range results {
+					if result.Status != tasks.Unknown {
+						agentctx.DeliverTaskWait(ctx, result.ID)
+					}
+				}
+			}
 			return renderTasks("Task wait result", results), nil
 		}
 		if ctx.Err() != nil {

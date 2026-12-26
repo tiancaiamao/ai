@@ -19,6 +19,11 @@ func (app *App) handleCompact(args string) (any, error) {
 	_ = args
 	slog.Info("Received compact")
 
+	unlock, err := app.lockManagedIdle()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	app.stateMu.Lock()
 	streaming := app.isStreaming
 	app.stateMu.Unlock()
