@@ -1935,7 +1935,7 @@ fn run_set_config(path) {
   let soft = ji(input, "soft_threshold", 100)
   let budget = ctx.BudgetCfg(soft, 1000000, 0, 0, 0, 0, 0, 5)
   let ctxdeps = compact.ContextDeps("", nil, budget,
-    fn(_, _, _) { 0 }, fn(_) { "summary" }, fn(_) { 0 }, fn(_) { 0 }, 0)
+    fn(_, _, _) { 0 }, fn(_) { "summary" }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0)
   let idle_deps = idle.IdleDeps(
     fn(epoch, ms) { sync_int(rec, "idle_arm", str.from_int(epoch), str.from_int(ms)) },
     fn() { sync_int(rec, "idle_cancel", "", "") },

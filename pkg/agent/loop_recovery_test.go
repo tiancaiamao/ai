@@ -72,7 +72,7 @@ func TestRunInnerLoopCompactionRecoveryOnContextLengthError(t *testing.T) {
 	}
 
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, config, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, config, stream, nil, nil)
 
 	var gotStart, gotEnd bool
 	for item := range stream.Iterator(context.Background()) {
@@ -120,7 +120,7 @@ func TestRunInnerLoopPreLLMCompactionTrigger(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("hello"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{Compactor: compactor}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{Compactor: compactor}, stream, nil, nil)
 
 	var sawStart, sawEnd bool
 	for item := range stream.Iterator(context.Background()) {
@@ -177,7 +177,7 @@ func TestRunInnerLoopStopsRepeatedToolCalls(t *testing.T) {
 	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{
 		MaxConsecutiveToolCalls: 2,
 		MaxToolCallsPerName:     100,
-	}, stream)
+	}, stream, nil, nil)
 
 	// With the feedback-to-LLM strategy + abort recovery:
 	//   call 1-2: normal execution
@@ -249,7 +249,7 @@ func TestRunInnerLoopStopsRepeatedToolCallsByDefaultGuard(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("start"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	// defaultLoopMaxConsecutiveToolCalls = 6, so guard triggers on the 7th call.
 	// With feedback-to-LLM strategy (defaultLoopGuardMaxFeedback = 2) + abort recovery:
@@ -300,7 +300,7 @@ func TestRunInnerLoopPersistsAssistantMessagesInContext(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("start"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	if callCount != 2 {
 		t.Fatalf("expected two assistant turns, got %d", callCount)
@@ -447,7 +447,7 @@ func TestRunInnerLoopCompactionRecoveryFailureFallsBackToError(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("hello"))
 
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{Compactor: brokenCompactor}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{Compactor: brokenCompactor}, stream, nil, nil)
 
 	var sawAgentEnd bool
 	for item := range stream.Iterator(context.Background()) {
@@ -482,7 +482,7 @@ func TestRunInnerLoopEmitsErrorEventOnStreamingFailure(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("hello"))
 
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	var sawErrorEvent bool
 	var sawErrorStack bool
@@ -551,7 +551,7 @@ func TestRunInnerLoopRecoversMalformedToolCallResponse(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("start"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	if callCount != 2 {
 		t.Fatalf("expected malformed tool-call recovery to trigger another LLM turn, got %d", callCount)
@@ -598,7 +598,7 @@ func TestRunInnerLoopMalformedToolCallRecoveryRespectsLimit(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("start"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	if callCount != defaultMalformedToolCallRecoveries+1 {
 		t.Fatalf("expected %d LLM calls (recoveries + final stop), got %d", defaultMalformedToolCallRecoveries+1, callCount)
@@ -633,7 +633,7 @@ func TestRunInnerLoopRecoversWhenToolCallOnlyInThinking(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("start"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	if callCount != 2 {
 		t.Fatalf("expected loop to continue after thinking-only malformed tool call, got %d calls", callCount)
@@ -668,7 +668,7 @@ func TestRunInnerLoopEmitsToolCallRecoveryEvent(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("start"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	var sawRecovery bool
 	for item := range stream.Iterator(context.Background()) {
@@ -736,7 +736,7 @@ func TestRunInnerLoopTaskTrackingDoesNotTriggerLoopGuard(t *testing.T) {
 	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{
 		MaxConsecutiveToolCalls: 10,
 		MaxToolCallsPerName:     3, // Would stop any tool after 3 calls
-	}, stream)
+	}, stream, nil, nil)
 
 	// Should have more than 10 calls because task_tracking resets its counter each time
 	// Without the fix, loop would stop at 61 calls (default) or earlier if MaxToolCallsPerName=3
@@ -809,7 +809,7 @@ func TestLoopGuardFeedbackAllowsLLMSelfCorrection(t *testing.T) {
 	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{
 		MaxConsecutiveToolCalls: 2,
 		MaxToolCallsPerName:     100,
-	}, stream)
+	}, stream, nil, nil)
 
 	// call 1-2: normal execution
 	// call 3: guard triggers → feedback → LLM sees result, tries again
@@ -925,7 +925,7 @@ func TestLoopGuardFeedbackResetsOnSignatureChange(t *testing.T) {
 	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{
 		MaxConsecutiveToolCalls: 2,
 		MaxToolCallsPerName:     100,
-	}, stream)
+	}, stream, nil, nil)
 
 	// call 1: read a.txt (consecutive=1) — executed
 	// call 2: read a.txt (consecutive=2) — executed
@@ -994,7 +994,7 @@ func TestRunInnerLoopCompactionRecoveryOnContextLimitStopReason(t *testing.T) {
 	}
 
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, config, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, config, stream, nil, nil)
 
 	var gotStart, gotEnd bool
 	var finalMessages []agentctx.AgentMessage
@@ -1077,7 +1077,7 @@ func TestLoopGuardHardAbortRecovery(t *testing.T) {
 	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{
 		MaxConsecutiveToolCalls: 2,
 		MaxToolCallsPerName:     100,
-	}, stream)
+	}, stream, nil, nil)
 
 	// call 1: read (consecutive=1) — executed
 	// call 2: read (consecutive=2) — executed
@@ -1182,7 +1182,7 @@ func TestLoopGuardPollingDetection(t *testing.T) {
 	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{
 		MaxConsecutiveToolCalls: 3, // trigger after 3 consecutive identical calls
 		MaxToolCallsPerName:     100,
-	}, stream)
+	}, stream, nil, nil)
 
 	// With polling detection:
 	// call 1-3: normal execution (consecutive 1→3), tool runs, output changes

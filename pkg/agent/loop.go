@@ -25,6 +25,13 @@ const (
 	defaultLLMFirstResponseTimeout     = 2 * time.Minute  // Timeout between streaming chunks (2min)
 )
 
+// SessionJournal records a turn in the same order the loop changes its context.
+type SessionJournal interface {
+	BeginTurn() ([]agentctx.AgentMessage, func(), error)
+	AppendMessage(agentctx.AgentMessage) (string, error)
+	AppendCompaction(string, []agentctx.AgentMessage) (string, error)
+}
+
 type LoopConfig struct {
 	Model  llm.Model
 	APIKey string
@@ -42,6 +49,8 @@ type LoopConfig struct {
 	GetSessionDir func() string
 	// GetSessionID returns the active conversation ID for provider request metadata.
 	GetSessionID func() string
+	// GetSessionJournal binds persistence once per turn. A nil callback is for in-memory loops.
+	GetSessionJournal func() SessionJournal
 	// RunID is the run ID assigned by the parent ai serve process.
 	// Empty when running standalone (ai acp without ai serve).
 	RunID string
@@ -148,12 +157,37 @@ func RunLoop(
 			}
 		}()
 
+		var journal SessionJournal
+		var releaseTurn func()
+		history := agentCtx.RecentMessages
+		if config.GetSessionJournal != nil {
+			journal = config.GetSessionJournal()
+			if journal != nil {
+				fresh, release, err := journal.BeginTurn()
+				if err != nil {
+					stream.Push(NewAgentStartEvent())
+					stream.Push(NewTurnStartEvent())
+					stream.Push(NewErrorEvent(fmt.Errorf("begin session turn: %w", err)))
+					stream.Push(NewAgentEndEvent(history))
+					return
+				}
+				releaseTurn = release
+				defer release()
+				if fresh != nil {
+					history = fresh
+				}
+			}
+		}
+
 		// Freeze the runtime_state snapshot as a persisted message at the
 		// turn boundary (codex-style delta append): state changes add new
 		// messages before the user input instead of rewriting history, so
 		// requests stay append-only for provider prefix caching.
 		turnPrompts := prompts
-		if runtimeMsg := runtimeStateTurnMessage(agentCtx, config); runtimeMsg != nil {
+		// Use the refreshed history when deriving runtime_state deltas.
+		snapshotCtx := *agentCtx
+		snapshotCtx.RecentMessages = history
+		if runtimeMsg := runtimeStateTurnMessage(&snapshotCtx, config); runtimeMsg != nil {
 			turnPrompts = append([]agentctx.AgentMessage{*runtimeMsg}, prompts...)
 		}
 
@@ -165,7 +199,7 @@ func RunLoop(
 		// TestSteerMidThinking_NextRequestCarriesPartialThinking under -race).
 		currentCtx := &agentctx.AgentContext{
 			SystemPrompt:   agentCtx.SystemPrompt,
-			RecentMessages: append(append([]agentctx.AgentMessage{}, agentCtx.RecentMessages...), turnPrompts...),
+			RecentMessages: append(append([]agentctx.AgentMessage{}, history...), turnPrompts...),
 			Tools:          agentCtx.Tools,
 			AgentState:     agentCtx.AgentState,
 		}
@@ -173,12 +207,7 @@ func RunLoop(
 		stream.Push(NewAgentStartEvent())
 		stream.Push(NewTurnStartEvent())
 
-		for _, msg := range turnPrompts {
-			stream.Push(NewMessageStartEvent(msg))
-			stream.Push(NewMessageEndEvent(msg))
-		}
-
-		runInnerLoop(ctx, currentCtx, newMessages, config, stream)
+		runInnerLoop(ctx, currentCtx, newMessages, config, stream, journal, releaseTurn)
 	}()
 
 	return stream
@@ -191,12 +220,24 @@ func runInnerLoop(
 	newMessages []agentctx.AgentMessage,
 	config *LoopConfig,
 	stream *llm.EventStream[AgentEvent, []agentctx.AgentMessage],
+	journal SessionJournal,
+	releaseTurn func(),
 ) {
 	span := traceevent.StartSpan(ctx, "runInnerLoop", traceevent.CategoryEvent)
 	defer span.End()
 
-	state := newLoopState(config, agentCtx, stream, newMessages)
-	defer state.cleanup()
+	state := newLoopState(config, agentCtx, stream, newMessages, journal, releaseTurn)
+
+	for i, msg := range newMessages {
+		if !state.persistMessage(msg) {
+			// This prompt and all following prompts were not committed.
+			agentCtx.RecentMessages = agentCtx.RecentMessages[:len(agentCtx.RecentMessages)-len(newMessages)+i]
+			state.endPersistenceFailure()
+			return
+		}
+		stream.Push(NewMessageStartEvent(msg))
+		stream.Push(NewMessageEndEvent(msg))
+	}
 
 	for {
 		if state.shouldStop(ctx) {
@@ -204,8 +245,11 @@ func runInnerLoop(
 		}
 
 		// Pre-LLM compaction: check thresholds and compact if needed.
-		compacted, _ := state.performCompaction(ctx, "pre_llm_threshold", true, false, true)
-		_ = compacted
+		_, _ = state.performCompaction(ctx, "pre_llm_threshold", true, false, true)
+		if state.persistenceFailed {
+			state.endPersistenceFailure()
+			return
+		}
 
 		// Run BeforeModel hooks: fan-out, inject additional messages before LLM call.
 		config.Hooks.RunBeforeModel(HookContext{
@@ -219,6 +263,10 @@ func runInnerLoop(
 		if err != nil {
 			if llm.IsContextLengthExceeded(err) && config.Compactor != nil && state.compactionRecs < maxCompactionRecoveries {
 				_, recoveryErr := state.performCompaction(ctx, "context_limit_recovery", false, true, true)
+				if state.persistenceFailed {
+					state.endPersistenceFailure()
+					return
+				}
 				if recoveryErr == nil {
 					continue
 				}
@@ -234,15 +282,27 @@ func runInnerLoop(
 			traceevent.Log(ctx, traceevent.CategoryEvent, "run_loop_error", traceFields...)
 			stream.Push(NewErrorEvent(err))
 			stream.Push(NewTurnEndEvent(msg, nil))
-			stream.Push(NewAgentEndEvent(agentCtx.RecentMessages))
+			state.end()
 			return
 		}
 
 		if msg == nil {
-			stream.Push(NewAgentEndEvent(agentCtx.RecentMessages))
+			state.end()
 			return
 		}
 
+		var guardResult ObserveResult
+		if msg.StopReason != "error" && msg.StopReason != "aborted" {
+			ensureBatchCallIDs(msg)
+			guardResult = state.checkToolLoopGuard(msg)
+		}
+		if !state.persistMessage(*msg) {
+			state.endPersistenceFailure()
+			return
+		}
+		if config.GetSessionJournal != nil {
+			stream.Push(NewMessageEndEvent(*msg))
+		}
 		agentCtx.RecentMessages = append(agentCtx.RecentMessages, *msg)
 		state.newMessages = append(state.newMessages, *msg)
 
@@ -259,9 +319,9 @@ func runInnerLoop(
 		}
 
 		// Check for error or abort (special cases that end the loop immediately).
-		if msg.StopReason == "error" || msg.StopReason == "aborted" {
+		if msg.StopReason == "error" || (msg.StopReason == "aborted" && !guardResult.HardAbort) {
 			stream.Push(NewTurnEndEvent(msg, nil))
-			stream.Push(NewAgentEndEvent(agentCtx.RecentMessages))
+			state.end()
 			return
 		}
 
@@ -269,15 +329,23 @@ func runInnerLoop(
 		// ...) are sanitized in streamAssistantResponse before message_end is
 		// emitted, so no extra handling is needed here.
 
-		hasMore, toolResults := state.processToolCalls(ctx, msg)
+		hasMore, toolResults := state.processToolCalls(ctx, msg, guardResult)
 
 		stream.Push(NewTurnEndEvent(msg, toolResults))
+		if state.persistenceFailed {
+			state.end()
+			return
+		}
 
 		// A manual compact requested during a turn runs after the completed
 		// tool step and before the next model call. For a final response, this
 		// also runs before agent_end below.
 		if config.ConsumeManualCompaction != nil && config.ConsumeManualCompaction() {
 			_, _ = state.performCompaction(ctx, "manual_command", false, false, false)
+			if state.persistenceFailed {
+				state.end()
+				return
+			}
 		}
 
 		// If no more tool calls, end the conversation.
@@ -288,9 +356,7 @@ func runInnerLoop(
 
 			// Loop guard hard-abort recovery: give the LLM one final turn
 			// to produce a text response to the user instead of silently
-			// terminating. The sanitizeMessageForToolLoopGuard has already
-			// replaced tool calls with a textual explanation of the abort,
-			// so the LLM will see it and can respond accordingly.
+			// terminating. The sanitized assistant message has no tool calls.
 			if msg.StopReason == "aborted" && !state.guardAbortRecovery {
 				state.guardAbortRecovery = true
 				slog.Info("[Loop] loop guard hard abort — giving LLM one recovery turn")
@@ -328,7 +394,7 @@ func runInnerLoop(
 		Config:   config,
 	})
 
-	stream.Push(NewAgentEndEvent(agentCtx.RecentMessages))
+	state.end()
 }
 
 func hashAny(value any) string {

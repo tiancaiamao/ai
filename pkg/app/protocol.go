@@ -35,11 +35,7 @@ func runACP(ctx context.Context, conn protocol.Conn, sessionPath, debugAddr, cus
 	if err != nil {
 		return err
 	}
-	ag, closeWriter, err := runtime.SetupAgent()
-	if err != nil {
-		return err
-	}
-	defer closeWriter()
+	ag := runtime.SetupAgent()
 	defer ag.Shutdown()
 	return protocol.Run(ctx, conn, runtime, timeout)
 }

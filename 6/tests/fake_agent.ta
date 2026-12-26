@@ -14,6 +14,7 @@ import "ai6:modules/trace/types" as trace
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
 type SinkEventMsg { SinkEventMsg(event : types.TurnEvent) }
@@ -766,12 +767,19 @@ pub fn deps(ff, input) {
           apply_message_edits(input, messages, idx))
       }
       let ctx_compact_ctx = compact.ContextDeps(js(input, "system", ""), nil, budget,
-        fn(_, _, _) { 0 }, fn(_) { 0 }, fn(_) { 0 }, fn(_) { 0 }, 0)
+        fn(_, _, _) { 0 }, fn(_) { 0 }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0)
       let wal_append_fn = fn(payload) {
-        let _ = send(rec, WalMsg(payload, self()))
-        let _ = send(obs, RuntimeStateMsg(payload))
-        match recv() {
-          Ack -> 0
+        let calls = json.object_get(payload, "toolCalls")
+                let batch = jb(input, "reject_tool_batch", false) &&
+          json.is_array(calls) && !null?(json.array_items(calls))
+        let tool_result = jb(input, "reject_tool_result", false) &&
+          js(payload, "role", "") == "toolResult"
+        if batch || tool_result {
+          result.Err("injected write failure")
+        } else {
+          let _ = send(rec, WalMsg(payload, self()))
+          let _ = send(obs, RuntimeStateMsg(payload))
+                    receive { Ack -> result.Ok(0) }
         }
       }
       let trace_emit_fn = fn(event) { send(rec, TraceMsg(event)) }
@@ -810,7 +818,7 @@ pub fn deps(ff, input) {
         trace_emit_fn, now_fn, new_id_fn, model(),
         js(input, "system", ""), names, exec_ctx(names), budget,
                 tokens_fn, ctx_compact_ctx, ask_fn, events_mirror_fn,
-        llm_tool_specs(input), identity_fn, lookup_fn)
+        llm_tool_specs(input), identity_fn, lookup_fn, types.no_turn_journal)
 
     }
   }

@@ -1976,7 +1976,7 @@ pub fn acp_agent_count(registry) -> Int {
 }
 
 // W4-5：session/load 的 agent 面。state 来自调用方对
-// session_actor.context_state(store) 的压缩口径结果（D-12）；hydration 只灌入该 sid
+// session_actor.recover_context(store) 的压缩口径结果（D-12）；hydration 只灌入该 sid
 // 自己的常驻 actor，不借用其它 sid。
 pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
   match hydrate.decode_history(state) {
@@ -2012,27 +2012,25 @@ pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
 // `ai history` 重建上下文。
 // I-1：参数换成窄值（store / sid_box / agent pid）——本函数被 ACP Runtime 的闭包
 // 引用，抓 `rd` 就是再拷一份 4.4MB。
-pub fn acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink) -> Bool {
-  // L1 装配的 RealDeps 用 nil 占位 store（无会话家目录）：没有 WAL 可读，直接跳过。
+pub fn acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink) {
   if null?(store) {
-    false
+    result.Ok(false)
   } else {
-    // WAL 的读（水合）与写（append/压缩）必须落在同一 session；不等时先切
-    // （W4-6 唯一切换入口）。等值时不动，避免无谓的 session actor round-trip。
-    let _ = if deps.sid_box_get(sid_box) == sid {
-      0
-    } else {
-      let _ = deps.session_switch(sid_box, store, agent_pid, sid)
-      0
-    }
-    // D-12：context_state 而不是 replay。replay 给的是 actor 的内部状态，一旦这个 store
-    // 被 /messages、ai history、UI history 回放升成全量（或本进程刚压缩过），它就含
-    // 压缩前的旧历史，拿去水合会把被压掉的整段复活。
-    let state = session_actor.context_state(store)
-    if wal_has_history(state) == false {
-      false
-    } else {
-      acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), registry, sid, sink, state)
+    match session_actor.activate(store, sid, false) {
+      session_actor.Replay(state) -> {
+        let _ = if deps.sid_box_get(sid_box) == sid { 0 } else {
+          let _ = deps.sid_box_set(sid_box, sid)
+                    let _ = send(agent_pid, deps.AgentSessionSwitch(sid))
+          0
+        }
+        if wal_has_history(state) == false {
+          result.Ok(false)
+        } else if acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), registry, sid, sink, state) {
+          result.Ok(true)
+        } else { result.Err("cannot hydrate session context") }
+      }
+      session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
+      _ -> result.Err("unexpected session recovery reply")
     }
   }
 }
@@ -2082,13 +2080,13 @@ type AcpReuseStart {
       hydrate)
 }
 type AcpReuseStarted { AcpReuseStarted(pid : Pid) }
-type AcpHydrateDone { AcpHydrateDone(ok : Bool) }
+type AcpHydrateDone { AcpHydrateDone(outcome : result.Result(Bool, String)) }
 
 // 水合只能在一只**邮箱干净的一次性 actor** 里跑：它内部有裸 recv（session_actor.
 // switch_session 的 'ready、deps.agent_deps_current 的 AgentDepsAsk 回复、deps.
 // session_id 之外的 once 路径），在 broker 邮箱里跑会把排队的 AcpReuseStart 当头
 // 弹掉（#529 同类），对应的调用方永远等不到 AcpReuseStarted。
-fn acp_hydrate_isolated(hydrate) -> Bool {
+fn acp_hydrate_isolated(hydrate) {
   let parent = self()
   let _ = spawn(fn {
     let ok = hydrate()
@@ -2105,18 +2103,23 @@ fn acp_reuse_start_one(registry, agent_deps, sid, text, sink, hydrate) {
   let initial = receive {
     AcpAgentLookup(v) -> v
   }
-    // D-10（Issue 3）：registry 未命中 = 本进程还没为这个 sid 建过 actor。这时先
-  // 让调用方水合（WAL 有历史就回灌，与 /resume 的 O5 同语义），命中后按常驻
-  // actor 复用；水合没建出 actor（空 session）则回落原路径。
-  let found = if option.is_some(initial) {
-    initial
-  } else {
-    let _ = acp_hydrate_isolated(hydrate)
-    let _ = send(registry, AcpGetAgent(sid, self()))
-    receive {
-      AcpAgentLookup(v) -> v
+  let hydrated = if option.is_some(initial) { result.Ok(false) } else { acp_hydrate_isolated(hydrate) }
+  match hydrated {
+    result.Err(detail) -> spawn(fn {
+      let _ = send(sink, agent_types.TurnEventValue(agent_types.TurnStart))
+      let _ = send(sink, agent_types.TurnEventValue(agent_types.Error(
+        str.concat("recover session tool batch: ", detail), "")))
+      let _ = send(sink, agent_types.TurnEventValue(agent_types.TurnEnd("error")))
+      0
+    })
+    result.Ok(changed) -> {
+      let found = if changed { acp_agent_registry_pid(registry, sid) } else { initial }
+      acp_reuse_prompt(registry, agent_deps, sid, text, sink, found)
     }
   }
+}
+
+fn acp_reuse_prompt(registry, agent_deps, sid, text, sink, found) {
   let prompt = agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp")
   if option.is_some(found) {
     let pid = option.unwrap(found)
@@ -2176,7 +2179,7 @@ pub fn acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, hydrate) {
 }
 
 pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
-  acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, fn() { false })
+  acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, fn() { result.Ok(false) })
 }
 
 // W15-fix4：ACP 发起 turn 的事件镜像。agent loop 只向单一 sink 投递 TurnEventValue；
@@ -2648,21 +2651,27 @@ pub fn acp_runtime_with_registry(rd, owner) {
     }
   }
   let history = fn(sid) {
-    let _ = send(sids, SetSid(sid))
-    // D8：UI replay 仍读磁盘全量；先切 sid_box，避免新进程里读到空会话。
-    let _ = deps.session_switch(sid_box, store_ref, agent_pid, sid)
     // ACP 回放仍需 WAL payload（history 消费 content/metadata），不能拿
     // commands.Read.messages 的 MessageInfo 行，故从 session store 直接取。
     acp_history_bounded(sid, fn() { deps.cmd_full_messages(store_ref) })
   }
   let hydrate_session = fn(load_sid, sink) {
-    // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。且必须走 context_state：
+    // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。且必须走可见上下文恢复：
     // 同一个 store 刚被 UI 的 history 回放（cmd_full_messages）全量升级过，直接
     // replay 拿到的是含压缩前旧历史的全量状态。
-    let _ = send(sids, SetSid(load_sid))
-    let _ = deps.session_switch(sid_box, store_ref, agent_pid, load_sid)
-    let state = session_actor.context_state(store_ref)
-    acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, sink, state)
+    match session_actor.activate(store_ref, load_sid, false) {
+      session_actor.Replay(state) -> {
+        let _ = deps.sid_box_set(sid_box, load_sid)
+        let _ = send(agent_pid, deps.AgentSessionSwitch(load_sid))
+        let _ = send(sids, SetSid(load_sid))
+        acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, sink, state)
+      }
+      session_actor.Error(kind, detail) -> {
+        let _ = acp_io.log(str.concat("recover session tool batch: ", str.concat(kind, str.concat(": ", detail))))
+        false
+      }
+      _ -> false
+    }
   }
   let cmd_deps = deps.command_deps_of(rd)
   let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })

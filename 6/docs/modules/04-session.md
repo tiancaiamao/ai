@@ -71,6 +71,7 @@ Fs(read, write, mkdir_p, read_range(path, offset, length), size(path),
 ## 5. 行为规则
 
 - **R4.1** 追加先编码再写；成功才发 `Appended(seq)`，失败发 `Error("write"|"too-large"|"bad-entry"|"lock")` 且 actor 继续可用。
+- 追加工具批次仍使用普通 assistant 消息记录。`Appended` 是调用方允许启动 worker 的确认；下游不得以通知事件代替确认（S13、R6.8）。
 - **R4.2** 尾部半行被跳过，返回此前完整前缀，不报错。
 - **R4.3** 显式 `seq` 不连续返回 `Error("seq-gap", want, got)`；没有 `seq` 的历史行按出现次序兼容。
 - **R4.4** `message` entry 追加一条 hydrated message；`compaction` 追加 entry 并把快照路径记到 `lastCompaction`。

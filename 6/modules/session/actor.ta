@@ -32,7 +32,7 @@ const HEADER_WINDOW = 8192
 // 仍经同一 seam 注入；actor 内没有裸 file.*。
 // A6：list_dir 只用于数 compactions/archived_* 分页，仍由 deps 注入（原语已存在）。
 pub type Fs {
-  Fs(read, write, mkdir_p, read_range, size, write_sync, append, lock, unlock, list_dir)
+  Fs(read, write, mkdir_p, read_range, size, write_sync, append, lock, unlock, list_dir, try_lock)
 }
 
 // gitRoot/metaCtx/warn 是注入 seam：session 模块自身不起子进程、不读 cwd。
@@ -62,6 +62,7 @@ pub type Reply {
 
 type InitMsg { Init(reply : Pid) }
 type SwitchMsg { SwitchMsg(sid : String, reply : Pid) }
+type SwitchReply { SwitchReply(ok : Bool) }
 type AppendMsg { AppendMsg(payload : json.Json, reply : Pid) }
 
 type CompactMsg {
@@ -77,6 +78,12 @@ type SizeReply { SizeReply(bytes : Int) }
 type EnsureMsg { EnsureMsg(reply : Pid) }
 // R：恢复可见上下文（压缩口径）——与 actor 自己持有的状态无关。
 type ContextMsg { ContextMsg(reply : Pid) }
+type RecoverContextMsg { RecoverContextMsg(sid : String, hold : Bool, reply : Pid) }
+type EndTurnMsg { EndTurnMsg(reply : Pid) }
+type Recovered {
+  Recovered(view : json.Json, state : json.Json, header : String, log : String)
+  RepairFailed(kind : String, detail : String)
+}
 type VisibleMsg { VisibleMsg(reply : Pid) }
 type VisibleReply { VisibleReply(messages : List(json.Json)) }
 
@@ -166,43 +173,47 @@ fn jb(obj, key, default) {
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
 
 fn fs_read(fs, p) {
-  match fs { Fs(read, _, _, _, _, _, _, _, _, _) -> read(p) }
+  match fs { Fs(read, _, _, _, _, _, _, _, _, _, _) -> read(p) }
 }
 
 fn fs_write(fs, p, text) {
-  match fs { Fs(_, write, _, _, _, _, _, _, _, _) -> write(p, text) }
+  match fs { Fs(_, write, _, _, _, _, _, _, _, _, _) -> write(p, text) }
 }
 
 fn fs_mkdir(fs, p) {
-  match fs { Fs(_, _, mkdir_p, _, _, _, _, _, _, _) -> mkdir_p(p) }
+  match fs { Fs(_, _, mkdir_p, _, _, _, _, _, _, _, _) -> mkdir_p(p) }
 }
 
 fn fs_read_range(fs, p, offset, length) {
-  match fs { Fs(_, _, _, read_range, _, _, _, _, _, _) -> read_range(p, offset, length) }
+  match fs { Fs(_, _, _, read_range, _, _, _, _, _, _, _) -> read_range(p, offset, length) }
 }
 
 fn fs_size(fs, p) {
-  match fs { Fs(_, _, _, _, size, _, _, _, _, _) -> size(p) }
+  match fs { Fs(_, _, _, _, size, _, _, _, _, _, _) -> size(p) }
 }
 
 fn fs_write_sync(fs, p, text) {
-  match fs { Fs(_, _, _, _, _, write_sync, _, _, _, _) -> write_sync(p, text) }
+  match fs { Fs(_, _, _, _, _, write_sync, _, _, _, _, _) -> write_sync(p, text) }
 }
 
 fn fs_append(fs, p, text) {
-  match fs { Fs(_, _, _, _, _, _, append, _, _, _) -> append(p, text) }
+  match fs { Fs(_, _, _, _, _, _, append, _, _, _, _) -> append(p, text) }
 }
 
 fn fs_lock(fs, p) {
-  match fs { Fs(_, _, _, _, _, _, _, lock, _, _) -> lock(p) }
+  match fs { Fs(_, _, _, _, _, _, _, lock, _, _, _) -> lock(p) }
+}
+
+fn fs_try_lock(fs, p) {
+  match fs { Fs(_, _, _, _, _, _, _, _, _, _, lock) -> lock(p) }
 }
 
 fn fs_unlock(fs, fd) {
-  match fs { Fs(_, _, _, _, _, _, _, _, unlock, _) -> unlock(fd) }
+  match fs { Fs(_, _, _, _, _, _, _, _, unlock, _, _) -> unlock(fd) }
 }
 
 fn fs_list_dir(fs, p) {
-  match fs { Fs(_, _, _, _, _, _, _, _, _, list_dir) -> list_dir(p) }
+  match fs { Fs(_, _, _, _, _, _, _, _, _, list_dir, _) -> list_dir(p) }
 }
 
 fn deps_home(deps) {
@@ -1059,8 +1070,110 @@ fn error(reply, kind, detail) {
   0
 }
 
+type MessageCommit {
+  MessageCommitted(state : json.Json, log : String, entry : json.Json)
+  MessageCommitFailed(kind : String, detail : String)
+}
+
+fn commit_message(deps, id, dir, wal_path, s, header, log_text, created, payload) {
+  let seq = state_seq(s) + 1
+  let entry_id = deps_new_entry_id(deps)
+  let ts = js(payload, "timestamp", "")
+  let stamp = if str.length(ts) > 0 { deps_stamp(deps)(ts) } else { deps_now(deps) }
+  match message_object(payload, stamp) {
+    result.Err(err) -> MessageCommitFailed("bad-entry", format.error_kind(err))
+    result.Ok(msg) -> {
+      let fields = [
+        dict.Entry("message", msg), dict.Entry("seq", json.JInt(seq)),
+        dict.Entry("timestamp", json.JStr(stamp)), dict.Entry("type", json.JStr("message"))
+      ]
+      let line = make_entry(obj(fields), entry_id, state_last_id(s), seq, stamp, "message")
+      if too_large(line) {
+        MessageCommitFailed("too-large", wal_path)
+      } else {
+        let _ = fs_mkdir(deps_fs(deps), dir)
+        let prefix = if log_text == "" { header } else { "" }
+        let code = wal_append(deps, wal_path, prefix, line)
+        if code != 0 {
+          MessageCommitFailed(if code == -2 { "lock" } else { "write" }, wal_path)
+        } else {
+          let next = match format.apply(s, entry_of(line)) {
+            result.Ok(x) -> x
+            result.Err(_) -> s
+          }
+          let _ = write_meta(deps, id, created, deps_now(deps), list.length(state_messages(next)))
+          MessageCommitted(next, str.concat(log_text, str.concat(prefix, line)), parse_entry(line))
+        }
+      }
+    }
+  }
+}
+
+// 只检查可见上下文末尾的批次；已提交结果只用于配对，不重写、不执行。
+fn missing_calls(messages, paired) {
+  match messages {
+    nil -> nil
+    cons(msg, rest) -> {
+      let role = js(msg, "role", "")
+      if role == "toolResult" {
+        missing_calls(rest, cons(js(msg, "toolCallId", ""), paired))
+      } else if role == "assistant" {
+        list.filter(fn(block) {
+          let id = js(block, "id", "")
+          js(block, "type", "") == "toolCall" && id != "" && !list.member(id, paired)
+        }, arr_of(msg, "content"))
+      } else { nil }
+    }
+  }
+}
+
+fn interrupted_result(call) {
+  let text = "Tool execution was interrupted; its outcome is unknown. Do not automatically retry this call."
+  obj([
+    dict.Entry("role", json.JStr("toolResult")),
+    dict.Entry("toolCallId", json.JStr(js(call, "id", ""))),
+    dict.Entry("toolName", json.JStr(js(call, "name", ""))),
+    dict.Entry("isError", json.JBool(true)),
+    dict.Entry("content", json.JArr([obj([
+      dict.Entry("type", json.JStr("text")), dict.Entry("text", json.JStr(text))
+    ])]))
+  ])
+}
+
+fn repair_calls(deps, id, dir, wal_path, s, header, log, created, calls, view) {
+  match calls {
+    nil -> Recovered(view, s, header, log)
+    cons(call, rest) -> {
+      match commit_message(deps, id, dir, wal_path, s, header, log, created, interrupted_result(call)) {
+        MessageCommitFailed(kind, detail) -> RepairFailed(kind, detail)
+        MessageCommitted(next, next_log, entry) -> {
+          let next_view = match format.apply(view, entry) {
+            result.Ok(v) -> v
+            result.Err(_) -> view
+          }
+          let remaining = list.filter(fn(c) { js(c, "id", "") != js(call, "id", "") }, rest)
+          repair_calls(deps, id, dir, wal_path, next, header, next_log, created, remaining, next_view)
+        }
+      }
+    }
+  }
+}
+
+fn recover_locked(deps, id, dir, wal, s, header, log, created) {
+  match load_lazy(deps, id, wal) {
+    Loaded(view, h, fresh_log) -> {
+      let same = state_last_id(s) == state_last_id(view) && log != ""
+      let base = if same { s } else { view }
+      let base_log = if same { log } else { fresh_log }
+      let base_header = if same { header } else { h }
+      let calls = missing_calls(list.reverse(state_messages(view)), nil)
+      repair_calls(deps, id, dir, wal, base, base_header, base_log, created, calls, view)
+    }
+  }
+}
+
 // owner 是唯一的递归循环；所有状态都放在递归参数里，无共享可变变量。
-fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
+fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
   receive {
     Init(reply) -> {
       let new_id = deps_new_id(deps)
@@ -1074,65 +1187,38 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
       match loaded {
         Loaded(state, h, log) -> {
           let _ = send(reply, 'ready)
-          owner(deps, new_id, sid, wal, state, h, log, deps_now(deps))
+          owner(deps, new_id, sid, wal, state, h, log, deps_now(deps), turn_lock)
         }
       }
     }
     SwitchMsg(next_id, reply) -> {
-      let home = deps_home(deps)
-      let root = deps_git_root(deps)
-      let sid = session_dir(home, root, next_id)
-      let wal = messages_path(home, root, next_id)
-      // 与 Init 同一 load_lazy 口径；ACP session/load 切 sid 时只换目标，不丢 actor。
-      let loaded = load_lazy(deps, next_id, wal)
-      match loaded {
-        Loaded(state, h, log) -> {
-          let _ = send(reply, 'ready)
-          owner(deps, next_id, sid, wal, state, h, log, deps_now(deps))
+      if int?(turn_lock) == false || turn_lock >= 0 {
+        let _ = send(reply, SwitchReply(false))
+        owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+      } else {
+        let home = deps_home(deps)
+        let root = deps_git_root(deps)
+        let sid = session_dir(home, root, next_id)
+        let wal = messages_path(home, root, next_id)
+        // 与 Init 同一 load_lazy 口径；ACP session/load 切 sid 时只换目标，不丢 actor。
+        let loaded = load_lazy(deps, next_id, wal)
+        match loaded {
+          Loaded(state, h, log) -> {
+            let _ = send(reply, SwitchReply(true))
+            owner(deps, next_id, sid, wal, state, h, log, deps_now(deps), turn_lock)
+          }
         }
       }
     }
     AppendMsg(payload, reply) -> {
-      let seq = state_seq(s) + 1
-      let entry_id = deps_new_entry_id(deps)
-      let ts = js(payload, "timestamp", "")
-      let stamp = if str.length(ts) > 0 { deps_stamp(deps)(ts) } else { deps_now(deps) }
-      match message_object(payload, stamp) {
-        result.Err(err) -> {
-          let _ = error(reply, "bad-entry", format.error_kind(err))
-          owner(deps, id, dir, wal_path, s, header, log_text, created)
+      match commit_message(deps, id, dir, wal_path, s, header, log_text, created, payload) {
+        MessageCommitted(next, log, entry) -> {
+          let _ = send(reply, Appended(state_seq(next), entry))
+          owner(deps, id, dir, wal_path, next, header, log, created, turn_lock)
         }
-        result.Ok(msg) -> {
-          let fields = [
-            dict.Entry("message", msg), dict.Entry("seq", json.JInt(seq)),
-            dict.Entry("timestamp", json.JStr(stamp)), dict.Entry("type", json.JStr("message"))
-          ]
-          let line = make_entry(obj(fields), entry_id, state_last_id(s), seq, stamp, "message")
-          if too_large(line) {
-            let _ = error(reply, "too-large", wal_path)
-            owner(deps, id, dir, wal_path, s, header, log_text, created)
-          } else {
-                        let _ = fs_mkdir(deps_fs(deps), dir)
-            let prefix = if log_text == "" { header } else { "" }
-            // A5：不再读全文当 base；锁内 append，首次落盘才写 header。
-            let code = wal_append(deps, wal_path, prefix, line)
-            if code != 0 {
-              let kind = if code == -2 { "lock" } else { "write" }
-              let _ = error(reply, kind, wal_path)
-              owner(deps, id, dir, wal_path, s, header, log_text, created)
-            } else {
-              let next_log = str.concat(log_text, str.concat(prefix, line))
-
-              let next = match format.apply(s, entry_of(line)) {
-                result.Ok(x) -> x
-                result.Err(_) -> s
-              }
-              let _ = write_meta(deps, id, created, deps_now(deps),
-                list.length(state_messages(next)))
-              let _ = send(reply, Appended(seq, parse_entry(line)))
-              owner(deps, id, dir, wal_path, next, header, next_log, created)
-            }
-          }
+        MessageCommitFailed(kind, detail) -> {
+          let _ = error(reply, kind, detail)
+          owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
         }
       }
     }
@@ -1155,14 +1241,14 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
       match format.snapshot_text(json.array_items(snap_source)) {
         result.Err(err) -> {
           let _ = error(reply, "snapshot-write", format.error_kind(err))
-          owner(deps, id, dir, wal_path, s, header, log_text, created)
+          owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
         }
         result.Ok(snap_text) -> {
           let _ = fs_mkdir(deps_fs(deps), dir)
           let snap_code = fs_write(deps_fs(deps), snap, snap_text)
           if snap_code != 0 {
             let _ = error(reply, "snapshot-write", snap)
-            owner(deps, id, dir, wal_path, s, header, log_text, created)
+            owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
           } else {
             let fields = [
               dict.Entry("seq", json.JInt(seq)),
@@ -1176,14 +1262,14 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
               deps_now(deps), "compaction")
             if too_large(line) {
               let _ = error(reply, "too-large", wal_path)
-              owner(deps, id, dir, wal_path, s, header, log_text, created)
+              owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
             } else {
               let prefix = if log_text == "" { header } else { "" }
               let code = wal_append(deps, wal_path, prefix, line)
               if code != 0 {
                 let kind = if code == -2 { "lock" } else { "write" }
                 let _ = error(reply, kind, wal_path)
-                owner(deps, id, dir, wal_path, s, header, log_text, created)
+                owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
               } else {
                 let next_log = str.concat(log_text, str.concat(prefix, line))
                 let next = match format.apply(s, entry_of(line)) {
@@ -1193,7 +1279,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
                 let _ = write_meta(deps, id, created, deps_now(deps),
                   list.length(state_messages(next)))
                 let _ = send(reply, Appended(seq, parse_entry(line)))
-                owner(deps, id, dir, wal_path, next, header, next_log, created)
+                owner(deps, id, dir, wal_path, next, header, next_log, created, turn_lock)
               }
             }
           }
@@ -1216,7 +1302,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
       if code != 0 {
         let kind = if code == -2 { "lock" } else { "write" }
         let _ = error(reply, kind, wal_path)
-        owner(deps, id, dir, wal_path, s, header, log_text, created)
+        owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
       } else {
         let next_log = str.concat(log_text, str.concat(prefix, line))
         let next = match format.apply(s, entry_of(line)) {
@@ -1224,50 +1310,85 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created) {
           result.Err(_) -> s
         }
         let _ = send(reply, Appended(seq, parse_entry(line)))
-        owner(deps, id, dir, wal_path, next, header, next_log, created)
+        owner(deps, id, dir, wal_path, next, header, next_log, created, turn_lock)
       }
     }
     QueryMsg(reply) -> {
       let _ = send(reply, Replay(s))
-      owner(deps, id, dir, wal_path, s, header, log_text, created)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
     CountMsg(reply) -> {
       let _ = send(reply, CountReply(compaction_count_of(log_text)))
-      owner(deps, id, dir, wal_path, s, header, log_text, created)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
     SizeMsg(reply) -> {
       let n = fs_size(deps_fs(deps), wal_path)
       let _ = send(reply, SizeReply(if n > 0 { n } else { 0 }))
-      owner(deps, id, dir, wal_path, s, header, log_text, created)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
     EnsureMsg(reply) -> {
       if jb(s, "fullyLoaded", false) {
         let _ = send(reply, Replay(s))
-        owner(deps, id, dir, wal_path, s, header, log_text, created)
+        owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
       } else {
         match load_state(deps, id, text_or_empty_nil(fs_read(deps_fs(deps), wal_path))) {
           Loaded(state, h, log) -> {
             let full = loaded_with_flag(state, true)
             let _ = send(reply, Replay(full))
-            owner(deps, id, dir, wal_path, full, h, log, created)
+            owner(deps, id, dir, wal_path, full, h, log, created, turn_lock)
           }
         }
       }
     }
     VisibleMsg(reply) -> {
       let _ = send(reply, VisibleReply(visible_from_log(deps, id, log_text)))
-      owner(deps, id, dir, wal_path, s, header, log_text, created)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
     // ContextMsg：恢复口径（原版 buildSessionContext / lazy.go）。最近一次 compaction 的
     // 快照（压缩后的可见消息，含摘要）+ 其后的 message；压缩前的旧消息不进上下文。
     // 不能复用 s：进程内刚压缩（apply 保留全部 messages）或 ensure_fully_loaded 升级过
     // 的 s 都含压缩前的整段历史，拿去水合会把被压掉的旧历史复活。这里重走一次 lazy
     // 扫描取视图，不动 actor 自己的 s（全量状态仍留给 /messages、ai history）。
+    RecoverContextMsg(target, hold, reply) -> {
+      let next_id = if target == "" { id } else { target }
+      let next_dir = if next_id == id { dir } else { session_dir(deps_home(deps), deps_git_root(deps), next_id) }
+      let wal = path.join(next_dir, "messages.jsonl")
+      let fs = deps_fs(deps)
+      let lock_path = str.concat(wal, ".turn.lock")
+      let locked = int?(turn_lock) == false || turn_lock >= 0
+      let fd = if locked || fs_mkdir(fs, next_dir) != 1 { -1 } else { fs_try_lock(fs, lock_path) }
+      if int?(fd) && fd < 0 {
+        let _ = error(reply, "busy", lock_path)
+        owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+      } else {
+        let same = next_id == id
+        let base = if same { s } else { empty_state(next_id, "", "") }
+        let base_log = if same { log_text } else { "" }
+        let stamp = if same { created } else { deps_now(deps) }
+        match recover_locked(deps, next_id, next_dir, wal, base, header, base_log, stamp) {
+          Recovered(view, next, next_header, log) -> {
+            let kept = if hold { fd } else { let _ = fs_unlock(fs, fd); -1 }
+            let _ = send(reply, Replay(view))
+            owner(deps, next_id, next_dir, wal, next, next_header, log, stamp, kept)
+          }
+          RepairFailed(kind, detail) -> {
+            let _ = fs_unlock(fs, fd)
+            let _ = error(reply, kind, detail)
+            owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+          }
+        }
+      }
+    }
+    EndTurnMsg(reply) -> {
+      let _ = if int?(turn_lock) && turn_lock < 0 { 0 } else { fs_unlock(deps_fs(deps), turn_lock) }
+      let _ = send(reply, Appended(0, json.JNull))
+      owner(deps, id, dir, wal_path, s, header, log_text, created, -1)
+    }
     ContextMsg(reply) -> {
       match load_lazy(deps, id, wal_path) {
         Loaded(view, _, _) -> {
           let _ = send(reply, Replay(view))
-          owner(deps, id, dir, wal_path, s, header, log_text, created)
+          owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
         }
       }
     }
@@ -1360,13 +1481,13 @@ fn wal_append(deps, wal_path, header, text) {
 }
 
 pub fn new(deps) {
-  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "") })
+  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "", -1) })
   let _ = send(pid, Init(self()))
   match recv() { 'ready -> Store(pid) }
 }
 
 fn await_reply() {
-  match recv() {
+  receive {
     Appended(seq, e) -> Appended(seq, e)
     Replay(s) -> Replay(s)
     Error(kind, detail) -> Error(kind, detail)
@@ -1419,7 +1540,7 @@ pub fn switch_session(store, sid) {
   match store {
     Store(pid) -> {
       let _ = send(pid, SwitchMsg(sid, self()))
-      match recv() { 'ready -> true; _ -> false }
+      receive { SwitchReply(ok) -> ok }
     }
   }
 }
@@ -1442,6 +1563,28 @@ pub fn context_state(store) -> json.Json {
   }
 }
 
+// 仅在激活空闲会话时调用；普通历史查询不补写。
+pub fn recover_context(store) -> Reply { activate(store, "", false) }
+
+pub fn activate(store, sid, hold) -> Reply {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, RecoverContextMsg(sid, hold, self()))
+      await_reply()
+    }
+  }
+}
+
+pub fn end_turn(store) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, EndTurnMsg(self()))
+      let _ = await_reply()
+      0
+    }
+  }
+}
+
 pub fn ensure_fully_loaded(store) -> json.Json {
   match store {
     Store(pid) -> {
@@ -1460,9 +1603,7 @@ pub fn wal_size(store) -> Int {
   match store {
     Store(pid) -> {
       let _ = send(pid, SizeMsg(self()))
-            match recv() {
-        SizeReply(n) -> n
-      }
+      receive { SizeReply(n) -> n }
     }
   }
 }
@@ -1472,9 +1613,7 @@ pub fn compaction_count(store) -> Int {
   match store {
     Store(pid) -> {
       let _ = send(pid, CountMsg(self()))
-      match recv() {
-        CountReply(n) -> n
-      }
+      receive { CountReply(n) -> n }
     }
   }
 }

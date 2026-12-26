@@ -1,3 +1,5 @@
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
 // modules/agent/types.ta — agent 单 turn 核心的公开 ADT（P4-T1a/b/c/d）。
 
 // 只描述边界，不实现行为；副作用全部通过 Deps 的函数字段注入。
@@ -83,5 +85,8 @@ pub type Deps {
     execCtx : tools.ExecCtx, budget : context.BudgetCfg,
         ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
     toolSpecs : List(llm.ToolSpec),
-        runtime_identity, runtime_state_lookup)
+        runtime_identity, runtime_state_lookup, turn_journal)
 }
+
+// 空实现用于不落盘的 loop harness。
+pub fn no_turn_journal(_sid, _begin) { result.Ok(json.JNull) }

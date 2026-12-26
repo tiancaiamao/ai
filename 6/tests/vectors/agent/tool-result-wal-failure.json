@@ -1,0 +1,24 @@
+{
+  "id": "agent/tool-result-wal-failure",
+  "module": "agent",
+  "source": "规格推导 docs/design/session-and-resume.md S13、docs/modules/06-agent.md R6.8",
+  "normalize": ["drop:ts"],
+  "input": {
+    "prompt": {"sessionId": "s-result-failure", "text": "read", "role": "user", "source": "user"},
+    "known_tools": ["read"],
+    "tools": [{"name": "read", "ok": true, "output": "completed"}],
+    "reject_tool_result": true,
+        "expected_concurrency": 1,
+    "release_order": [0],
+    "llm_script": [
+      ["start", "tool_call_delta:c1|read|{}", "done:5:6"],
+      ["start", "text_delta:unexpected", "done:7:8"]
+    ]
+  },
+  "expect": {
+    "events": ["TurnStart", "ToolStart", "Error", "TurnEnd(error)"],
+    "wal_messages": ["user", "assistant"],
+    "llm_calls": 1,
+    "turn_end_count": 1
+  }
+}

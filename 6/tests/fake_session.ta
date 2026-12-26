@@ -20,6 +20,7 @@ type FetchRangeLengthsMsg { FetchRangeLengthsMsg(reply : Pid) }
 type FsWriteMsg { FsWriteMsg(path : String, content : String, reply : Pid) }
 type FsWriteSyncMsg { FsWriteSyncMsg(path : String, content : String, reply : Pid) }
 type FsAppendMsg { FsAppendMsg(path : String, content : String, reply : Pid) }
+type Lock { Lock(path : String, id : Int) }
 type FsLockMsg { FsLockMsg(path : String, reply : Pid) }
 type FsUnlockMsg { FsUnlockMsg(fd : Int, reply : Pid) }
 type FsMkdirMsg { FsMkdirMsg(path : String, reply : Pid) }
@@ -43,14 +44,14 @@ fn record(calls, op, path) {
 }
 
 fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
-  fsyncs, locked_path) {
+  fsyncs, locks) {
   receive {  // main 线 match 要求单一 scrutinee 类型；跨类型收信用选择性 receive
     FsReadMsg(path, reply) -> {
       let text = option.unwrap_or(nil, dict.get(files, path))
       let _ = send(reply, FsTextReply(text))
       let got = if null?(text) { 0 } else { str.length(text) }
       fs_recorder(files, record(calls, "read", path), failing, range_bytes + got, range_lengths,
-        write_bytes, fsyncs, locked_path)
+        write_bytes, fsyncs, locks)
     }
     FsRangeMsg(path, offset, length, reply) -> {
       let text = option.unwrap_or(nil, dict.get(files, path))
@@ -65,13 +66,13 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
       let _ = send(reply, FsTextReply(window))
       let got = if null?(window) { 0 } else { str.length(window) }
       fs_recorder(files, record(calls, "range", path), failing, range_bytes + got,
-        list.append(range_lengths, cons(length, nil)), write_bytes, fsyncs, locked_path)
+        list.append(range_lengths, cons(length, nil)), write_bytes, fsyncs, locks)
     }
     FsSizeMsg(path, reply) -> {
       let text = option.unwrap_or(nil, dict.get(files, path))
       let _ = send(reply, FsIntReply(if null?(text) { -1 } else { str.length(text) }))
       fs_recorder(files, record(calls, "size", path), failing, range_bytes, range_lengths,
-        write_bytes, fsyncs, locked_path)
+        write_bytes, fsyncs, locks)
     }
 
         FsWriteMsg(path, content, reply) -> {
@@ -82,7 +83,7 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
         list.filter(fn(p) { p != path }, failing)
       } else { failing }
       fs_recorder(stored, record(calls, "write", path), next_failing, range_bytes, range_lengths,
-        write_bytes, fsyncs, locked_path)
+        write_bytes, fsyncs, locks)
     }
     FsWriteSyncMsg(path, content, reply) -> {
       let fail = list.member(path, failing)
@@ -92,7 +93,7 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
         list.filter(fn(p) { p != path }, failing)
       } else { failing }
       fs_recorder(stored, record(calls, "write", path), next_failing, range_bytes, range_lengths,
-        write_bytes + str.length(content), fsyncs + 1, locked_path)
+        write_bytes + str.length(content), fsyncs + 1, locks)
     }
     FsAppendMsg(path, content, reply) -> {
       let fail = list.member(path, failing)
@@ -103,21 +104,24 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
         list.filter(fn(p) { p != path }, failing)
       } else { failing }
       fs_recorder(stored, record(calls, "append", path), next_failing, range_bytes, range_lengths,
-        write_bytes + str.length(content), fsyncs + 1, locked_path)
+        write_bytes + str.length(content), fsyncs + 1, locks)
     }
     FsLockMsg(path, reply) -> {
-      let busy = locked_path != ""
-
-      let _ = send(reply, FsIntReply(if busy { -1 } else { 1 }))
-      let next_locked = if busy { locked_path } else { path }
+      let busy = list.foldl(fn(found, pair) { match pair { Lock(p, _) -> found || p == path } }, false, locks)
+      let fd = list.foldl(fn(n, pair) { match pair { Lock(_, id) -> if id >= n { id + 1 } else { n } } }, 1, locks)
+      let _ = send(reply, FsIntReply(if busy { -1 } else { fd }))
+      let next_locked = if busy { locks } else { cons(Lock(path, fd), locks) }
       fs_recorder(files, record(calls, if busy { "lock-fail" } else { "lock" }, path),
         failing, range_bytes, range_lengths, write_bytes, fsyncs, next_locked)
     }
-    FsUnlockMsg(_, reply) -> {
+    FsUnlockMsg(fd, reply) -> {
       let _ = send(reply, FsIntReply(0))
-      let path = locked_path
-      fs_recorder(files, record(calls, "unlock", path), failing, range_bytes, range_lengths,
-                write_bytes, fsyncs, "")
+      let p = list.foldl(fn(found, pair) {
+        match pair { Lock(path, id) -> if id == fd { path } else { found } }
+      }, "", locks)
+      let rest = list.filter(fn(pair) { match pair { Lock(_, id) -> id != fd } }, locks)
+      fs_recorder(files, record(calls, "unlock", p), failing, range_bytes, range_lengths,
+        write_bytes, fsyncs, rest)
 
     }
         FsMkdirMsg(path, reply) -> {
@@ -128,7 +132,7 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
         list.filter(fn(p) { p != path }, failing)
       } else { failing }
       fs_recorder(files, record(calls, "mkdir", path), next_failing, range_bytes, range_lengths,
-        write_bytes, fsyncs, locked_path)
+        write_bytes, fsyncs, locks)
     }
     FsListDirMsg(dir, reply) -> {
       let names = list.foldl(fn(acc, p) {
@@ -138,27 +142,27 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
       }, nil, dict.keys(files))
       let _ = send(reply, FsNamesReply(names))
       fs_recorder(files, record(calls, "list", dir), failing, range_bytes, range_lengths,
-        write_bytes, fsyncs, locked_path)
+        write_bytes, fsyncs, locks)
     }
     FetchFsCalls(reply) -> {
       let _ = send(reply, FsCallsReply(calls))
-      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locks)
     }
     FetchFsContent(path, reply) -> {
       let _ = send(reply, FsTextReply(option.unwrap_or(nil, dict.get(files, path))))
-      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locks)
     }
     FetchBytesMsg(reply) -> {
       let _ = send(reply, FsIntReply(range_bytes))
-      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locks)
     }
     FetchRangeLengthsMsg(reply) -> {
       let _ = send(reply, FsIntListReply(range_lengths))
-      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locks)
     }
     FetchFsIOMsg(reply) -> {
       let _ = send(reply, FsIOReply([range_bytes, write_bytes, fsyncs]))
-      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locked_path)
+      fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes, fsyncs, locks)
     }
 
   }
@@ -167,12 +171,12 @@ fn fs_recorder(files, calls, failing, range_bytes, range_lengths, write_bytes,
 
 // files: path -> text 的预置文件树；failing: 一次性写失败的路径列表。
 pub fn new_fs(files, failing) {
-  spawn_fs(files, failing, "")
+  spawn_fs(files, failing, nil)
 }
 
 // A5：预置 `.lock` 被其他写者占住的假 FS，用于断言锁冲突返回明确错误。
 pub fn new_fs_locked(files, failing, locked) {
-  spawn_fs(files, failing, locked)
+  spawn_fs(files, failing, [Lock(locked, 0)])
 }
 
 fn spawn_fs(files, failing, locked) {
@@ -243,7 +247,7 @@ fn fs_from_pid(pid) {
     }
   }
   FakeFs(actor.Fs(reader, writer, mkdir_p, range_reader, sizer,
-    write_synced, appender, locker, unlocker, lister), pid)
+    write_synced, appender, locker, unlocker, lister, locker), pid)
 }
 
 

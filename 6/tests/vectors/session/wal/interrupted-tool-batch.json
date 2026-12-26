@@ -1,0 +1,16 @@
+{
+    "id": "session/wal/interrupted-tool-batch",
+  "module": "session",
+  "source": "规格推导 docs/design/session-and-resume.md S13",
+  "normalize": [],
+  "input": {
+    "messages": [
+      {"role":"user","content":[{"type":"text","text":"run a batch"}]},
+      {"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{}}],"toolCalls":[{"id":"c2","name":"bash","argumentsJson":"{}"},{"id":"c3","name":"bash","argumentsJson":"{}"}]},
+            {"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"committed"}]}
+    ]
+  },
+  "expect": {
+    "results": ["c1:committed", "c2:Tool execution was interrupted; its outcome is unknown. Do not automatically retry this call.", "c3:Tool execution was interrupted; its outcome is unknown. Do not automatically retry this call."]
+    }
+}

@@ -3,6 +3,12 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Session tool-call durability (#558)
+
+Go and TinyActor persist each complete tool-call batch before dispatch and
+repair missing results without running commands again. A shared session lock
+prevents recovery or compaction from racing an active turn.
+
 ## `ai watch` live fanout: legacy-turn events reach attached ACP clients; TUI (non-follow) watch streams until turn end (#544) (2026-12)
 
 **What changed**: Two TinyActor changes fixing issue #544 (watch TUI event

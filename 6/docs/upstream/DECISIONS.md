@@ -8,6 +8,10 @@
 
 ---
 
+## #558：工具调用批次的 WAL 确认
+
+两棵运行时共用 [设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)：完整有序的批次写入一条普通 assistant 消息，成功确认才可启动 worker。确认失败不重试执行，不把被拒绝的批次加入内存上下文。TA 沿用 session actor 的同步回执，不新增记录类型。S14 的非阻塞 turn 锁由 session actor 持有，覆盖压缩可见历史刷新、缺失结果修复和 turn 落盘；独立压缩用同一把锁刷新 WAL 并写入；压缩条目确认后才发布新上下文和成功结果。`/new` 只在 session owner 确认切换后通知 agent 与观察端。
+
 ## ✅ 用户已拍板（2026-11-27，以此为准）
 
 | # | 决定 | 备注 |

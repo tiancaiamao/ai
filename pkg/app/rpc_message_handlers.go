@@ -9,6 +9,7 @@ import (
 
 	"github.com/tiancaiamao/ai/pkg/agent"
 	"github.com/tiancaiamao/ai/pkg/compact"
+	agentctx "github.com/tiancaiamao/ai/pkg/context"
 	traceevent "github.com/tiancaiamao/ai/pkg/traceevent"
 )
 
@@ -35,7 +36,26 @@ func (app *App) handleCompact(args string) (any, error) {
 // mutates it after the summary has been generated, so the next request still
 // sends the pre-compaction context.
 func (app *App) compactNow(trigger string, auto bool) (*CompactResult, error) {
-	agentCtx := app.ag.GetContext()
+	sess := app.Session()
+	var fresh []agentctx.AgentMessage
+	if sess != nil {
+		history, release, err := sess.BeginTurn()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		fresh = history
+	}
+	liveCtx := app.ag.GetContext()
+	agentCtx := *liveCtx
+	if liveCtx.AgentState != nil {
+		state := *liveCtx.AgentState
+		agentCtx.AgentState = &state
+	}
+	if fresh != nil {
+		liveCtx.RecentMessages = fresh
+		agentCtx.RecentMessages = fresh
+	}
 	beforeCount := len(agentCtx.RecentMessages)
 
 	compactionInfo := agent.CompactionInfo{
@@ -62,7 +82,7 @@ func (app *App) compactNow(trigger string, auto bool) (*CompactResult, error) {
 		func(ctx context.Context, span *traceevent.Span) error {
 			span.AddField("before_messages", beforeCount)
 
-			result, err := app.compactor.Compact(ctx, agentCtx)
+			result, err := app.compactor.Compact(ctx, &agentCtx)
 			if err != nil {
 				slog.Info("Compact failed:", "trigger", trigger, "value", err)
 				return err
@@ -75,7 +95,7 @@ func (app *App) compactNow(trigger string, auto bool) (*CompactResult, error) {
 			// next LLM-decide ask has no retention check to run, so a degraded
 			// context cannot be detected (the value is read back out of
 			// RecentMessages, so it is persisted with the snapshot below).
-			if val := compact.InsertCanary(agentCtx); val != "" {
+			if val := compact.InsertCanary(&agentCtx); val != "" {
 				span.AddField("canary_value", val)
 			}
 
@@ -83,24 +103,21 @@ func (app *App) compactNow(trigger string, auto bool) (*CompactResult, error) {
 			span.AddField("after_messages", afterCount)
 			span.AddField("tokens_before", result.TokensBefore)
 			span.AddField("tokens_after", result.TokensAfter)
+			if sess != nil && result.Type != "" {
+				if _, err := sess.AppendCompaction(result.Summary, agentCtx.RecentMessages); err != nil {
+					return fmt.Errorf("persist compaction: %w", err)
+				}
+			}
+			liveCtx.RecentMessages = agentCtx.RecentMessages
+			if liveCtx.AgentState != nil {
+				liveCtx.AgentState.ToolCallsSinceLastTrigger = agentCtx.AgentState.ToolCallsSinceLastTrigger
+			}
 			compactionInfo.After = afterCount
-
 			slog.Info("Compact successful", "trigger", trigger, "before", beforeCount, "after", afterCount)
 			response = &CompactResult{
 				TokensBefore: result.TokensBefore,
 				TokensAfter:  result.TokensAfter,
 			}
-
-			// Persist compaction: save snapshot + append compaction entry.
-			// messages.jsonl stays append-only.
-			if app.sess != nil {
-				if _, err := app.sess.AppendCompaction(
-					result.Summary, agentCtx.RecentMessages,
-				); err != nil {
-					slog.Error("Failed to persist compaction", "trigger", trigger, "error", err)
-				}
-			}
-
 			return nil
 		},
 	)

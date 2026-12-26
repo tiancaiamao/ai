@@ -140,7 +140,7 @@ func TestRunInnerLoopEmptyResponseRetry(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("implement feature X"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	// Should have retried once and then gotten a real response
 	if callCount != 2 {
@@ -172,7 +172,7 @@ func TestRunInnerLoopEmptyResponseMaxRetriesExhausted(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("implement feature X"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	// Should have: 1 initial + 2 retries = 3 calls total
 	expectedCalls := 1 + defaultEmptyResponseMaxRetries
@@ -206,7 +206,7 @@ func TestRunInnerLoopEmptyResponseDoesNotRetryWithText(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("hello"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	if callCount != 1 {
 		t.Fatalf("expected 1 LLM call (text content should not trigger retry), got %d", callCount)
@@ -257,7 +257,7 @@ func TestRunInnerLoopEmptyResponseDoesNotRetryWithToolCalls(t *testing.T) {
 	// The tool isn't registered, so the loop guard may trigger after repeated attempts.
 	// The key assertion is that the empty response retry logic is NOT invoked —
 	// the first call has tool calls so it should proceed to tool execution, not retry.
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	// The empty response retry should NOT have been triggered.
 	// The first call had tool calls, so it's not empty.
@@ -302,7 +302,7 @@ func TestRunInnerLoopEmptyResponseRetriesThenSucceeds(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("do something"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	// 1st empty + 1 retry empty + 1 retry with content = 3 calls
 	if callCount != 3 {
@@ -352,7 +352,7 @@ func TestRunInnerLoopEmptyResponseRetryInjectsUserNudge(t *testing.T) {
 	agentCtx := agentctx.NewAgentContext("sys")
 	agentCtx.RecentMessages = append(agentCtx.RecentMessages, agentctx.NewUserMessage("implement feature X"))
 	stream := newTestAgentEventStream()
-	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream)
+	runInnerLoop(context.Background(), agentCtx, nil, &LoopConfig{}, stream, nil, nil)
 
 	if callCount != 2 {
 		t.Fatalf("expected 2 LLM calls, got %d", callCount)

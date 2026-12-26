@@ -24,6 +24,8 @@
 | S10 | **`AgentState`（token/turn 计数）不落盘**，启动/replay 后重算；跨进程不复用上一进程的缓存指纹。 | `pkg/agent/runtime_meta.go:18-30`、`pkg/context/agent_state.go:52-58` |
 | S11 | **双向可读**：ai6 写入的会话必须能被原版 `ai` 正常加载（共用 `~/.ai` 的前提），因此只写原版 schema 内的字段与类型，未知字段只允许 `seq`。 | `pkg/session/entries.go:17-70` |
 | S12 | **大文件只从尾部加载**：加载不得读取整个 `messages.jsonl`；从文件末尾以 256KB 窗口向后扫描，找最后一次 `compaction` entry，只重建「快照 + 其后的 entry」。 | `pkg/session/lazy.go:102-273` |
+| S13 | **工具启动前确认落盘**：完整且有序的 assistant 工具调用批次以一条普通消息追加，所有 worker 等待成功确认。失败结束 turn，不发布被拒绝的批次、不启动任何调用。按调用 ID 保留已提交结果，从压缩可见历史中按原顺序补齐缺失结果，标记结果未知，绝不重跑。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery) |
+| S14 | **会话 turn 独占**：Go 和 TA 共用非阻塞 `messages.jsonl.turn.lock`；从刷新和修复 WAL 持有到 turn 持久化结束。独立手工/idle 压缩在锁内刷新 WAL，写入确认后才发布摘要上下文和成功结果。竞争失败不切会话、不修复历史；`/new` 被拒绝时保留原会话；纯历史读取不做修复。释放时不删除锁文件。 | `pkg/session/turn.go`、`modules/session/actor.ta` |
 
 ## 2. 目录布局（磁盘现实，非示意）
 
@@ -31,6 +33,7 @@
 <base>/sessions/--<sanitized-git-root>--/<session-uuid>/
     messages.jsonl              第一行 header，其后 entry 行（append-only）
     messages.jsonl.lock         写入互斥
+    messages.jsonl.turn.lock    turn 与恢复互斥（稳定文件，不删除）
     meta.json                   §3.4
     compactions/
         compaction_<entryID>.jsonl     压缩快照（post-compaction 内存消息）

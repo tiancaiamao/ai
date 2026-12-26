@@ -268,6 +268,24 @@ A fork creates a new session directory that copies entries from the source sessi
 
 The original session is never modified.
 
+### Tool dispatch
+
+Persist and acknowledge the complete ordered assistant tool-call batch as one
+ordinary message entry before any worker starts. A write error fails the turn
+without dispatching any call or publishing the rejected batch to live context.
+Persist tool results in call order. This does not add a transcript entry type.
+
+Go and TinyActor share the non-blocking exclusive `messages.jsonl.turn.lock`.
+Keep the file in place even when unlocked. Hold the lock from WAL refresh and
+recovery through durable turn writes; detached manual and idle compaction
+also hold it from a fresh WAL read through their writes. Publish the compacted
+context and report success only after the compaction append is acknowledged.
+Activation of a busy session fails without switching to it; a rejected `/new`
+keeps the current session. Historical reads do not repair the transcript.
+Recovery uses the visible, post-compaction context. It preserves committed
+results by call ID and fills missing results in original call order with an
+explicit unknown outcome; it never reruns a tool.
+
 ## Loading
 
 **File:** `pkg/session/entries.go` — `buildSessionContext()`

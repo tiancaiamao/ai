@@ -180,7 +180,7 @@ pub fn deps(fc, cfg, system, tools, toolResultChars) {
         }
       },
       fn(event) { send(pid, EmitCall(event)) },
-      fn(entry) { send(pid, AppendCall(entry)) }, toolResultChars)
+      fn(entry) { let _ = send(pid, AppendCall(entry)); result.Ok(0) }, toolResultChars)
   }
 }
 

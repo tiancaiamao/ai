@@ -32,6 +32,7 @@ stale when code moves.
 
 | Document | Topic |
 |----------|-------|
+| [`design-bash-task-lifecycle.md`](design-bash-task-lifecycle.md) | Tool-batch durability and follow-up design for managed shell tasks and completion delivery |
 | [`design-env-slash-command.md`](design-env-slash-command.md) | Operator-only `/env` slash command for bash environment injection |
 
 ## ADRs
