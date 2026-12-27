@@ -369,8 +369,61 @@ fn test_write_stall_bounded() {
     harness.expect_str("stall: routing still works", req_who(mb), "B")
 }
 
+// 来源：docs/rpc-protocol.md 的协商契约与 pkg/transport/hub.go 的连接路由。
+fn test_wake_isolation() {
+  let h = hub.new()
+  let a = attach(h, "capable")
+  let b = attach(h, "legacy")
+  feed_line(a, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"_meta\":{\"turn_correlation\":true}}}")
+  let uid = internal_id(hub_text(read_inbound(h)))
+  let _ = write_hub(h, ok_response(uid))
+  let wake = "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"_meta\":{\"origin\":\"task_wake\"}}}}"
+  let _ = write_hub(h, wake)
+  let _ = write_hub(h, update("user"))
+  let wa = fake_conn.wait_writes(a, 3, 100)
+  let wb = fake_conn.wait_writes(b, 2, 30)
+  harness.expect_int("wake: capable receives wake and user", list.length(wa), 3) +
+  harness.expect_int("wake: legacy receives only user", list.length(wb), 1)
+}
+
+fn test_wake_replay() {
+  let h = hub.new()
+  let a = attach(h, "replay-legacy")
+  let b = attach(h, "replay-capable")
+  feed_line(b, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"_meta\":{\"turn_correlation\":true}}}")
+  let init = internal_id(hub_text(read_inbound(h)))
+  let _ = write_hub(h, ok_response(init))
+  let wake = "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"_task_wake_end\",\"_meta\":{\"origin\":\"task_wake\"}}}}"
+  feed_line(a, load_req("2"))
+  let first = internal_id(hub_text(read_inbound(h)))
+  let _ = write_hub(h, wake)
+  let _ = write_hub(h, update("replay"))
+  let _ = write_hub(h, ok_response(first))
+  feed_line(a, load_req("3"))
+  let second = internal_id(hub_text(read_inbound(h)))
+  let _ = write_hub(h, wake)
+  let _ = write_hub(h, update("live"))
+  let _ = write_hub(h, error_response(second))
+  let wa = fake_conn.wait_writes(a, 4, 100)
+  let wb = fake_conn.wait_writes(b, 3, 100)
+  harness.expect_int("wake replay: legacy excludes wake on success and failure", list.length(wa), 4) +
+  harness.expect_int("wake replay: capable gets failed-load broadcast only", list.length(wb), 3) +
+  harness.check("wake replay: no legacy wake", str.index_of(str.join(wa, "|"), "task_wake") < 0)
+}
+
+fn test_failed_negotiation() {
+  let h = hub.new()
+  let a = attach(h, "failed-init")
+  feed_line(a, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"_meta\":{\"turn_correlation\":true}}}")
+  let uid = internal_id(hub_text(read_inbound(h)))
+  let _ = write_hub(h, error_response(uid))
+  let _ = write_hub(h, "{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"_task_wake_end\"}}}")
+  let wa = fake_conn.wait_writes(a, 2, 30)
+  harness.expect_int("wake: failed initialize stays legacy", list.length(wa), 1)
+}
+
 fn main() {
-  let failed = test_response_routing() + test_broadcast_notification() + test_load_success() +
+  let failed = test_wake_replay() + test_failed_negotiation() + test_wake_isolation() + test_response_routing() + test_broadcast_notification() + test_load_success() +
     test_load_failure_broadcasts() + test_load_disconnect_drops() + test_close_unblocks_read() +
     test_write_failure_isolation() + test_write_stall_bounded() +
     case_mailbox_rpc_events("tests/vectors/acp/mailbox-rpc-events.json")

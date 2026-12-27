@@ -517,19 +517,47 @@ fn handle_agent_event(rt, conn, state, event) {
   }
 }
 
-fn loop(rt, conn, state, bound_turn) {
+fn next_wake_opt_in(line, current) {
+  match protocol.parse_line(line) {
+    protocol.Parsed(env) -> if protocol.envelope_method(env) == "initialize" && !protocol.is_notification(env) {
+      protocol.turn_correlation_requested(protocol.envelope_params(env))
+    } else { current }
+    _ -> current
+  }
+}
+
+fn emit_wake_end(conn, state, id, reason) {
+  let sid = state_session_id(state)
+  if sid == "" { 0 } else {
+    let ok = reason == "done" || reason == "end_turn" || reason == "success"
+    let update = protocol.wake_end_update(ok, if ok { "" } else { reason }, id)
+        let _ = write_messages(conn, [protocol.update_notification(sid, update)])
+    0
+  }
+}
+
+fn loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in) {
   let read = conn_read(conn)
   let _ = read(self())
   receive {
-    transport_conn.Line(line) -> loop(rt, conn, handle_line(rt, conn, state, line), bound_turn)
-    BindTurn(turn_id) -> loop(rt, conn, state, turn_id)
+    transport_conn.Line(line) -> {
+      let next_opt_in = if routed_wakes { false } else { next_wake_opt_in(line, wake_opt_in) }
+      loop(rt, conn, handle_line(rt, conn, state, line), bound_turn, routed_wakes, next_opt_in)
+    }
+    BindTurn(turn_id) -> loop(rt, conn, state, turn_id, routed_wakes, wake_opt_in)
     types.IdentifiedTurnEvent(turn_id, origin, event) -> {
-      if origin == "user" && turn_id != "" && turn_id == bound_turn {
+      if origin == "task_wake" && turn_id != "" && (routed_wakes || wake_opt_in) {
         match event {
-          types.TurnEnd(reason) -> loop(rt, conn, handle_turn_end(rt, conn, state, reason, turn_id), "")
-          _ -> loop(rt, conn, handle_agent_event(rt, conn, state, event), bound_turn)
+          types.TurnEnd(reason) -> emit_wake_end(conn, state, turn_id, reason)
+          _ -> 0
         }
-      } else { loop(rt, conn, state, bound_turn) }
+        loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in)
+      } else if origin == "user" && turn_id != "" && turn_id == bound_turn {
+        match event {
+          types.TurnEnd(reason) -> loop(rt, conn, handle_turn_end(rt, conn, state, reason, turn_id), "", routed_wakes, wake_opt_in)
+          _ -> loop(rt, conn, handle_agent_event(rt, conn, state, event), bound_turn, routed_wakes, wake_opt_in)
+        }
+      } else { loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in) }
     }
     'eof -> {
       // 原版 eofConn → cancel → 退出：不再发任何帧，只通知 Runtime 关闭。
@@ -538,8 +566,8 @@ fn loop(rt, conn, state, bound_turn) {
       0
     }
     types.TurnEventValue(event) -> {
-      if bound_turn == "" { loop(rt, conn, handle_agent_event(rt, conn, state, event), "") }
-      else { loop(rt, conn, state, bound_turn) }
+      if bound_turn == "" { loop(rt, conn, handle_agent_event(rt, conn, state, event), "", routed_wakes, wake_opt_in) }
+      else { loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in) }
     }
     // 不留 catch-all：hub 的同步收口已按回复类型选择接收，任何未识别消息
     // 都留在邮箱里，绝不在协议层静默吞掉（包括误达的 hub.ReadReply/Ack）。
@@ -547,8 +575,13 @@ fn loop(rt, conn, state, bound_turn) {
 
 }
 
-pub fn start(rt, conn) {
+fn start_with_wake_routing(rt, conn, routed_wakes) {
   spawn(fn {
-    loop(rt, conn, State("", false, nil, json.JNull, false, "", option.None, nil), "")
+    loop(rt, conn, State("", false, nil, json.JNull, false, "", option.None, nil), "", routed_wakes, false)
   })
 }
+
+pub fn start(rt, conn) { start_with_wake_routing(rt, conn, false) }
+
+// Hub 独占每条 socket 的协商状态，server 只负责生成帧。
+pub fn start_hub(rt, conn) { start_with_wake_routing(rt, conn, true) }

@@ -794,8 +794,27 @@ fn run_wake_isolation() {
     js(jobj(update(list.nth(after, 3)), "_meta"), "turn_id", "") == "user-1", true)
 }
 
+fn run_wake_negotiation() {
+  let id = "acp/wake-negotiation"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"_meta\":{\"turn_correlation\":true}}}")
+  let init = list.nth(msgs(fx, 3), 2)
+    let advertised = jbool(jobj(result(init), "_meta"), "turn_correlation", false)
+  match fx {
+    Fixture(_, _, pid) -> {
+      let _ = send(pid, types.IdentifiedTurnEvent("wake-2", "task_wake", types.TurnEnd("done")))
+      0
+    }
+  }
+  let update_msg = list.nth(msgs(fx, 4), 3)
+    harness.expect_bool(lab(id, "initialize advertises correlation"), advertised, true) +
+    harness.expect_str(lab(id, "wake has observational end variant"), variant(update_msg), "_task_wake_end") +
+    harness.expect_str(lab(id, "wake has stable ID"), js(jobj(update(update_msg), "_meta"), "turn_id", ""), "wake-2")
+}
+
 pub fn run_all() {
-  run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
+  run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }
