@@ -1,0 +1,55 @@
+// 组装层在会话 turn 锁内关联任务目录终态与 WAL 证据。
+import "ai6:modules/session/actor" as session
+import "ai6:modules/tools/task_launch" as tasks
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type Completion { Completion(id : String, status : String, exit_suffix : String) }
+
+pub fn ready(store, root, sid) {
+  match tasks.handed_off_terminal(root) {
+    result.Err(detail) -> result.Err(detail)
+    result.Ok([]) -> result.Ok([])
+    result.Ok(rows) -> {
+      let calls = list.map(fn(x) { match x { tasks.Completion(_, call, _) -> call } }, rows)
+      match session.paired_task_calls(store, sid, calls) {
+        result.Err(detail) -> result.Err(detail)
+        result.Ok(paired) -> result.Ok(list.map(completion, list.filter(fn(x) {
+          match x { tasks.Completion(_, call, _) -> list.member(call, paired) }
+        }, rows)))
+      }
+    }
+  }
+}
+
+fn completion(candidate) {
+  match candidate {
+    tasks.Completion(id, _, row) -> {
+      let status = json.string_value(json.object_get(row, "status"))
+      let code = json.object_get(row, "exit_code")
+      let suffix = if json.is_int(code) { " (exit " <> str.from_int(json.int_value(code)) <> ")" }
+        else { "" }
+      Completion(id, status, suffix)
+    }
+  }
+}
+
+pub fn acknowledge(store, root, sid, ids, input, response) {
+  match session.task_response_input(store, sid, input, response) {
+    result.Err(detail) -> result.Err(detail)
+            result.Ok(verified) -> if verified { write_receipts(root, ids, input, response) }
+      else { result.Err("task completion requires committed input and successful response") }
+  }
+}
+
+fn write_receipts(root, ids, input, response) {
+  match ids {
+    [] -> result.Ok(0)
+    [id | rest] -> match tasks.acknowledge(root, id, input, response) {
+      result.Err(detail) -> result.Err(id <> ": " <> detail)
+      result.Ok(_) -> write_receipts(root, rest, input, response)
+    }
+  }
+}
