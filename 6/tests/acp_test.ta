@@ -208,7 +208,7 @@ fn run_initialize() {
   let env = envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99}}")
   let r = acp.initialize_result()
   let f1 = expect_json(id, "initialize: exact result", r,
-    jparse("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}"))
+    jparse("{\"protocolVersion\":1,\"_meta\":{\"turn_correlation\":true},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}"))
   let f2 = e_int(id, "initialize: client version ignored", jint(r, "protocolVersion", 0), 1)
   let f3 = e_bool(id, "initialize: loadSession", jbool(jobj(r, "agentCapabilities"), "loadSession", false), true)
   let f4 = e_bool(id, "initialize: embeddedContext",
@@ -575,7 +575,7 @@ fn run_origin_tests() {
     list.length(acp.eof_messages()) == 0, true)
   let init = acp.result_message(json.JInt(1), acp.initialize_result())
   let a2 = expect_json("orig/02-Initialize", "pkg/protocol/acp_test.go:98 exact shape", msg_result(init),
-      jparse("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}")) +
+      jparse("{\"protocolVersion\":1,\"_meta\":{\"turn_correlation\":true},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}")) +
     e_bool("orig/02-Initialize", "pkg/protocol/acp_test.go:98 id", msg_id(init) == "1", true)
   let cat = fake_catalog()
   let new_res = acp.session_new_result("s1", cat)
@@ -678,7 +678,7 @@ fn run_origin_tests() {
     option.is_some(acp.parse_set_config(jparse("{\"value\":\"zai/glm\",\"configuration\":{\"id\":\"model\"}}"))), true)
   let a19 = expect_json("orig/19-ClientInitTimeout", "pkg/protocol/acp_client_test.go:14 pure initialize result",
     msg_result(acp.result_message(json.JInt(1), acp.initialize_result())),
-    jparse("{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}"))
+    jparse("{\"protocolVersion\":1,\"_meta\":{\"turn_correlation\":true},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}}}"))
   let a20 = e_bool("orig/20-ClientLoadMarker", "pkg/protocol/acp_client_test.go:35 updates before result, no wire marker",
     variant_of(list.nth(replay, 0)) == "user_message_chunk" &&
     list.foldl(fn(ok, u) { ok && str.index_of(variant_of(u), "_session_load_end") < 0 }, true, replay), true)

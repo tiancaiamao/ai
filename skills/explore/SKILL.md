@@ -134,7 +134,7 @@ Output an "Architecture Constraints" section with a checklist.
 
 ### ⚠️ MANDATORY: 子 agent 失败时，停止并报告给用户
 
-当子 agent 失败或超时时，**禁止自行诊断或重试**。立即向用户报告失败信息。
+当子 agent 确认失败或执行期限到期时，**禁止自行诊断或重试**。立即向用户报告失败信息。`watch` 客户端超时或 `bash` 交接不证明子 agent 失败；按 `subagent` 技能继续观察原有工作。
 
 **报告内容**：展示 agent 的最后输出（通过 `ai watch` 已获得）
 

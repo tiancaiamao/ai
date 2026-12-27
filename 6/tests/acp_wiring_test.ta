@@ -1142,6 +1142,24 @@ fn run_session_load_hydrate() {
 
 // ---- W13-M：/model 切换后常驻 actor 的 deps 同步（逐请求 GetModel 语义） ----
 
+fn run_queued_prompt_sinks() {
+  let id = "acp/queued-prompt-sinks"
+  let input = jparse("{\"llm_script\":[[\"gate\",\"text_delta:first\",\"done:1:1\"],[\"text_delta:second\",\"done:1:1\"]]}")
+  let first = fake_agent.new(input)
+  let second = fake_agent.new(input)
+  let d = fake_agent.deps(first, input)
+  let broker = main.acp_reuse_broker_new(main.acp_agent_registry_new())
+  let a = main.acp_real_start_turn_reuse_broker(broker, d, "shared", "first", fake_agent.sink(first))
+  let started = wait_events(first, 1)
+  let b = main.acp_real_start_turn_reuse_broker(broker, d, "shared", "second", fake_agent.sink(second))
+  let _ = fake_agent.release_stream(first)
+  let settled = wait_events(second, 4)
+  e_bool(id, "复用运行中的 actor", started && a == b, true) +
+    e_bool(id, "第二轮收敛", settled, true) +
+    e_int(id, "各自收到一个 TurnEnd（第一轮）", turn_end_count(first), 1) +
+    e_int(id, "各自收到一个 TurnEnd（第二轮）", turn_end_count(second), 1)
+}
+
 fn body_model(body) { js(jparse(body), "model", "") }
 
 // 同 sid 常驻 actor 完成第一 turn 后切模型（deps A → deps B）：
@@ -1570,7 +1588,7 @@ fn main() {
     let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
     run_skill_prompt_expansion() + run_slash_last_line_conditions() +
     run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
-    run_queued_actor_continuity() + run_cancel_same_actor() +
+        run_queued_actor_continuity() + run_queued_prompt_sinks() + run_cancel_same_actor() +
     run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
         run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
     run_model_slash_switch_live_deps() + run_sid_cell_steal_guard() +

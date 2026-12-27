@@ -78,9 +78,11 @@ pub fn deps_pid_start_time(d, pid) {
   match d { CtlDeps(_, _, _, _, _, _, f, _, _, _, _, _, _, _, _, _, _, _, _, _) -> f(pid) }
 }
 
-pub fn deps_new_id(d) {
-  match d { CtlDeps(_, _, _, _, _, _, _, new_id, _, _, _, _, _, _, _, _, _, _, _, _) -> new_id() }
+pub fn deps_id_source(d) {
+  match d { CtlDeps(_, _, _, _, _, _, _, new_id, _, _, _, _, _, _, _, _, _, _, _, _) -> new_id }
 }
+
+pub fn deps_new_id(d) { deps_id_source(d)() }
 
 pub fn deps_new_pid(d) {
   match d { CtlDeps(_, _, _, _, _, _, _, _, new_pid, _, _, _, _, _, _, _, _, _, _, _) -> new_pid() }

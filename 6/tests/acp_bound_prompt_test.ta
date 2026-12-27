@@ -1,0 +1,21 @@
+// #558：交错的真实桥不重定向，各转发一次终态后退出。
+import "ai6:modules/acp/turn_bridge" as bridge
+import "ai6:modules/agent/types" as types
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/down" as down
+
+fn main() {
+  let a = bridge.start(self(), nil, "turn-1", "user")
+  let b = bridge.start(self(), nil, "turn-2", "user")
+  let ar = monitor(a)
+  let br = monitor(b)
+  let _ = send(a, types.TurnEventValue(types.TurnEnd("done")))
+  let _ = send(b, types.TurnEventValue(types.TurnEnd("done")))
+  let x = receive { types.IdentifiedTurnEvent(id, "user", types.TurnEnd("done")) -> id }
+  let y = receive { types.IdentifiedTurnEvent(id, "user", types.TurnEnd("done")) -> id }
+  let a_closed = receive { down.Down(r, _, down.Normal) when r == ar -> true }
+  let b_closed = receive { down.Down(r, _, down.Normal) when r == br -> true }
+  harness.finish("bound prompt", harness.expect_bool("events retain both IDs",
+    (x == "turn-1" && y == "turn-2") || (x == "turn-2" && y == "turn-1"), true) +
+        harness.expect_bool("both bridges exit", a_closed && b_closed, true))
+}

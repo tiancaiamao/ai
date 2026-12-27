@@ -5,6 +5,8 @@
 
 import "ai6:modules/acp/protocol" as acp
 import "ai6:modules/acp/server" as server
+import "ai6:modules/acp/turn_bridge" as bridge
+import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/agent/types" as types
 import "ai6:modules/transport/conn" as transport_conn
 import "ai6:tests/harness" as harness
@@ -242,7 +244,9 @@ type Fixture {
 
 fn fixture() { fixture_with("steer") }
 
-fn fixture_with(busy_mode) {
+fn fixture_with(busy_mode) { fixture_routed(busy_mode, false) }
+
+fn fixture_routed(busy_mode, bound) {
   let rec = spawn(fn { recorder(nil, nil, option.None) })
   let conn = spawn(fn { conn_loop(option.None, nil, false) })
   let read = fn(target) { let _ = send(conn, ReadReq(target)); 0 }
@@ -298,7 +302,9 @@ fn fixture_with(busy_mode) {
   let rt = server.Runtime(new_session, models, commands, has_session, load_history,
     hydrate, start_turn, cancel, enqueue, set_model, run_command, shutdown, get_config)
   let c = transport_conn.Conn("acp-server-test", read, write, fn() { 0 })
-  Fixture(conn, rec, server.start(rt, c))
+  let pid = if bound { server.start_bound(rt, c, nil, fn() { "user-1" }, false) }
+    else { server.start(rt, c) }
+  Fixture(conn, rec, pid)
 }
 
 fn feed(fx, line) {
@@ -740,8 +746,74 @@ fn run_context_usage_update() {
   f1 + f2
 }
 
+fn bridge_ctl(observer) {
+  receive {
+    ctl_server.ServerEvent(event, reply) -> {
+      let _ = send(reply, ctl_server.ServerAck(0))
+      let _ = send(observer, types.TurnEventValue(event))
+      bridge_ctl(observer)
+    }
+    'probe -> { let _ = send(observer, 'probed); bridge_ctl(observer) }
+  }
+}
+
+fn run_wake_isolation() {
+
+  let id = "acp/wake-isolation"
+  let fx = fixture_routed("steer", true)
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "user prompt"))
+  let _ = msgs(fx, 3)
+  let bridge_failure = match fx {
+    Fixture(_, _, pid) -> {
+      let observer = self()
+      let ctl = spawn(fn { bridge_ctl(observer) })
+      let wake = bridge.start(pid, ctl, "wake-1", "task_wake")
+      let ref = monitor(wake)
+      let _ = send(pid, types.IdentifiedTurnEvent("other", "user", types.TurnEnd("done")))
+      let _ = send(pid, types.TurnEventValue(types.TurnEnd("done")))
+      let _ = send(wake, types.TurnEventValue(types.TurnEnd("done")))
+      let stopped = receive { down.Down(r, _, down.Normal) when r == ref -> true }
+      let _ = send(ctl, 'probe)
+      let legacy = receive {
+        types.TurnEventValue(_) -> { let _ = recv(); true }
+        'probed -> false
+      }
+      harness.expect_bool(lab(id, "wake not forwarded to legacy"), legacy, false) +
+        harness.expect_bool(lab(id, "wake bridge exits after terminal"), stopped, true)
+    }
+  }
+  let _ = recv_after(50)
+  let before = writes_now(fx)
+  let f1 = harness.expect_int(lab(id, "wake and unrelated ends cannot answer"), list.length(before), 3)
+  let _ = send(option.unwrap(agent_now(fx)), Emit([types.TurnEnd("done")]))
+  let after = msgs(fx, 5)
+  bridge_failure + f1 + harness.expect_bool(lab(id, "identified user prompt still completes"),
+    variant(list.nth(after, 3)) == "_turn_end" && is_response(list.nth(after, 4)) &&
+    js(jobj(update(list.nth(after, 3)), "_meta"), "turn_id", "") == "user-1", true)
+}
+
+fn run_wake_negotiation() {
+  let id = "acp/wake-negotiation"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"_meta\":{\"turn_correlation\":true}}}")
+  let init = list.nth(msgs(fx, 3), 2)
+    let advertised = jbool(jobj(result(init), "_meta"), "turn_correlation", false)
+  match fx {
+    Fixture(_, _, pid) -> {
+      let _ = send(pid, types.IdentifiedTurnEvent("wake-2", "task_wake", types.TurnEnd("done")))
+      0
+    }
+  }
+  let update_msg = list.nth(msgs(fx, 4), 3)
+    harness.expect_bool(lab(id, "initialize advertises correlation"), advertised, true) +
+    harness.expect_str(lab(id, "wake has observational end variant"), variant(update_msg), "_task_wake_end") +
+    harness.expect_str(lab(id, "wake has stable ID"), js(jobj(update(update_msg), "_meta"), "turn_id", ""), "wake-2")
+}
+
 pub fn run_all() {
-  run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
+  run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }

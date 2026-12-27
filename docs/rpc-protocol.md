@@ -112,7 +112,7 @@ failing `session/load` (the server rejects the replay while a prompt is in
 flight) is not fatal — the client prints a warning and keeps consuming live
 updates, so only the `_turn_end` reason decides the exit code.
 
-### Turn correlation (Go dogfood)
+### Turn correlation (Go dogfood and TinyActor)
 
 Local clients opt in with `initialize.params._meta.turn_correlation: true`.
 The server advertises support with `initialize.result._meta.turn_correlation`.
@@ -121,6 +121,11 @@ Live correlated `_turn_end` updates carry `_meta.turn_id` and `_meta.origin`
 are sent only to opted-in peers. They never settle a `session/prompt` request.
 `send --wait` waits for its JSON-RPC response; `watch` observes turn updates.
 Synchronous slash responses do not create a turn.
+
+TinyActor correlates user turns on stdio and Unix sockets. Wake emission is
+covered by injection tests; the live completion inbox is not yet connected.
+A busy TinyActor `steer` cancels the current turn and runs the replacement
+under a new turn ID without taking over the original request's response slot.
 
 ## Session recovery
 

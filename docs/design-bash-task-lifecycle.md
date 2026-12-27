@@ -147,6 +147,9 @@ The identity `(session_id, task_id, terminal)` is stable across restarts. Notifi
 
 ## 6. ACP turn isolation and skill boundaries
 
+TinyActor's stdio and Unix socket ACP servers allocate the user turn ID in the same state transition that records the pending response. A queued prompt retains its own event sink; admitting another prompt cannot redirect the active turn's terminal event. The bridge exits after forwarding its terminal event. Wake completion routing is covered by injection tests; the live inbox is not connected in this slice.
+
+
 An autonomous wake must not settle an unrelated prompt, clear its pending slot or accept its cancellation. Use additive, negotiated `turn_id` and origin (`user` or `task_wake`) metadata on existing ACP messages. Correlate responses by connection and request, and observed completions by turn ID. Keep an unbound watch observational. Do not expose an autonomous `_turn_end` as the answer to a legacy waiter. Apply the same isolation to stdio and Unix sockets. Synchronous slash responses do not fabricate turns.
 
 The runtime manages the shell invocation without interpreting its command text. Skills retain responsibility for starting external work, interpreting client outcomes, reconnecting and cleaning up resources they own. No new CLI flag, cross-session registration or parent-child mapping is required.
