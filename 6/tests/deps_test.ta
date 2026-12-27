@@ -1210,7 +1210,7 @@ fn f3a_base_deps(model, system, cfg, stream) {
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
       fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn f3a_spec(stream, sid_fn, prefix_cache, ask_ctx, seed) {
@@ -1393,7 +1393,7 @@ fn f3a_trace_deps(model, system, cfg, stream, collector) {
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
       fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn f3a_ask_trace_vector() {
@@ -2131,7 +2131,7 @@ fn w6g_base_deps(model, system, cfg, stream, emit) {
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
       fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn w6g_pair(i) {
@@ -2516,7 +2516,7 @@ fn w11_prod_filter_vector() {
 fn w6g_fail_compact_kind(d) {
   match d {
     agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _, _) ->
       agent_types.Deps(stream, tool, build,
         fn(msgs, c) {
           match compactFn(msgs, c) {
@@ -2525,7 +2525,7 @@ fn w6g_fail_compact_kind(d) {
           }
         },
         decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
-        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -2536,12 +2536,12 @@ fn w6g_fail_compact_kind(d) {
 fn w6g_with_real_compact(fakeD, realD) {
   match fakeD {
     agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _, _) ->
       agent_types.Deps(stream, tool,
         fn(_sys, msgs) { list.append(w6g_messages(60), msgs) },
         deps.deps_ctx_compact(realD), decide, wal, trace, now, newId,
         model, system, names, exec, cfg, tokens, deps.deps_compact_ctx(realD),
-        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -2724,12 +2724,12 @@ fn w6g_reset_vector() {
 fn w6g_with_real_compact_no_prefix(fakeD, realD) {
   match fakeD {
     agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _, _) ->
       match realD {
         agent_types.Deps(_, _, build, compactFn, _, _, _, _, _, _, _, _, _, _, _, ctx,
-          _, _, _, _, _, _) ->
+          _, _, _, _, _, _, _) ->
           agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
       }
   }
 }
@@ -2737,7 +2737,7 @@ fn w6g_with_real_compact_no_prefix(fakeD, realD) {
 fn w6g_noop_compact_kind(d) {
   match d {
     agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _, _) ->
       agent_types.Deps(stream, tool, build,
         fn(msgs, c) {
           match compactFn(msgs, c) {
@@ -2746,7 +2746,7 @@ fn w6g_noop_compact_kind(d) {
           }
         },
         decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
-        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -4013,7 +4013,7 @@ fn w81_tool_cwd_base(rec) {
   match f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), f3a_stream(nil)) {
     agent_types.Deps(stream, _, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
       now, newId, model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx,
-      askBool, eventsMirror, llmSpecs, identity, lookup, _) ->
+      askBool, eventsMirror, llmSpecs, identity, lookup, _, _) ->
       agent_types.Deps(stream,
         fn(_sid, _call_id, _name, _args, ctx) {
           match ctx {
@@ -4025,7 +4025,7 @@ fn w81_tool_cwd_base(rec) {
           tools.ToolResult("", true, "")
         }, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit, now, newId,
         model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx, askBool,
-        eventsMirror, llmSpecs, identity, lookup, agent_types.no_turn_journal)
+        eventsMirror, llmSpecs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -4054,7 +4054,7 @@ fn w81_resume_tool_cwd_vector() {
   let next = deps.recompute_deps(w81_tool_cwd_base(rec), f3b_model("anthropic"), spec)
   match next {
     agent_types.Deps(_, toolExec, _, _, _, _, _, _, _, _, _, _, ctx,
-      _, _, _, _, _, _, _, _, _) -> {
+      _, _, _, _, _, _, _, _, _, _) -> {
       let _ = toolExec("w81-next", "call-1", "bash", "{}", ctx)
       0
     }
