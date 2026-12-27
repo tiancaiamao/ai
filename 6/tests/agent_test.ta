@@ -1437,7 +1437,7 @@ fn task_wake_failure_case() {
 }
 
 fn task_wake_isolation_case() {
-  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"text_delta:before\",\"gate\",\"text_delta:after\",\"done\"]}")
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[[\"start\",\"text_delta:before\",\"gate\",\"text_delta:after\",\"done\"],[\"start\",\"text_delta:user\",\"done\"]]}")
   let ff = fake_agent.new(input)
   let wake = fake_agent.new(input)
   let inbox = types.TaskInbox(fn(sid) {
@@ -1453,13 +1453,11 @@ fn task_wake_isolation_case() {
   let legacy_before = fake_agent.events(ff)
   let _ = fake_agent.release_stream(ff)
   let finished = fake_agent.wait_events(wake, 5, 3000)
-  let resumed = fake_agent.wait_events(ff, 2, 3000)
-  let _ = fake_agent.release_stream(ff)
-    let user_finished = fake_agent.wait_events(ff, 5, 3000)
+  let user_finished = fake_agent.wait_events(ff, 4, 3000)
   let _ = loop.stop(actor)
   harness.expect_bool("agent/task-wake: pending prompt does not interrupt wake", started && busy && finished, true) +
   harness.expect_list_str("agent/task-wake: wake ignores legacy cancel", turn_end_reasons(fake_agent.events(wake)), ["done"]) +
-  harness.expect_bool("agent/task-wake: user starts after wake ends", null?(legacy_before) && resumed && user_finished, true) +
+  harness.expect_bool("agent/task-wake: user starts after wake ends", null?(legacy_before) && user_finished, true) +
   harness.expect_list_str("agent/task-wake: queued prompt completes separately", turn_end_reasons(fake_agent.events(ff)), ["done"])
 }
 
