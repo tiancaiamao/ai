@@ -342,7 +342,7 @@ On crash or restart:
 2. Restore the workspace CWD from `meta.json` (`SessionMeta.CurrentWorkdir`)
 3. Continue; the remaining AgentState is recomputed from messages
 
-## Managed task completions (Go dogfood)
+## Managed task completions
 
 The session journal remains the source of tool-call pairing across compaction.
 `tasks/<id>/route.json` distinguishes foreground from handed-off results.
@@ -358,7 +358,10 @@ candidate scans; a repeat acknowledgement cannot overwrite the first receipt.
 The record layer does not verify WAL pairing. TinyActor's session owner reads
 `messages.jsonl` only on demand under the matching session turn lock to check
 the entire originating batch and validate the event/`task_wait` input and
-assistant response on the persisted parent chain.
+assistant response on the persisted parent chain. The TinyActor model loop
+appends a completion input at the next request boundary, after any compaction
+and durable tool-result batch. Only an actionable model response with a real
+WAL entry ID can acknowledge that request's completion input.
 
 ## Compaction Persistence Flow
 

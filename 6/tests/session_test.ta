@@ -5,6 +5,7 @@
 import "ai6:modules/session/actor" as actor
 import "ai6:modules/session/catalog" as catalog
 import "ai6:modules/session/format" as format
+import "ai6:src/task_delivery" as delivery
 
 import "ai6:tests/fake_session" as fake_session
 import "ai6:tests/harness" as harness
@@ -17,6 +18,7 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
 
 // arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
 // on non-Json input, and a missing key hands back bare nil.
@@ -2011,8 +2013,50 @@ fn run_task_delivery_proof() {
   harness.expect_str(str.concat(id, " unrelated input"), delivery_response(arbitrary), "no")
 }
 
+fn run_task_delivery_adapter() {
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let store = lazy_store("/test", "/repo", "delivery", ff, "adapter-")
+  let root = "tests/tmp/task-inbox-" <> str.from_int(time.monotonic_ms())
+  let id = "00000000000000000000000000000001"
+  let dir = root <> "/" <> id
+  let _ = fs.mkdir_p(dir)
+  let _ = fs.write_sync(dir <> "/meta.json", "{\"call_id\":\"call\"}")
+  let _ = fs.write_sync(dir <> "/result.json", "{\"status\":\"exited\",\"exit_code\":7}")
+  let _ = fs.write_sync(dir <> "/route.json", "{\"route\":\"handed_off\"}")
+  let _ = actor.activate(store, "delivery", true)
+  let _ = delivery_append(store, "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call\",\"name\":\"bash\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"other\",\"name\":\"read\",\"arguments\":{}}]}")
+  let _ = delivery_append(store, "{\"role\":\"toolResult\",\"toolCallId\":\"call\",\"toolName\":\"bash\",\"content\":[]}")
+  let partial = delivery.ready(store, root, "delivery")
+  let _ = delivery_append(store, "{\"role\":\"toolResult\",\"toolCallId\":\"other\",\"toolName\":\"read\",\"content\":[]}")
+  let stale = delivery.ready(store, root, "other-session")
+  let paired = delivery.ready(store, root, "delivery")
+  let input = delivery_append(store, "{\"role\":\"user\",\"meta\":{\"kind\":\"taskCompletion\"},\"content\":[{\"type\":\"text\",\"text\":\"event\"}]}")
+  let bad = delivery.acknowledge(store, root, "delivery", [id], input, "uncommitted")
+  let retry = delivery.ready(store, root, "delivery")
+  let response = delivery_append(store, "{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"handled\"}]}")
+  let ok = delivery.acknowledge(store, root, "delivery", [id], input, response)
+  let received = delivery.ready(store, root, "delivery")
+  let _ = actor.end_turn(store)
+  let _ = list.each(fn(name) { fs.remove(dir <> "/" <> name) }, ["meta.json", "route.json", "result.json", "receipt.json"])
+  let _ = fs.remove(dir)
+  let _ = fs.remove(root)
+  let report = fn(reply) { match reply {
+    result.Ok(rows) -> str.join(list.map(fn(x) { match x { delivery.Completion(id, status, suffix) -> id <> ":" <> status <> suffix } }, rows), ",")
+    result.Err(detail) -> detail
+  } }
+  let expected = id <> ":exited (exit 7)"
+  harness.expect_str("task delivery adapter: hides partial batch", report(partial), "") +
+  harness.expect_bool("task delivery adapter: rejects stale session", result.is_err(stale), true) +
+  harness.expect_str("task delivery adapter: exposes paired terminal", report(paired), expected) +
+  harness.expect_bool("task delivery adapter: rejects missing response", result.is_err(bad), true) +
+  harness.expect_str("task delivery adapter: retains unacknowledged event", report(retry), expected) +
+  harness.expect_bool("task delivery adapter: receipt accepts durable response", result.is_err(ok), false) +
+  harness.expect_str("task delivery adapter: suppresses acknowledged event", report(received), "")
+}
+
 fn main() {
   let failures =
+    run_task_delivery_adapter() +
     run_task_delivery_proof() +
     run_vector("tests/vectors/session/wal/interrupted-tool-batch.json", run_interrupted_batch) +
     run_vector("tests/vectors/session/resume-list-g82.json", run_resume_list) +
