@@ -1,0 +1,42 @@
+// 会话与独立 worker 共用的公历转换；不引入运行期组装依赖。
+import "tinyactor:lib/str" as str
+
+fn stamp_pad2(n) {
+  str.pad_start(str.from_int(n), 2, 48)
+}
+
+pub fn timestamp_from_ms(ms) {
+  let sec = ms / 1000
+  let millis = ms - sec * 1000
+  let days = sec / 86400
+  let sod = sec - days * 86400
+  // Howard Hinnant 的 civil_from_days，1970-01-01 起算，全部为正整数除法。
+  let z = days + 719468
+  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = mp + if mp < 10 { 3 } else { -9 }
+  let year = y + if m <= 2 { 1 } else { 0 }
+  let ymd = str.concat(str.concat(str.pad_start(str.from_int(year), 4, 48), "-"),
+    str.concat(stamp_pad2(m), str.concat("-", stamp_pad2(d))))
+  let hms = str.concat(str.concat(stamp_pad2(sod / 3600), ":"),
+    str.concat(stamp_pad2(sod / 60 % 60), str.concat(":", stamp_pad2(sod % 60))))
+  let frac = str.pad_start(str.from_int(millis), 3, 48)
+  str.concat(str.concat(str.concat(ymd, "T"), hms),
+    str.concat(".", str.concat(frac, str.concat("000000", "Z"))))
+}
+
+// Howard Hinnant days_from_civil：把公历年月日转成 epoch 天数。
+pub fn days_from_civil(year, month, day) {
+  let shifted_year = year - if month <= 2 { 1 } else { 0 }
+  let era = (if shifted_year >= 0 { shifted_year } else { shifted_year - 399 }) / 400
+  let year_of_era = shifted_year - era * 400
+  let shifted_month = month + if month > 2 { -3 } else { 9 }
+  let day_of_year = (153 * shifted_month + 2) / 5 + day - 1
+  let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+  era * 146097 + day_of_era - 719468
+}
