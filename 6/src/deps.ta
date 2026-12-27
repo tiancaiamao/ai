@@ -328,18 +328,18 @@ pub fn commands_set_model(cd, model) {
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
 pub fn model_of(adeps) {
-  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _) -> m }
+  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m }
 }
 pub fn with_model(adeps, model) {
   match adeps {
     agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
       wal_append, trace_emit, now, new_id, _, system, tool_names, exec_ctx,
       budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
-      tool_specs, runtime_identity, runtime_state_lookup, turnJournal) ->
+      tool_specs, runtime_identity, runtime_state_lookup, turnJournal, taskInbox) ->
       agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
         wal_append, trace_emit, now, new_id, model, system, tool_names, exec_ctx,
         budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
-        tool_specs, runtime_identity, runtime_state_lookup, turnJournal)
+        tool_specs, runtime_identity, runtime_state_lookup, turnJournal, taskInbox)
   }
 }
 // W6-F3a：deps 派生字段的只读观察面；生产装配与测试共用同一口径。
@@ -348,27 +348,27 @@ type DepsParts {
     walAppend, traceEmit, now, newId, model : config.Model, system : String,
     toolNames : List(String), execCtx : tools.ExecCtx, budgetCfg : ctx_types.BudgetCfg,
     ctxTokens, ctxCompactCtx, ctxAsk, eventsMirror,
-    toolSpecs : List(llm.ToolSpec), runtimeIdentity, runtimeStateLookup, turnJournal)
+    toolSpecs : List(llm.ToolSpec), runtimeIdentity, runtimeStateLookup, turnJournal, taskInbox)
 }
 
 fn deps_parts(d) {
   match d {
-    agent_types.Deps(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, turnJournal) ->
-      DepsParts(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, turnJournal)
+    agent_types.Deps(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, turnJournal, taskInbox) ->
+      DepsParts(a, b, c, d4, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, turnJournal, taskInbox)
   }
 }
 
-pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _) -> m } }
-pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _, _) -> s } }
-pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _, _) -> b } }
-pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _, _) -> c } }
-pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _, _) -> t } }
-pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _) -> a } }
-pub fn deps_ctx_compact(d) { match deps_parts(d) { DepsParts(_, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
-pub fn deps_ctx_decide(d) { match deps_parts(d) { DepsParts(_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
-pub fn deps_wal_append(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a } }
-pub fn deps_trace_emit(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, e, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> e } }
-pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> n } }
+pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m } }
+pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _, _, _) -> s } }
+pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _, _, _) -> b } }
+pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _, _, _) -> c } }
+pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _, _, _) -> t } }
+pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a } }
+pub fn deps_ctx_compact(d) { match deps_parts(d) { DepsParts(_, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
+pub fn deps_ctx_decide(d) { match deps_parts(d) { DepsParts(_, _, _, _, c, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> c } }
+pub fn deps_wal_append(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a } }
+pub fn deps_trace_emit(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, e, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> e } }
+pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> n } }
 
 // 只更新 wrapper 持有的 agent deps；wrapper 自身处理 model/凭据切换消息。
 
@@ -1331,7 +1331,7 @@ pub fn with_manual_compact_flag(d, flag) {
   match deps_parts(d) {
     DepsParts(stream, toolExec, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
       now, newId, model, system, toolNames, execCtx, budgetCfg, ctxTokens,
-      ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs, runtimeIdentity, runtimeLookup, turnJournal) -> {
+      ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs, runtimeIdentity, runtimeLookup, turnJournal, taskInbox) -> {
       let decide = fn(tokens, since, cfg) {
         // ForceManual：手工 flag 的压缩 trigger/auto 与自动路径不同
         // （loop.go:280 manual_command/auto=false），agent loop 据此发事件。
@@ -1342,7 +1342,7 @@ pub fn with_manual_compact_flag(d, flag) {
       agent_types.Deps(stream, toolExec, ctxBuild, ctxCompact, decide, walAppend,
         traceEmit, now, newId, model, system, toolNames, execCtx, budgetCfg,
         ctxTokens, ctxCompactCtx, ctxAsk, eventsMirror, toolSpecs,
-        runtimeIdentity, runtimeLookup, turnJournal)
+        runtimeIdentity, runtimeLookup, turnJournal, taskInbox)
     }
   }
 }
@@ -2570,7 +2570,7 @@ pub fn recompute_deps(d, model, spec) {
       match deps_parts(d) {
         DepsParts(stream, toolExec, ctxBuild, _, ctxDecide, walAppend, traceEmit,
           now, newId, _, _, _, execCtx, _, _, _, _, eventsMirror, _, runtimeIdentity,
-          runtimeLookup, turnJournal) -> {
+          runtimeLookup, turnJournal, taskInbox) -> {
           let system = system_with_thinking(model, baseSystem, thinking)
           let window = model_window(model)
           let budget_cfg = budget.default_budget(window)
@@ -2720,7 +2720,7 @@ pub fn recompute_deps(d, model, spec) {
           agent_types.Deps(stream, toolExec, ctxBuild, compact_fn, ctxDecide, walAppend,
             traceEmit, now, newId, model, system, toolNames, nextExecCtx, budget_cfg,
             tokens_fn, compact_ctx, ask_bool, eventsMirror, llmSpecs,
-            runtimeIdentity, runtimeLookup, turnJournal)
+            runtimeIdentity, runtimeLookup, turnJournal, taskInbox)
         }
       }
   }
@@ -4070,14 +4070,14 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                   session_actor.append_message(store, session_actor.message(semantic))
                 }
                 match reply {
-                  session_actor.Appended(seq, _) -> {
+                  session_actor.Appended(_, entry) -> {
                     // WAL 锚点使 lazy load 有界。压缩失败后不在每次追加时重新置位。
                     if !compaction && wal_pressure_pending(store) &&
                         wal_pressure_latch_claim(wal_pressure_latch) {
                       let _ = compact_flag_set(manual_compact_flag)
                       0
                     } else { 0 }
-                    result.Ok(seq)
+                    result.Ok(entry)
                   }
                   session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
                   _ -> result.Err("unexpected session append reply")
@@ -4128,7 +4128,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               }, llm_specs,
               fn() { agent_types.RuntimeIdentity(run_id, role,
                 meta_cwd_get(meta_cwd), session_repo_root) },
-              fn() { runtime_state_lookup(store) }, turn_journal)
+              fn() { runtime_state_lookup(store) }, turn_journal, agent_types.no_task_inbox())
               let agent_deps = recompute_deps(initial_deps, resolved, recompute_spec)
               // W6-F3c: queued manual compaction is consumed by ctx_decide at the next tool boundary.
               // WAL pressure reuses the same flag to create one anchor at that boundary.

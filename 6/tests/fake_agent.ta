@@ -487,7 +487,7 @@ fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
         pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     WalMsg(payload, reply) -> {
-      let _ = send(reply, Ack)
+      let _ = send(reply, TextReply("entry-" <> str.from_int(list.length(wal) + 1)))
       recorder(events, waits, requests, scripts, nextScript,
         list.append(wal, cons(payload, nil)), traces, toolCalls, pending, released,
         ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
@@ -785,7 +785,7 @@ pub fn deps(ff, input) {
         } else {
           let _ = send(rec, WalMsg(payload, self()))
           let _ = send(obs, RuntimeStateMsg(payload))
-                    receive { Ack -> result.Ok(0) }
+                    receive { TextReply(entry) -> result.Ok(entry) }
         }
       }
       let trace_emit_fn = fn(event) { send(rec, TraceMsg(event)) }
@@ -824,7 +824,7 @@ pub fn deps(ff, input) {
         trace_emit_fn, now_fn, new_id_fn, model(),
         js(input, "system", ""), names, exec_ctx(names), budget,
                 tokens_fn, ctx_compact_ctx, ask_fn, events_mirror_fn,
-        llm_tool_specs(input), identity_fn, lookup_fn, types.no_turn_journal)
+        llm_tool_specs(input), identity_fn, lookup_fn, types.no_turn_journal, types.no_task_inbox())
 
     }
   }

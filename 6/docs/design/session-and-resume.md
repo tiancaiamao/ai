@@ -34,6 +34,7 @@
 | S20 | **启动确认**：持有 `.registry.lock` 回收并检查 10 个名额上限，再独占创建任务目录，依序落盘调用 ID、启动时间、执行截止和许可，才允许独立启动。启动确认最多等 3 秒；启动失败或超时只撤销尚未认领的许可。认领赢得竞争则保留同一 ID，不重试。需要返回失败时区分尚无 ID 与已有持久 ID。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/registry.go` |
 | S21 | **完成候选与回执**：只扫描 `handed_off` 且有合法终态的记录；有效 `receipt.json` 跳过投递但不隐藏任务。回执使用 `<任务 ID>:terminal` 和两个非空 WAL entry ID，已存回执不覆盖，损坏记录使扫描失败。候选只是记录层查询，须由消费者验证整个工具批次已持久配对，待事件输入及成功模型响应落盘后持会话 turn 锁写入回执。 | `pkg/tasks/route.go`、`pkg/tasks/receipt.go`、[#558 设计 §5](../../../docs/design-bash-task-lifecycle.md#5-dispatch-and-delivery) |
 | S22 | **核实 WAL 投递证据**：持有当前会话的 turn 锁时，从真实 WAL（不是压缩快照）检查交接任务的原始调用。只有同一 assistant 批次的每个调用都有结果，才释放该批次的完成候选；无锁或会话不匹配不返回证据。回执要求对应的 user 事件或成功的 `task_wait` 结果，以及随后真实落盘的成功 assistant 响应。 | `pkg/session/task_completion.go`、[#558 设计 §5](../../../docs/design-bash-task-lifecycle.md#5-dispatch-and-delivery) |
+| S23 | **模型边界投递**：压缩与工具批次写入完成后，下一次模型请求前写入带 `taskCompletion` kind 的 user 输入；事件内容只含任务 ID 与结构化结果。成功写入后才发给模型，凭该次请求的真实输入和可执行响应 ID 写回执；流错误、取消、空响应与 WAL 失败不写回执。 | `pkg/agent/task_completion.go`、[#558 设计 §5](../../../docs/design-bash-task-lifecycle.md#5-dispatch-and-delivery) |
 
 ## 2. 目录布局（磁盘现实，非示意）
 

@@ -85,7 +85,24 @@ pub type Deps {
     execCtx : tools.ExecCtx, budget : context.BudgetCfg,
         ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
     toolSpecs : List(llm.ToolSpec),
-        runtime_identity, runtime_state_lookup, turn_journal)
+                runtime_identity, runtime_state_lookup, turn_journal, task_inbox : TaskInbox)
+}
+
+pub type TaskCompletion {
+  TaskCompletion(id : String, status : String, exit_suffix : String)
+}
+
+pub type TaskInbox { TaskInbox(ready, acknowledge) }
+
+pub fn no_task_inbox() {
+  TaskInbox(fn(_sid) { result.Ok(nil) }, fn(_sid, _ids, _input, _response) { result.Ok(0) })
+}
+
+pub fn with_task_inbox(deps, inbox) {
+  match deps {
+    Deps(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,_) ->
+      Deps(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,inbox)
+  }
 }
 
 // 空实现用于不落盘的 loop harness。
