@@ -159,6 +159,36 @@ func TestStartRecoversUnusedReservationsBeforeCapacityCheck(t *testing.T) {
 	}
 }
 
+func TestStartFailureRevokesUnclaimedPermit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exe  string
+	}{
+		{"missing executable", filepath.Join(t.TempDir(), "missing-worker")},
+		// The shell rejects the private worker flag and exits without claiming.
+		{"worker exits before claim", "/bin/sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRegistry(t.TempDir(), tc.exe)
+			id, err := r.Start(Command{CallID: "call", Source: "exit 0"})
+			if err == nil || id == "" {
+				t.Fatalf("start failure: id=%q, err=%v", id, err)
+			}
+			row, err := r.FindByCallID("call")
+			if err != nil || row.ID != id || row.Status != StartFailed || row.Reason == "" {
+				t.Fatalf("recorded failure: %+v, %v", row, err)
+			}
+			dir := filepath.Join(r.root, id)
+			if revoked, err := marker(dir, "revoked"); err != nil || !revoked {
+				t.Fatalf("revocation marker: present=%v, err=%v", revoked, err)
+			}
+			if err := claimLaunch(dir); err == nil {
+				t.Fatal("late worker acquired revoked permit")
+			}
+		})
+	}
+}
+
 func newPermitFixture(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()

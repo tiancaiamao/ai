@@ -8,6 +8,33 @@ import "tinyactor:lib/result" as result
 import "tinyactor:lib/list" as list
 import "ai6:modules/tools/task_launch" as launch
 
+fn page_id(i) { str.pad_start(str.from_int(i), 32, 48) }
+
+fn pagination_test(root) {
+  let ids = list.map(page_id, [20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
+  let made = list.filter(fn(id) {
+    let dir = root <> "/" <> id
+    fs.mkdir_p(dir) == 1 && !result.is_err(fs.write_sync(dir <> "/result.json", "{\"status\":\"exited\",\"exit_code\":0}"))
+  }, ids)
+  let cursor = page_id(19)
+  let first = live.control(root, "task_wait", "{\"ids\":[],\"timeout\":0}", fn() { false })
+  let _ = fs.remove(root <> "/" <> cursor <> "/result.json")
+  let removed = fs.remove(root <> "/" <> cursor)
+  let second = live.control(root, "task_wait", "{\"ids\":[],\"timeout\":0,\"cursor\":\"" <> cursor <> "\"}", fn() { false })
+  let _ = list.each(fn(id) {
+    let dir = root <> "/" <> id
+    let _ = fs.remove(dir <> "/result.json")
+    fs.remove(dir)
+  }, ids)
+  let _ = fs.remove(root)
+  harness.expect_bool("snapshot resumes after its cursor record is removed", list.length(made) == 21 && !result.is_err(removed) && match [first, second] {
+    [types.ToolResult(_, true, a), types.ToolResult(_, true, b)] ->
+      str.index_of(a, "next cursor: " <> cursor) >= 0 && str.index_of(a, page_id(20)) < 0 &&
+        str.index_of(b, page_id(20)) >= 0 && str.index_of(b, page_id(0)) < 0 && str.index_of(b, "next cursor:") < 0
+    _ -> false
+  }, true)
+}
+
 fn ctx(roles) {
   types.ExecCtx("/tmp", 120, 100000, roles, nil, "", types.Fs(fn(_) { nil }, fn(_, _) { 0 }, fn(_) { 0 }), nil, types.EnvView(fn() { types.EnvTable(nil, nil) }), nil)
 }
@@ -53,5 +80,5 @@ fn main() {
     harness.expect_bool("kill returns terminal result", match kill { types.ToolResult(_, true, text) -> str.index_of(text, "exited") >= 0; _ -> false }, true) + harness.expect_bool("empty snapshot lists tasks", match snap { types.ToolResult(_, true, text) -> str.index_of(text, id) >= 0 && str.index_of(text, "exited") >= 0; _ -> false }, true) + harness.expect_bool("all controls required for handoff", allow && !deny, true) +
     harness.expect_bool("persistent session required", match missing { types.ToolResult(_, false, _) -> true; _ -> false }, true) +
     harness.expect_bool("invalid task id rejected", match invalid { types.ToolResult(_, false, _) -> true; _ -> false }, true)
-  harness.finish("task control", checks)
+  harness.finish("task control", checks + pagination_test(root <> "-page"))
 }
