@@ -1197,7 +1197,7 @@ fn f3a_tool_names() { cons("bash", nil) }
 fn f3a_fs() { tools.Fs(fn(_) { "" }, fn(_, _) { 0 }, fn(_) { 0 }) }
 
 fn f3a_base_deps(model, system, cfg, stream) {
-  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+  agent_types.Deps(stream, fn(_, _, _, _, _) { tools.ToolResult("", true, "") },
     fn(_sys, msgs) {
       cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs)
     },
@@ -1378,7 +1378,7 @@ fn f3a_nth(l, n) { if n == 0 { car(l) } else { f3a_nth(cdr(l), n - 1) } }
 
 // 与 f3a_base_deps 同源，仅把 traceEmit 换成 W6g 收集器以便断言事件流。
 fn f3a_trace_deps(model, system, cfg, stream, collector) {
-  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+  agent_types.Deps(stream, fn(_, _, _, _, _) { tools.ToolResult("", true, "") },
     fn(_sys, msgs) {
       cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs)
     },
@@ -2120,7 +2120,7 @@ fn w6g_semantics(actor) {
 
 // 与 f3a_base_deps 同形，只把 trace sink 换成可观察的 collector。
 fn w6g_base_deps(model, system, cfg, stream, emit) {
-  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+  agent_types.Deps(stream, fn(_, _, _, _, _) { tools.ToolResult("", true, "") },
     fn(_sys, msgs) { cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs) },
     fn(msgs, _ctx) { compact.CompactResult("", 0, 0, 0, 0, "noop", msgs) },
     budget.decide, fn(_) { 0 }, emit, fn() { "0" }, fn() { "id" },
@@ -4015,7 +4015,7 @@ fn w81_tool_cwd_base(rec) {
       now, newId, model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx,
       askBool, eventsMirror, llmSpecs, identity, lookup, _) ->
       agent_types.Deps(stream,
-        fn(_name, _args, ctx) {
+        fn(_sid, _call_id, _name, _args, ctx) {
           match ctx {
             tools.ExecCtx(c, _, _, _, _, _, _, _, _, _) -> {
               let _ = f3b_note(rec, "toolcwd", c)
@@ -4055,7 +4055,7 @@ fn w81_resume_tool_cwd_vector() {
   match next {
     agent_types.Deps(_, toolExec, _, _, _, _, _, _, _, _, _, _, ctx,
       _, _, _, _, _, _, _, _, _) -> {
-      let _ = toolExec("bash", json.JObj(dict.str_new()), ctx)
+      let _ = toolExec("w81-next", "call-1", "bash", "{}", ctx)
       0
     }
   }

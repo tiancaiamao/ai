@@ -757,7 +757,13 @@ pub fn deps(ff, input) {
       let now = js(input, "now", "t-fake")
       let budget = budget_of(input)
       let llm_stream_fn = fn(req, target) { llm_stream(rec, req, target) }
-      let tool_execute_fn = fn(name, args, ctx) { tool_execute(rec, name, args, ctx) }
+      let tool_execute_fn = fn(sid, call_id, name, args, ctx) {
+        if jb(input, "observe_tool_identity", false) {
+          let _ = observe(obs, "tool_identity", str.join([sid, call_id, name, args], "|"))
+          0
+        } else { 0 }
+        tool_execute(rec, name, args, ctx)
+      }
       let ctx_build_fn = fn(system, messages) {
         let _ = send(rec, BuildIndexMsg(self()))
         let idx = receive {

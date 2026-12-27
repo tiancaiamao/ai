@@ -1168,9 +1168,9 @@ fn valid_args(s) {
 fn known_tool(deps, name) { list.member(name, deps_tool_names(deps)) }
 
 
-fn tool_worker(deps, index, call, target) {
+fn tool_worker(deps, sid, index, call, target) {
   let run = deps_tool_execute(deps)
-  let r = run(call_name(call), call_args(call), deps_exec_ctx(deps))
+  let r = run(sid, call_id(call), call_name(call), call_args(call), deps_exec_ctx(deps))
   match r {
     tools.ToolResult(_, ok, output) ->
       send(target, ToolDoneMsg(index, tools.ToolResult(call_id(call), ok, output)))
@@ -1200,7 +1200,8 @@ fn dispatch_tool(st, i, call, owner) {
   } else {
     let parent = self()
     let deps = st_deps(st)
-    let child = spawn(fn { tool_worker(deps, i, call, parent) })
+    let sid = session_id(st)
+    let child = spawn(fn { tool_worker(deps, sid, i, call, parent) })
     let _ = deps_trace_emit(deps)(trace_sink.actor_spawn_event(child, "tool-worker"))
     let _ = send(owner, ToolReadyPid(child))
     0

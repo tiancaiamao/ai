@@ -4007,7 +4007,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           match conc {
             config.Concurrency(max_tools, queue_timeout) -> {
               let gate = concurrency.new(max_tools, queue_timeout, nil)
-                            let tool_exec = fn(name, args, ctx) {
+                            let tool_exec = fn(_sid, _call_id, name, args, ctx) {
                 let called = tools_exec.execute(registry, name, args, ctx, proc, gate)
                 if name == "change_workspace" {
                   match called {
