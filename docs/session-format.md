@@ -352,6 +352,11 @@ writes `tasks/<id>/receipt.json` with `event_id`, `input_entry` and
 `response_entry` after a successful durable response. Compaction snapshots are
 not receipts, and a failed model response does not acknowledge delivery.
 
+TinyActor uses the same receipt fields and `<task-id>:terminal` event ID. A
+valid receipt suppresses delivery, not task inspection. Corrupt receipts fail
+candidate scans; a repeat acknowledgement cannot overwrite the first receipt.
+The record layer does not verify WAL pairing; the session consumer must do so.
+
 ## Compaction Persistence Flow
 
 When `Compact()` succeeds:

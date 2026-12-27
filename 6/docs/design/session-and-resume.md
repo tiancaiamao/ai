@@ -32,6 +32,7 @@
 | S18 | **交接只提交一次**：在 `route.lock` 内先读已有 `route.json` 和终态。已认领且 `owner.lock` 明确冲突才可判定运行；未认领保留等待，I/O 错误不视作持锁。终态或未知选 `foreground`；取消中或已到执行截止则不交接；只有仍运行且前台预算耗尽才写 `handed_off`。锁内不等待；现有路由不可改写。 | [#558 设计 §3–4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/route.go` |
 | S19 | **等待只观察**：按当前会话的任务 ID 读取状态；一项就绪即返回该轮所有就绪项。零预算读取快照；等待到期返回该轮全量快照，取消等待只结束等待者。不写路由或取消标记；未知可查询但不能释放名额或确认投递。 | [#558 设计 §3](../../../docs/design-bash-task-lifecycle.md#3-tool-and-model-contract)、`pkg/tasks/registry.go` |
 | S20 | **启动确认**：持有 `.registry.lock` 回收并检查 10 个名额上限，再独占创建任务目录，依序落盘调用 ID、启动时间、执行截止和许可，才允许独立启动。启动确认最多等 3 秒；启动失败或超时只撤销尚未认领的许可。认领赢得竞争则保留同一 ID，不重试。需要返回失败时区分尚无 ID 与已有持久 ID。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/registry.go` |
+| S21 | **完成候选与回执**：只扫描 `handed_off` 且有合法终态的记录；有效 `receipt.json` 跳过投递但不隐藏任务。回执使用 `<任务 ID>:terminal` 和两个非空 WAL entry ID，已存回执不覆盖，损坏记录使扫描失败。候选只是记录层查询，须由消费者验证整个工具批次已持久配对，待事件输入及成功模型响应落盘后持会话 turn 锁写入回执。 | `pkg/tasks/route.go`、`pkg/tasks/receipt.go`、[#558 设计 §5](../../../docs/design-bash-task-lifecycle.md#5-dispatch-and-delivery) |
 
 ## 2. 目录布局（磁盘现实，非示意）
 
