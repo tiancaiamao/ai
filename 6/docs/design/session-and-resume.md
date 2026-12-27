@@ -31,6 +31,7 @@
 | S17 | **取消请求不等于终态**：仅按当前会话的任务 ID 写 `cancel`。持有 `route.lock` 后重读结果；已有终态或已撤销则不写。重复请求不覆盖已有标记；结果损坏或读取异常时返回错误。只由持有进程句柄的 worker 确认并发布终态；请求、未知状态和等待者退出都不能释放名额。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery) |
 | S18 | **交接只提交一次**：在 `route.lock` 内先读已有 `route.json` 和终态。已认领且 `owner.lock` 明确冲突才可判定运行；未认领保留等待，I/O 错误不视作持锁。终态或未知选 `foreground`；取消中或已到执行截止则不交接；只有仍运行且前台预算耗尽才写 `handed_off`。锁内不等待；现有路由不可改写。 | [#558 设计 §3–4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/route.go` |
 | S19 | **等待只观察**：按当前会话的任务 ID 读取状态；一项就绪即返回该轮所有就绪项。零预算读取快照；等待到期返回该轮全量快照，取消等待只结束等待者。不写路由或取消标记；未知可查询但不能释放名额或确认投递。 | [#558 设计 §3](../../../docs/design-bash-task-lifecycle.md#3-tool-and-model-contract)、`pkg/tasks/registry.go` |
+| S20 | **启动确认**：持有 `.registry.lock` 回收并检查 10 个名额上限，再独占创建任务目录，依序落盘调用 ID、启动时间、执行截止和许可，才允许独立启动。启动确认最多等 3 秒；启动失败或超时只撤销尚未认领的许可。认领赢得竞争则保留同一 ID，不重试。需要返回失败时区分尚无 ID 与已有持久 ID。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/registry.go` |
 
 ## 2. 目录布局（磁盘现实，非示意）
 
