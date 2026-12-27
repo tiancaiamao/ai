@@ -1,0 +1,41 @@
+import "ai6:src/task_live" as live
+import "ai6:modules/tools/task_launch" as launch
+import "ai6:modules/tools/types" as types
+import "ai6:modules/tools/concurrency" as concurrency
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/os" as os
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn main() {
+  match os.args() {
+    [_, tavm, image, root] -> {
+      let cwd = root
+      let a = "11111111111111111111111111111111"
+      let b = "22222222222222222222222222222222"
+            let ctx = types.ExecCtx(cwd, 120, 100000, nil, nil, "", types.Fs(fn(_) { nil }, fn(_, _) { 0 }, fn(_) { 0 }), nil, types.EnvView(fn() { types.EnvTable([types.EnvPair("TEST_VALUE", "inherited")], nil) }), nil)
+      let proc = types.Proc(fn(_) { types.ProcOutcome(1, "unexpected direct execution", "", false) })
+      let first_result = live.execute(root, a, "original-call", "{\"command\":\"printf \\\"$TEST_VALUE\\\"\"}", ctx, proc, concurrency.unlimited(), tavm, image, 2000)
+      let second_result = live.execute(root, b, "other-call", "{\"command\":\"sleep 1; printf later\"}", ctx, proc, concurrency.unlimited(), tavm, image, 40)
+      let first = match first_result { types.ToolResult(_, _, text) -> text }
+      let second = match second_result { types.ToolResult(_, _, text) -> text }
+      let meta = file.read(root <> "/" <> a <> "/meta.json")
+      let route = file.read(root <> "/" <> a <> "/route.json")
+      let route2 = file.read(root <> "/" <> b <> "/route.json")
+      let _ = time.sleep(1500)
+      let later = file.read(root <> "/" <> b <> "/output.log")
+            let c = "33333333333333333333333333333333"
+      let bad = live.execute(root, c, "bad-call", "{\"command\":\"printf should-not-run\",\"timeout\":-1}", ctx, proc, concurrency.unlimited(), tavm, image, 40)
+      let bad_text = match bad { types.ToolResult(_, _, text) -> text }
+      let checks = harness.check("invalid budget never launches", str.index_of(bad_text, "invalid timeout") >= 0 && null?(file.read(root <> "/" <> c <> "/meta.json"))) +
+        harness.check("foreground completed with original call ID", str.index_of(first, "inherited") >= 0 && str.index_of(meta, "original-call") >= 0 && str.index_of(route, "foreground") >= 0) +
+        harness.check("handoff persisted before returning", str.index_of(second, b) >= 0 && str.index_of(second, "NOT KILLED") >= 0 && str.index_of(route2, "handed_off") >= 0 && str.index_of(later, "later") >= 0)
+      harness.finish("live task", checks)
+    }
+    _ -> os.exit(2)
+  }
+}

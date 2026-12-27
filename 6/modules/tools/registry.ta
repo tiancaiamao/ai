@@ -82,7 +82,7 @@ pub fn register(reg, name, spec, run) {
   }
 }
 
-fn role_allows(ctx, name) {
+pub fn role_allows(ctx, name) {
   match ctx {
             types.ExecCtx(_, _, _, roles, _, _, _, _, _, _) ->
       if null?(roles) { true } else { list.member(name, roles) }

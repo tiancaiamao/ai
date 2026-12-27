@@ -45,6 +45,7 @@ import "ai6:modules/trace/config" as trace_config
 import "ai6:modules/trace/sink" as trace_sink
 import "ai6:modules/trace/types" as trace_types
 import "ai6:src/acp_io" as acp_io
+import "ai6:src/task_live" as task_live
 import "ai6:src/transport" as transport
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
@@ -4003,12 +4004,39 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               find_skill_runner(stats_path, stats_io, fn() { time.now_ms() / 1000 }))
             _ -> registry0
           }
+          let managed_preview = getenv("AI6_MANAGED_BASH_PREVIEW", "") == "1"
+          let registry = if managed_preview {
+            let unused = fn(_, _, _) { tools.ToolResult("", false, "task control requires session") }
+            let wait_spec = tools.ToolSpec("task_wait", "Wait for session tasks; timeout does not stop tasks.", json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20},\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":600},\"cursor\":{\"type\":\"string\"}},\"required\":[\"ids\"]}"))
+            let kill_spec = tools.ToolSpec("task_kill", "Request cancellation of a session task; this does not confirm it stopped.", json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"))
+            tools_registry.register(tools_registry.register(registry, "task_wait", wait_spec, unused), "task_kill", kill_spec, unused)
+          } else { registry }
           let tool_specs = tools_registry.specs(registry, exec_ctx)
           match conc {
             config.Concurrency(max_tools, queue_timeout) -> {
               let gate = concurrency.new(max_tools, queue_timeout, nil)
-                            let tool_exec = fn(_sid, _call_id, name, args, ctx) {
-                let called = tools_exec.execute(registry, name, args, ctx, proc, gate)
+              let tool_exec = fn(sid, call_id, name, args, ctx) {
+                let called = if managed_preview && (name == "task_wait" || name == "task_kill") {
+                  if !tools_registry.role_allows(ctx, name) { tools.ToolResult("", false, "tool not allowed: " <> name) }
+                  else {
+                    let root = if sid == "" { "" } else { path.join(session_actor.session_dir(home, session_repo_root, sid), "tasks") }
+                    task_live.control(root, name, args, fn() { false })
+                  }
+                } else if managed_preview && name == "bash" && !tools_registry.role_allows(ctx, "bash") {
+                  tools.ToolResult("", false, "tool not allowed: bash")
+                } else if name == "bash" && managed_preview && task_live.controls_allowed(ctx) && sid != "" && call_id != "" {
+                  let root = path.join(session_actor.session_dir(home, session_repo_root, sid), "tasks")
+                  let random = raw_run(["/usr/bin/od", "-An", "-N16", "-tx1", "/dev/urandom"], "")
+                  match random { ctl.ProcOutcome(code, out, _, _) -> {
+                    let id = str.replace(str.replace(str.trim(out), " ", ""), "\n", "")
+                    if code != 0 || str.length(id) != 32 {
+                      tools.ToolResult("", false, "cannot generate task ID")
+                    } else {
+                      task_live.execute(root, id, call_id, args, ctx, proc, gate,
+                        getenv("AI6_TASK_TAVM", ""), getenv("AI6_TASK_WORKER_IMAGE", ""), 0)
+                    }
+                  } }
+                } else { tools_exec.execute(registry, name, args, ctx, proc, gate) }
                 if name == "change_workspace" {
                   match called {
                     tools.ToolResult(_, true, output) -> {

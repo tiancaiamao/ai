@@ -201,7 +201,7 @@ fn hex_digits(id, i) {
   }
 }
 
-fn valid_id(id) {
+pub fn valid_id(id) {
   str.length(id) == 32 && hex_digits(id, 0)
 }
 
@@ -682,4 +682,19 @@ fn recover_markers(dir, names) {
       }
     }
   } else { result.Ok(false) }
+}
+// 字典序游标分页；只读取有效任务，游标不依赖先前记录仍存在。
+pub fn page(root, cursor) {
+  if cursor != "" && !valid_id(cursor) { result.Err("invalid task cursor") } else {
+    match fs.list_dir(root) {
+      result.Err(_) -> match fs.list_dir(path.dirname(root)) {
+        result.Ok(names) -> if list.member(path.basename(root), names) { result.Err("cannot read task store") } else { result.Ok([]) }
+        result.Err(e) -> result.Err(e)
+      }
+      result.Ok(names) -> {
+        let ids = list.sort(str.cmp, list.filter(fn(id) { valid_id(id) && str.cmp(id, cursor) > 0 }, names))
+        snapshot_ids(root, list.take(21, ids), [])
+      }
+    }
+  }
 }
