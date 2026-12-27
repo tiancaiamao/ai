@@ -1,0 +1,24 @@
+// #558：托管 bash 的前台等待和执行截止分开计算。
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+
+pub type Budget { Budget(Int, Int) }
+
+pub fn parse(args) {
+  match args {
+    json.JObj(fields) -> if !dict.has_key(fields, "timeout") {
+      result.Ok(Budget(120, 14400))
+    } else {
+      match json.object_get(args, "timeout") {
+        json.JInt(value) -> if value < 0 { result.Err("invalid timeout") } else {
+          let hard = if value > 14400 { 14400 } else { value }
+          let foreground = if hard == 0 || hard > 120 { 120 } else { hard }
+          result.Ok(Budget(foreground, hard))
+        }
+        _ -> result.Err("invalid timeout")
+      }
+    }
+    _ -> result.Err("invalid arguments")
+  }
+}
