@@ -147,7 +147,7 @@ The identity `(session_id, task_id, terminal)` is stable across restarts. Notifi
 
 ## 6. ACP turn isolation and skill boundaries
 
-TinyActor currently provides an isolated, per-turn event bridge for explicit `turn_id` and `origin`, and an ACP server binding for identified user events. This is an integration seam, not a live task wake: the parent must bind before launching a turn and route every event through that turn's bridge. Negotiation, client correlation, wake scheduling and production wiring remain outstanding; existing unbound paths retain legacy behavior.
+TinyActor provides an isolated, per-turn event bridge for explicit `turn_id` and `origin`, and an ACP server binding for identified user events. A queued prompt retains its own event sink; admitting another prompt cannot redirect the active turn's terminal event. The parent binds before launch and routes every identified event through that turn's bridge.
 
 
 An autonomous wake must not settle an unrelated prompt, clear its pending slot or accept its cancellation. Use additive, negotiated `turn_id` and origin (`user` or `task_wake`) metadata on existing ACP messages. Correlate responses by connection and request, and observed completions by turn ID. Keep an unbound watch observational. Do not expose an autonomous `_turn_end` as the answer to a legacy waiter. Apply the same isolation to stdio and Unix sockets. Synchronous slash responses do not fabricate turns.

@@ -2123,32 +2123,10 @@ fn acp_reuse_prompt(registry, agent_deps, sid, text, sink, found) {
   let prompt = agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp")
   if option.is_some(found) {
     let pid = option.unwrap(found)
-    // W13-M：常驻 actor 复用前先同步当前活跃 deps（模型逐请求生效）；
-    // 在途 turn 不中断，随后 probe/enqueue 的 prompt 全部落在新 deps 上。
+        // 同步新 deps；事件 sink 与 prompt 一起准入，不能改在途回合的路由。
     let _ = agent_loop.update_deps(pid, agent_deps)
-    // W15-fix4：常驻 actor 的 sink 固化在首轮创建时；复用必须换成本次的
-    // 事件镜像，否则后续 turn 的事件既不进本轮 acp_server 也不进 ctl 总线。
-    let _ = agent_loop.update_sink(pid, sink)
-        match agent_loop.try_prompt_if_idle_timed(pid, prompt) {
-      agent_loop.ProbeAccepted -> pid
-      // 忙时拒绝：排到同一常驻 actor 的队列，保持与外部语义「prompt 依次执行」一致。
-      agent_loop.ProbeBusy -> {
-        let _ = agent_loop.enqueue(pid, prompt)
-        pid
-      }
-      // 1000ms 探测超时是可检测失败：显式记 stderr，再把 prompt 排到同一 actor。
-      agent_loop.ProbeTimeout -> {
-        let _ = acp_io.log(str.concat("acp reuse probe timeout: ", sid))
-        let _ = agent_loop.enqueue(pid, prompt)
-        pid
-      }
-      // 陈旧回复/异型消息：同样按拒绝处理，记 stderr 并排队到同一 actor。
-      agent_loop.ProbeStale -> {
-        let _ = acp_io.log(str.concat("acp reuse probe stale reply: ", sid))
-        let _ = agent_loop.enqueue(pid, prompt)
-        pid
-      }
-    }
+    let _ = agent_loop.enqueue_to(pid, prompt, sink)
+    pid
   } else {
     let pid = acp_real_start_turn(agent_deps, sid, text, sink)
     let _ = send(registry, AcpPutAgent(sid, pid))

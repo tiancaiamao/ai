@@ -12,6 +12,8 @@
 
 父级桥接可向 ACP server 投递带非空 `turn_id` 与 `origin` 的外层事件；`modules/acp/turn_bridge.ta` 为每个 turn 创建独立 sink，将普通 agent 事件封装身份，仅把 `user` 投递到 legacy ctl。只有 `user` 与当前显式绑定的 ID 匹配时才可收口 prompt，`task_wake` 不产生旧式 `_turn_end` 或 legacy ctl 终态。未绑定的现有事件仍走旧路径。此切片不启动 wake，也不声称已完成协商或客户端关联；父级须在启动前绑定身份并贯穿完整 turn，且不能混用无身份终态。桥接当前由调用方持有，后续接线须定义其生命周期。
 
+ACP prompt 入队时携带自己的 sink；外层使用同一 sink 发送该轮所有事件，不能在后续 prompt 准入时修改正在运行的回合。
+
 ## #558：工具调用批次的 WAL 确认
 
 两棵运行时共用 [设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)：完整有序的批次写入一条普通 assistant 消息，成功确认才可启动 worker。确认失败不重试执行，不把被拒绝的批次加入内存上下文。TA 沿用 session actor 的同步回执，不新增记录类型。S14 的非阻塞 turn 锁由 session actor 持有，覆盖压缩可见历史刷新、缺失结果修复和 turn 落盘；独立压缩用同一把锁刷新 WAL 并写入；压缩条目确认后才发布新上下文和成功结果。`/new` 只在 session owner 确认切换后通知 agent 与观察端。

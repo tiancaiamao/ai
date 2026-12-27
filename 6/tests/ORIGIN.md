@@ -14,6 +14,8 @@
 
 `acp/wake-isolation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；桥接 wake 的终态不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态亦不得结束绑定 turn；匹配 ID 的用户终态仍须正常完成。内联于 `tests/acp_server_test.ta`，无归一化。此为注入桥接测试，不代表真实 wake 或客户端协商已接线。
 
+`acp/queued-prompt-sinks`（规格推导，设计 §6）：同一个真实外层 actor 在首轮流被阻塞时准入第二个 prompt，两个独立 sink 各收到自己的一个 `TurnEnd`；内联 `tests/acp_wiring_test.ta`，无归一化。
+
 ## #558：工具调用批次确认
 
 | 向量 ID | 来源 | 依据 | 归一化 | 文件 |
