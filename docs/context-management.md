@@ -95,7 +95,7 @@ The LLM ask is a cache-friendly request that mirrors a normal agent turn:
 [system_prompt]           (cached)
 [contextPrefix as user]   ← skills + AGENTS.md (cached)
 [...conversation messages...] (cached)
-[trailing question]       ← "You are at X% of compaction limit... Reply ONLY 'yes' or 'no'."
+[trailing question]       ← compaction check with its output format
 ```
 
 Since all but the trailing question is a prefix of the normal conversation, provider prefix-cache hits are maximized.
@@ -106,7 +106,7 @@ The `askLLM` call also runs a context retention check using a canary value:
 
 1. **Planting**: After each successful compaction, a single agent-visible `<agent:canary value="..."/>` message is **appended** to `RecentMessages` (`PlantCanary` → `InsertCanary`). The expected value is stored in `Compactor.canaryValue`. The canary is planted once and lives until the next compaction — it is not re-planted on askLLM calls.
 2. **Recall test**: On each `askLLM` call, the LLM is asked to report the canary value from the conversation. The canary message still exists in `RecentMessages`, having naturally sunk toward the middle as new tool call/result messages accumulated.
-3. **Result**: If the LLM answers correctly → continue with normal confirm/reject logic. If incorrectly → context is degraded → **force compaction** (overrides LLM decision).
+3. **Result**: With a valid canary and decision, use the confirm/reject decision. Invalid format or a missing/mismatched canary causes conservative **forced compaction**. The trace's `canary_ok` records only whether the first line matches, independently of an invalid or missing decision; `canary_status` records the overall classification. A bare `confirm` or `reject` is a format error only when it is the sole line; a misplaced canary also yields a format error. These observations do not establish why the model responded that way or prove context degradation. The `compact_llm_decide_ask` trace records the response, canary check and diagnostic status; `compact_llm_decide_check` records the resulting reason, including `canary_forced`. A check without a planted canary does not report a canary pass.
 4. **Cache impact**: The canary is appended (never inserted mid-list), so provider prefix-cache for earlier messages is unaffected.
 5. **Reset**: `Compact()` calls `RemoveAllCanaries()` to clean canary messages and resets `canaryValue`, starting a fresh retention cycle after the next compaction.
 

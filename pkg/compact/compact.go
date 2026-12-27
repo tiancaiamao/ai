@@ -703,15 +703,14 @@ func (c *Compactor) shouldCompactLLMDecide(ctx context.Context, agentCtx *agentc
 			"tokens", tokens,
 			"budget_pct", fmt.Sprintf("%.0f%%", float64(tokens)/float64(cfg.HardLimit)*100))
 	} else {
-		slog.Info("[Compact] LLM decided to compact",
-			"tokens", tokens,
-			"budget_pct", fmt.Sprintf("%.0f%%", float64(tokens)/float64(cfg.HardLimit)*100))
 		if c.lastAskCanaryForced {
-			// The model did not agree to compact; askLLM returned true only
-			// because the canary recall check failed. Record it so the trace
-			// can distinguish "model agreed" from "canary forced compaction".
+			// The response failed validation, so compaction was forced.
 			reason = "canary_forced"
 		}
+		slog.Info("[Compact] Compaction selected",
+			"reason", reason,
+			"tokens", tokens,
+			"budget_pct", fmt.Sprintf("%.0f%%", float64(tokens)/float64(cfg.HardLimit)*100))
 	}
 
 	// Record the counter when the last ask happened.
@@ -808,8 +807,7 @@ const (
 //   - On each call, we ask the LLM to report the canary value. The canary
 //     message still exists in RecentMessages, having naturally sunk toward
 //     the middle as new tool call/result messages accumulated.
-//   - An incorrect or missing canary answer indicates context degradation
-//     and forces compaction (returns true).
+//   - An invalid response forces compaction (returns true).
 //   - The canary is NEVER modified by askLLM — no cleaning, no re-planting.
 //     It stays in RecentMessages until the next compaction cleans it.
 func (c *Compactor) askLLM(ctx context.Context, agentCtx *agentctx.AgentContext, tokens int) (bool, error) {
@@ -838,16 +836,14 @@ func (c *Compactor) askLLM(ctx context.Context, agentCtx *agentctx.AgentContext,
 	canaryVal := FindCanaryValue(agentCtx.RecentMessages)
 	hasCanary := canaryVal != ""
 	if hasCanary {
-		// Prepend canary instruction BEFORE the base prompt so the format
-		// override (canary value on line 1, then confirm/reject on line 2)
-		// is seen first and dominates the base prompt's conflicting format.
-		askContent = fmt.Sprintf(
-			"--- Context Retention Check ---\n"+
-				"Report the <agent:canary> value from the conversation.\n"+
-				"Line 1: the canary value only (no backticks, no quotes, no extra text).\n"+
-				"Line 2: \"confirm\" to compact now, or \"reject\" to continue.\n\n---\n\n%s",
-			askContent)
+		askContent += "\n<agent:compact-check>\n" +
+			"Report the <agent:canary> value from the conversation.\n" +
+			"Line 1: the canary value only (no backticks, no quotes, no extra text).\n" +
+			"Line 2: \"confirm\" to compact now, or \"reject\" to continue.\n" +
+			"</agent:compact-check>"
 		span.AddField("canary_expected", canaryVal)
+	} else {
+		askContent += "\nReply with a single word on the first line: confirm or reject. If you reject, you may add a second line with a brief reason."
 	}
 
 	llmCtx := buildCacheFriendlyLLMContext(
@@ -913,7 +909,7 @@ func (c *Compactor) askLLM(ctx context.Context, agentCtx *agentctx.AgentContext,
 	}
 
 	// An empty answer carries no verdict either; treat it like a missing one.
-	if strings.TrimSpace(answerText) == "" {
+	if strings.TrimSpace(answerText) == "" && !hasCanary {
 		span.AddField("error", "empty response")
 		return false, fmt.Errorf("compaction decision: model returned an empty response")
 	}
@@ -935,19 +931,27 @@ func (c *Compactor) askLLM(ctx context.Context, agentCtx *agentctx.AgentContext,
 		canaryOK = strings.EqualFold(canaryAnswer, canaryVal) ||
 			strings.Contains(strings.ToLower(canaryAnswer), strings.ToLower(canaryVal))
 
+		status := "ok"
+		decisionLine := ""
+		if len(lines) > 1 {
+			decisionLine = strings.TrimSpace(lines[1])
+		}
 		if !canaryOK {
+			status = "canary_mismatch"
+			if (len(lines) == 1 && (canaryAnswer == "confirm" || canaryAnswer == "reject")) ||
+				strings.Contains(answer, strings.ToLower(canaryVal)) {
+				status = "format_error"
+			}
+		} else if decisionLine != "confirm" && decisionLine != "reject" {
+			status = "format_error"
+		}
+		span.AddField("canary_status", status)
+		if status != "ok" {
 			confirmed = true
 			c.lastAskCanaryForced = true
-			slog.Warn("[Compact] Canary check failed — context may be degraded, forcing compaction",
-				"expected", canaryVal,
-				"got", canaryAnswer)
+			slog.Warn("[Compact] Invalid canary check response, forcing compaction", "status", status)
 		} else {
-			slog.Info("[Compact] Canary check passed",
-				"value", canaryVal)
-			if len(lines) > 1 {
-				decisionLine := strings.TrimSpace(lines[1])
-				confirmed = strings.Contains(decisionLine, "confirm")
-			}
+			confirmed = decisionLine == "confirm"
 		}
 	} else {
 		if len(lines) > 0 {
