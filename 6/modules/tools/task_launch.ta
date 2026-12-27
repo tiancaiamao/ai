@@ -202,6 +202,68 @@ pub fn read_result(dir) {
 // 空路由表示继续等待；状态和持久记录一同返回，供等待者渲染。
 pub type Observation { Observation(String, json.Json) }
 pub type RouteDecision { RouteDecision(String, Observation) }
+pub type WaitRow { WaitRow(String, Observation) }
+pub type WaitOutcome {
+  WaitSnapshot(List(WaitRow)); WaitReady(List(WaitRow), Int); WaitTimeout(List(WaitRow), Int); WaitCancelled
+}
+
+// 显式等待不经选路；调用方提供当前会话的任务根和自己的取消信号。
+pub fn wait_ids(root, ids, timeout_ms, cancelled) {
+  let count = list.length(ids)
+  if count > 20 { result.Err("wait accepts at most 20 task IDs") }
+  else if list.length(list.filter(valid_id, ids)) != count { result.Err("unknown task ID") }
+  else if timeout_ms < 0 || timeout_ms > 600000 { result.Err("invalid wait timeout") }
+  else if count == 0 { result.Err("wait needs at least one task ID") }
+  else { poll_wait(root, unique_ids(ids, []), timeout_ms == 0, time.monotonic_ms() + timeout_ms, 0, cancelled) }
+}
+
+fn unique_ids(ids, seen) {
+  match ids {
+    [] -> list.reverse(seen)
+    [id | rest] -> unique_ids(rest, if list.member(id, seen) { seen } else { cons(id, seen) })
+  }
+}
+
+fn poll_wait(root, ids, snapshot, deadline, waited, cancelled) {
+  if cancelled() { result.Ok(WaitCancelled) } else {
+    match snapshot_ids(root, ids, []) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(rows) -> {
+        let ready = list.filter(wait_ready, rows)
+        let now = time.monotonic_ms()
+        if cancelled() { result.Ok(WaitCancelled) }
+        else if snapshot { result.Ok(WaitSnapshot(rows)) }
+        else if list.length(ready) > 0 { result.Ok(WaitReady(ready, waited)) }
+        else if now >= deadline { result.Ok(WaitTimeout(rows, waited)) }
+        else {
+          let remaining = deadline - now
+          let _ = time.sleep(if remaining < 25 { remaining } else { 25 })
+          poll_wait(root, ids, false, deadline, waited + time.monotonic_ms() - now, cancelled)
+        }
+      }
+    }
+  }
+}
+
+fn wait_ready(row) {
+  match row { WaitRow(_, Observation(status, _)) -> terminal(status) || status == "unknown" }
+}
+
+fn snapshot_ids(root, ids, rows) {
+  match ids {
+    [] -> result.Ok(list.reverse(rows))
+    [id | rest] -> {
+      let dir = path.join(root, id)
+      match fs.list_dir(dir) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(names) -> match observe(dir, names) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(observation) -> snapshot_ids(root, rest, cons(WaitRow(id, observation), rows))
+        }
+      }
+    }
+  }
+}
 
 pub fn select_route(root, id, prefer_handoff) {
   if !valid_id(id) { result.Err("unknown task ID") } else {
@@ -224,7 +286,7 @@ fn select_locked(dir, prefer_handoff) {
     result.Err(e) -> result.Err(e)
     result.Ok(names) -> match read_route(dir, names) {
       result.Err(e) -> result.Err(e)
-      result.Ok(saved) -> match observe_locked(dir, names) {
+      result.Ok(saved) -> match observe(dir, names) {
         result.Err(e) -> result.Err(e)
         result.Ok(observation) -> decide_route(dir, saved, observation, prefer_handoff)
       }
@@ -245,7 +307,7 @@ fn read_route(dir, names) {
   }
 }
 
-fn observe_locked(dir, names) {
+fn observe(dir, names) {
   match read_result_in(dir, names) {
     result.Err(e) -> result.Err(e)
     result.Ok(stored) -> match stored {
@@ -263,15 +325,26 @@ fn observe_permit(dir, names) {
     result.Ok(Observation("unknown", json.JNull))
   } else if revoked { result.Ok(Observation("start_failed", json.JNull)) }
   else if pending { result.Ok(Observation("pending", json.JNull)) }
-  else if !claimed { result.Ok(Observation("unknown", json.JNull)) }
+  else if !claimed || !list.member("owner.lock", names) { result.Ok(Observation("unknown", json.JNull)) }
   else {
     match fs.try_lock(path.join(dir, "owner.lock")) {
       result.Ok(owner) -> match fs.unlock(owner) {
         result.Err(e) -> result.Err(e)
-        result.Ok(_) -> result.Ok(Observation("unknown", json.JNull))
+                        result.Ok(_) -> observe_released_owner(dir)
       }
       result.Err(e) -> if e == "busy" { observe_live(dir, names) }
         else { result.Err("cannot probe owner.lock: " <> e) }
+    }
+  }
+}
+
+// 锁已不在 worker 手中，重读可能晚于首轮目录读取落盘的结果。
+fn observe_released_owner(dir) {
+  match read_result(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(record) -> match record {
+      Missing -> result.Ok(Observation("unknown", json.JNull))
+      Recorded(status, row) -> result.Ok(Observation(status, row))
     }
   }
 }

@@ -96,7 +96,7 @@ The first lines are harness-authored, not inferred from stdout. Provide `status=
 | `exited`, `timed_out`, `cancelled`, `start_failed` | Return the recorded status, available exit code and diagnostic tail. `timed_out` means an enforced execution deadline, not a yielded wait. Never infer business success from tool transport success. |
 | `unknown` | State cannot be verified. Show reason and log reference. Do not guess, signal a stale PID or automatically rerun. |
 
-`task_wait(ids, timeout=600)` returns all already-ready results when any requested task becomes ready. `timeout=0` is a snapshot, not an infinite wait. Cancelling a wait releases only the waiter. `task_kill(id)` is idempotent and session-scoped; return the existing terminal result or the confirmed/requested cancellation state. Reject out-of-scope IDs without revealing another session's tasks. Cancellation applies only to the owned command group, not to external work observed by a client.
+`task_wait(ids, timeout=600)` returns all already-ready results when any requested task becomes ready. An explicit wait observes records without selecting a delivery route; an unverified result is inspectable but does not release capacity or acknowledge a completion. `timeout=0` is a snapshot, not an infinite wait. Cancelling a wait releases only the waiter. `task_kill(id)` is idempotent and session-scoped; return the existing terminal result or the confirmed/requested cancellation state. Reject out-of-scope IDs without revealing another session's tasks. Cancellation applies only to the owned command group, not to external work observed by a client.
 
 ### 3.3 Resource ownership and enforcement
 

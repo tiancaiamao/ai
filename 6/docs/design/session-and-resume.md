@@ -30,6 +30,7 @@
 | S16 | **收尾后才发布退出事实**：独立 TA worker 以自有句柄启动一个独立命令组，整个命令作为一次 `/bin/sh -c` 的单个参数。观察 shell 退出但不回收组长；属主向该组发送 TERM、必要时升级 KILL，回收后只做存在性探测。仅在组已消失时才发布终态；普通 `exit 137` 不是 SIGKILL。已启动后的错误若无法确认收尾，保留名额且不重跑。输出 EOF 不是完成信号，最终排空有时间界限。带输入的独立启动只将匿名管道传给命令的 stdin；启动 VM 可在写完并关闭管道后退出。 | [#558 设计 §2](../../../docs/design-bash-task-lifecycle.md#2-shell-execution-boundary) |
 | S17 | **取消请求不等于终态**：仅按当前会话的任务 ID 写 `cancel`。持有 `route.lock` 后重读结果；已有终态或已撤销则不写。重复请求不覆盖已有标记；结果损坏或读取异常时返回错误。只由持有进程句柄的 worker 确认并发布终态；请求、未知状态和等待者退出都不能释放名额。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery) |
 | S18 | **交接只提交一次**：在 `route.lock` 内先读已有 `route.json` 和终态。已认领且 `owner.lock` 明确冲突才可判定运行；未认领保留等待，I/O 错误不视作持锁。终态或未知选 `foreground`；取消中或已到执行截止则不交接；只有仍运行且前台预算耗尽才写 `handed_off`。锁内不等待；现有路由不可改写。 | [#558 设计 §3–4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/route.go` |
+| S19 | **等待只观察**：按当前会话的任务 ID 读取状态；一项就绪即返回该轮所有就绪项。零预算读取快照；等待到期返回该轮全量快照，取消等待只结束等待者。不写路由或取消标记；未知可查询但不能释放名额或确认投递。 | [#558 设计 §3](../../../docs/design-bash-task-lifecycle.md#3-tool-and-model-contract)、`pkg/tasks/registry.go` |
 
 ## 2. 目录布局（磁盘现实，非示意）
 

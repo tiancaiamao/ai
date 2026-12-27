@@ -24,6 +24,7 @@ on:
       - '6/src/task_*.ta'
       - '6/tests/task_launch_test.ta'
       - '6/tests/task_route_preview.ta'
+      - '6/tests/task_wait_preview.ta'
       - '6/tests/task_worker*'
       - '6/tinyactor.*'
       - '.github/workflows/managed-shell.yml'
@@ -144,6 +145,7 @@ jobs:
           TA_ACTOR_HEAP: '134217728'
         run: |
           vendor/tinyactor/tinyactor run tests/task_route_preview.ta
+          vendor/tinyactor/tinyactor run tests/task_wait_preview.ta
           vendor/tinyactor/tinyactor run tests/session_test.ta
           vendor/tinyactor/tinyactor run tests/task_worker_preview.ta
           sh tests/task_worker_offline.sh
