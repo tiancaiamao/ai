@@ -1,3 +1,4 @@
+import "ai6:modules/task_clock" as clock
 import "tinyactor:lib/fs" as fs
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -5,6 +6,7 @@ import "tinyactor:lib/path" as path
 import "tinyactor:lib/process" as process
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
 
 // 不创建父目录，不复用已存在的 ID。
 pub fn reserve_task_dir(dir : String) -> result.Result(Int, String) {
@@ -58,7 +60,7 @@ fn valid_intent(meta) {
     let call = json.object_get(meta, "call_id")
     let launched = json.object_get(meta, "launched_at")
     let deadline = json.object_get(meta, "deadline")
-            let call_ok = absent(call) || json.is_string(call)
+    let call_ok = absent(call) || json.is_string(call)
     let launched_ok = absent(launched) || (json.is_string(launched) && valid_finish_time(json.string_value(launched)))
     let deadline_ok = absent(deadline) || (json.is_string(deadline) && valid_finish_time(json.string_value(deadline)))
     call_ok && launched_ok && deadline_ok
@@ -194,6 +196,116 @@ pub fn read_result(dir) {
   match fs.list_dir(dir) {
     result.Err(e) -> result.Err(e)
     result.Ok(names) -> read_result_in(dir, names)
+  }
+}
+
+// 空路由表示继续等待；状态和持久记录一同返回，供等待者渲染。
+pub type Observation { Observation(String, json.Json) }
+pub type RouteDecision { RouteDecision(String, Observation) }
+
+pub fn select_route(root, id, prefer_handoff) {
+  if !valid_id(id) { result.Err("unknown task ID") } else {
+    let dir = path.join(root, id)
+    match fs.lock(path.join(dir, "route.lock")) {
+      result.Err(_) -> result.Err("cannot lock task route")
+      result.Ok(lock) -> {
+        let outcome = select_locked(dir, prefer_handoff)
+        match fs.unlock(lock) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(_) -> outcome
+        }
+      }
+    }
+  }
+}
+
+fn select_locked(dir, prefer_handoff) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> match read_route(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(saved) -> match observe_locked(dir, names) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(observation) -> decide_route(dir, saved, observation, prefer_handoff)
+      }
+    }
+  }
+}
+
+fn read_route(dir, names) {
+  if !list.member("route.json", names) { result.Ok("") } else {
+    match json.try_load(path.join(dir, "route.json")) {
+      result.Err(_) -> result.Err("cannot read route.json")
+      result.Ok(row) -> match json.object_get(row, "route") {
+        json.JStr(route) -> if route == "foreground" || route == "handed_off" { result.Ok(route) }
+          else { result.Err("invalid task route") }
+        _ -> result.Err("invalid task route")
+      }
+    }
+  }
+}
+
+fn observe_locked(dir, names) {
+  match read_result_in(dir, names) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(stored) -> match stored {
+      Recorded(status, row) -> result.Ok(Observation(status, row))
+      Missing -> observe_permit(dir, names)
+    }
+  }
+}
+
+fn observe_permit(dir, names) {
+  let pending = list.member("launch", names)
+  let claimed = list.member("claimed", names)
+  let revoked = list.member("revoked", names)
+  if (pending && claimed) || (pending && revoked) || (claimed && revoked) {
+    result.Ok(Observation("unknown", json.JNull))
+  } else if revoked { result.Ok(Observation("start_failed", json.JNull)) }
+  else if pending { result.Ok(Observation("pending", json.JNull)) }
+  else if !claimed { result.Ok(Observation("unknown", json.JNull)) }
+  else {
+    match fs.try_lock(path.join(dir, "owner.lock")) {
+      result.Ok(owner) -> match fs.unlock(owner) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(_) -> result.Ok(Observation("unknown", json.JNull))
+      }
+      result.Err(e) -> if e == "busy" { observe_live(dir, names) }
+        else { result.Err("cannot probe owner.lock: " <> e) }
+    }
+  }
+}
+
+fn observe_live(dir, names) {
+  if list.member("cancel", names) { result.Ok(Observation("cancelling", json.JNull)) }
+  else if !list.member("meta.json", names) { result.Err("missing task intent") }
+  else {
+    match json.try_load(path.join(dir, "meta.json")) {
+      result.Err(_) -> result.Err("cannot read task intent")
+      result.Ok(meta) -> if !valid_intent(meta) { result.Err("invalid task intent") } else {
+        let due = match clock.deadline_ms(meta) { json.JInt(ms) -> time.now_ms() >= ms; _ -> false }
+        result.Ok(Observation(if due { "cancelling" } else { "running" }, json.JNull))
+      }
+    }
+  }
+}
+
+fn decide_route(dir, saved, observation, prefer_handoff) {
+  match observation {
+    Observation(status, _) -> {
+      if saved != "" { result.Ok(RouteDecision(saved, observation)) } else {
+        let route = if terminal(status) || status == "unknown" { "foreground" }
+          else if status == "running" && prefer_handoff { "handed_off" }
+          else { "" }
+        let decision = RouteDecision(route, observation)
+        if route == "" { result.Ok(decision) } else {
+          match fs.write_sync(path.join(dir, "route.json"), "{\"route\":\"" <> route <> "\"}") {
+            result.Err(e) -> result.Err(e)
+            result.Ok(_) -> result.Ok(decision)
+          }
+        }
+      }
+    }
   }
 }
 

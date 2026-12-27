@@ -1,4 +1,4 @@
-import "ai6:src/task_clock" as clock
+import "ai6:modules/task_clock" as clock
 import "ai6:src/task_worker" as worker
 import "ai6:modules/tools/task_launch" as launch
 import "ai6:tests/harness" as harness

@@ -1,4 +1,5 @@
 // 会话与独立 worker 共用的公历转换；不引入运行期组装依赖。
+import "tinyactor:lib/json" as json
 import "tinyactor:lib/str" as str
 
 fn stamp_pad2(n) {
@@ -39,4 +40,28 @@ pub fn days_from_civil(year, month, day) {
   let day_of_year = (153 * shifted_month + 2) / 5 + day - 1
   let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
   era * 146097 + day_of_era - 719468
+}
+
+fn numeric(text, from, len) { str.to_int(str.substr(text, from, len)) }
+
+// 意图已校验 RFC3339Nano。墙钟精度为毫秒，亚毫秒向上取整。
+pub fn deadline_ms(meta) {
+  match json.object_get(meta, "deadline") {
+    json.JStr(s) -> {
+      let len = str.length(s)
+      let utc = str.char_at(s, len - 1) == 'Z'
+      let zone = if utc { len - 1 } else { len - 6 }
+      let offset = if utc { 0 } else {
+        let sign = if str.char_at(s, zone) == '-' { -1 } else { 1 }
+        sign * (numeric(s, zone + 1, 2) * 3600 + numeric(s, zone + 4, 2) * 60)
+      }
+            let days = days_from_civil(numeric(s, 0, 4), numeric(s, 5, 2), numeric(s, 8, 2))
+      let seconds = days * 86400 + numeric(s, 11, 2) * 3600 + numeric(s, 14, 2) * 60 + numeric(s, 17, 2)
+      let nanos = if zone == 19 { 0 } else {
+        numeric(str.pad_end(str.substr(s, 20, zone - 20), 9, '0'), 0, 9)
+      }
+      json.JInt((seconds - offset) * 1000 + (nanos + 999999) / 1000000)
+    }
+    _ -> json.JNull
+  }
 }

@@ -1,6 +1,6 @@
 // 私有 worker 的实进程适配器；会话和默认 bash 路径不调用它。
 import "ai6:modules/tools/task_launch" as launch
-import "ai6:src/task_clock" as clock
+import "ai6:modules/task_clock" as clock
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/fs" as fs
 import "tinyactor:lib/io" as io
@@ -17,30 +17,6 @@ import "tinyactor:lib/time" as time
 const TAIL_LIMIT = 65536
 const POLL_MS = 25
 const GRACE_MS = 100
-
-fn numeric(text, from, len) { str.to_int(str.substr(text, from, len)) }
-
-// 意图已校验 RFC3339Nano。墙钟精度为毫秒，亚毫秒向上取整。
-fn deadline_ms(meta) {
-  match json.object_get(meta, "deadline") {
-    json.JStr(s) -> {
-      let len = str.length(s)
-      let utc = str.char_at(s, len - 1) == 'Z'
-      let zone = if utc { len - 1 } else { len - 6 }
-      let offset = if utc { 0 } else {
-        let sign = if str.char_at(s, zone) == '-' { -1 } else { 1 }
-        sign * (numeric(s, zone + 1, 2) * 3600 + numeric(s, zone + 4, 2) * 60)
-      }
-      let days = clock.days_from_civil(numeric(s, 0, 4), numeric(s, 5, 2), numeric(s, 8, 2))
-      let seconds = days * 86400 + numeric(s, 11, 2) * 3600 + numeric(s, 14, 2) * 60 + numeric(s, 17, 2)
-      let nanos = if zone == 19 { 0 } else {
-        numeric(str.pad_end(str.substr(s, 20, zone - 20), 9, '0'), 0, 9)
-      }
-      json.JInt((seconds - offset) * 1000 + (nanos + 999999) / 1000000)
-    }
-    _ -> json.JNull
-  }
-}
 
 fn stop_requested(dir, deadline) {
   let due = match deadline { json.JInt(ms) -> time.now_ms() >= ms; _ -> false }
@@ -194,7 +170,7 @@ fn running(p, dir, log, deadline, output, input) {
 
 fn execute(dir, source, meta, input) {
   let log = path.join(dir, "output.log")
-  let deadline = deadline_ms(meta)
+  let deadline = clock.deadline_ms(meta)
   match fs.write_sync(log, "") {
     result.Err(e) -> terminal("start_failed", json.JNull, e)
     result.Ok(_) -> match stop_requested(dir, deadline) {

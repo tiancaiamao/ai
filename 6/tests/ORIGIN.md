@@ -17,7 +17,7 @@
 
 `agent/tool-concurrent` 补充观察点：工具入口看到 WAL 内完整、有序的调用 ID；确认与工具启动的先后不做归一化。
 
-S14（规格推导）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 验证手工压缩拒绝活跃会话且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。
+S14（规格推导；组合预览的 `src/main.ta` 编译验证不透明 `FileLock` 接入，同一套向量验证锁行为不变）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 验证手工压缩拒绝活跃会话且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。
 
 ## #558：任务启动许可
 
@@ -45,6 +45,12 @@ S14（规格推导）：`session/wal/interrupted-tool-batch` 覆盖锁占用时�
 | 向量 ID | 来源 | 依据 | 归一化 | 文件 |
 |---|---|---|---|---|
 | `task-launch/cancel` | 规格推导 | S17；只接受当前任务库内的合法 ID，重复请求不覆盖标记，已有终态照原样返回，已撤销或损坏的记录不写标记；仅请求取消不释放名额 | — | `tests/task_launch_test.ta`（内联） |
+
+## #558：任务观察和原子交接
+
+| 用例 | 来源 | 依据 | 偏离 | 测试 |
+|---|---|---|---|---|
+| `task-launch/route` | 规格推导 | S18；未认领、已到期及取消中不交接；真实锁竞争后交接一次；终态先落盘必走前台；坏锁和坏路由不产生交接 | 未认领与运行分开 | `tests/task_route_preview.ta`（内联，预览工具链） |
 
 ## 统一 trace 事件流迁移（2026-12，规则状态）
 
