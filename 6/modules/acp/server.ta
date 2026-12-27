@@ -4,6 +4,7 @@
 // 本模块不碰 fd/socket/文件/进程/时钟；所有事件经注入的 sink 回流到本 actor。
 
 import "ai6:modules/acp/protocol" as protocol
+import "ai6:modules/acp/turn_bridge" as bridge
 import "ai6:modules/agent/types" as types
 import "ai6:modules/transport/conn" as transport_conn
 import "tinyactor:lib/dict" as dict
@@ -22,7 +23,7 @@ pub type Runtime {
 
 // Line / 'eof 由 Conn 投递；协议层不碰 fd、不 poll。
 
-pub type BindTurn { BindTurn(turn_id : String) }
+type TurnRouting { Unbound; Bound(legacy : Pid, new_id) }
 
 type Pending { Pending(id : json.Json, params : json.Json) }
 
@@ -31,7 +32,7 @@ type ToolName { ToolName(id : String, name : String) }
 type State {
   State(session_id : String, busy : Bool, pending : List(Pending),
     current_id : json.Json, cancelled : Bool, error : String,
-    agent : option.Option(Pid), tools : List(ToolName))
+    agent : option.Option(Pid), tools : List(ToolName), turn : String)
 }
 
 type Adapted { Adapted(event : protocol.Event, tools : List(ToolName)) }
@@ -174,7 +175,7 @@ fn handle_new(rt, conn, state, env) {
   match state {
     // busy 时 session/new 是廉价握手：回当前 sid + catalog + commands，绝不重入
     // history/hydrate/new_session，避免把 #512 防住的 WAL scan 副作用放回来。
-    State(sid, true, _, _, _, _, _, _) -> {
+    State(sid, true, _, _, _, _, _, _, _) -> {
       if protocol.is_notification(env) == false {
         write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
             protocol.session_new_result(sid, catalog(rt))),
@@ -182,13 +183,13 @@ fn handle_new(rt, conn, state, env) {
       }
       state
     }
-    State(_, false, pending, current_id, cancelled, _, agent, tools) -> {
+    State(_, false, pending, current_id, cancelled, _, agent, tools, turn) -> {
       let sid = rt_new_session(rt)
       let cat = catalog(rt)
       write_messages(conn, [protocol.result_message(protocol.envelope_id(env),
           protocol.session_new_result(sid, cat)),
         protocol.available_commands_update(sid, rt_commands(rt))])
-      State(sid, false, pending, current_id, cancelled, "", agent, tools)
+      State(sid, false, pending, current_id, cancelled, "", agent, tools, turn)
     }
   }
 }
@@ -197,7 +198,7 @@ fn handle_load(rt, conn, state, env) {
   let id = protocol.envelope_id(env)
   let params = protocol.envelope_params(env)
   match state {
-    State(session_id, busy, pending, current_id, cancelled, error, agent, tools) -> {
+    State(session_id, busy, pending, current_id, cancelled, error, agent, tools, turn) -> {
       match protocol.validate_load(params, busy) {
         protocol.Invalid(err) -> {
           if protocol.is_notification(env) == false { write_error(conn, id, err) }
@@ -216,7 +217,7 @@ fn handle_load(rt, conn, state, env) {
             } else {
               write_frames(conn, rt_history(rt, sid))
               write_result(conn, id, protocol.session_load_result(catalog(rt)))
-              State(sid, busy, pending, current_id, cancelled, error, agent, tools)
+              State(sid, busy, pending, current_id, cancelled, error, agent, tools, turn)
             }
           }
 
@@ -253,22 +254,34 @@ fn steer_agent(rt, agent, text) {
   }
 }
 
-fn start_prompt(rt, conn, state, env, text, params) {
-  let id = protocol.envelope_id(env)
-  write_messages(conn, protocol.prompt_echo(state_session_id(state), params))
-  match state {
-    State(sid, _, pending, _, _, _, agent, tools) -> {
-      let next = rt_start_turn(rt, sid, text, self())
-      State(sid, true, pending, id, false, "", option.Some(next), nil)
+fn launch_prompt(rt, routing, sid, rest, id, text) {
+  match routing {
+    Unbound -> {
+      let agent = rt_start_turn(rt, sid, text, self())
+      State(sid, true, rest, id, false, "", option.Some(agent), nil, "")
+    }
+    Bound(legacy, new_id) -> {
+      let turn = new_id()
+      let sink = bridge.start(self(), legacy, turn, "user")
+      let agent = rt_start_turn(rt, sid, text, sink)
+      State(sid, true, rest, id, false, "", option.Some(agent), nil, turn)
     }
   }
 }
 
-fn state_session_id(state) {
-  match state { State(sid, _, _, _, _, _, _, _) -> sid }
+fn start_prompt(rt, conn, routing, state, env, text, params) {
+  let id = protocol.envelope_id(env)
+  write_messages(conn, protocol.prompt_echo(state_session_id(state), params))
+  match state {
+    State(sid, _, pending, _, _, _, _, _, _) -> launch_prompt(rt, routing, sid, pending, id, text)
+  }
 }
 
-fn handle_prompt(rt, conn, state, env) {
+fn state_session_id(state) {
+  match state { State(sid, _, _, _, _, _, _, _, _) -> sid }
+}
+
+fn handle_prompt(rt, conn, routing, state, env) {
   let params = protocol.envelope_params(env)
   let id = protocol.envelope_id(env)
   let sid = state_session_id(state)
@@ -289,7 +302,7 @@ fn handle_prompt(rt, conn, state, env) {
           // State 里，与 handle_cancel 同源。
           if name == "abort" {
             match state {
-              State(_, true, _, _, _, _, option.Some(pid), _) -> {
+              State(_, true, _, _, _, _, option.Some(pid), _, _) -> {
                 let _ = rt_cancel(rt, pid)
                 write_messages(conn, protocol.slash_messages(id, sid, name,
                   protocol.CommandOk("{\n  \"status\": \"aborting\"\n}", json.JNull)))
@@ -304,26 +317,34 @@ fn handle_prompt(rt, conn, state, env) {
           state
         }
                 protocol.SlashNone -> match state {
-                              State(session, busy, pending, current, cancelled, error, agent, tools) -> {
+                              State(session, busy, pending, current, cancelled, error, agent, tools, turn) -> {
             if busy == false {
-              start_prompt(rt, conn, state, env, text, params)
+              start_prompt(rt, conn, routing, state, env, text, params)
             } else {
             let behavior = prompt_behavior(rt, params)
             if behavior == "steer" {
-              // 与 ctl 一致：cancel 当前 loop 后把 steer 文本以 source=steer 入队。
-              let _ = steer_agent(rt, agent, text)
               write_messages(conn, protocol.prompt_echo(session, params))
-              State(session, busy, pending, current, cancelled, error, agent, tools)
+              match routing {
+                Unbound -> {
+                  let _ = steer_agent(rt, agent, text)
+                  state
+                }
+                Bound(_, _) -> {
+                  let _ = match agent { option.Some(pid) -> rt_cancel(rt, pid); option.None -> 0 }
+                  State(session, busy, cons(Pending(json.JNull, params), pending), current,
+                    cancelled, error, agent, tools, turn)
+                }
+              }
             } else if behavior == "followUp" || behavior == "follow_up" {
               write_messages(conn, protocol.prompt_echo(session, params))
               State(session, busy, list.append(pending, [Pending(id, params)]), current,
-                cancelled, error, agent, tools)
+                cancelled, error, agent, tools, turn)
                         } else {
               let message = if behavior == "reject" {
                 "agent is streaming; rejected by busy-mode policy"
               } else { str.concat("invalid streamingBehavior: ", behavior) }
               write_error(conn, id, protocol.prompt_failed_error(message))
-              State(session, busy, pending, current, cancelled, error, agent, tools)
+              State(session, busy, pending, current, cancelled, error, agent, tools, turn)
             }
             }
           }
@@ -335,13 +356,13 @@ fn handle_prompt(rt, conn, state, env) {
 
 fn handle_cancel(rt, state) {
   match state {
-    State(sid, busy, pending, current, _, error, agent, tools) -> {
+    State(sid, busy, pending, current, _, error, agent, tools, turn) -> {
       match agent {
         option.Some(pid) -> if busy { rt_cancel(rt, pid) } else { 0 }
         option.None -> 0
       }
       // cancel 是 notification（原版 protocol.go:630-648）：无写出、无响应。
-      State(sid, busy, pending, current, true, error, agent, tools)
+      State(sid, busy, pending, current, true, error, agent, tools, turn)
     }
   }
 }
@@ -377,7 +398,7 @@ fn handle_config(rt, conn, state, env) {
   }
 }
 
-fn handle_line(rt, conn, state, line) {
+fn handle_line(rt, conn, routing, state, line) {
   match protocol.parse_line(line) {
     protocol.ParseFailed(err) -> {
       write_error(conn, json.JNull, err)
@@ -398,7 +419,7 @@ fn handle_line(rt, conn, state, line) {
         }
         protocol.SessionNew -> handle_new(rt, conn, state, env)
         protocol.SessionLoad -> handle_load(rt, conn, state, env)
-        protocol.SessionPrompt -> handle_prompt(rt, conn, state, env)
+        protocol.SessionPrompt -> handle_prompt(rt, conn, routing, state, env)
         protocol.SessionCancel -> handle_cancel(rt, state)
         protocol.SetConfig -> handle_config(rt, conn, state, env)
         protocol.Unknown -> {
@@ -446,9 +467,9 @@ fn emit_events(conn, sid, pending_id, events) {
   write_messages(conn, protocol.emit_messages(result))
 }
 
-fn emit_turn_end(conn, state, reason, turn_id) {
+fn emit_turn_end(conn, state, reason) {
   match state {
-    State(sid, _, _, current_id, cancelled, error, _, _) -> {
+    State(sid, _, _, current_id, cancelled, error, _, _, turn_id) -> {
       // 原版 protocol.go:760-789：清 pending → _turn_end → 延迟 response。
       // P1-1：agent 的 TurnEnd(reason) 不再被吞成 AgentEnd("")，失败原文进 _meta.error。
       // /abort 只调 rt_cancel、不置 State.cancelled；此时终态 reason 才是取消事实来源。
@@ -473,42 +494,36 @@ fn emit_turn_end(conn, state, reason, turn_id) {
   }
 }
 
-fn handle_turn_end(rt, conn, state, reason, turn_id) {
-  emit_turn_end(conn, state, reason, turn_id)
+fn handle_turn_end(rt, conn, routing, state, reason) {
+  emit_turn_end(conn, state, reason)
   match state {
-    State(sid, _, pending, _, _, _, agent, tools) -> {
-      match pending {
-        nil -> State(sid, false, nil, json.JNull, false, "", option.None, nil)
-        cons(Pending(id, params), rest) -> {
-          let text = protocol.prompt_text(params)
-          // 排队时已回显过 user_message_chunk，出队只启动新 turn，不再重复回显。
-          let next = rt_start_turn(rt, sid, text, self())
-          State(sid, true, rest, id, false, "", option.Some(next), nil)
-        }
-      }
+    State(sid, _, pending, _, _, _, _, _, _) -> match pending {
+      nil -> State(sid, false, nil, json.JNull, false, "", option.None, nil, "")
+      cons(Pending(id, params), rest) ->
+        launch_prompt(rt, routing, sid, rest, id, protocol.prompt_text(params))
     }
   }
 }
 
 fn tools_from_state(state) {
-  match state { State(_, _, _, _, _, _, _, tools) -> tools }
+  match state { State(_, _, _, _, _, _, _, tools, _) -> tools }
 }
 
-fn handle_agent_event(rt, conn, state, event) {
+fn handle_agent_event(rt, conn, routing, state, event) {
   match event {
-    types.TurnEnd(reason) -> handle_turn_end(rt, conn, state, reason, "")
+    types.TurnEnd(reason) -> handle_turn_end(rt, conn, routing, state, reason)
     _ -> {
       let adapted = adapt_event(event, tools_from_state(state))
       match adapted {
         Adapted(pe, tools) -> {
           match state {
-            State(sid, busy, pending, current, cancelled, error, agent, _) -> {
+            State(sid, busy, pending, current, cancelled, error, agent, _, turn) -> {
               emit_events(conn, sid, json.JNull, [pe])
               let next_error = match pe {
                 protocol.Error(msg, _) -> if error == "" { msg } else { error }
                 _ -> error
               }
-              State(sid, busy, pending, current, cancelled, next_error, agent, tools)
+              State(sid, busy, pending, current, cancelled, next_error, agent, tools, turn)
             }
           }
         }
@@ -536,52 +551,52 @@ fn emit_wake_end(conn, state, id, reason) {
   }
 }
 
-fn loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in) {
+fn state_turn(state) {
+  match state { State(_, _, _, _, _, _, _, _, turn) -> turn }
+}
+
+fn loop(rt, conn, routing, state, routed_wakes, wake_opt_in) {
   let read = conn_read(conn)
   let _ = read(self())
   receive {
     transport_conn.Line(line) -> {
       let next_opt_in = if routed_wakes { false } else { next_wake_opt_in(line, wake_opt_in) }
-      loop(rt, conn, handle_line(rt, conn, state, line), bound_turn, routed_wakes, next_opt_in)
+      loop(rt, conn, routing, handle_line(rt, conn, routing, state, line), routed_wakes, next_opt_in)
     }
-    BindTurn(turn_id) -> loop(rt, conn, state, turn_id, routed_wakes, wake_opt_in)
     types.IdentifiedTurnEvent(turn_id, origin, event) -> {
-      if origin == "task_wake" && turn_id != "" && (routed_wakes || wake_opt_in) {
-        match event {
+      let next = if origin == "task_wake" && turn_id != "" && (routed_wakes || wake_opt_in) {
+        let _ = match event {
           types.TurnEnd(reason) -> emit_wake_end(conn, state, turn_id, reason)
           _ -> 0
         }
-        loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in)
-      } else if origin == "user" && turn_id != "" && turn_id == bound_turn {
-        match event {
-          types.TurnEnd(reason) -> loop(rt, conn, handle_turn_end(rt, conn, state, reason, turn_id), "", routed_wakes, wake_opt_in)
-          _ -> loop(rt, conn, handle_agent_event(rt, conn, state, event), bound_turn, routed_wakes, wake_opt_in)
-        }
-      } else { loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in) }
+        state
+      } else if origin == "user" && turn_id != "" && turn_id == state_turn(state) {
+        handle_agent_event(rt, conn, routing, state, event)
+      } else { state }
+      loop(rt, conn, routing, next, routed_wakes, wake_opt_in)
     }
     'eof -> {
-      // 原版 eofConn → cancel → 退出：不再发任何帧，只通知 Runtime 关闭。
       let _ = rt_shutdown(rt)
       let _ = transport_conn.close(conn)
       0
     }
     types.TurnEventValue(event) -> {
-      if bound_turn == "" { loop(rt, conn, handle_agent_event(rt, conn, state, event), "", routed_wakes, wake_opt_in) }
-      else { loop(rt, conn, state, bound_turn, routed_wakes, wake_opt_in) }
+      let next = if state_turn(state) == "" { handle_agent_event(rt, conn, routing, state, event) }
+        else { state }
+      loop(rt, conn, routing, next, routed_wakes, wake_opt_in)
     }
-    // 不留 catch-all：hub 的同步收口已按回复类型选择接收，任何未识别消息
-    // 都留在邮箱里，绝不在协议层静默吞掉（包括误达的 hub.ReadReply/Ack）。
   }
-
 }
 
-fn start_with_wake_routing(rt, conn, routed_wakes) {
+fn start_with_routing(rt, conn, routing, routed_wakes) {
   spawn(fn {
-    loop(rt, conn, State("", false, nil, json.JNull, false, "", option.None, nil), "", routed_wakes, false)
+    loop(rt, conn, routing, State("", false, nil, json.JNull, false, "", option.None, nil, ""), routed_wakes, false)
   })
 }
 
-pub fn start(rt, conn) { start_with_wake_routing(rt, conn, false) }
+pub fn start(rt, conn) { start_with_routing(rt, conn, Unbound, false) }
 
 // Hub 独占每条 socket 的协商状态，server 只负责生成帧。
-pub fn start_hub(rt, conn) { start_with_wake_routing(rt, conn, true) }
+pub fn start_bound(rt, conn, legacy, new_id, routed_wakes) {
+  start_with_routing(rt, conn, Bound(legacy, new_id), routed_wakes)
+}

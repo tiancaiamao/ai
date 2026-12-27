@@ -8,11 +8,11 @@
 
 ---
 
-## #558：ACP 外层事件隔离（首个切片）
+## #558：ACP 外层事件隔离
 
-父级桥接可向 ACP server 投递带非空 `turn_id` 与 `origin` 的外层事件；`modules/acp/turn_bridge.ta` 为每个 turn 创建独立 sink，将普通 agent 事件封装身份，仅把 `user` 投递到 legacy ctl。只有 `user` 与当前显式绑定的 ID 匹配时才可收口 prompt，`task_wake` 不产生旧式 `_turn_end` 或 legacy ctl 终态。未绑定的现有事件仍走旧路径。此切片不启动 wake，也不声称已完成协商或客户端关联；父级须在启动前绑定身份并贯穿完整 turn，且不能混用无身份终态。桥接当前由调用方持有，后续接线须定义其生命周期。
+stdio 与 Unix socket 的生产 ACP server 在启动外部 prompt 时分配 turn ID，并把 ID 和延迟响应一起记在 server 状态里。每个 turn 的独立桥持有自己的 sink，终态后退出，只将 `user` 事件镜像到 legacy ctl。只有当前绑定的 `user` 终态才能结束 prompt；`task_wake` 只向协商过的连接发送 `_task_wake_end`，不占用 prompt 响应槽。Unix socket 由 Hub 按连接记录协商结果。
 
-ACP prompt 入队时携带自己的 sink；外层使用同一 sink 发送该轮所有事件，不能在后续 prompt 准入时修改正在运行的回合。
+ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路由。忙时 `steer` 仍取消当前回合并优先执行新输入，不为 steer 请求增加独立响应。此切片尚不接入真实 wake。
 
 ## #558：托管执行预览
 

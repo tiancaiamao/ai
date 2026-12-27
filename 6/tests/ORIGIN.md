@@ -9,12 +9,14 @@
 
 ## #558：ACP 外层事件隔离（首个切片）
 
-`acp/bound-prompt`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；每个外部 prompt 应持有独立桥和绑定 ID，交错投递的事件保留原 ID。`tests/acp_bound_prompt_test.ta` 仅覆盖注入启动接缝，不代表生产路径已经接线。
+`acp/bound-prompt`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；每个外部 prompt 应持有独立桥和绑定 ID，交错投递的事件保留原 ID。`tests/acp_bound_prompt_test.ta` 验证桥的生命周期和事件隔离。
 
 
-`acp/wake-isolation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；桥接 wake 的终态不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态亦不得结束绑定 turn；匹配 ID 的用户终态仍须正常完成。内联于 `tests/acp_server_test.ta`，无归一化。此为注入桥接测试，不代表真实 wake 或客户端协商已接线。
+`acp/wake-isolation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；桥接 wake 的终态不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态亦不得结束绑定 turn；匹配 ID 的用户终态仍须正常完成。内联于 `tests/acp_server_test.ta`，无归一化。此为注入桥接测试，不代表真实 inbox 已接入。
 
 `acp/queued-prompt-sinks`（规格推导，设计 §6）：同一个真实外层 actor 在首轮流被阻塞时准入第二个 prompt，两个独立 sink 各收到自己的一个 `TurnEnd`；内联 `tests/acp_wiring_test.ta`，无归一化。
+
+`acp/production-turn-correlation`（规格推导，设计 §6）：`make test-acp` 验证真实 stdio prompt 终态含非空 ID、follow-up 与取消时两个延迟响应各自收口、steer 的替代回合使用新 ID；真实 Unix socket 验证协商及响应只回原连接。`tests/acp_bound_prompt_test.ta` 验证两个独立桥保持各自 ID 且在终态退出；无归一化。
 
 ## #558：托管执行预算（候选）
 
@@ -839,7 +841,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `acp/deviation/prompt-queue` | 原项目实测/ 设计推导| `/Users/genius/project/ai/pkg/protocol/acp.go:483-507`（原版`pendingPrompt` 单槽位直接覆盖）；`.pge/state.md` 「ACP Known Issues」第1 条；`docs/modules/06-agent.md` §3/§4（`agent/queue` 向量）| —| —| 有意偏离：ai6 把并发prompt 交给agent 外层队列按序执行（R5.10），不覆盖在途请求；原版「后到覆盖前到」语义未实现，不声称等价。ACP-2 Evaluator 已判非阻断，本轮按约定补记。|
 | `acp/deviation/token-usage-size` | 原项目实测/ 设计推导| `/Users/genius/project/ai/pkg/protocol/acp.go:674-692`（`used=Usage.TotalTokens`、`size=app.ContextWindow()`）；`modules/agent/types.ta:26` `TokenUsage(input, output)`；`.pge/state.md` 「ACP Known Issues」第2 条| —| —| 有意偏离：ai6 的`TokenUsage` 无context-window seam，`modules/acp/server.ta:328` 只能映射`used=input+output`、`size=input+output`；这不是原版ContextWindow，真实端点未验证。|
 | `acp/vector/4a-wiring` | 设计推导/ 任务书| `tests/acp_wiring_test.ta:1-8` 头注释（任务ACP-4a AC4a-1/AC4a-2 + `docs/modules/10-acp.md` §4/§7 + `docs/modules/06-agent.md` §3/§4）；`.pge/eval-acp-4a.md` AC4a-1/2（19 条断言，注错红测）| `sort:fields`, `replace:sessionId` | `tests/acp_wiring_test.ta` | 真实`agent_loop.run_turn` + fake LLM/工具；来源在4a 只写测试头注释，本轮按ACP-4a Evaluator 的跟进项统一登记。|
-| `acp/vector/4b-l3` | 设计推导/ 用户验收场景| 任务ACP-4b AC4b-4 + `.pge/DELIVERY_RULES.md` §1-3 + `docs/modules/10-acp.md` §2/§7（真实fd L3 端口）；`docs/design.md` P0 Feature 9 场景1-5 | `sort:fields`, `replace:sessionId`, `replace:port` | `tests/acp_smoke.sh` | 25 条断言：真实`bin/ai acp` 进程+ 真stdin/stdout fd + 真实agent_loop + 两个本地fake LLM HTTP provider（隔离HOME，无真实端点/凭据）；证据在`tests/tmp/acp_smoke/`。|
+| `acp/vector/4b-l3` | 设计推导/ 用户验收场景| 任务ACP-4b AC4b-4 + `.pge/DELIVERY_RULES.md` §1-3 + `docs/modules/10-acp.md` §2/§7（真实fd L3 端口）；`docs/design.md` P0 Feature 9 场景1-5 | `sort:fields`, `replace:sessionId`, `replace:port` | `tests/acp_smoke.sh` | 36 条断言：真实`bin/ai acp` 进程 + stdio/UDS + 真实 agent_loop + 两个本地 fake LLM HTTP provider（隔离 HOME，无真实端点/凭据）；证据在`tests/tmp/acp_smoke/`。|
 | `acp/deviation/replay-tool-order` | 原项目实测/ 任务书约束| `/Users/genius/project/ai/pkg/protocol/acp.go:365-411`（一次assistant 消息中先循环发全部`tool_call`，toolResult 消息随后发`tool_call_update`）；`modules/acp/protocol.ta:594` + `modules/acp/protocol.ta` 的`HistoryTool`（单条消息内pending/update 相邻，冻结文件不得改）；`modules/agent/loop.ta:388`（同一assistant 消息可含多个toolCalls）| —| `tests/acp_replay_test.ta`（单tool_call 等价断言）；`tests/tmp/acp_replay_alignment_probe.ta`（多tool_call 失败探针）| 有意偏离，仅影响「同一条assistant WAL 消息含>1 个tool call」的回放顺序：原版为全部pending 后全部update，ai6 为逐call 的pending+update 相邻。单call 与普通文本/thinking/悬空收尾严格等价；不改冻结的ACP-1 协议层，不声称多call 顺序等价。|
 
 ## Phase 4 —serve --model（R7.15）

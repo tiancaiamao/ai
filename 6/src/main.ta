@@ -18,7 +18,6 @@ import "ai6:modules/ctl/list" as listctl
 import "ai6:modules/ctl/ls" as lsctl
 import "ai6:modules/ctl/paths" as paths
 import "ai6:modules/ctl/resolve" as resolve
-import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/ctl/send" as sendctl
 import "ai6:modules/ctl/serve" as servectl
 import "ai6:modules/ctl/types" as ctl
@@ -1485,7 +1484,7 @@ fn serve_acp_socket(rd, dir, cdep, run_id) {
       let bundle = acp_runtime_with_registry(rd, self())
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
-      let acp_pid = acp_server.start(rt, hub.conn_of(h))
+      let acp_pid = start_bound_acp(rd, rt, hub.conn_of(h), true)
       // #544：legacy turn 事件接入 ACP live 面（watch TUI 停摆根因修复，见
       // deps.wire_acp_event_fanout / holder_loop.forward_acp）。
       let _ = deps.wire_acp_event_fanout(rd, acp_pid)
@@ -2098,7 +2097,7 @@ fn acp_hydrate_isolated(hydrate) {
 }
 
 
-fn acp_reuse_start_one(registry, agent_deps, sid, text, sink, hydrate) {
+fn acp_reuse_start_one(registry, default_sink, agent_deps, sid, text, sink, hydrate) {
   let _ = send(registry, AcpGetAgent(sid, self()))
   let initial = receive {
     AcpAgentLookup(v) -> v
@@ -2114,12 +2113,12 @@ fn acp_reuse_start_one(registry, agent_deps, sid, text, sink, hydrate) {
     })
     result.Ok(changed) -> {
       let found = if changed { acp_agent_registry_pid(registry, sid) } else { initial }
-      acp_reuse_prompt(registry, agent_deps, sid, text, sink, found)
+      acp_reuse_prompt(registry, default_sink, agent_deps, sid, text, sink, found)
     }
   }
 }
 
-fn acp_reuse_prompt(registry, agent_deps, sid, text, sink, found) {
+fn acp_reuse_prompt(registry, default_sink, agent_deps, sid, text, sink, found) {
   let prompt = agent_types.Prompt(sid, text, "user", acp_max_turns(), "acp")
   if option.is_some(found) {
     let pid = option.unwrap(found)
@@ -2128,25 +2127,28 @@ fn acp_reuse_prompt(registry, agent_deps, sid, text, sink, found) {
     let _ = agent_loop.enqueue_to(pid, prompt, sink)
     pid
   } else {
-    let pid = acp_real_start_turn(agent_deps, sid, text, sink)
+    let pid = agent_loop.spawn_idle(agent_deps, if null?(default_sink) { sink } else { default_sink })
+    let _ = agent_loop.enqueue_to(pid, prompt, sink)
     let _ = send(registry, AcpPutAgent(sid, pid))
     pid
   }
 }
 
-fn acp_reuse_broker_loop(registry) {
+fn acp_reuse_broker_loop(registry, default_sink) {
   receive {
     AcpReuseStart(deps, sid, text, sink, reply, hydrate) -> {
-      let pid = acp_reuse_start_one(registry, deps, sid, text, sink, hydrate)
+      let pid = acp_reuse_start_one(registry, default_sink, deps, sid, text, sink, hydrate)
       let _ = send(reply, AcpReuseStarted(pid))
-      acp_reuse_broker_loop(registry)
+      acp_reuse_broker_loop(registry, default_sink)
     }
   }
 }
 
-pub fn acp_reuse_broker_new(registry) -> Pid {
-  spawn(fn { acp_reuse_broker_loop(registry) })
+fn acp_reuse_broker_with_sink(registry, default_sink) {
+  spawn(fn { acp_reuse_broker_loop(registry, default_sink) })
 }
+
+pub fn acp_reuse_broker_new(registry) -> Pid { acp_reuse_broker_with_sink(registry, nil) }
 
 // 生产入口：带「本进程首次为该 sid 起 turn」的水合（D-10）。
 pub fn acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, hydrate) {
@@ -2158,34 +2160,6 @@ pub fn acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, hydrate) {
 
 pub fn acp_real_start_turn_reuse_broker(broker, agent_deps, sid, text, sink) {
   acp_reuse_start_hydrated(broker, agent_deps, sid, text, sink, fn() { result.Ok(false) })
-}
-
-// W15-fix4：ACP 发起 turn 的事件镜像。agent loop 只向单一 sink 投递 TurnEventValue；
-// sink 直连 acp_server 时，legacy ctl 事件总线（ServerEvent → broadcast，cache-second
-// 探针与 legacy watch 的数据源）看不到该 turn 的任何事件——serve --input-file 与
-// legacy send 的 turn 都经 holder_loop.deliver_event 汇入同一总线，唯 ACP 路径缺失。
-// 镜像 actor 常驻、目标可重定（MirrorSink）：每条事件双写——原样转发当前 acp_server
-// sink（ACP 连接侧语义不变），并作为 ServerEvent 汇入 ctl server（与 legacy turn
-// 同一汇入点 holder_loop.deliver_event）。ServerAck 由本 actor 吞掉。
-type MirrorSink { MirrorSink(sink : Pid) }
-
-fn acp_event_mirror_loop(ctl_srv, cur) {
-  receive {
-    MirrorSink(sink) -> acp_event_mirror_loop(ctl_srv, sink)
-    agent_types.TurnEventValue(event) -> {
-      let _ = send(cur, agent_types.TurnEventValue(event))
-      // ctl_srv 可为 nil（L1 测试装配 RealDeps 用 nil 占位；与 holder_loop 同纪律）：
-      // send(nil) 会让本 actor 死亡并吞掉后续所有事件的转发。
-      let _ = if null?(ctl_srv) {
-        0
-      } else {
-        let _ = send(ctl_srv, ctl_server.ServerEvent(event, self()))
-        0
-      }
-      acp_event_mirror_loop(ctl_srv, cur)
-    }
-    ctl_server.ServerAck(_) -> acp_event_mirror_loop(ctl_srv, cur)
-  }
 }
 
 pub fn acp_real_cancel(agent) { agent_loop.cancel(agent) }
@@ -2598,30 +2572,22 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let cfg = deps.config_of(rd)
   let home = deps.home_of(rd)
   let session_root = deps.session_root(home)
-  let sids = spawn(fn { acp_sid_loop("") })
   // I-1：下面 13 个闭包在 spawn 时被整树拷贝（不保共享），抓整份 `rd` 就是每闭包
   // 4.4MB → acp-server actor 起步 31MB / 64MiB arena。先取窄值，闭包只抓它们。
   let agent_pid = deps.agent_pid_of(rd)
   let sid_box = deps.sid_box_of(rd)
   let store_ref = deps.session_store_of(rd)
   let acp_registry = acp_agent_registry_new()
-  let acp_broker = acp_reuse_broker_new(acp_registry)
+  // 默认事件走常驻 wrapper；ACP prompt 单独携带终态后退出的桥。
+  let acp_broker = acp_reuse_broker_with_sink(acp_registry, agent_pid)
   let models = acp_models(cfg)
   let acp_cmds = acp_commands(cfg)
-  let new_session = fn() {
-    let sid = deps.sid_box_get(sid_box)
-    let _ = send(sids, SetSid(sid))
-    sid
-  }
+  let new_session = fn() { deps.sid_box_get(sid_box) }
   let has_session = fn(sid) {
     // W15-fix4：idle serve（无 prompt）的 messages.jsonl 惰性落盘前不存在；本进程
     // 自建的当前 session（sid_box 持有）必须视为可 load，否则 ACP cold attach 立即
     // 收到 load error、watch --follow 秒退（CI cold 场景炸：exit 2 vs want alive）。
-    // 非 当前 session 仍按磁盘全量判断。deps.session_root 已是
-    // <home>/.ai/sessions/<git-root>，不要再当 git root 传一次。
-    // 注意数据源：real_serve_started 已把 ctl 记录的 session 写进 deps 的 sid_box
-    // （deps.session_id），而 acp_runtime 自己的 sids box 只有 session/new 才置值——
-    // idle serve 时为空，不能用。
+    // 非当前 session 仍按磁盘判断；session_root 已是 <home>/.ai/sessions/<git-root>。
     if deps.sid_box_get(sid_box) == sid {
       true
     } else {
@@ -2633,7 +2599,7 @@ pub fn acp_runtime_with_registry(rd, owner) {
     // commands.Read.messages 的 MessageInfo 行，故从 session store 直接取。
     acp_history_bounded(sid, fn() { deps.cmd_full_messages(store_ref) })
   }
-  let hydrate_session = fn(load_sid, sink) {
+  let hydrate_session = fn(load_sid, _sink) {
     // D2：lazy 快照 + 近期窗口；不走 ensure_fully_loaded。且必须走可见上下文恢复：
     // 同一个 store 刚被 UI 的 history 回放（cmd_full_messages）全量升级过，直接
     // replay 拿到的是含压缩前旧历史的全量状态。
@@ -2641,8 +2607,7 @@ pub fn acp_runtime_with_registry(rd, owner) {
       session_actor.Replay(state) -> {
         let _ = deps.sid_box_set(sid_box, load_sid)
         let _ = send(agent_pid, deps.AgentSessionSwitch(load_sid))
-        let _ = send(sids, SetSid(load_sid))
-        acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, sink, state)
+        acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, agent_pid, state)
       }
       session_actor.Error(kind, detail) -> {
         let _ = acp_io.log(str.concat("recover session tool batch: ", str.concat(kind, str.concat(": ", detail))))
@@ -2652,22 +2617,16 @@ pub fn acp_runtime_with_registry(rd, owner) {
     }
   }
   let cmd_deps = deps.command_deps_of(rd)
-  let acp_mirror = spawn(fn { acp_event_mirror_loop(deps.ctl_server_pid_of(rd), nil) })
-      let start_turn = fn(prompt_sid, text, sink) {
+  let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
-    // W15-fix4：sink 经镜像 actor 双写（acp_server + legacy ctl 总线），见
-    // acp_event_mirror_loop。
-    let _ = send(acp_mirror, MirrorSink(sink))
-    // D-10：本进程首次为该 sid 起 turn 时由 broker 调用的水合入口（见
-    // acp_turn_hydrate）。放 prompt 前完成，首请求就带旧历史。
     let hydrate = fn() { acp_turn_hydrate(store_ref, sid_box, agent_pid, acp_registry,
-      prompt_sid, acp_mirror) }
+      prompt_sid, agent_pid) }
     acp_reuse_start_hydrated(acp_broker, deps.agent_deps_of_pid(agent_pid),
-      prompt_sid, expanded, acp_mirror, hydrate)
+      prompt_sid, expanded, sink, hydrate)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {
-    acp_real_enqueue_source(agent, acp_current_sid(sids), text, source)
+    acp_real_enqueue_source(agent, deps.sid_box_get(sid_box), text, source)
   }
   let set_model = fn(_id, value) {
     match acp_model_from_value(cfg, value) {
@@ -2712,6 +2671,11 @@ pub fn acp_runtime(rd, owner) {
   acp_runtime_bundle_rt(acp_runtime_with_registry(rd, owner))
 }
 
+fn start_bound_acp(rd, rt, conn, routed_wakes) {
+  let new_id = ctl.deps_id_source(deps.deps_of(rd))
+  acp_server.start_bound(rt, conn, deps.ctl_server_pid_of(rd), new_id, routed_wakes)
+}
+
 // `ai acp` 与 serve 同形制注册 run，再并行开 UDS ACP 入口；stdio 路径不动。
 fn acp_register_and_listen(rd) {
   let cdep = deps.deps_of(rd)
@@ -2733,7 +2697,7 @@ fn acp_register_and_listen(rd) {
       let bundle = acp_runtime_with_registry(rd, self())
       let rt = acp_runtime_bundle_rt(bundle)
       let acp_reg = acp_runtime_bundle_registry(bundle)
-      let acp_pid = acp_server.start(rt, hub.conn_of(h))
+      let acp_pid = start_bound_acp(rd, rt, hub.conn_of(h), true)
       // #544：同 serve_acp_socket —— legacy 事件接入 ACP live 面。
       let _ = deps.wire_acp_event_fanout(rd, acp_pid)
       let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
@@ -2758,7 +2722,7 @@ fn real_acp(args) {
             result.Ok(rd) -> {
         let socket_server = acp_register_and_listen(rd)
         let rt = acp_runtime(rd, self())
-        let _ = acp_server.start(rt, acp_io.start_conn())
+        let _ = start_bound_acp(rd, rt, acp_io.start_conn(), false)
         // 只等 owner 面的收口信号（stdio EOF → rt_shutdown → Closed；ctl stop → 'stopped）。
         // 通配 receive 会让任何误达消息（如 ctl 回执）提前触发进程退出。
         receive {
