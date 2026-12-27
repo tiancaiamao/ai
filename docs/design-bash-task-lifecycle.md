@@ -1,6 +1,6 @@
 # Session-owned tasks and asynchronous completion
 
-**Status:** Tool-batch durability is implemented in both runtimes. Go dogfood has managed execution and completion delivery; TinyActor has a private worker prototype but no live `bash` integration. No production rollout before TinyActor parity. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
+**Status:** Both runtimes persist complete tool batches before dispatch. Managed execution and completion delivery are available in Go dogfood and in the opt-in TinyActor preview. Normal builds still use direct `bash`; these previews do not enable production rollout. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
 
 ## Delivery phases
 
@@ -143,12 +143,11 @@ The identity `(session_id, task_id, terminal)` is stable across restarts. Notifi
 - A matching waiter claims delivery before an unsolicited notification. Other readers can query the same result. Release a claim on interruption. Do not create a second wake after normal delivery.
 - During streaming or parallel tool execution, defer injection until the complete tool batch is recorded and the next model request can safely include it. Never call the interrupting `Steer` path. Coalesce ready IDs, prefer pending user input and exclude concurrent idle compaction. If a turn ends first, atomically recheck the inbox before sleeping.
 - At idle, start one internal turn for the batch. In Go use a serialized entry point shared with prompt admission. In TA route via the current session's outer actor, not a stale worker PID. Keep exactly one external completion for each outer turn, not each tool step.
-- Confirm only after the event-bearing input is durable **and** the model has responded successfully. TinyActor binds task IDs to the event or wait result in WAL `message.metadata.taskCompletionIds`; this additive metadata is not model content. Go needs a writer acknowledgement, not queue admission. On model failure retry on the next valid request, reusing the event ID if visible and rebuilding from the record after compaction if necessary. Do not immediately self-retry a failed turn. A crash before receipt can repeat a notification; never repeat command execution to deliver it.
+- Confirm only after the event-bearing input is durable **and** the model has responded successfully. TinyActor binds task IDs to the event or wait result in WAL `message.metadata.taskCompletionIds`; this additive metadata is not model content. Go needs a writer acknowledgement, not queue admission. On model failure retry on the next valid request, reusing the event ID. TinyActor excludes persisted event inputs from automatic model history and rebuilds the current input from unacknowledged records, including after compaction. Do not immediately self-retry a failed turn. A crash before receipt can repeat a notification; never repeat command execution to deliver it.
 
 ## 6. ACP turn isolation and skill boundaries
 
-TinyActor's stdio and Unix socket ACP servers allocate the user turn ID in the same state transition that records the pending response. A queued prompt retains its own event sink; admitting another prompt cannot redirect the active turn's terminal event. The bridge exits after forwarding its terminal event. Wake completion routing is covered by injection tests; the live inbox is not connected in this slice.
-
+TinyActor's stdio and Unix socket ACP servers allocate the user turn ID in the same state transition that records the pending response. A queued prompt retains its event sink and connection owner. Only that connection may steer or cancel its active turn. The bridge exits after forwarding its terminal event. In preview the shared outer actor delivers completions with the session ID captured at wake admission.
 
 An autonomous wake must not settle an unrelated prompt, clear its pending slot or accept its cancellation. Use additive, negotiated `turn_id` and origin (`user` or `task_wake`) metadata on existing ACP messages. Correlate responses by connection and request, and observed completions by turn ID. Keep an unbound watch observational. Do not expose an autonomous `_turn_end` as the answer to a legacy waiter. Apply the same isolation to stdio and Unix sockets. Synchronous slash responses do not fabricate turns.
 

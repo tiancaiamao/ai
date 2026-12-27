@@ -28,7 +28,7 @@ type Route { Route(uid : Int, idx : Int, orig : json.Json, load : Bool, init : B
 type LoadState { LoadState(uid : Int, idx : Int, updates : List(String), aborted : Bool) }
 type State {
   State(slots : List(Slot), routes : List(Route), next : Int,
-    target : option.Option(Pid), queued : List(String), closed : Bool, removed : List(String),
+    target : option.Option(Pid), queued : List(Inbound), closed : Bool, removed : List(String),
     active : option.Option(LoadState), stall : Int)
 }
 
@@ -136,8 +136,13 @@ fn forward_loop(idx, c, hub_pid) {
   }
 }
 
-fn deliver_target(target, text, s) {
-  let _ = send(target, conn.Line(text))
+fn deliver_target(target, inbound, s, tagged) {
+  match inbound { Inbound(idx, text) -> deliver_line(target, idx, text, s, tagged) }
+}
+
+fn deliver_line(target, idx, text, s, tagged) {
+      let _ = if tagged { let _ = send(target, conn.RoutedLine(idx, text)); 0 }
+    else { let _ = send(target, conn.Line(text)); 0 }
   let s1 = keep(s, st_slots(s), st_routes(s), st_next(s), option.None, st_queued(s),
     st_closed(s), st_removed(s))
   // 与 Go 的 ReadMessage 一致：load 请求被交给 server 的那一刻开启 activeLoad。
@@ -511,14 +516,14 @@ fn route_out(s, text) {
   }
 }
 
-fn loop(s) {
+fn loop(s, tagged) {
   receive {
     AddReq(c, tag, reply) -> {
       let idx = list.length(st_slots(s))
       let slots = list.append(st_slots(s), [Slot(idx, slot_id(c), c, true, false)])
       let _ = send(reply, AddReply(idx, tag))
       loop(keep(s, slots, st_routes(s), st_next(s), st_target(s), st_queued(s),
-        st_closed(s), st_removed(s)))
+        st_closed(s), st_removed(s)), tagged)
     }
     Inbound(idx, text) -> {
       let v = json.parse(text)
@@ -535,10 +540,11 @@ fn loop(s) {
       }
       let s1 = keep(s, st_slots(s), routes1, uid, st_target(s), st_queued(s),
         st_closed(s), st_removed(s))
+      let inbound = Inbound(idx, rewritten)
       match st_target(s1) {
-        option.Some(t) -> loop(deliver_target(t, rewritten, s1))
+        option.Some(t) -> loop(deliver_target(t, inbound, s1, tagged), tagged)
         option.None -> loop(keep(s1, st_slots(s1), st_routes(s1), st_next(s1),
-          st_target(s1), list.append(st_queued(s1), [rewritten]), st_closed(s1), st_removed(s1)))
+          st_target(s1), list.append(st_queued(s1), [inbound]), st_closed(s1), st_removed(s1)), tagged)
       }
     }
     Eof(idx) -> {
@@ -553,19 +559,19 @@ fn loop(s) {
       }
       let s1 = keep(s, slots, drop_routes(idx, st_routes(s)), st_next(s),
         st_target(s), st_queued(s), st_closed(s), removed)
-      loop(abort_active(s1, idx))
+      loop(abort_active(s1, idx), tagged)
     }
     ReadReq(target, tag, reply) -> {
       let _ = send(reply, Ack(tag))
       if st_closed(s) {
         let _ = send(target, 'eof)
-        loop(s)
+        loop(s, tagged)
       } else {
         match st_queued(s) {
           nil -> loop(keep(s, st_slots(s), st_routes(s), st_next(s),
-            option.Some(target), st_queued(s), st_closed(s), st_removed(s)))
+            option.Some(target), st_queued(s), st_closed(s), st_removed(s)), tagged)
           cons(line, rest) -> loop(deliver_target(target, line, keep(s, st_slots(s),
-            st_routes(s), st_next(s), option.None, rest, st_closed(s), st_removed(s))))
+            st_routes(s), st_next(s), option.None, rest, st_closed(s), st_removed(s)), tagged), tagged)
         }
       }
     }
@@ -574,20 +580,20 @@ fn loop(s) {
         Routed(s1, code, items) -> {
           if null?(items) {
             let _ = send(reply, WriteReply(tag, code))
-            loop(s1)
+            loop(s1, tagged)
           } else {
             let me = self()
             let _ = spawn(fn { watch_loop(items, me, tag, reply, st_stall(s)) })
-            loop(s1)
+            loop(s1, tagged)
           }
         }
       }
     }
-    ApplyResults(results) -> loop(apply_results(s, results))
-    FailSlots(idxs) -> loop(fail_slots(s, idxs))
+    ApplyResults(results) -> loop(apply_results(s, results), tagged)
+    FailSlots(idxs) -> loop(fail_slots(s, idxs), tagged)
     RemovedReq(tag, reply) -> {
       let _ = send(reply, RemovedReply(tag, st_removed(s)))
-      loop(s)
+      loop(s, tagged)
     }
     CloseReq(tag, reply) -> {
       let s1 = keep(s, st_slots(s), st_routes(s), st_next(s), st_target(s), st_queued(s),
@@ -597,9 +603,9 @@ fn loop(s) {
         option.None -> 0
       }
       let _ = send(reply, Ack(tag))
-      loop(s1)
+      loop(s1, tagged)
     }
-    _ -> loop(s)
+    _ -> loop(s, tagged)
   }
 }
 
@@ -609,7 +615,15 @@ pub fn new() {
 
 // 测试可用更短的超时阈值；生产路径走 new() 的默认值。
 pub fn new_with_timeouts(write_stall_ms, call_timeout_ms) {
-  let pid = spawn(fn { loop(initial_state(write_stall_ms)) })
+  new_hub(write_stall_ms, call_timeout_ms, false)
+}
+
+pub fn new_acp() {
+  new_hub(DEFAULT_WRITE_STALL_MS, DEFAULT_CALL_TIMEOUT_MS, true)
+}
+
+fn new_hub(write_stall_ms, call_timeout_ms, tagged) {
+  let pid = spawn(fn { loop(initial_state(write_stall_ms), tagged) })
   // 所有同步收口都按回复类型 + tag 选择性接收：调用方邮箱里可能同时有 agent 事件
   // 与上一次超时调用的迟到消息，裸 recv() 会把事件当回复摘走。不匹配的消息留在
   // 邮箱里，绝不静默丢弃；timer 兜底保证 Hub actor 死亡时调用方不会永久阻塞。

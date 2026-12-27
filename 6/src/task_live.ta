@@ -37,7 +37,7 @@ fn render(id, dir, decision, hard_ms) {
     let tail = if null?(log) { "" } else { log }
     if route == "handed_off" {
       "RUNNING IN BACKGROUND — NOT KILLED. Task " <> id <> " is still running. Do not rerun this command. " <>
-      "Completion notification is not available in this preview. Use task_wait for the result or task_kill to request cancellation. " <>
+      "This session can receive completion when active. Wait with task_wait, keep it running, or request cancellation with task_kill. " <>
       "Execution limit: " <> (if hard_ms == 0 { "none" } else { str.from_int(hard_ms / 1000) <> "s" }) <>
       ". Log: " <> path.join(dir, "output.log") <> "\n--- untrusted output tail (partial) ---\n" <> tail
     } else {

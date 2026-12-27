@@ -1995,6 +1995,8 @@ fn run_task_delivery_proof() {
   let _ = actor.end_turn(store)
   let resumed = lazy_store("/test", "/repo", "delivery", ff, "resumed-")
   let unlocked = actor.paired_task_calls(resumed, "delivery", ["a"])
+  let stale_wake = actor.begin_current_turn(resumed, "old-session")
+  let current_after_wake = js(json.object_get(actor.replay(resumed), "header"), "id", "")
   let _ = actor.activate(resumed, "delivery", true)
   let paired = actor.paired_task_calls(resumed, "delivery", ["b", "other", "a"])
   let stale = actor.paired_task_calls(resumed, "old-session", ["a"])
@@ -2006,6 +2008,8 @@ fn run_task_delivery_proof() {
   let _ = actor.end_turn(resumed)
   harness.expect_bool(str.concat(id, " compaction committed"), reply_seq(compacted) > 0, true) +
   harness.expect_str(str.concat(id, " partial"), delivery_calls(partial), "") +
+  harness.expect_bool(str.concat(id, " stale wake cannot switch or hold session"),
+    (match stale_wake { actor.Error("stale", _) -> true; _ -> false }) && current_after_wake == "delivery" && !result.is_err(paired), true) +
   harness.expect_str(str.concat(id, " compacted"), delivery_calls(paired), "b,a") +
   harness.expect_bool(str.concat(id, " unlocked"), result.is_err(unlocked), true) +
   harness.expect_bool(str.concat(id, " stale session"), result.is_err(stale), true) +

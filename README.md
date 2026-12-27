@@ -171,7 +171,9 @@ Config file: `~/.ai/config.json`
 
 An isolated [Go dogfood build](pkg/tasks/README.md) also provides session-owned
 shell tasks, explicit wait/cancel controls, and completion notifications.
-Normal builds retain direct `bash`; TinyActor parity is required before rollout.
+Normal builds retain direct `bash`. TinyActor has the same opt-in workflow in
+its [managed shell preview](6/docs/modules/03-tools.md#6-行为规则); neither
+preview enables production rollout.
 
 ## Skills System
 

@@ -12,7 +12,7 @@
 `acp/bound-prompt`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；每个外部 prompt 应持有独立桥和绑定 ID，交错投递的事件保留原 ID。`tests/acp_bound_prompt_test.ta` 验证桥的生命周期和事件隔离。
 
 
-`acp/wake-isolation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；桥接 wake 的终态不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态亦不得结束绑定 turn；匹配 ID 的用户终态仍须正常完成。内联于 `tests/acp_server_test.ta`，无归一化。此为注入桥接测试，不代表真实 inbox 已接入。
+`acp/wake-isolation`、`acp/wake-negotiation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；唤醒仅向协商客户端发独立终态，使用准入时的 session ID；旧桥接 wake 不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态同样不得结束绑定 turn。内联于 `tests/acp_server_test.ta`，无归一化。此为注入测试；真实链路见 `acp/task-wake-live`。
 
 `acp/queued-prompt-sinks`（规格推导，设计 §6）：同一个真实外层 actor 在首轮流被阻塞时准入第二个 prompt，两个独立 sink 各收到自己的一个 `TurnEnd`；内联 `tests/acp_wiring_test.ta`，无归一化。
 
@@ -3567,6 +3567,15 @@ sleep 25, seq 5)`、`ToolEnd(seq 6)`、`TextDelta("sleep finished", seq 7)`、
 `real_serve_started`：`inspect.serve_unix(...)`，best-effort——开失败不阻塞 serve。
 观测入口：`tinyactor attach <run-dir>/inspect.sock ps|where|mem|vm|flame`。
 原版（Go）无此通道（Go 侧无对应物），属 TA 专属能力增量，不是行为等价项；
+Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
+`feat/inspect@0a00cbe`（inspect 合入上游 main 后应改指 main）。
+
+实测向量：serve 起来后 `ls ~/.ai/runs/<id>/` 可见 `inspect.sock`；
+`tinyactor attach ... ps` 列出全部 actor（39 procs，wait_recv 态、mbox 0）；
+`vm` 返回 active_procs/nworkers/rq_count；`mem --top 3` 返回 peak RSS +
+arena sum + top actors；`where 7` 返回栈帧 `deps.prefix_freeze_loop`（D11
+prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace 反推的路径从此可直视）。
+��
 Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
 `feat/inspect@0a00cbe`（inspect 合入上游 main 后应改指 main）。
 

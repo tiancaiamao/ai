@@ -111,4 +111,6 @@ pub fn with_task_inbox(deps, inbox) {
 }
 
 // 空实现用于不落盘的 loop harness。
-pub fn no_turn_journal(_sid, _begin) { result.Ok(json.JNull) }
+pub type JournalAction { BeginPrompt; BeginWake; EndTurn }
+
+pub fn no_turn_journal(_sid, _action) { result.Ok(json.JNull) }

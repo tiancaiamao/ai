@@ -53,7 +53,8 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 
 - stdio 与 Unix socket 各有 ACP server actor；每个 actor 独占当前 `sessionId`、活动 prompt 的 request ID 与延迟 follow-up 队列。Unix Hub 按连接路由响应。
 - 生产入口在启动 prompt 的同一状态转换内绑定 turn ID 与响应槽。排队 prompt 保留独立 sink；只有匹配 ID 的用户终态可结束该槽。忙时 `session/load` 仍拒绝；`steer` 取消活动回合并优先启动替代回合，不占原请求的响应槽。
-- `initialize.params._meta.turn_correlation: true` 仅为该连接启用 `_task_wake_end`；该更新不会结束用户 prompt。此切片仅注入验证 wake，尚未接入真实 inbox。
+- `initialize.params._meta.turn_correlation: true` 仅为该连接启用 `_task_wake_end`。预览中 stdio、Unix 和 legacy 共用外层 agent；唤醒终态使用准入时的 sid，不结束用户 prompt，也不广播给未协商连接。
+- Unix Hub 提供可信连接编号，排队 prompt 保留原编号；只有活动请求的连接能取消或 `/abort`。其他连接的 `steer` 按普通 follow-up 排队。
 - 所有 stdout 写入经单一 `write_line` 串行；事件从 agent 回流到 `session/update` 的映射由注入的 emitter 调用 actor，不跨 actor 直接改状态。
 - stdin EOF 由最外层 IO adapter 转成 actor 消息：清 pending、通知 Runtime 关闭、退出。
 

@@ -2,6 +2,8 @@
 import "ai6:modules/session/actor" as session
 import "ai6:modules/agent/types" as agent_types
 import "ai6:modules/tools/task_launch" as tasks
+import "tinyactor:lib/down" as down
+import "tinyactor:lib/time" as time
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/result" as result
@@ -69,4 +71,52 @@ fn write_receipts(root, ids, input, response) {
       result.Ok(_) -> write_receipts(root, rest, input, response)
     }
   }
+}
+
+// 磁盘扫描只产生提示；外层拿到当前 sid 的 turn 锁才验证 WAL 和收据。
+pub fn watch(active_sid, root_for_sid, hint) {
+  let _ = time.sleep(250)
+  let sid = active_sid()
+  let _ = if sid == "" { 0 } else {
+    match tasks.handed_off_terminal(root_for_sid(sid)) {
+      result.Ok(rows) -> if null?(rows) { 0 } else { hint(sid) }
+      result.Err(_) -> 0
+    }
+  }
+  watch(active_sid, root_for_sid, hint)
+}
+
+type WakeSink { WakeSink(pid : Pid, ref) }
+type AddWakeSink { AddWakeSink(pid : Pid) }
+
+fn fanout(sinks) {
+  receive {
+    AddWakeSink(pid) -> fanout(cons(WakeSink(pid, monitor(pid)), sinks))
+    down.Down(ref, _, _) -> fanout(list.filter(fn(s) { match s { WakeSink(_, r) -> r != ref } }, sinks))
+    agent_types.TaskWakeFinished(sid, id, reason) -> {
+      let _ = list.each(fn(s) {
+        match s {
+          WakeSink(pid, _) -> {
+            let _ = send(pid, agent_types.TaskWakeFinished(sid, id, reason))
+            0
+          }
+        }
+      }, sinks)
+      fanout(sinks)
+    }
+  }
+}
+
+pub fn wake_sinks() { spawn(fn { fanout(nil) }) }
+pub fn add_wake_sink(owner, pid) { let _ = send(owner, AddWakeSink(pid)); 0 }
+
+pub fn wake_bridge(owner, sid, id) {
+  spawn(fn {
+    receive {
+      agent_types.TurnEventValue(agent_types.TurnEnd(reason)) -> {
+        let _ = send(owner, agent_types.TaskWakeFinished(sid, id, reason))
+        0
+      }
+    }
+  })
 }
