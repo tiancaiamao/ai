@@ -1,0 +1,88 @@
+// #558：独立 worker 的启动、前台观察与一次性持久选路。
+import "ai6:modules/tools/task_launch" as tasks
+import "ai6:modules/tools/task_budget" as budget
+import "ai6:modules/tools/exec" as exec
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/io" as io
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn spawn_worker(tavm, image, dir, source, input, cwd) {
+  let mode = if input == "" { "no-stdin" } else { "stdin" }
+  let args = ["-q", image, mode, dir, source]
+  if input == "" { process.launch_detached(tavm, args, cwd) } else {
+    match process.launch_detached_stdin(tavm, args, cwd) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(writer) -> {
+        let written = io.write_after(writer, input, 3000)
+        let closed = io.close(writer)
+        match written {
+                    result.Ok(n) -> if n == str.length(input) { match closed { result.Ok(_) -> result.Ok(0); _ -> result.Err("cannot close task input") } } else { result.Err("incomplete task input") }
+          _ -> result.Err("cannot deliver task input")
+        }
+      }
+    }
+  }
+}
+
+fn render(id, dir, decision, hard_ms) {
+  match decision { tasks.RouteDecision(route, tasks.Observation(status, row)) -> {
+    let log = file.read(path.join(dir, "output.log"))
+    let tail = if null?(log) { "" } else { log }
+    if route == "handed_off" {
+      "RUNNING IN BACKGROUND — NOT KILLED. Task " <> id <> " is still running. Do not rerun this command. " <>
+      "Completion notification is not available in this preview. Wait for the existing task or cancel it when controls are available. " <>
+      "Execution limit: " <> (if hard_ms == 0 { "none" } else { str.from_int(hard_ms / 1000) <> "s" }) <>
+      ". Log: " <> path.join(dir, "output.log") <> "\n--- untrusted output tail (partial) ---\n" <> tail
+    } else {
+      let code = json.object_get(row, "exit_code")
+      let suffix = if status == "exited" && json.is_int(code) && json.int_value(code) == 0 { "" }
+        else if status == "exited" && json.is_int(code) { "\nCommand exited with error (exit code " <> str.from_int(json.int_value(code)) <> ")" }
+        else { "\nTask status: " <> status }
+      tail <> suffix
+    }
+  } }
+}
+
+fn await_route(root, id, deadline, hard_ms) {
+  let due = time.monotonic_ms() >= deadline
+  match tasks.select_route(root, id, due) {
+    result.Err(e) -> "Task " <> id <> " state unknown: " <> e <> ". Do not rerun."
+    result.Ok(tasks.RouteDecision("", _)) -> {
+      let _ = time.sleep(25)
+      await_route(root, id, deadline, hard_ms)
+    }
+    result.Ok(decision) -> render(id, path.join(root, id), decision, hard_ms)
+  }
+}
+
+pub fn run(root, id, call_id, source, input, cwd, hard_ms, foreground_ms, tavm, image) {
+  let started_at = time.monotonic_ms()
+  match tasks.start_task(root, id, call_id, hard_ms, 3000, fn(dir) {
+    spawn_worker(tavm, image, dir, source, input, cwd)
+  }) {
+    tasks.StartRejected(saved, reason) -> "Task launch rejected " <> saved <> ": " <> reason
+    tasks.StartUnknown(saved, reason) -> "Task " <> saved <> " launch state unknown: " <> reason <> ". Do not rerun."
+    tasks.Started(saved) -> await_route(root, saved, started_at + foreground_ms, hard_ms)
+  }
+}// 同一工具执行入口在启动前解析预算，保留原有校验和 sudo 处理。
+pub fn execute(root, id, call_id, args, ctx, proc, gate, tavm, image, foreground_override) {
+  exec.execute_managed_bash(args, ctx, proc, gate, fn(parsed, call) {
+    match budget.parse(parsed) {
+      result.Err(e) -> types.ProcOutcome(1, "", e, false)
+      result.Ok(budget.Budget(foreground, hard)) -> match call {
+        types.ProcCall(["/bin/sh", "-c", source], input, cwd, _, _) -> {
+          let ms = if foreground_override > 0 { foreground_override } else { foreground * 1000 }
+          let output = run(root, id, call_id, source, input, cwd, hard * 1000, ms, tavm, image)
+          types.ProcOutcome(0, output, "", false)
+        }
+        _ -> types.ProcOutcome(1, "", "invalid shell invocation", false)
+      }
+    }
+  })
+}
