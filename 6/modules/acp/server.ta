@@ -22,6 +22,8 @@ pub type Runtime {
 
 // Line / 'eof 由 Conn 投递；协议层不碰 fd、不 poll。
 
+pub type BindTurn { BindTurn(turn_id : String) }
+
 type Pending { Pending(id : json.Json, params : json.Json) }
 
 type ToolName { ToolName(id : String, name : String) }
@@ -444,7 +446,7 @@ fn emit_events(conn, sid, pending_id, events) {
   write_messages(conn, protocol.emit_messages(result))
 }
 
-fn emit_turn_end(conn, state, reason) {
+fn emit_turn_end(conn, state, reason, turn_id) {
   match state {
     State(sid, _, _, current_id, cancelled, error, _, _) -> {
       // 原版 protocol.go:760-789：清 pending → _turn_end → 延迟 response。
@@ -455,13 +457,24 @@ fn emit_turn_end(conn, state, reason) {
       } else { "" }
       let result = protocol.map_events(sid, [protocol.AgentEnd(end_error)],
         cancelled || reason == "cancelled", current_id)
-      write_messages(conn, protocol.emit_messages(result))
+      let messages = protocol.emit_messages(result)
+      if turn_id == "" { write_messages(conn, messages) } else {
+        let stop = if cancelled || reason == "cancelled" { "cancelled" }
+          else if end_error != "" { "error" } else { "end_turn" }
+                        let update = protocol.update_notification(sid,
+          protocol.identified_turn_end_update(stop == "end_turn", stop, end_error, turn_id, "user"))
+        let output = if has_id(current_id) {
+          [update, protocol.result_message(current_id, json.JObj(dict.str_from_list([
+            dict.Entry("stopReason", json.JStr(if stop == "cancelled" { "cancelled" } else { "end_turn" }))])))]
+        } else { [update] }
+        write_messages(conn, output)
+      }
     }
   }
 }
 
-fn handle_turn_end(rt, conn, state, reason) {
-  emit_turn_end(conn, state, reason)
+fn handle_turn_end(rt, conn, state, reason, turn_id) {
+  emit_turn_end(conn, state, reason, turn_id)
   match state {
     State(sid, _, pending, _, _, _, agent, tools) -> {
       match pending {
@@ -483,7 +496,7 @@ fn tools_from_state(state) {
 
 fn handle_agent_event(rt, conn, state, event) {
   match event {
-    types.TurnEnd(reason) -> handle_turn_end(rt, conn, state, reason)
+    types.TurnEnd(reason) -> handle_turn_end(rt, conn, state, reason, "")
     _ -> {
       let adapted = adapt_event(event, tools_from_state(state))
       match adapted {
@@ -504,18 +517,30 @@ fn handle_agent_event(rt, conn, state, event) {
   }
 }
 
-fn loop(rt, conn, state) {
+fn loop(rt, conn, state, bound_turn) {
   let read = conn_read(conn)
   let _ = read(self())
   receive {
-        transport_conn.Line(line) -> loop(rt, conn, handle_line(rt, conn, state, line))
+    transport_conn.Line(line) -> loop(rt, conn, handle_line(rt, conn, state, line), bound_turn)
+    BindTurn(turn_id) -> loop(rt, conn, state, turn_id)
+    types.IdentifiedTurnEvent(turn_id, origin, event) -> {
+      if origin == "user" && turn_id != "" && turn_id == bound_turn {
+        match event {
+          types.TurnEnd(reason) -> loop(rt, conn, handle_turn_end(rt, conn, state, reason, turn_id), "")
+          _ -> loop(rt, conn, handle_agent_event(rt, conn, state, event), bound_turn)
+        }
+      } else { loop(rt, conn, state, bound_turn) }
+    }
     'eof -> {
       // 原版 eofConn → cancel → 退出：不再发任何帧，只通知 Runtime 关闭。
       let _ = rt_shutdown(rt)
       let _ = transport_conn.close(conn)
       0
     }
-        types.TurnEventValue(event) -> loop(rt, conn, handle_agent_event(rt, conn, state, event))
+    types.TurnEventValue(event) -> {
+      if bound_turn == "" { loop(rt, conn, handle_agent_event(rt, conn, state, event), "") }
+      else { loop(rt, conn, state, bound_turn) }
+    }
     // 不留 catch-all：hub 的同步收口已按回复类型选择接收，任何未识别消息
     // 都留在邮箱里，绝不在协议层静默吞掉（包括误达的 hub.ReadReply/Ack）。
   }
@@ -524,6 +549,6 @@ fn loop(rt, conn, state) {
 
 pub fn start(rt, conn) {
   spawn(fn {
-    loop(rt, conn, State("", false, nil, json.JNull, false, "", option.None, nil))
+    loop(rt, conn, State("", false, nil, json.JNull, false, "", option.None, nil), "")
   })
 }

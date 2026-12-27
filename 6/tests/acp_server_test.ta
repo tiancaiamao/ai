@@ -5,6 +5,8 @@
 
 import "ai6:modules/acp/protocol" as acp
 import "ai6:modules/acp/server" as server
+import "ai6:modules/acp/turn_bridge" as bridge
+import "ai6:modules/ctl/server" as ctl_server
 import "ai6:modules/agent/types" as types
 import "ai6:modules/transport/conn" as transport_conn
 import "ai6:tests/harness" as harness
@@ -740,8 +742,60 @@ fn run_context_usage_update() {
   f1 + f2
 }
 
+fn bridge_ctl(observer) {
+  receive {
+    ctl_server.ServerEvent(event, reply) -> {
+      let _ = send(reply, ctl_server.ServerAck(0))
+      let _ = send(observer, types.TurnEventValue(event))
+      bridge_ctl(observer)
+    }
+    'probe -> { let _ = send(observer, 'probed); bridge_ctl(observer) }
+  }
+}
+
+fn run_wake_isolation() {
+
+  let id = "acp/wake-isolation"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "user prompt"))
+  let _ = msgs(fx, 3)
+  let bridge_failure = match fx {
+    Fixture(_, _, pid) -> {
+      let observer = self()
+      let ctl = spawn(fn { bridge_ctl(observer) })
+      let wake = bridge.start(pid, ctl, "wake-1", "task_wake")
+      let _ = send(pid, server.BindTurn("user-1"))
+      let _ = send(pid, types.IdentifiedTurnEvent("other", "user", types.TurnEnd("done")))
+      let _ = send(pid, types.TurnEventValue(types.TurnEnd("done")))
+      let _ = send(wake, types.TurnEventValue(types.TurnEnd("done")))
+      let _ = send(wake, bridge.Barrier(observer))
+      receive { bridge.BarrierAck -> 0 }
+      let _ = send(ctl, 'probe)
+      let legacy = receive {
+        types.TurnEventValue(_) -> { let _ = recv(); true }
+        'probed -> false
+      }
+      harness.expect_bool(lab(id, "wake not forwarded to legacy"), legacy, false)
+    }
+  }
+  let _ = recv_after(50)
+  let before = writes_now(fx)
+  let f1 = harness.expect_int(lab(id, "wake and unrelated ends cannot answer"), list.length(before), 3)
+  match fx {
+    Fixture(_, _, pid) -> {
+      let _ = send(pid, types.IdentifiedTurnEvent("user-1", "user", types.TurnEnd("done")))
+      0
+    }
+  }
+  let after = msgs(fx, 5)
+  bridge_failure + f1 + harness.expect_bool(lab(id, "identified user prompt still completes"),
+    variant(list.nth(after, 3)) == "_turn_end" && is_response(list.nth(after, 4)) &&
+    js(jobj(update(list.nth(after, 3)), "_meta"), "turn_id", "") == "user-1", true)
+}
+
 pub fn run_all() {
-  run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
+  run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }
