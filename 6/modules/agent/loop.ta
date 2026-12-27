@@ -49,10 +49,7 @@ type AgentControl {
   // W13-M：装配层切模型后投递活跃 deps；对齐原版 GetModel() 逐请求回读语义
   // （pkg/agent/loop.go:32 每次请求前取模型），消除 actor spawn 时的模型快照。
   DepsSet(next : types.Deps)
-  // W15-fix4：常驻 agent 复用时投递本 turn 的事件 sink。sink 原固化在 spawn 时的
-  // OuterState；reuse 分支（try_prompt_if_idle_timed）不经过 run_turn，sink 永远停
-  // 在首轮创建者手上，后续发起方（如事件镜像 actor）收不到任何 TurnEvent。
-  SinkSet(next : Pid)
+  EnqueueTo(p : types.Prompt, sink : Pid)
   MetaAsk(reply : Pid)
   // W6-FINAL/F1：测试观测点，只读外层持有的消息（隐藏标记保留）。
   MessagesAsk(reply : Pid)
@@ -83,14 +80,18 @@ type ProbeDone { ProbeDone(result : ProbeOutcome) }
 // start/duration 走注入时钟，message 是 prompt 原文。
 type PromptTrace {
   PromptTrace(span : String, agentSpan : String, loopSpan : String,
-    start : String, message : String, turnCount : Int)
+    start : String, message : String, turnCount : Int, sink : Pid)
   TaskWakeTrace(sink : Pid)
 }
 
-fn empty_prompt_trace() { PromptTrace("", "", "", "", "", 0) }
+fn empty_prompt_trace() { PromptTrace("", "", "", "", "", 0, self()) }
+
+type QueuedPrompt { QueuedPrompt(prompt : types.Prompt, sink : Pid) }
+
+fn queued_text(item) { match item { QueuedPrompt(p, _) -> prompt_text(p) } }
 
 type OuterState {
-  OuterState(deps, sink, queue : List(types.Prompt), cancelled : Bool,
+  OuterState(deps, sink, queue : List(QueuedPrompt), cancelled : Bool,
     running : Bool, inner : Pid, streams : List(Pid), tools : List(Pid),
     messages : List(llm.Message), seq : Int, traceId : String,
     turnSpan : String, recovered : Bool, hydrated : Bool,
@@ -185,32 +186,32 @@ fn session_id(st) {
 // spanId 全部由外层构造；duration 只在 span E 补，字段顺序由 dict 归一化。
 fn prompt_fields(pt) {
   match pt {
-    PromptTrace(_, _, _, _, message, _) ->
+    PromptTrace(_, _, _, _, message, _, _) ->
       dict.str_from_list([dict.Entry("message", json.JStr(message))])
     TaskWakeTrace(_) -> dict.str_new()
   }
 }
 
 fn prompt_span(pt) {
-  match pt { PromptTrace(span, _, _, _, _, _) -> span
+  match pt { PromptTrace(span, _, _, _, _, _, _) -> span
     TaskWakeTrace(_) -> ""
   }
 }
 
 fn agent_span(pt) {
-  match pt { PromptTrace(_, agent, _, _, _, _) -> agent
+  match pt { PromptTrace(_, agent, _, _, _, _, _) -> agent
     TaskWakeTrace(_) -> ""
   }
 }
 
 fn loop_span(pt) {
-  match pt { PromptTrace(_, _, loop, _, _, _) -> loop
+  match pt { PromptTrace(_, _, loop, _, _, _, _) -> loop
     TaskWakeTrace(_) -> ""
   }
 }
 
 fn prompt_start(pt) {
-  match pt { PromptTrace(_, _, _, start, _, _) -> start
+  match pt { PromptTrace(_, _, _, start, _, _, _) -> start
     TaskWakeTrace(_) -> ""
   }
 }
@@ -220,13 +221,13 @@ fn prompt_duration(pt, now) {
 }
 
 fn prompt_message(pt) {
-  match pt { PromptTrace(_, _, _, _, message, _) -> message
+  match pt { PromptTrace(_, _, _, _, message, _, _) -> message
     TaskWakeTrace(_) -> ""
   }
 }
 
 fn turn_count(pt) {
-  match pt { PromptTrace(_, _, _, _, _, count) -> count
+  match pt { PromptTrace(_, _, _, _, _, count, _) -> count
     TaskWakeTrace(_) -> 0
   }
 }
@@ -868,15 +869,6 @@ fn os_set_prompt_trace(st, pt) {
 }
 
 // W13-M：只换 deps（模型/派生字段），不动会话状态（messages/queue/cancel 语义）。
-fn os_set_sink(st, next) {
-  match st {
-    OuterState(deps, _, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
-      OuterState(deps, next, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
-  }
-}
-
 fn os_set_deps(st, next) {
   match st {
     OuterState(_, sink, queue, cancelled, running, inner, streams, tools,
@@ -2318,11 +2310,11 @@ fn runtime_state_snapshot(deps) {
 }
 
 // 外层 actor：写 user WAL、发 TurnStart、启动内层；内层返回后发唯一 TurnEnd。
-fn outer_start(st: OuterState, p) {
+fn outer_start(st: OuterState, p, sink) {
   let sessionId = match p { types.Prompt(sid, _, _, _, _) -> sid }
   match begin_outer_turn(st, sessionId) {
-    result.Err(detail) -> outer_start_error(st, detail)
-    result.Ok(fresh) -> outer_start_locked(fresh, p, sessionId, prompt_text(p))
+    result.Err(detail) -> outer_start_error(st, sink, detail)
+    result.Ok(fresh) -> outer_start_locked(fresh, p, sessionId, prompt_text(p), sink)
   }
 }
 
@@ -2350,17 +2342,15 @@ fn begin_outer_turn(st, sessionId) {
   }
 }
 
-fn outer_start_error(st, detail) {
-  let sink = os_sink(st)
+fn outer_start_error(st, sink, detail) {
   let _ = emit_to(sink, types.TurnStart)
   let _ = emit_to(sink, types.Error(str.concat("begin session turn: ", detail), ""))
   let _ = emit_to(sink, types.TurnEnd("error"))
   st
 }
 
-fn outer_start_locked(st, p, sessionId, text) {
+fn outer_start_locked(st, p, sessionId, text, sink) {
   let deps = os_deps(st)
-  let sink = os_sink(st)
   let snapshot = runtime_state_snapshot(deps)
   let fresh = str.length(snapshot) > 0 &&
     snapshot != deps_runtime_state_lookup(deps)()
@@ -2372,7 +2362,7 @@ fn outer_start_locked(st, p, sessionId, text) {
   let agentSpan = new_id()
   let loopSpan = new_id()
   let promptTrace = PromptTrace(promptSpan, agentSpan, loopSpan, deps_now(deps)(),
-    text, list.length(list.append(os_messages(st), runtimeMsgs)))
+    text, list.length(list.append(os_messages(st), runtimeMsgs)), sink)
   emit_prompt_begin_trace(deps, sessionId, promptTrace)
   emit_agent_start_trace(deps, sessionId, promptTrace)
   emit_event_loop_begin_trace(deps, sessionId, promptTrace)
@@ -2457,7 +2447,7 @@ fn outer_next(st, result, seq) {
   let idle = os_set_prompt_trace(os_idle(st, result, seq), empty_prompt_trace())
   match os_queue(st) {
     nil -> outer_loop(idle)
-    cons(p, rest) -> outer_loop(outer_start(os_set_queue(idle, rest), p))
+    cons(QueuedPrompt(p, sink), rest) -> outer_loop(outer_start(os_set_queue(idle, rest), p, sink))
   }
 }
 
@@ -2479,15 +2469,25 @@ fn cancel_inner(st, synthetic : Bool, source : String) {
   } else { st }
 }
 
-fn steer_inner(st, p) {
+fn steer_inner(st, p, sink) {
   let cancelled = match os_prompt_trace(st) {
     TaskWakeTrace(_) -> st
     _ -> cancel_inner(st, true, prompt_source(p))
   }
   if os_running(cancelled) {
-    os_set_queue(cancelled, cons(p, os_queue(cancelled)))
+    os_set_queue(cancelled, cons(QueuedPrompt(p, sink), os_queue(cancelled)))
   } else {
-    outer_start(cancelled, p)
+    outer_start(cancelled, p, sink)
+  }
+}
+
+fn enqueue_outer(st, p, sink) {
+  if prompt_source(p) == "steer" {
+    steer_inner(st, p, sink)
+  } else if os_running(st) {
+    os_set_queue(st, list.append(os_queue(st), [QueuedPrompt(p, sink)]))
+  } else {
+    outer_start(st, p, sink)
   }
 }
 
@@ -2524,24 +2524,17 @@ fn outer_loop(st: OuterState) {
                     os_trace_id(st), os_turn_span(st), os_recovered(st), true, hydrated))
       }
     }
-    types.EnqueueAgent(p) -> {
-      if prompt_source(p) == "steer" {
-        outer_loop(steer_inner(st, p))
-      } else if os_running(st) {
-        outer_loop(os_set_queue(st, list.append(os_queue(st), cons(p, nil))))
-      } else {
-        outer_loop(outer_start(st, p))
-      }
-    }
-        types.SteerAgent(p) -> outer_loop(steer_inner(st, p))
-        // W4-3：空闲且无排队才接受 prompt；忙时拒绝，由调用方排队到同一 actor。
+    types.EnqueueAgent(p) -> outer_loop(enqueue_outer(st, p, os_sink(st)))
+    EnqueueTo(p, sink) -> outer_loop(enqueue_outer(st, p, sink))
+    types.SteerAgent(p) -> outer_loop(steer_inner(st, p, os_sink(st)))
+    // 空闲且无排队才接受探测，拒绝时不改状态。
     types.TryPromptAgent(p, reply, token) -> {
       if os_running(st) || null?(os_queue(st)) == false {
         let _ = send(reply, TimedPromptAccepted(token, false))
         outer_loop(st)
       } else {
         let _ = send(reply, TimedPromptAccepted(token, true))
-        outer_loop(outer_start(st, p))
+        outer_loop(outer_start(st, p, os_sink(st)))
       }
     }
         StreamReady(pid) -> {
@@ -2550,7 +2543,6 @@ fn outer_loop(st: OuterState) {
     }
     // W13-M：切模型后装配层投递新 deps；在途 turn 不中断，下一 turn 生效。
     DepsSet(next) -> outer_loop(os_set_deps(st, next))
-    SinkSet(next) -> outer_loop(os_set_sink(st, next))
     FingerprintUpdate(fp) -> outer_loop(os_set_fingerprint(st, option.Some(fp)))
     ToolReadyPid(pid) -> {
       if os_cancelled(st) { notify_cancel(pid) } else { 0 }
@@ -2588,7 +2580,7 @@ fn outer_loop(st: OuterState) {
           let _ = emit_to(sink, types.TurnEnd(reason))
           outer_next(st, result, result_seq(result))
         }
-        _ -> {
+        PromptTrace(_, _, _, _, _, _, sink) -> {
         let reason = result_reason(result)
         let seq = if reason == "max_turns" {
           append_wal_payload(os_deps(st), result_seq(result), "assistant",
@@ -2624,7 +2616,7 @@ fn outer_loop(st: OuterState) {
         emit_agent_end_trace(traceDeps, traceId, promptTrace, failed)
         emit_prompt_end_trace(traceDeps, traceId, promptTrace, now, failed)
         let _ = deps_turn_journal(traceDeps)(traceId, false)
-        emit_to(os_sink(st), types.TurnEnd(reason))
+        emit_to(sink, types.TurnEnd(reason))
         outer_next(st, result, seq)
         }
       } }
@@ -2645,7 +2637,7 @@ pub fn mirror_error(reason) {
 pub fn run_turn(req, deps, sink) -> Pid {
   spawn(fn {
     let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace())
-    outer_loop(outer_start(base, req))
+    outer_loop(outer_start(base, req, sink))
   })
 }
 
@@ -2660,18 +2652,18 @@ pub fn spawn_idle(deps, sink) -> Pid {
 // W13-M：给常驻 actor 更新 deps（模型切换）；不中断在途 turn，排队 prompt 用新 deps。
 pub fn update_deps(agent, d) { let _ = send(agent, DepsSet(d)); 0 }
 
-// W15-fix4：常驻 agent 复用前更新事件 sink（见 AgentControl.SinkSet）。
-pub fn update_sink(agent, sink) { let _ = send(agent, SinkSet(sink)); 0 }
+// 本次 prompt 与其事件 sink 一起入队，不改正在运行的回合。
+pub fn enqueue_to(agent, p, sink) { let _ = send(agent, EnqueueTo(p, sink)); 0 }
 
 // 机械保险：一次跑完 OuterState 全部 14 个字段的 getter 与最终值断言。
 // 该 probe 不覆盖每个 setter 路径；逐 setter 覆盖见 outer_state_setters_probe。
 pub fn outer_state_probe(deps, sink) -> String {
   let other = spawn(fn { 0 })
-  let q0 = cons(types.Prompt("probe-sid", "q", "user", 0, "user"), nil)
+  let q0 = cons(QueuedPrompt(types.Prompt("probe-sid", "q", "user", 0, "user"), sink), nil)
   let base = OuterState(deps, sink, q0, false, false, other, nil, nil, nil,
     7, "old-trace", "old-span", false, false, nil, option.None, empty_prompt_trace())
   let s1 = os_set_queue(base,
-    cons(types.Prompt("probe-sid", "q2", "user", 0, "user"), nil))
+    cons(QueuedPrompt(types.Prompt("probe-sid", "q2", "user", 0, "user"), sink), nil))
   let s2 = os_set_cancelled(s1, true)
   let s3 = os_set_streams(s2, cons(other, nil))
   let s4 = os_set_tools(s3, cons(other, nil))
@@ -2689,7 +2681,7 @@ pub fn outer_state_probe(deps, sink) -> String {
   str.join([
     str.concat("deps=", deps_ok),
     str.concat("sink=", if pid_text(os_sink(s6)) == pid_text(sink) { "ok" } else { "bad" }),
-    str.concat("queue=", prompt_text(list.nth(os_queue(s6), 0))),
+    str.concat("queue=", queued_text(list.nth(os_queue(s6), 0))),
     str.concat("cancelled=", bool_text(os_cancelled(s6))),
     str.concat("running=", bool_text(os_running(s6))),
     str.concat("inner=", if pid_text(os_inner(s6)) == pid_text(other) { "ok" } else { "bad" }),
@@ -2718,7 +2710,7 @@ fn state_snapshot(st, sink, other) {
   str.join([
     str.concat("deps=", deps_ok),
     str.concat("sink=", sink_ok),
-    str.concat("queue=", prompt_text(list.nth(os_queue(st), 0))),
+    str.concat("queue=", queued_text(list.nth(os_queue(st), 0))),
     str.concat("cancelled=", bool_text(os_cancelled(st))),
     str.concat("running=", bool_text(os_running(st))),
     str.concat("inner=", inner_ok),
@@ -2736,8 +2728,8 @@ fn state_snapshot(st, sink, other) {
 
 pub fn outer_state_setters_probe(deps, sink) -> String {
   let other = spawn(fn { 0 })
-  let q0 = cons(types.Prompt("setter-q0", "q0", "user", 0, "user"), nil)
-  let q1 = cons(types.Prompt("setter-q1", "q1", "user", 0, "user"), nil)
+  let q0 = cons(QueuedPrompt(types.Prompt("setter-q0", "q0", "user", 0, "user"), sink), nil)
+  let q1 = cons(QueuedPrompt(types.Prompt("setter-q1", "q1", "user", 0, "user"), sink), nil)
   let msg0 = llm.Message("user", "setter-m0", "", nil, "")
   let msg1 = llm.Message("assistant", "setter-m1", "", nil, "")
   let meta0 = hydrate.Hydrated(llm.Message("toolResult", "setter-meta", "call-meta", nil, ""),

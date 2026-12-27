@@ -87,7 +87,7 @@ pub fn transport_of(rd) {
 }
 
 // W15-fix4：ACP turn 事件镜像需要 ctl server pid（ServerEvent 的唯一汇入点，
-// subscribe/broadcast 的数据源；见 main.ta acp_event_mirror_loop）。
+// subscribe/broadcast 的数据源；见 modules/acp/turn_bridge.ta）。
 pub fn ctl_server_pid_of(rd) {
   match rd { RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> server }
 }
@@ -1196,7 +1196,7 @@ fn deliver_event(srv, event) {
 // 除投递 ctl 总线外，若已登记 ACP server pid（SetEventAcp，serve/ai acp 启动 ACP
 // socket 后经 wire_acp_event_fanout 装配），同步转发一份——acp_server 经 hub 把
 // session/update 广播给所有已 attach 的连接（watch TUI 的 live 数据源）。
-// ACP 自身发起的 turn 不经 holder（W15-fix4 mirror 直投 acp_server + ctl），无双份。
+// ACP 自身发起的 turn 经独立桥直投 acp_server + ctl，不经 holder。
 fn forward_acp(acp, event) {
   if null?(acp) { 0 } else { let _ = send(acp, agent_types.TurnEventValue(event)); 0 }
 }

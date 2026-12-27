@@ -36,7 +36,7 @@ cat > "$WORK/home/.ai/models.json" <<JSON
 JSON
 
 cat > "$HELPER" <<'PY'
-import json, os, select, socket, subprocess, sys, threading, time
+import glob, json, os, select, socket, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 WORK, AI, PA, PB = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
@@ -106,13 +106,17 @@ def make_server(port, responses, logname):
 
 srv_a = make_server(PA, [
     {'text': 'M1-OK'},
-    {'text': 'SHOULD-NOT-ARRIVE'}
+    {'text': 'UDS-ACP'}
 ], 'llm-m1.jsonl')
 srv_b = make_server(PB, [
     {'text': 'calling read', 'calls': [{'id': 'c1', 'name': 'read',
       'arguments': {'path': 'marker.txt'}}]},
     {'text': 'DONE-ACP'},
-    {'text': 'SHOULD-NOT-ARRIVE', 'delay_ms': 4000}
+    {'text': 'SHOULD-NOT-ARRIVE', 'delay_ms': 4000},
+    {'text': 'QUEUED-ACP'},
+    {'text': 'SHOULD-NOT-ARRIVE', 'delay_ms': 4000},
+    {'text': 'STEER-ACP'},
+    {'text': 'UDS-ACP'}
 ], 'llm-m2.jsonl')
 open(os.path.join(WORK, 'marker.txt'), 'w', encoding='utf-8').write('ACP-MARKER\n')
 
@@ -172,6 +176,10 @@ with open(stderr_path, 'wb') as err:
                 out.append(u.get('sessionUpdate'))
         return out
 
+    def turn_ends(since=0):
+        updates = [(f.get('params') or {}).get('update') or {} for f in frames[since:]]
+        return [u.get('_meta', {}) for u in updates if u.get('sessionUpdate') == '_turn_end']
+
     def wait_llm(path, count, timeout=30):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -186,7 +194,8 @@ with open(stderr_path, 'wb') as err:
         return -1
 
     try:
-        send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}})
+        send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+              'params': {'_meta': {'turn_correlation': True}}})
         r = wait_response(1)
         check('initialize protocolVersion=1', r.get('result', {}).get('protocolVersion') == 1, r)
 
@@ -212,6 +221,9 @@ with open(stderr_path, 'wb') as err:
         check('prompt update sequence',
               all(x in vs for x in ['user_message_chunk', 'tool_call', 'tool_call_update',
                                     'agent_message_chunk', 'usage_update', '_turn_end']), vs)
+        first_end = turn_ends(mark)
+        check('first prompt terminal has identity', len(first_end) == 1
+              and first_end[0].get('origin') == 'user' and bool(first_end[0].get('turn_id')), first_end)
         check('fake LLM m2 received tool turn', wait_llm(os.path.join(EV, 'llm-m2.jsonl'), 2) == 2)
         check('fake LLM m1 untouched after switch', not os.path.exists(os.path.join(EV, 'llm-m1.jsonl')))
 
@@ -226,6 +238,10 @@ with open(stderr_path, 'wb') as err:
               'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': 'second prompt'}]}})
         r = wait_response(6)
         check('second prompt stopReason=end_turn', r.get('result', {}).get('stopReason') == 'end_turn', r)
+        second_end = turn_ends(mark)
+        check('second prompt has a distinct terminal identity', len(second_end) == 1
+              and second_end[0].get('origin') == 'user' and bool(second_end[0].get('turn_id'))
+              and second_end[0]['turn_id'] != first_end[0]['turn_id'], second_end)
         check('M1-OK from fake LLM m1', 'M1-OK' in json.dumps(frames[mark:], ensure_ascii=False))
         check('fake LLM m1 received one request', wait_llm(os.path.join(EV, 'llm-m1.jsonl'), 1) == 1)
 
@@ -237,9 +253,19 @@ with open(stderr_path, 'wb') as err:
         send({'jsonrpc': '2.0', 'id': 8, 'method': 'session/prompt',
               'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': 'cancel me'}]}})
         check('cancel turn LLM started', wait_llm(os.path.join(EV, 'llm-m2.jsonl'), 3) == 3)
+        send({'jsonrpc': '2.0', 'id': 12, 'method': 'session/prompt',
+              'params': {'sessionId': sid, 'streamingBehavior': 'followUp',
+                         'prompt': [{'type': 'text', 'text': 'queued while cancelling'}]}})
         send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': sid}})
         r = wait_response(8)
         check('cancel stopReason=cancelled', r.get('result', {}).get('stopReason') == 'cancelled', r)
+        queued = wait_response(12)
+        check('queued prompt completes independently', queued.get('result', {}).get('stopReason') == 'end_turn', queued)
+        ends = turn_ends(mark)
+        check('cancelled and queued prompts retain distinct terminal IDs', len(ends) == 2
+              and ends[0].get('reason') == 'cancelled' and ends[1].get('reason') == 'end_turn'
+              and bool(ends[0].get('turn_id')) and bool(ends[1].get('turn_id'))
+              and ends[0]['turn_id'] != ends[1]['turn_id'], ends)
         time.sleep(1)
         check('cancelled LLM text not emitted', 'SHOULD-NOT-ARRIVE' not in json.dumps(frames[mark:], ensure_ascii=False))
 
@@ -278,6 +304,70 @@ with open(stderr_path, 'wb') as err:
               'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': '   '}]}})
         r = wait_response(11)
         check('empty prompt -> -32602', r.get('error', {}).get('code') == -32602, r)
+
+        mark = len(frames)
+        send({'jsonrpc': '2.0', 'id': 13, 'method': 'session/prompt',
+              'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': 'steer me'}]}})
+        check('steer target LLM started', wait_llm(os.path.join(EV, 'llm-m2.jsonl'), 5) == 5)
+        send({'jsonrpc': '2.0', 'method': 'session/prompt',
+              'params': {'sessionId': sid, 'streamingBehavior': 'steer',
+                         'prompt': [{'type': 'text', 'text': 'steer replacement'}]}})
+        r = wait_response(13)
+        check('steer leaves original response on original request',
+              r.get('result', {}).get('stopReason') == 'cancelled', r)
+        until = time.monotonic() + 20
+        while len(turn_ends(mark)) < 2:
+            read_frame(max(0, until - time.monotonic()))
+        ends = turn_ends(mark)
+        check('steer runs replacement on a new bridge',
+              ends[1].get('reason') == 'end_turn' and bool(ends[1].get('turn_id'))
+              and ends[1]['turn_id'] != ends[0].get('turn_id')
+              and 'STEER-ACP' in json.dumps(frames[mark:]), ends)
+
+        # 另一连接复用原始 id，但不拥有 prompt 响应。
+        runs = glob.glob(os.path.join(env['HOME'], '.ai', 'runs', '*', 'run.json'))
+        check('one registered ACP run for UDS', len(runs) == 1, runs)
+        with open(runs[0], encoding='utf-8') as info:
+            sock = json.load(info)['acpSocket']
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer, \
+             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as observer:
+            for c in (peer, observer):
+                c.settimeout(20)
+                c.connect(sock)
+            with peer.makefile('rb') as rx, observer.makefile('rb') as obs:
+                def call(c, rid, method, params):
+                    c.sendall((json.dumps({'jsonrpc': '2.0', 'id': rid, 'method': method,
+                                           'params': params}) + '\n').encode())
+
+                def response(stream, rid):
+                    updates = []
+                    while True:
+                        msg = json.loads(stream.readline())
+                        if msg.get('id') == rid:
+                            return msg, updates
+                        updates.append(msg)
+
+                call(peer, 1, 'initialize', {'_meta': {'turn_correlation': True}})
+                init, _ = response(rx, 1)
+                check('UDS advertises turn correlation',
+                      init.get('result', {}).get('_meta', {}).get('turn_correlation') is True, init)
+                call(observer, 2, 'initialize', {})
+                response(obs, 2)
+                call(observer, 3, 'session/load', {'sessionId': sid})
+                response(obs, 3)
+                call(peer, 2, 'session/prompt', {'sessionId': sid, 'prompt': [
+                    {'type': 'text', 'text': 'unix prompt'}]})
+                answer, updates = response(rx, 2)
+                terminal = [(m['params']['update'].get('_meta') or {}) for m in updates
+                            if (m.get('params', {}).get('update', {}).get('sessionUpdate') == '_turn_end')]
+                check('UDS prompt response and terminal retain identity',
+                      answer.get('result', {}).get('stopReason') == 'end_turn'
+                      and len(terminal) == 1 and bool(terminal[0].get('turn_id'))
+                      and terminal[0].get('origin') == 'user', (answer, terminal))
+                call(observer, 4, 'session/new', {})
+                _, observed = response(obs, 4)
+                check('UDS observer never receives peer prompt response',
+                      all('id' not in m for m in observed), observed)
 
         check('stdout every line is JSON', len(raw_lines) == len(frames) and bool(raw_lines))
         stderr_text = open(stderr_path, encoding='utf-8', errors='replace').read()

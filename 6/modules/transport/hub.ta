@@ -23,8 +23,8 @@ const DEFAULT_CALL_TIMEOUT_MS = 15000
 
 pub type Hub { Hub(conn : conn.Conn, pid : Pid, call_timeout_ms : Int) }
 
-type Slot { Slot(idx : Int, id : String, c : conn.Conn, alive : Bool) }
-type Route { Route(uid : Int, idx : Int, orig : json.Json, load : Bool) }
+type Slot { Slot(idx : Int, id : String, c : conn.Conn, alive : Bool, wake : Bool) }
+type Route { Route(uid : Int, idx : Int, orig : json.Json, load : Bool, init : Bool, wake : Bool) }
 type LoadState { LoadState(uid : Int, idx : Int, updates : List(String), aborted : Bool) }
 type State {
   State(slots : List(Slot), routes : List(Route), next : Int,
@@ -145,7 +145,7 @@ fn deliver_target(target, text, s) {
     option.None -> s1
     option.Some(uid) -> match find_route(uid, st_routes(s1)) {
       option.None -> s1
-      option.Some(Route(_, ridx, _, _)) -> with_active(s1,
+      option.Some(Route(_, ridx, _, _, _, _)) -> with_active(s1,
         option.Some(LoadState(uid, ridx, nil, false)))
     }
   }
@@ -182,7 +182,7 @@ fn rewrite_request(text, uid) {
 fn drop_routes(idx, rest) {
   if null?(rest) { nil } else {
     match car(rest) {
-      Route(uid, owner, _, _) -> {
+      Route(uid, owner, _, _, _, _) -> {
         if owner == idx { drop_routes(idx, cdr(rest)) } else { cons(car(rest), drop_routes(idx, cdr(rest))) }
       }
     }
@@ -192,8 +192,8 @@ fn drop_routes(idx, rest) {
 fn find_route(uid, rest) {
   if null?(rest) { option.None } else {
     match car(rest) {
-      Route(ruid, idx, orig, load) -> {
-        if ruid == uid { option.Some(Route(ruid, idx, orig, load)) } else { find_route(uid, cdr(rest)) }
+      Route(ruid, idx, orig, load, init, wake) -> {
+        if ruid == uid { option.Some(Route(ruid, idx, orig, load, init, wake)) } else { find_route(uid, cdr(rest)) }
       }
     }
   }
@@ -202,7 +202,7 @@ fn find_route(uid, rest) {
 fn remove_route(uid, rest) {
   if null?(rest) { nil } else {
     match car(rest) {
-      Route(ruid, _, _, _) -> {
+      Route(ruid, _, _, _, _, _) -> {
         if ruid == uid { remove_route(uid, cdr(rest)) } else { cons(car(rest), remove_route(uid, cdr(rest))) }
       }
     }
@@ -212,8 +212,8 @@ fn remove_route(uid, rest) {
 fn slot_of(idx, rest) {
   if null?(rest) { option.None } else {
     match car(rest) {
-      Slot(sidx, id, c, alive) -> {
-        if sidx == idx { option.Some(Slot(sidx, id, c, alive)) } else { slot_of(idx, cdr(rest)) }
+      Slot(sidx, id, c, alive, wake) -> {
+        if sidx == idx { option.Some(Slot(sidx, id, c, alive, wake)) } else { slot_of(idx, cdr(rest)) }
       }
     }
   }
@@ -222,9 +222,9 @@ fn slot_of(idx, rest) {
 fn mark_dead(idx, rest) {
   if null?(rest) { nil } else {
     match car(rest) {
-      Slot(sidx, id, c, alive) -> {
+      Slot(sidx, id, c, alive, wake) -> {
         if sidx == idx {
-          cons(Slot(sidx, id, c, false), mark_dead(idx, cdr(rest)))
+          cons(Slot(sidx, id, c, false, wake), mark_dead(idx, cdr(rest)))
         } else {
           cons(car(rest), mark_dead(idx, cdr(rest)))
         }
@@ -236,7 +236,7 @@ fn mark_dead(idx, rest) {
 fn fail_slot(s, idx) {
   match slot_of(idx, st_slots(s)) {
     option.None -> s
-    option.Some(Slot(_, id, c, _)) -> {
+    option.Some(Slot(_, id, c, _, _)) -> {
       let _ = conn.close(c)
       let s1 = keep(s, mark_dead(idx, st_slots(s)), drop_routes(idx, st_routes(s)), st_next(s),
         st_target(s), st_queued(s), st_closed(s),
@@ -355,10 +355,44 @@ fn result_code(results) {
   }
 }
 
+// 协商属于连接，且仅在 initialize 成功后生效。
+fn object_field(v, key) {
+  if json.is_object(v) { json.object_get(v, key) } else { nil }
+}
+
+fn wants_wake(v) {
+  let meta = object_field(object_field(v, "params"), "_meta")
+  let value = object_field(meta, "turn_correlation")
+  json.is_bool(value) && json.bool_value(value)
+}
+
+fn is_wake(text) {
+  let v = json.parse(text)
+  let method = object_field(v, "method")
+  let update = object_field(object_field(v, "params"), "update")
+  let origin = object_field(object_field(update, "_meta"), "origin")
+  let kind = object_field(update, "sessionUpdate")
+  if json.is_string(method) && json.string_value(method) == "session/update" {
+    if json.is_string(origin) && json.string_value(origin) == "task_wake" { true } else {
+      json.is_string(kind) && json.string_value(kind) == "_task_wake_end"
+    }
+  } else { false }
+}
+
+fn set_wake(idx, wake, slots) {
+  if null?(slots) { nil } else {
+    match car(slots) {
+      Slot(i, id, c, alive, old) -> cons(
+        Slot(i, id, c, alive, if i == idx { wake } else { old }),
+        set_wake(idx, wake, cdr(slots)))
+    }
+  }
+}
+
 fn broadcast_slots(rest, text, s, items) {
   if null?(rest) { Routed(s, 0, items) } else {
     match car(rest) {
-      Slot(idx, _, c, alive) -> if alive {
+      Slot(idx, _, c, alive, wake) -> if alive && (wake || is_wake(text) == false) {
         broadcast_slots(cdr(rest), text, s,
           list.append(items, [Target(idx, c, text)]))
       } else {
@@ -380,9 +414,11 @@ fn replay_broadcast_items(s, updates) {
   }
 }
 
-fn replay_target_items(idx, c, updates) {
+fn replay_target_items(idx, c, wake, updates) {
   if null?(updates) { nil } else {
-    cons(Target(idx, c, car(updates)), replay_target_items(idx, c, cdr(updates)))
+    if wake || is_wake(car(updates)) == false {
+      cons(Target(idx, c, car(updates)), replay_target_items(idx, c, wake, cdr(updates)))
+    } else { replay_target_items(idx, c, wake, cdr(updates)) }
   }
 }
 
@@ -395,7 +431,7 @@ fn route_update(s, text) {
       match slot_of(idx, st_slots(s)) {
         option.None -> Routed(with_active(s,
           option.Some(LoadState(uid, idx, nil, true))), 0, nil)
-        option.Some(Slot(_, _, _, alive)) -> if alive {
+        option.Some(Slot(_, _, _, alive, _)) -> if alive {
           Routed(with_active(s, option.Some(LoadState(uid, idx,
             list.append(updates, [text]), false))), 0, nil)
         } else {
@@ -431,7 +467,7 @@ fn route_out(s, text) {
         let uid = json.int_value(id)
         match find_route(uid, st_routes(s)) {
           option.None -> Routed(s, 0, nil)
-          option.Some(Route(_, idx, orig, is_load)) -> {
+          option.Some(Route(_, idx, orig, is_load, is_init, wake)) -> {
             let active = st_active(s)
             let replay = match active {
               option.Some(LoadState(aid, _, ups, _)) -> if is_load && aid == uid { ups } else { nil }
@@ -449,16 +485,17 @@ fn route_out(s, text) {
             } else {
               active
             }
-            let s1 = with_active(keep(s, st_slots(s), remove_route(uid, st_routes(s)), st_next(s),
+            let slots = if is_init && response_has_error(v) == false { set_wake(idx, wake, st_slots(s)) } else { st_slots(s) }
+            let s1 = with_active(keep(s, slots, remove_route(uid, st_routes(s)), st_next(s),
               st_target(s), st_queued(s), st_closed(s), st_removed(s)), cleared)
             match slot_of(idx, st_slots(s1)) {
               option.None -> Routed(s1, 0, nil)
-              option.Some(Slot(_, _, c, alive)) -> if alive {
+              option.Some(Slot(_, _, c, alive, peer_wake)) -> if alive {
                 let out = Target(idx, c, restore_id(v, orig))
                 let items = if is_load && aborted == false && response_has_error(v) {
                   list.append(replay_broadcast_items(s1, replay), [out])
                 } else if is_load && aborted == false {
-                  list.append(replay_target_items(idx, c, replay), [out])
+                  list.append(replay_target_items(idx, c, peer_wake, replay), [out])
                 } else {
                   [out]
                 }
@@ -478,7 +515,7 @@ fn loop(s) {
   receive {
     AddReq(c, tag, reply) -> {
       let idx = list.length(st_slots(s))
-      let slots = list.append(st_slots(s), [Slot(idx, slot_id(c), c, true)])
+      let slots = list.append(st_slots(s), [Slot(idx, slot_id(c), c, true, false)])
       let _ = send(reply, AddReply(idx, tag))
       loop(keep(s, slots, st_routes(s), st_next(s), st_target(s), st_queued(s),
         st_closed(s), st_removed(s)))
@@ -492,7 +529,9 @@ fn loop(s) {
         routes
       } else {
       let is_load = match load_uid_of(text) { option.None -> false, option.Some(_) -> true }
-        list.append(routes, [Route(uid, idx, request_id(v), is_load)])
+        let method = object_field(v, "method")
+        let is_init = json.is_string(method) && json.string_value(method) == "initialize"
+        list.append(routes, [Route(uid, idx, request_id(v), is_load, is_init, wants_wake(v))])
       }
       let s1 = keep(s, st_slots(s), routes1, uid, st_target(s), st_queued(s),
         st_closed(s), st_removed(s))
@@ -506,7 +545,7 @@ fn loop(s) {
       let slots = mark_dead(idx, st_slots(s))
       let removed = match slot_of(idx, st_slots(s)) {
         option.None -> st_removed(s)
-        option.Some(Slot(_, id, _, _)) -> if list.member(id, st_removed(s)) {
+        option.Some(Slot(_, id, _, _, _)) -> if list.member(id, st_removed(s)) {
           st_removed(s)
         } else {
           list.append(st_removed(s), [id])
