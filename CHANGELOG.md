@@ -5,6 +5,10 @@ Not a git log mirror — focus on what changed at the design level, not just wha
 
 ## Managed shell dogfood (#558)
 
+Empty task-wait cursors now work as omitted cursors in both previews. Go also
+matches TinyActor by not marking an otherwise successful correlated turn as
+failed after the model handles a tool error.
+
 The isolated Go dogfood build can return a session task ID instead of
 terminating long-running `bash` work at the foreground budget. Session-scoped
 wait and cancel controls and durable completion receipts let the model pick

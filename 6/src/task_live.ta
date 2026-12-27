@@ -127,11 +127,10 @@ fn control_wait(root, args, cancelled) {
       else if timeout < 0 || timeout > 600 { failure("timeout must be an integer between 0 and 600 seconds") }
       else {
         let ids = list.map(fn(v) { match v { json.JStr(s) -> s; _ -> "" } }, values)
-        let cursor = json.object_get(args, "cursor")
-        if !null?(cursor) && (list.length(ids) != 0 || timeout != 0) { failure("cursor is only valid for an empty-ids snapshot") }
+        let cursor = match json.object_get(args, "cursor") { nil -> ""; json.JStr(s) -> s; _ -> nil }
+        if null?(cursor) || (cursor != "" && (list.length(ids) != 0 || timeout != 0)) { failure("cursor is only valid for an empty-ids snapshot") }
         else if list.length(ids) == 0 && timeout == 0 {
-          let after = match cursor { nil -> ""; json.JStr(s) -> s; _ -> "invalid" }
-          match tasks.page(root, after) {
+          match tasks.page(root, cursor) {
             result.Err(e) -> failure(e)
             result.Ok(rows) -> {
               let page = list.take(20, rows)

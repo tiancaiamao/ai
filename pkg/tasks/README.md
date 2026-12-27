@@ -40,7 +40,9 @@ Do not rerun a handed-off command. Use `task_wait` for a result, continue
 other work, or let completion wake the active session. A wait timeout or
 abort releases only the wait; use `task_kill` to request termination of the
 owned command group. An empty-ID snapshot (`ids: [], timeout: 0`) pages
-session task records. Each invocation records the normalized call ID in
+session task records. An empty `cursor` is equivalent to omitting it, including
+for ID-specific waits; a nonempty cursor is valid only for an empty-ID snapshot.
+Each invocation records the normalized call ID in
 `<session>/tasks/<id>/meta.json`. There is no retry when the outcome cannot
 be confirmed.
 

@@ -23,7 +23,9 @@ fn main() {
   let _ = fs.write_sync(root <> "/" <> id <> "/meta.json", "{}")
   let _ = fs.write_sync(root <> "/" <> id <> "/result.json", "{\"status\":\"exited\",\"exit_code\":7}")
   let wait = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":0}", fn() { false })
-  let blocking = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":1}", fn() { false })
+  let blocking = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":1,\"cursor\":\"\"}", fn() { false })
+  let empty_cursor = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":0,\"cursor\":\"\"}", fn() { false })
+  let wrong_cursor_type = live.control(root, "task_wait", "{\"ids\":[],\"timeout\":0,\"cursor\":1}", fn() { false })
   let cancelled = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":1}", fn() { true })
   let kill = live.control(root, "task_kill", "{\"id\":\"" <> id <> "\"}", fn() { false })
   let bad_timeout = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":601}", fn() { false })
@@ -41,7 +43,12 @@ fn main() {
   let snap = live.control(root, "task_wait", "{\"ids\":[],\"timeout\":0}", fn() { false })
   let checks = harness.expect_bool("kill writes request marker", match killed { types.ToolResult(_, true, _) -> marked; _ -> false }, true) + harness.expect_bool("reject invalid timeout and cursor", match bad_timeout { types.ToolResult(_, false, _) -> match bad_cursor { types.ToolResult(_, false, _) -> true; _ -> false }; _ -> false }, true) +
     harness.expect_bool("wait includes marked output", match with_tail { types.ToolResult(_, true, text) -> str.index_of(text, "untrusted output tail") >= 0 && str.index_of(text, "untrusted output") >= 0; _ -> false }, true) + harness.expect_bool("snapshot exposes exit code without a claim", match wait { types.ToolResult(_, true, text) -> str.index_of(text, "exit_code=7") >= 0; _ -> false }, true) +
-    harness.expect_bool("blocking wait identifies verified terminal", match blocking { types.TaskWaitResult(text, ids) -> str.index_of(text, "exit_code=7") >= 0 && list.length(ids) == 1 && list.member(id, ids); _ -> false }, true) +
+    harness.expect_bool("empty cursor matches omission for ID snapshots", match [empty_cursor, wait] {
+      [types.ToolResult(_, true, actual), types.ToolResult(_, true, expected)] -> actual == expected && str.index_of(actual, "exit_code=7") >= 0
+      _ -> false
+    }, true) +
+    harness.expect_bool("non-string cursor rejected", match wrong_cursor_type { types.ToolResult(_, false, text) -> str.index_of(text, "cursor is only valid for an empty-ids snapshot") >= 0; _ -> false }, true) +
+    harness.expect_bool("blocking wait with empty cursor identifies verified terminal", match blocking { types.TaskWaitResult(text, ids) -> str.index_of(text, "exit_code=7") >= 0 && list.length(ids) == 1 && list.member(id, ids); _ -> false }, true) +
     harness.expect_bool("cancelled wait does not claim a terminal", match cancelled { types.ToolResult(_, false, _) -> true; _ -> false }, true) +
     harness.expect_bool("kill returns terminal result", match kill { types.ToolResult(_, true, text) -> str.index_of(text, "exited") >= 0; _ -> false }, true) + harness.expect_bool("empty snapshot lists tasks", match snap { types.ToolResult(_, true, text) -> str.index_of(text, id) >= 0 && str.index_of(text, "exited") >= 0; _ -> false }, true) + harness.expect_bool("all controls required for handoff", allow && !deny, true) +
     harness.expect_bool("persistent session required", match missing { types.ToolResult(_, false, _) -> true; _ -> false }, true) +

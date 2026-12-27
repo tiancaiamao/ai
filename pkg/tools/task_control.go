@@ -58,7 +58,7 @@ func (*TaskWaitTool) Execute(ctx context.Context, args map[string]any) ([]agentc
 	if raw, present := args["cursor"]; present {
 		var ok bool
 		cursor, ok = raw.(string)
-		if !ok || len(ids) != 0 || seconds != 0 {
+		if !ok || (cursor != "" && (len(ids) != 0 || seconds != 0)) {
 			return nil, errors.New("cursor is only valid for an empty-ids snapshot")
 		}
 	}
