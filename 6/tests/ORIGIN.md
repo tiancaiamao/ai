@@ -3103,6 +3103,9 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 `llm_request_json` / phase `I` / category `llm` / span `auto-compaction-<sid>-<source>`，
 fields = `bytes`/`json`/`source`/`actor_pid`（`actor_pid` 与主 turn 同招：
 `str.from_int(car(cons(self(), nil)))`）。
+`TraceEvent.ts` 约定为字符串（`modules/trace/types.ta#TraceEvent`）；ask/summary 的
+请求事件和 `llm_call` 共用整数毫秒时钟，发事件时转十进制文本。`deps_test.ta` 的
+`f3a_ask_request_json_vector` 和 `f3a_compact_usage_vector` 分别验证请求事件和结束事件。
 
 | 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 |---|---|---|---|---|---|

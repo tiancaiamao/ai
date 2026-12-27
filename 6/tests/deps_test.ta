@@ -3350,6 +3350,8 @@ fn f3a_ask_request_json_vector() {
       json.int_value(json.object_get(json.JObj(trace_types.fields(req)), "bytes")),
       str.length(body)) +
     harness.check("ask: body is a request with messages", msgs > 0) +
+    harness.check("ask: timestamp is decimal text",
+      str.to_int(trace_types.ts(req)) > 0) +
     harness.expect_bool("ask: event fits the ring",
       str.length(trace_types.to_payload(req)) <= trace_types.max_payload_bytes(), true)
     // summary：同一条 d 跑真压缩，请求体同样要进 trace。
@@ -3363,6 +3365,8 @@ fn f3a_ask_request_json_vector() {
   harness.check("summary: request body reaches trace", list.length(sumReqs) >= 1) +
   harness.expect_str("summary: span matches compact_llm_call", trace_types.span_id(sum),
     "auto-compaction-s1-summary") +
+  harness.check("summary: timestamp is decimal text",
+    str.to_int(trace_types.ts(sum)) > 0) +
   harness.expect_bool("summary: request body is the compact prompt",
     str.length(blob_field(sum, "json")) > 1000, true)
 }
@@ -3405,7 +3409,11 @@ fn f3a_compact_usage_vector() {
   let beginF = json.JObj(trace_types.fields(
     if null?(begin) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
     else { car(begin) }))
-  harness.expect_int("compact usage: ask E input_tokens",
+  harness.check("compact usage: ask E timestamp is decimal text",
+    str.to_int(trace_types.ts(askEnd)) > 0) +
+    harness.check("compact usage: summary E timestamp is decimal text",
+      str.to_int(trace_types.ts(sumEnd)) > 0) +
+    harness.expect_int("compact usage: ask E input_tokens",
     json.int_value(json.object_get(askF, "input_tokens")), 1000) +
     harness.expect_int("compact usage: ask E output_tokens",
       json.int_value(json.object_get(askF, "output_tokens")), 20) +
