@@ -15,7 +15,7 @@
 | `agent/tool-batch-wal-failure` | 规格推导 | `docs/design/session-and-resume.md` S13、`docs/modules/06-agent.md` R6.8；拒绝完整批次且无 worker、无第二轮 | `drop:ts` | `tests/vectors/agent/tool-batch-wal-failure.json` |
 | `session/wal/interrupted-tool-batch` | 规格推导 | `docs/design/session-and-resume.md` S13；按 ID 保留已提交结果、补齐缺口，重新打开不重复补写 | — | `tests/vectors/session/wal/interrupted-tool-batch.json` |
 
-`agent/tool-concurrent` 补充观察点：工具入口看到 WAL 内完整、有序的调用 ID；确认与工具启动的先后不做归一化。
+`agent/tool-concurrent` 补充观察点：工具入口看到 WAL 内完整、有序的调用 ID；并发入口接收当前 turn 的会话 ID、对应原始调用 ID 和原始工具参数。确认与工具启动的先后不做归一化；入口记录按内容排序以排除调度顺序。
 
 S14（规格推导；组合预览的 `src/main.ta` 编译验证不透明 `FileLock` 接入，同一套向量验证锁行为不变）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 验证手工压缩拒绝活跃会话且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。
 

@@ -271,7 +271,8 @@ The original session is never modified.
 ### Tool dispatch
 
 Persist and acknowledge the complete ordered assistant tool-call batch as one
-ordinary message entry before any worker starts. A write error fails the turn
+ordinary message entry before any worker starts. Pass that turn's session ID
+and the corresponding persisted call ID to the worker. A write error fails the turn
 without dispatching any call or publishing the rejected batch to live context.
 Persist tool results in call order. This does not add a transcript entry type.
 

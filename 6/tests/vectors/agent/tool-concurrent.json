@@ -38,6 +38,7 @@
         "output": "out3"
       }
     ],
+        "observe_tool_identity": true,
     "expected_concurrency": 3,
     "release_order": [
       2,
@@ -121,6 +122,11 @@
       "read|{\"p\":\"1\"}",
       "grep|{\"p\":\"2\"}",
       "find|{\"p\":\"3\"}"
+    ],
+        "tool_identities": [
+      "s-concurrent|c1|read|{\"p\":\"1\"}",
+      "s-concurrent|c2|grep|{\"p\":\"2\"}",
+      "s-concurrent|c3|find|{\"p\":\"3\"}"
     ],
     "tool_concurrency_reached": true,
     "result_release_order": [

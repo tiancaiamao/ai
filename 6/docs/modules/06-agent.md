@@ -44,7 +44,7 @@ type Deps = {
   // W5-D6：按代码现状同步（旧文档/审计称 17 字段；字段逐项见 modules/agent/types.ta）。
   // ctx_build 传顶层 system 与消息列表；返回的新列表由 deps 构造，agent 只读结果。
   llm_stream: fn(LLMRequest, Pid) -> Pid,
-  tool_execute: fn(name, args_json, ExecCtx) -> ToolResult,
+    tool_execute: fn(session_id, call_id, name, args_json, ExecCtx) -> ToolResult,
   ctx_build: fn(String, List(LLMMessage)) -> List(LLMMessage),
   ctx_compact: fn(List(LLMMessage), ContextDeps) -> CompactResult,
   ctx_decide: fn(Int, Int, BudgetCfg) -> CompactDecision,

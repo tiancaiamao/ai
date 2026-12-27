@@ -302,7 +302,7 @@ fn run_stop_reason_set(path) {
 
 fn fake_deps() {
   agent_types.Deps(
-  fn(_req, _target) { 0 }, fn(_a, _b, _c) { 0 }, fn(_a, _b) { nil },
+    fn(_req, _target) { 0 }, fn(_sid, _call, _a, _b, _c) { 0 }, fn(_a, _b) { nil },
   fn(_a, _b) { nil }, fn(_a) { 0 }, fn(_a) { 0 }, fn(_a) { 0 },
   fn() { "ts" }, fn() { "id" },
   config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),

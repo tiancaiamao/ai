@@ -15,6 +15,7 @@ import "ai6:tests/harness" as harness
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/option" as option
 import "tinyactor:lib/json" as json
+import "tinyactor:lib/cmp" as cmp
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
@@ -915,6 +916,8 @@ fn run_vector(path) {
     expect_if_list(v, path, e, "compact_calls", observation_values(observations, "compact|")) +
     expect_if_list(v, path, e, "ask_calls", observation_values(observations, "ask|")) +
     expect_if_list(v, path, e, "tool_calls", fake_agent.tool_calls(ff)) +
+    expect_if_list(v, path, e, "tool_identities",
+      list.sort(cmp.str_cmp, observation_values(observations, "tool_identity|"))) +
     expect_if_bool(v, path, e, "tool_concurrency_reached", fake_agent.tool_concurrent(ff)) +
     vec_bool(v, path, "cancel records observed", cancel_ready, true) +
         expect_if_list(v, path, e, "cancel_records", fake_agent.cancel_records(ff)) +
