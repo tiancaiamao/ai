@@ -1383,10 +1383,87 @@ fn task_delivery_case(script, wanted, wantReason) {
     harness.expect_bool("agent/task-completion-input: turn ended", list.member("TurnEnd(" <> wantReason <> ")", list.map(event_label, events)), true)
 }
 
+fn task_wake_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"text_delta:hi\",\"done\"]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) { result.Ok([types.TaskCompletion("wake-task", "exited", " (exit 0)")]) },
+    fn(_sid, _ids, _input, _response) { result.Ok(0) })
+  let d = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
+  let pid = loop.spawn_idle(d, fake_agent.sink(ff))
+  let _ = loop.try_task_wake(pid, "wake-sid", fake_agent.sink(wake), "wake-id")
+  let _ = fake_agent.wait_events(wake, 4, 3000)
+  let _ = loop.stop(pid)
+  let wal = fake_agent.wal_entries(ff)
+  let kinds = list.map(fn(e) { js(json.object_get(e, "meta"), "kind", "") }, wal)
+  harness.expect_list_str("agent/task-wake: isolated wake events", list.map(event_label, fake_agent.events(wake)),
+    ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"]) +
+  harness.expect_int("agent/task-wake: no legacy events", list.length(fake_agent.events(ff)), 0) +
+  harness.expect_list_str("agent/task-wake: completion and response only", kinds, ["taskCompletion", ""])
+}
+
+fn task_wake_empty_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"text_delta:hi\",\"done\"]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let actor = loop.spawn_idle(fake_agent.deps(ff, input), fake_agent.sink(ff))
+  let _ = loop.try_task_wake(actor, "wake-sid", fake_agent.sink(wake), "empty-id")
+  let accepted = loop.try_prompt_if_idle(actor, prompt_of(input))
+  let _ = fake_agent.wait_events(ff, 4, 3000)
+  let _ = loop.stop(actor)
+  harness.expect_bool("agent/task-wake: empty inbox leaves prompt slot free", accepted, true) +
+  harness.expect_int("agent/task-wake: empty inbox emits no events", list.length(fake_agent.events(wake)), 0) +
+  harness.expect_int("agent/task-wake: empty inbox writes no WAL", list.length(fake_agent.wal_entries(ff)), 2)
+}
+
+fn task_wake_failure_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"error:transport|broken\"]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) { result.Ok([types.TaskCompletion("wake-task", "exited", "")]) },
+    fn(_sid, _ids, _input, _response) {
+      let _ = send(fake_agent.sink(wake), types.TurnEventValue(types.ThinkingDelta("unexpected receipt")))
+      result.Ok(0)
+    })
+  let actor = loop.spawn_idle(types.with_task_inbox(fake_agent.deps(ff, input), inbox), fake_agent.sink(ff))
+  let _ = loop.try_task_wake(actor, "wake-sid", fake_agent.sink(wake), "failed-id")
+  let _ = fake_agent.wait_events(wake, 3, 3000)
+  // 外层发送 TurnEnd 后再回答消息快照请求；快照相当于本轮结束屏障。
+  let _ = loop.messages_snapshot(actor)
+  let _ = loop.stop(actor)
+  harness.expect_list_str("agent/task-wake: failed response does not acknowledge or retry",
+    list.map(event_label, fake_agent.events(wake)), ["TurnStart", "Error", "TurnEnd(error)"]) +
+  harness.expect_int("agent/task-wake: failed response issues one request", list.length(fake_agent.llm_requests(ff)), 1)
+}
+
+fn task_wake_isolation_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[[\"start\",\"text_delta:before\",\"gate\",\"text_delta:after\",\"done\"],[\"start\",\"text_delta:user\",\"done\"]]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(sid) {
+    if sid == "wake-sid" { result.Ok([types.TaskCompletion("wake-task", "exited", "")]) }
+    else { result.Ok(nil) }
+  }, fn(_sid, _ids, _input, _response) { result.Ok(0) })
+  let actor = loop.spawn_idle(types.with_task_inbox(fake_agent.deps(ff, input), inbox), fake_agent.sink(ff))
+  let _ = loop.try_task_wake(actor, "wake-sid", fake_agent.sink(wake), "wake-id")
+  let started = fake_agent.wait_events(wake, 2, 3000)
+  let _ = loop.cancel(actor)
+  let _ = loop.steer(actor, prompt_of(input))
+  let busy = !loop.try_prompt_if_idle(actor, prompt_of(input))
+  let legacy_before = fake_agent.events(ff)
+  let _ = fake_agent.release_stream(ff)
+  let finished = fake_agent.wait_events(wake, 5, 3000)
+  let user_finished = fake_agent.wait_events(ff, 4, 3000)
+  let _ = loop.stop(actor)
+  harness.expect_bool("agent/task-wake: pending prompt does not interrupt wake", started && busy && finished, true) +
+  harness.expect_list_str("agent/task-wake: wake ignores legacy cancel", turn_end_reasons(fake_agent.events(wake)), ["done"]) +
+  harness.expect_bool("agent/task-wake: user starts after wake ends", null?(legacy_before) && user_finished, true) +
+  harness.expect_list_str("agent/task-wake: queued prompt completes separately", turn_end_reasons(fake_agent.events(ff)), ["done"])
+}
+
 fn main() {
-
-
   let failures =
+    task_wake_case() + task_wake_empty_case() + task_wake_failure_case() + task_wake_isolation_case() +
     task_delivery_case("[\"start\",\"text_delta:hi\",\"done\"]", 5, "done") +
     task_delivery_case("[\"start\",\"error:transport|broken\"]", 3, "error") +
     run_vector("tests/vectors/agent/text-only.json") +
