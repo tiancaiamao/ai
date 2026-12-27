@@ -28,6 +28,10 @@
 
 按 [会话契约 S17](../design/session-and-resume.md#1-不变量)，请求方只提交 Go 兼容的 `cancel` 标记。和终态提交共用 `route.lock`，锁内重读，已有终态或已撤销时不写；重复请求只读已有标记。不会从磁盘 PID 发信号，也不会把请求写成终态。Go dogfood 在加锁前也检查终态，TA 以锁内检查防止晚到请求落盘。
 
+## #558：任务观察和原子交接
+
+按 [会话契约 S18](../design/session-and-resume.md#1-不变量)，终态、取消和选路共用 `route.lock`。会话 WAL 的 S14 锁使用 `Option` 表示是否持有，以便使用 TinyActor 的不透明 `FileLock`。TA 另区分未认领的许可与已认领的运行状态；探测 `owner.lock` 时只承认上游明确返回的 `busy`，普通 I/O 故障报错。路由使用 Go 的 `route.json` 格式，已提交后不改写。截止时间与 worker 共用 RFC3339Nano 转换，亚毫秒向上取整。
+
 ## ✅ 用户已拍板（2026-11-27，以此为准）
 
 | # | 决定 | 备注 |

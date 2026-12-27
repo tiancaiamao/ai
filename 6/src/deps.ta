@@ -1,7 +1,7 @@
 // src/deps.ta — P5-T2a：CLI/组装层的真实 deps 工厂。
 // 所有文件/进程/网络/时钟副作用集中在 adapters；modules/* 继续只经注入函数使用它们。
 
-import "ai6:src/task_clock" as task_clock
+import "ai6:modules/task_clock" as task_clock
 import "tinyactor:lib/file" as file
 import "ai6:modules/agent/hydrate" as hydrate
 import "ai6:modules/agent/loop" as agent_loop
@@ -467,14 +467,14 @@ fn file_append(path, content) {
 }
 fn file_lock(path) {
   match fs_lib.lock(path) {
-    result.Ok(fd) -> fd
-    result.Err(_) -> -1
+    result.Ok(fd) -> option.Some(fd)
+    result.Err(_) -> option.None
   }
 }
 fn file_try_lock(path) {
   match fs_lib.try_lock(path) {
-    result.Ok(fd) -> fd
-    result.Err(_) -> -1
+    result.Ok(fd) -> option.Some(fd)
+    result.Err(_) -> option.None
   }
 }
 fn file_unlock(fd) {

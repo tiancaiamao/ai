@@ -1192,7 +1192,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
       }
     }
     SwitchMsg(next_id, reply) -> {
-      if int?(turn_lock) == false || turn_lock >= 0 {
+      if option.is_some(turn_lock) {
         let _ = send(reply, SwitchReply(false))
         owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
       } else {
@@ -1355,34 +1355,40 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
       let wal = path.join(next_dir, "messages.jsonl")
       let fs = deps_fs(deps)
       let lock_path = str.concat(wal, ".turn.lock")
-      let locked = int?(turn_lock) == false || turn_lock >= 0
-      let fd = if locked || fs_mkdir(fs, next_dir) != 1 { -1 } else { fs_try_lock(fs, lock_path) }
-      if int?(fd) && fd < 0 {
-        let _ = error(reply, "busy", lock_path)
-        owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
-      } else {
-        let same = next_id == id
-        let base = if same { s } else { empty_state(next_id, "", "") }
-        let base_log = if same { log_text } else { "" }
-        let stamp = if same { created } else { deps_now(deps) }
-        match recover_locked(deps, next_id, next_dir, wal, base, header, base_log, stamp) {
-          Recovered(view, next, next_header, log) -> {
-            let kept = if hold { fd } else { let _ = fs_unlock(fs, fd); -1 }
-            let _ = send(reply, Replay(view))
-            owner(deps, next_id, next_dir, wal, next, next_header, log, stamp, kept)
-          }
-          RepairFailed(kind, detail) -> {
-            let _ = fs_unlock(fs, fd)
-            let _ = error(reply, kind, detail)
-            owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+      let lock = if option.is_some(turn_lock) || fs_mkdir(fs, next_dir) != 1 { option.None }
+        else { fs_try_lock(fs, lock_path) }
+      match lock {
+        option.None -> {
+          let _ = error(reply, "busy", lock_path)
+          owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+        }
+                option.Some(fd) -> {
+          let same = next_id == id
+          let base = if same { s } else { empty_state(next_id, "", "") }
+          let base_log = if same { log_text } else { "" }
+          let stamp = if same { created } else { deps_now(deps) }
+          match recover_locked(deps, next_id, next_dir, wal, base, header, base_log, stamp) {
+            Recovered(view, next, next_header, log) -> {
+              let kept = if hold { lock } else { let _ = fs_unlock(fs, fd); option.None }
+              let _ = send(reply, Replay(view))
+              owner(deps, next_id, next_dir, wal, next, next_header, log, stamp, kept)
+            }
+            RepairFailed(kind, detail) -> {
+              let _ = fs_unlock(fs, fd)
+              let _ = error(reply, kind, detail)
+              owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+            }
           }
         }
       }
     }
     EndTurnMsg(reply) -> {
-      let _ = if int?(turn_lock) && turn_lock < 0 { 0 } else { fs_unlock(deps_fs(deps), turn_lock) }
+      let _ = match turn_lock {
+        option.None -> 0
+        option.Some(fd) -> fs_unlock(deps_fs(deps), fd)
+      }
       let _ = send(reply, Appended(0, json.JNull))
-      owner(deps, id, dir, wal_path, s, header, log_text, created, -1)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, option.None)
     }
     ContextMsg(reply) -> {
       match load_lazy(deps, id, wal_path) {
@@ -1470,18 +1476,20 @@ fn archive_old_messages(deps, session_dir, archived) {
 fn wal_append(deps, wal_path, header, text) {
   let fs = deps_fs(deps)
   let lock_path = str.concat(wal_path, ".lock")
-  let fd = fs_lock(fs, lock_path)
-  if fd < 0 { -2 } else {
-    let code = if fs_size(fs, wal_path) <= 0 {
-      fs_write_sync(fs, wal_path, str.concat(header, text))
-    } else { fs_append(fs, wal_path, text) }
-    let _ = fs_unlock(fs, fd)
-    code
+  match fs_lock(fs, lock_path) {
+    option.None -> -2
+    option.Some(fd) -> {
+      let code = if fs_size(fs, wal_path) <= 0 {
+        fs_write_sync(fs, wal_path, str.concat(header, text))
+      } else { fs_append(fs, wal_path, text) }
+      let _ = fs_unlock(fs, fd)
+      code
+    }
   }
 }
 
 pub fn new(deps) {
-  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "", -1) })
+  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "", option.None) })
   let _ = send(pid, Init(self()))
   match recv() { 'ready -> Store(pid) }
 }

@@ -19,9 +19,11 @@ on:
       - 'pkg/app/tool_batch_test.go'
       - 'cmd/ai/*.go'
       - '6/modules/tools/task_launch.ta'
+      - '6/modules/task_clock.ta'
       - '6/src/deps.ta'
       - '6/src/task_*.ta'
       - '6/tests/task_launch_test.ta'
+      - '6/tests/task_route_preview.ta'
       - '6/tests/task_worker*'
       - '6/tinyactor.*'
       - '.github/workflows/managed-shell.yml'
@@ -109,10 +111,11 @@ jobs:
       # the dependencies land on TinyActor main.
       - name: Build worker preview toolchain
         run: |
-          git -C tinyactor-worker-preview fetch origin refs/pull/682/head refs/pull/684/head refs/pull/685/head refs/pull/686/head
+          git -C tinyactor-worker-preview fetch origin refs/pull/682/head refs/pull/684/head refs/pull/685/head refs/pull/686/head refs/pull/687/head
           git -C tinyactor-worker-preview checkout --detach 0dc50afbc3234995e04295986dc92c19f6965503
           git -C tinyactor-worker-preview -c user.name=CI -c user.email=ci@example.invalid cherry-pick \
-            11865c9281952c2f9e320edf661e203d0657ef0d
+            11865c9281952c2f9e320edf661e203d0657ef0d \
+            3fa7ced586c7fd93d026b4d4f9198511356bc273
           # Keep the stdin branch's spawn headers and module table shape; the
           # two wait-group functions must then be registered in that table.
           git -C tinyactor-worker-preview -c user.name=CI -c user.email=ci@example.invalid cherry-pick -X ours \
@@ -140,6 +143,8 @@ jobs:
           NWORKERS: '1'
           TA_ACTOR_HEAP: '134217728'
         run: |
+          vendor/tinyactor/tinyactor run tests/task_route_preview.ta
+          vendor/tinyactor/tinyactor run tests/session_test.ta
           vendor/tinyactor/tinyactor run tests/task_worker_preview.ta
           sh tests/task_worker_offline.sh
           vendor/tinyactor/tinyactor build src/main.ta "$RUNNER_TEMP/ai6.tabc"

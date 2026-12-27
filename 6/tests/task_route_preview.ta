@@ -1,0 +1,73 @@
+import "ai6:modules/tools/task_launch" as tasks
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+const ID = "00000000000000000000000000000001"
+
+fn is_route(reply, expected) {
+  match reply {
+    result.Ok(decision) -> match decision { tasks.RouteDecision(route, _) -> route == expected }
+    result.Err(e) -> { print(e); false }
+  }
+}
+
+fn is_error(reply) {
+  match reply { result.Err(_) -> true; result.Ok(_) -> false }
+}
+
+fn main() {
+  let root = "tests/tmp/task-route-" <> str.from_int(time.monotonic_ms())
+  let dir = root <> "/" <> ID
+  let _ = fs.mkdir_p(dir)
+  let route_file = dir <> "/route.json"
+  let owner_file = dir <> "/owner.lock"
+  let _ = fs.write_sync(dir <> "/launch", "")
+  let pending = is_route(tasks.select_route(root, ID, true), "") && file.read(route_file) == nil
+  let _ = fs.write_sync(dir <> "/meta.json", "{}")
+  let _ = tasks.claim(dir)
+  let _ = fs.mkdir_p(owner_file)
+  let broken = is_error(tasks.select_route(root, ID, true)) && file.read(route_file) == nil
+  let _ = fs.remove(owner_file)
+  let checks = match fs.lock(owner_file) {
+    result.Err(_) -> harness.expect_bool("owner fixture", false, true)
+    result.Ok(owner) -> {
+      let _ = fs.write_sync(dir <> "/meta.json", "{\"deadline\":\"2020-01-01T00:00:00.000000001-07:00\"}")
+      let expired = is_route(tasks.select_route(root, ID, true), "") && file.read(route_file) == nil
+      let _ = fs.write_sync(dir <> "/meta.json", "{}")
+      let _ = tasks.request_cancel(root, ID)
+      let cancelled = is_route(tasks.select_route(root, ID, true), "") && file.read(route_file) == nil
+      let _ = fs.remove(dir <> "/cancel")
+      let foreground_open = is_route(tasks.select_route(root, ID, false), "") && file.read(route_file) == nil
+      let handed_off = is_route(tasks.select_route(root, ID, true), "handed_off") &&
+        file.read(route_file) == "{\"route\":\"handed_off\"}"
+      let _ = fs.write_sync(dir <> "/result.json", "{\"status\":\"exited\",\"exit_code\":7}")
+      let durable = is_route(tasks.select_route(root, ID, false), "handed_off")
+      let _ = fs.remove(route_file)
+      let terminal = is_route(tasks.select_route(root, ID, true), "foreground")
+      let _ = fs.write_sync(route_file, "{\"route\":\"garbage\"}")
+      let invalid = is_error(tasks.select_route(root, ID, true)) && file.read(route_file) == "{\"route\":\"garbage\"}"
+      let _ = fs.unlock(owner)
+      harness.expect_bool("deadline or cancellation preempts handoff", expired && cancelled, true) +
+        harness.expect_bool("live owner hands off only on request", foreground_open && handed_off, true) +
+        harness.expect_bool("stored decision survives exit; terminal result wins without it", durable && terminal, true) +
+        harness.expect_bool("corrupt route is not overwritten", invalid, true)
+    }
+  }
+  let _ = fs.remove(route_file)
+  let _ = fs.remove(dir <> "/result.json")
+  let unknown = is_route(tasks.select_route(root, ID, true), "foreground")
+  let _ = fs.remove(route_file)
+  let _ = fs.remove(dir <> "/route.lock")
+  let _ = fs.remove(owner_file)
+  let _ = fs.remove(dir <> "/claimed")
+  let _ = fs.remove(dir <> "/meta.json")
+  let _ = fs.remove(dir)
+  let _ = fs.remove(root)
+  harness.finish("task route", checks +
+    harness.expect_bool("pending permit cannot hand off", pending, true) +
+    harness.expect_bool("owner I/O failure cannot hand off", broken, true) +
+    harness.expect_bool("owner gone without result cannot hand off", unknown, true))
+}

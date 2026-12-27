@@ -225,7 +225,7 @@ fn fs_from_pid(pid) {
   let locker = fn(path) {
     let _ = send(pid, FsLockMsg(path, self()))
     receive {
-      FsIntReply(fd) -> fd
+            FsIntReply(fd) -> if fd < 0 { option.None } else { option.Some(fd) }
     }
   }
   let unlocker = fn(fd) {
