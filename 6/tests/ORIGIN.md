@@ -62,6 +62,9 @@ S14（规格推导；组合预览的 `src/main.ta` 编译验证不透明 `FileLo
 | `task-launch/start` | 规格推导 | S20；检查上限先于派生，按序落盘，启动错误与确认超时只撤销未认领许可，已认领不重跑 | — | `tests/task_start_preview.ta`（内联，预览工具链） |
 | `task-launch/route` | 规格推导 | S18；未认领、已到期及取消中不交接；真实锁竞争后交接一次；终态先落盘必走前台；坏锁和坏路由不产生交接 | 未认领与运行分开 | `tests/task_route_preview.ta`（内联，预览工具链） |
 | `task-launch/receipt` | 规格推导 | S21；只返回交接后的合法终态，使用 Go 回执字段，写入后不再投递但仍可查询，拒绝坏回执且重复写入保留首个引用 | 不覆盖模型投递，TA 的原子写同步文件但不另行同步父目录 | `tests/task_launch_test.ta`（内联） |
+| `session/task-delivery-proof` | 规格推导 | S22；压缩不抹去真实配对，部分批次不可投递；仅本会话持锁时验证成功响应和事件/等待输入的父链 | — | `tests/session_test.ta`（内联） |
+| `session/task-delivery-adapter` | 规格推导 | S21/S22；只暴露整批配对后的终态；未提交响应保留候选，成功响应写回执后不再投递 | 此向量不启动模型或 shell | `tests/session_test.ta`（内联） |
+| `agent/task-completion-input` | 规格推导 | S23；请求含已提交的事件，成功响应使用返回的真实 WAL ID 写回执；流错误不确认 | fake 不访问任务目录；真实 WAL 证据由 session 向量覆盖 | `tests/agent_test.ta`（内联） |
 
 ## 统一 trace 事件流迁移（2026-12，规则状态）
 
@@ -3108,6 +3111,9 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 `llm_request_json` / phase `I` / category `llm` / span `auto-compaction-<sid>-<source>`，
 fields = `bytes`/`json`/`source`/`actor_pid`（`actor_pid` 与主 turn 同招：
 `str.from_int(car(cons(self(), nil)))`）。
+`TraceEvent.ts` 约定为字符串（`modules/trace/types.ta#TraceEvent`）；ask/summary 的
+请求事件和 `llm_call` 共用整数毫秒时钟，发事件时转十进制文本。`deps_test.ta` 的
+`f3a_ask_request_json_vector` 和 `f3a_compact_usage_vector` 分别验证请求事件和结束事件。
 
 | 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 |---|---|---|---|---|---|

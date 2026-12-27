@@ -1216,10 +1216,10 @@ fn deps_with_failing_compact(ff, input) {
   match fake_agent.deps(ff, input) {
     types.Deps(llmS, toolE, ctxB, _, decideF, walA, traceE, nowF, idF,
       model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
-      toolSpecs, identF, lookupF, journal) ->
+      toolSpecs, identF, lookupF, journal, _) ->
       types.Deps(llmS, toolE, ctxB, failing_compact, decideF, walA, traceE, nowF, idF,
         model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
-        toolSpecs, identF, lookupF, types.no_turn_journal)
+        toolSpecs, identF, lookupF, types.no_turn_journal, types.no_task_inbox())
   }
 }
 
@@ -1357,10 +1357,38 @@ fn run_archived_cap_case(path) {
     str.index_of(shard_field_label(first), "user|user|archived-") >= 0, true)
 }
 
+fn task_delivery_case(script, wanted, wantReason) {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":" <> script <> "}")
+  let ff = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) { result.Ok([types.TaskCompletion("task-1", "exited", " (exit 0)")]) },
+    fn(_sid, ids, event, response) {
+      let entries = fake_agent.wal_entries(ff)
+                  let valid = list.length(ids) == 1 && list.member("task-1", ids) && event == "entry-2" && response == "entry-3" && list.length(entries) == 3
+      let detail = "invalid receipt " <> event <> "/" <> response <> "/" <> str.from_int(list.length(entries))
+      let _ = send(fake_agent.sink(ff), types.TurnEventValue(types.ThinkingDelta(if valid { "receipt" } else { detail })))
+      result.Ok(0)
+    })
+  let deps = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
+  let pid = loop.run_turn(prompt_of(input), deps, fake_agent.sink(ff))
+  let _ = fake_agent.wait_events(ff, wanted, 3000)
+  let events = fake_agent.events(ff)
+  let _ = send(pid, types.StopAgent)
+  let wal = fake_agent.wal_entries(ff)
+  let requests = request_details(fake_agent.llm_requests(ff))
+  let injected = !null?(list.filter(fn(s) { str.index_of(s, "task-1:terminal: exited (exit 0)") >= 0 }, requests))
+  let persisted = !null?(list.filter(fn(e) { js(json.object_get(e, "meta"), "kind", "") == "taskCompletion" }, wal))
+    let marks = list.filter(fn(s) { str.index_of(s, "ThinkingDelta:receipt") == 0 || str.index_of(s, "ThinkingDelta:invalid receipt") == 0 }, list.map(event_detail, events))
+  harness.expect_bool("agent/task-completion-input: model sees committed terminal event", injected && persisted, true) +
+    harness.expect_list_str("agent/task-completion-input: receipt requires successful response with real IDs", marks, if wantReason == "done" { ["ThinkingDelta:receipt"] } else { [] }) +
+    harness.expect_bool("agent/task-completion-input: turn ended", list.member("TurnEnd(" <> wantReason <> ")", list.map(event_label, events)), true)
+}
+
 fn main() {
 
 
   let failures =
+    task_delivery_case("[\"start\",\"text_delta:hi\",\"done\"]", 5, "done") +
+    task_delivery_case("[\"start\",\"error:transport|broken\"]", 3, "error") +
     run_vector("tests/vectors/agent/text-only.json") +
     run_vector("tests/vectors/agent/tool-loop.json") +
     run_vector("tests/vectors/agent/tool-call-fragments.json") +
