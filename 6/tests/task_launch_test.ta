@@ -338,6 +338,63 @@ fn cleanup_cancel_dirs(dirs) {
   }
 }
 
+fn receipt_candidates(root, count) {
+  match launch.handed_off_terminal(root) {
+    result.Ok(rows) -> list.length(rows) == count
+    result.Err(_) -> false
+  }
+}
+
+fn receipt_tests(base) {
+  let root = base <> "/receipts"
+  let task = root <> "/" <> FINISHED
+  let foreground = root <> "/" <> CLAIMED
+  let unknown = root <> "/" <> UNKNOWN
+  let receipt = task <> "/receipt.json"
+  let dispatched = "{\"route\":\"handed_off\"}"
+  let terminal = "{\"status\":\"exited\",\"exit_code\":0}"
+  let made = fixture(root, FINISHED, "") && fixture(root, CLAIMED, "") && fixture(root, UNKNOWN, "") &&
+    ok(fs.write_sync(task <> "/route.json", dispatched)) &&
+    ok(fs.write_sync(task <> "/meta.json", "{\"call_id\":\"bash-42\"}")) &&
+    ok(fs.write_sync(task <> "/result.json", terminal)) &&
+    ok(fs.write_sync(foreground <> "/route.json", "{\"route\":\"foreground\"}")) &&
+    ok(fs.write_sync(foreground <> "/result.json", terminal)) &&
+    ok(fs.write_sync(unknown <> "/route.json", dispatched)) &&
+    ok(fs.write_sync(unknown <> "/result.json", "{\"status\":\"unknown\"}"))
+  let candidate = match launch.handed_off_terminal(root) {
+    result.Ok([launch.Completion(id, call, row)]) -> id == FINISHED && call == "bash-42" &&
+      json.string_value(json.object_get(row, "status")) == "exited"
+    _ -> false
+  }
+  let invalid = !ok(launch.acknowledge(root, FINISHED, "", "response-1"))
+  let first = ok(launch.acknowledge(root, FINISHED, "input-1", "response-1"))
+  let again = ok(launch.acknowledge(root, FINISHED, "input-2", "response-2"))
+  let contents = match json.try_load(receipt) {
+    result.Ok(row) -> json.string_value(json.object_get(row, "event_id")) == FINISHED <> ":terminal" &&
+      json.string_value(json.object_get(row, "input_entry")) == "input-1" &&
+      json.string_value(json.object_get(row, "response_entry")) == "response-1"
+    result.Err(_) -> false
+  }
+  let skipped = receipt_candidates(root, 0)
+  let still_readable = match launch.read_result(task) { result.Ok(launch.Recorded("exited", _)) -> true; _ -> false }
+  let corrupt = ok(fs.write_sync(receipt, "{\"event_id\":\"wrong:terminal\",\"input_entry\":\"input-1\",\"response_entry\":\"response-1\"}")) &&
+    !ok(launch.handed_off_terminal(root)) && !ok(launch.acknowledge(root, FINISHED, "input-2", "response-2"))
+  let _ = fs.remove(receipt)
+  let _ = fs.remove(task <> "/meta.json")
+  let _ = list.each(fn(dir) {
+    let _ = fs.remove(dir <> "/route.json")
+    let _ = fs.remove(dir <> "/result.json")
+    let _ = fs.remove(dir)
+    0
+  }, [task, foreground, unknown])
+  let _ = fs.remove(root)
+  harness.expect_bool("completion candidates need no task root for a fresh session", receipt_candidates(root, 0), true) +
+    harness.expect_bool("only handed-off terminal events are candidates", made && candidate, true) +
+    harness.expect_bool("receipt validates refs and preserves first event and refs", invalid && first && again && contents, true) +
+    harness.expect_bool("acknowledged events do not obscure terminal results", skipped && still_readable, true) +
+    harness.expect_bool("invalid stored receipt is not deliverable or overwritten", corrupt, true)
+}
+
 fn run_local() {
   let base = str.concat("tests/tmp/permit-", str.from_int(time.monotonic_ms()))
   let late = str.concat(base, "/late")
@@ -359,7 +416,7 @@ fn run_local() {
   let _ = fs.mkdir_p(conflict)
   let both = ok(fs.write_sync(str.concat(conflict, "/launch"), "")) &&
     ok(fs.write_sync(str.concat(conflict, "/revoked"), ""))
-  let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) + worker_tests(base) + cancel_tests(base) +
+  let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) + worker_tests(base) + cancel_tests(base) + receipt_tests(base) +
     harness.expect_bool("permit fixtures created", ok(pending) && ok(racing), true) +
     harness.expect_bool("recovery revokes unused permit", ok(revoked), true) +
     harness.expect_bool("late launcher cannot claim", ok(late_claim), false) +
