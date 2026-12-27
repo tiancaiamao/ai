@@ -92,21 +92,22 @@ fn expired(base) {
   failed
 }
 
-fn cancel_after_start(dir, end) {
+fn cancel_after_start(base, id, dir, end) {
   if file.read(path.join(dir, "once")) == "ready" {
-    fs.write_sync(path.join(dir, "cancel"), "")
+    launch.request_cancel(base, id)
   } else if time.monotonic_ms() >= end {
     result.Err("shell did not start")
   } else {
     let _ = time.sleep(20)
-    cancel_after_start(dir, end)
+    cancel_after_start(base, id, dir, end)
   }
 }
 
 fn cancel(base) {
-  let dir = setup(base, "cancel", "{}")
+  let id = "0123456789abcdef0123456789abcdef"
+  let dir = setup(base, id, "{}")
   let caller = self()
-  let _ = spawn(fn { send(caller, cancel_after_start(dir, time.monotonic_ms() + 3000)) })
+  let _ = spawn(fn { send(caller, cancel_after_start(base, id, dir, time.monotonic_ms() + 3000)) })
   let start = time.monotonic_ms()
   let ran = ok(worker.run(dir, "trap '' TERM; exec >&- 2>&-; printf ready > '" <>
     path.join(dir, "once") <> "'; exec /bin/sleep 8"))

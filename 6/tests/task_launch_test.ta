@@ -290,6 +290,54 @@ fn main() {
   if list.length(args) == 5 { interop(args) } else { run_local() }
 }
 
+fn cancel_tests(base) {
+  let root = str.concat(base, "/cancel-tests")
+  let live = str.concat(root, "/" <> CLAIMED)
+  let finished = str.concat(root, "/" <> FINISHED)
+  let revoked = str.concat(root, "/" <> UNKNOWN)
+  let invalid = str.concat(root, "/" <> INVALID)
+  let done = "{\"status\":\"exited\",\"exit_code\":7}"
+  let made = fixture(root, CLAIMED, "claimed") && fixture(root, FINISHED, "claimed") &&
+    fixture(root, UNKNOWN, "revoked") && fixture(root, INVALID, "claimed") &&
+    ok(fs.write_sync(finished <> "/result.json", done)) && ok(fs.write_sync(invalid <> "/result.json", "oops"))
+  let requested = match launch.request_cancel(root, CLAIMED) { result.Ok(launch.CancelRequested) -> true; _ -> false }
+  let empty = file.read(live <> "/cancel") == ""
+  let duplicate = ok(fs.write_sync(live <> "/cancel", "original")) && ok(launch.request_cancel(root, CLAIMED)) &&
+    file.read(live <> "/cancel") == "original"
+  let preserved = match launch.request_cancel(root, FINISHED) {
+    result.Ok(launch.AlreadyFinished(row)) -> json.int_value(json.object_get(row, "exit_code")) == 7
+    _ -> false
+  }
+  let skipped = match launch.request_cancel(root, UNKNOWN) { result.Ok(launch.AlreadyRevoked) -> true; _ -> false }
+  let failed = !ok(launch.request_cancel(root, INVALID)) && !ok(launch.request_cancel(root, pending_id(1))) &&
+    !ok(launch.request_cancel(root, "../" <> CLAIMED))
+  let retained = file.read(live <> "/result.json") == nil && !recovered(live)
+  let no_late_markers = file.read(finished <> "/cancel") == nil && file.read(revoked <> "/cancel") == nil &&
+    file.read(invalid <> "/cancel") == nil
+  let _ = fs.remove(live <> "/cancel")
+  let _ = fs.remove(revoked <> "/revoked")
+  let _ = fs.remove(finished <> "/result.json")
+  let _ = fs.remove(invalid <> "/result.json")
+  let _ = cleanup_cancel_dirs([live, finished, revoked, invalid])
+  let _ = fs.remove(root)
+  harness.expect_bool("cancel writes an empty request, not a terminal fact", made && requested && empty && retained, true) +
+    harness.expect_bool("duplicate cancel preserves the marker", duplicate, true) +
+    harness.expect_bool("cancel leaves finished or revoked tasks alone", preserved && skipped && no_late_markers, true) +
+    harness.expect_bool("cancel refuses corrupt, unknown or out-of-scope IDs", failed, true)
+}
+
+fn cleanup_cancel_dirs(dirs) {
+  match dirs {
+    [] -> 0
+    [dir | rest] -> {
+      let _ = fs.remove(dir <> "/claimed")
+      let _ = fs.remove(dir <> "/route.lock")
+      let _ = fs.remove(dir)
+      cleanup_cancel_dirs(rest)
+    }
+  }
+}
+
 fn run_local() {
   let base = str.concat("tests/tmp/permit-", str.from_int(time.monotonic_ms()))
   let late = str.concat(base, "/late")
@@ -311,7 +359,7 @@ fn run_local() {
   let _ = fs.mkdir_p(conflict)
   let both = ok(fs.write_sync(str.concat(conflict, "/launch"), "")) &&
     ok(fs.write_sync(str.concat(conflict, "/revoked"), ""))
-  let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) + worker_tests(base) +
+  let failed = reserve(str.concat(base, "/with spaces")) + recover_reservations(base) + result_fields(base) + worker_tests(base) + cancel_tests(base) +
     harness.expect_bool("permit fixtures created", ok(pending) && ok(racing), true) +
     harness.expect_bool("recovery revokes unused permit", ok(revoked), true) +
     harness.expect_bool("late launcher cannot claim", ok(late_claim), false) +

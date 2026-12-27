@@ -197,6 +197,49 @@ pub fn read_result(dir) {
   }
 }
 
+// root 由调用方绑定到当前会话；不接受路径，不根据磁盘 PID 发信号。
+pub type CancelResult { CancelRequested; AlreadyFinished(json.Json); AlreadyRevoked }
+
+pub fn request_cancel(root, id) {
+  if !valid_id(id) { result.Err("unknown task ID") } else {
+    let dir = path.join(root, id)
+    match fs.lock(path.join(dir, "route.lock")) {
+      result.Err(_) -> result.Err("cannot lock task route")
+      result.Ok(route) -> {
+        let outcome = cancel_locked(dir)
+        match fs.unlock(route) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(_) -> outcome
+        }
+      }
+    }
+  }
+}
+
+fn cancel_locked(dir) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> match read_result_in(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(stored) -> match stored {
+        Recorded(status, row) -> if terminal(status) { result.Ok(AlreadyFinished(row)) } else { write_cancel(dir, names) }
+        Missing -> write_cancel(dir, names)
+      }
+    }
+  }
+}
+
+fn write_cancel(dir, names) {
+  if list.member("revoked", names) { result.Ok(AlreadyRevoked) }
+  else if list.member("cancel", names) { result.Ok(CancelRequested) }
+  else {
+    match fs.write_sync(path.join(dir, "cancel"), "") {
+      result.Err(e) -> result.Err(e)
+      result.Ok(_) -> result.Ok(CancelRequested)
+    }
+  }
+}
+
 fn terminal(status) {
   status == "exited" || status == "timed_out" || status == "cancelled" || status == "start_failed"
 }

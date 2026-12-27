@@ -28,6 +28,7 @@
 | S14 | **会话 turn 独占**：Go 和 TA 共用非阻塞 `messages.jsonl.turn.lock`；从刷新和修复 WAL 持有到 turn 持久化结束。独立手工/idle 压缩在锁内刷新 WAL，写入确认后才发布摘要上下文和成功结果。竞争失败不切会话、不修复历史；`/new` 被拒绝时保留原会话；纯历史读取不做修复。释放时不删除锁文件。 | `pkg/session/turn.go`、`modules/session/actor.ta` |
 | S15 | **许可只用一次**：任务目录以不同的 ID 独占创建；共享 `tasks/.registry.lock` 下回收名额。`launch` 只允许 rename 成 `claimed` 或 `revoked` 一次；恢复保留撤销标记，迟到 worker 不执行。worker 在持有 `owner.lock` 时读取意图并认领许可，启动失败或确认收尾后才可在 `route.lock` 下原子发布终态。仅解码通过的终态释放名额；结果的退出码、原因及完成时间必须符合 Go 写入的类型和 RFC3339Nano 格式，缺失及 `null` 保持可选字段的语义。无许可或标记矛盾且无终态的记录保守占用名额。目录或记录读取失败不得用部分扫描结果启动新任务。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery)、`pkg/tasks/registry.go`、`pkg/tasks/launch.go`、`pkg/tasks/worker.go` |
 | S16 | **收尾后才发布退出事实**：独立 TA worker 以自有句柄启动一个独立命令组，整个命令作为一次 `/bin/sh -c` 的单个参数。观察 shell 退出但不回收组长；属主向该组发送 TERM、必要时升级 KILL，回收后只做存在性探测。仅在组已消失时才发布终态；普通 `exit 137` 不是 SIGKILL。已启动后的错误若无法确认收尾，保留名额且不重跑。输出 EOF 不是完成信号，最终排空有时间界限。带输入的独立启动只将匿名管道传给命令的 stdin；启动 VM 可在写完并关闭管道后退出。 | [#558 设计 §2](../../../docs/design-bash-task-lifecycle.md#2-shell-execution-boundary) |
+| S17 | **取消请求不等于终态**：仅按当前会话的任务 ID 写 `cancel`。持有 `route.lock` 后重读结果；已有终态或已撤销则不写。重复请求不覆盖已有标记；结果损坏或读取异常时返回错误。只由持有进程句柄的 worker 确认并发布终态；请求、未知状态和等待者退出都不能释放名额。 | [#558 设计 §4](../../../docs/design-bash-task-lifecycle.md#4-storage-and-recovery) |
 
 ## 2. 目录布局（磁盘现实，非示意）
 

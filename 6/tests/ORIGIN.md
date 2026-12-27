@@ -40,6 +40,12 @@ S14（规格推导）：`session/wal/interrupted-tool-batch` 覆盖锁占用时�
 | `task-worker/stop` | 规格推导 | S16、共享设计 §3；已关闭输出的活进程仍受 deadline 与取消约束；到期意图不执行命令 | 时限断言只取宽界限 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
 | `task-worker/offline-stdin` | 规格推导 | S16、共享设计 §2.2；启动 VM 退出后独立 `tavm` 运行私有 worker 映像，命令仍能读取已交付的 stdin 并收到 EOF；cwd 由启动方传入 | 只记录校验和与文件标记，不落盘输入内容 | `tests/task_worker_offline.sh` |
 
+## #558：取消请求
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-launch/cancel` | 规格推导 | S17；只接受当前任务库内的合法 ID，重复请求不覆盖标记，已有终态照原样返回，已撤销或损坏的记录不写标记；仅请求取消不释放名额 | — | `tests/task_launch_test.ta`（内联） |
+
 ## 统一 trace 事件流迁移（2026-12，规则状态）
 
 来源：`docs/design/observability.md` + tinyactor #614（`lib/trace.ta` /
