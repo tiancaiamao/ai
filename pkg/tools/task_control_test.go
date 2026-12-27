@@ -39,7 +39,9 @@ func TestTaskControlsScopedAndWaitDoesNotKill(t *testing.T) {
 	if _, err := wait.Execute(ctx, map[string]any{"ids": []any{}, "timeout": float64(1)}); err == nil {
 		t.Fatal("empty blocking wait accepted")
 	}
-	got, err := wait.Execute(ctx, map[string]any{"ids": []any{id}, "timeout": float64(1)})
+	got, err := wait.Execute(ctx, map[string]any{"ids": []any{id}, "timeout": float64(0), "cursor": ""})
+	assertTaskText(t, got, err, id, "running")
+	got, err = wait.Execute(ctx, map[string]any{"ids": []any{id}, "timeout": float64(1), "cursor": ""})
 	assertTaskText(t, got, err, id, "timeout", "NOT STOPPED", "log_growth=null")
 	if snap, err := r.Snapshot(id); err != nil || snap.Status != tasks.Running {
 		t.Fatalf("after wait timeout: %+v, %v", snap, err)
@@ -110,6 +112,15 @@ func TestTaskControlPages(t *testing.T) {
 		t.Fatalf("first page: %+v cursor %q err %v", page, cursor, err)
 	}
 	ctx := agentctx.WithToolExecutionSessionDir(context.Background(), dir)
+	for _, args := range []map[string]any{
+		{"ids": []any{first}, "timeout": 0, "cursor": cursor},
+		{"ids": []any{first}, "timeout": 1, "cursor": cursor},
+		{"ids": []any{}, "timeout": 0, "cursor": 1},
+	} {
+		if _, err := NewTaskWaitTool().Execute(ctx, args); err == nil {
+			t.Fatalf("invalid cursor accepted: %v", args)
+		}
+	}
 	got, err := NewTaskWaitTool().Execute(ctx, map[string]any{"ids": []any{}, "timeout": float64(0), "cursor": cursor})
 	assertTaskText(t, got, err, last, "exited", "exit_code=0")
 	if strings.Contains(got[0].(agentctx.TextContent).Text, first) {

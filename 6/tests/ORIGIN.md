@@ -3512,3 +3512,7 @@ Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
 `vm` 返回 active_procs/nworkers/rq_count；`mem --top 3` 返回 peak RSS +
 arena sum + top actors；`where 7` 返回栈帧 `deps.prefix_freeze_loop`（D11
 prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace 反推的路径从此可直视）。
+
+## Managed shell dogfood 偏差
+
+Go `pkg/tools/task_control.go` 提供 `task_wait` / `task_kill` 并将空 cursor 视为未提供；ai6 尚无 managed shell 工具，不能执行对应向量。外层 turn 不因已返回给模型的工具错误单独失败：Go 回归为 `pkg/agent/managed_turn_error_test.go#TestManagedTurnToolFailureDoesNotFailPrompt`，ai6 以 `modules/agent/loop.ta` 的最终 turn 终态为准。

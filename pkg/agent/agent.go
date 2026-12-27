@@ -306,10 +306,6 @@ func (a *Agent) processTurn(ctx context.Context, message string, turn *correlate
 		}
 
 		switch event.Value.Type {
-		case EventToolExecutionEnd:
-			if event.Value.IsError {
-				hadError = true
-			}
 		case EventError:
 			hadError = true
 			if event.Value.Error != "" {

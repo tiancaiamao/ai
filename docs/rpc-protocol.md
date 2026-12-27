@@ -100,7 +100,10 @@ successes use the sparse `{auto?,before,after,trigger}` shape of `compactNow`
 `_turn_end` carries the completed turn metadata used by local clients to know
 when a live prompt has finished. Its live `_meta.reason` is `cancelled` for a cancelled turn, `error` for a failed
 turn, and `end_turn` for normal completion (TinyActor extension; Go carries no
-`reason`: only `success` plus `error` on failure). Replayed `_turn_end` entries use `done`/`error`. Local
+`reason`: only `success` plus `error` on failure). An individual tool error is
+returned to the model and does not by itself fail a successfully completed turn;
+prompt errors, failed turn messages, and cancellation retain their failure or
+cancellation semantics. Replayed `_turn_end` entries use `done`/`error`. Local
 `send --wait` treats `cancelled` and any `error` as non-zero exits in
 TinyActor. Go instead waits for the response to its own `session/prompt`
 request and exits non-zero on a request or transport error.
