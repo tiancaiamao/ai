@@ -2286,7 +2286,7 @@ fn compact_llm_fields_no_usage(model, source, outcome) {
 fn compact_llm_call(emit, now, shape, source, phase, fields) {
   let sid = compact.shape_session_id(shape)
   let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
-  let _ = emit(trace_types.event(now(), "llm_call", phase, sid, span, "", "llm", fields))
+  let _ = emit(trace_types.event(str.from_int(now()), "llm_call", phase, sid, span, "", "llm", fields))
   0
 }
 
@@ -2366,7 +2366,7 @@ fn compact_request_json(emit, now, shape, source, model, req, prevMsgs, ctx_buil
       let fields = if trace_types.over_budget(plain) {
         compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
       } else { plain }
-      let _ = emit(trace_types.event(now(), "llm_request_json", "I", sid, span, "",
+      let _ = emit(trace_types.event(str.from_int(now()), "llm_request_json", "I", sid, span, "",
         "llm", fields))
       0
     }
