@@ -9,6 +9,9 @@
 
 ## #558：ACP 外层事件隔离（首个切片）
 
+`acp/bound-prompt`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；每个外部 prompt 应持有独立桥和绑定 ID，交错投递的事件保留原 ID。`tests/acp_bound_prompt_test.ta` 仅覆盖注入启动接缝，不代表生产路径已经接线。
+
+
 `acp/wake-isolation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；桥接 wake 的终态不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态亦不得结束绑定 turn；匹配 ID 的用户终态仍须正常完成。内联于 `tests/acp_server_test.ta`，无归一化。此为注入桥接测试，不代表真实 wake 或客户端协商已接线。
 
 ## #558：工具调用批次确认

@@ -1,0 +1,9 @@
+// 把不可变桥和绑定 ID 一起交给可注入的 turn 启动接缝。
+import "ai6:modules/acp/server" as server
+import "ai6:modules/acp/turn_bridge" as bridge
+
+pub fn start(acp, legacy, turn_id, start_turn) {
+  let sink = bridge.start(acp, legacy, turn_id, "user")
+  let _ = send(acp, server.BindTurn(turn_id))
+  start_turn(sink, turn_id)
+}

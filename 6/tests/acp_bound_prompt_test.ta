@@ -1,0 +1,33 @@
+// #558：每个外部 prompt 必须携带独立、不可重定向的事件桥和 turn ID。
+import "ai6:modules/acp/bound_prompt" as bound
+import "ai6:modules/acp/server" as server
+import "ai6:modules/agent/types" as types
+import "ai6:tests/harness" as harness
+
+ type Started { Started(sink : Pid, turn_id : String) }
+
+fn main() {
+  let observer = self()
+  let start = fn(sink, turn_id) { let _ = send(observer, Started(sink, turn_id)); 0 }
+  let _ = bound.start(observer, nil, "turn-1", start)
+  let _ = bound.start(observer, nil, "turn-2", start)
+  let one = receive { server.BindTurn(id) -> id }
+  let first = receive { Started(sink, id) -> Started(sink, id) }
+  let two = receive { server.BindTurn(id) -> id }
+  let second = receive { Started(sink, id) -> Started(sink, id) }
+  let failures = match first {
+    Started(a, aid) -> match second {
+      Started(b, bid) -> {
+        let _ = send(a, types.TurnEventValue(types.TurnEnd("done")))
+        let _ = send(b, types.TurnEventValue(types.TurnEnd("done")))
+        let x = receive { types.IdentifiedTurnEvent(id, _, _) -> id }
+        let y = receive { types.IdentifiedTurnEvent(id, _, _) -> id }
+        harness.expect_bool("distinct bridges", a != b, true) +
+        harness.expect_str("first binding", one, aid) +
+        harness.expect_str("second binding", two, bid) +
+        harness.expect_bool("events retain both IDs", (x == aid && y == bid) || (x == bid && y == aid), true)
+      }
+    }
+  }
+  harness.finish("bound prompt", failures)
+}
