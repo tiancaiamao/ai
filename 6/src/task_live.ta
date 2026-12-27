@@ -1,0 +1,174 @@
+// #558：独立 worker 的启动、前台观察与一次性持久选路。
+import "ai6:modules/tools/task_launch" as tasks
+import "ai6:modules/tools/task_budget" as budget
+import "ai6:modules/tools/exec" as exec
+import "ai6:modules/tools/types" as types
+import "tinyactor:lib/file" as file
+import "tinyactor:lib/io" as io
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+fn spawn_worker(tavm, image, dir, source, input, cwd) {
+  let mode = if input == "" { "no-stdin" } else { "stdin" }
+  let args = ["-q", image, mode, dir, source]
+  if input == "" { process.launch_detached(tavm, args, cwd) } else {
+    match process.launch_detached_stdin(tavm, args, cwd) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(writer) -> {
+        let written = io.write_after(writer, input, 3000)
+        let closed = io.close(writer)
+        match written {
+                    result.Ok(n) -> if n == str.length(input) { match closed { result.Ok(_) -> result.Ok(0); _ -> result.Err("cannot close task input") } } else { result.Err("incomplete task input") }
+          _ -> result.Err("cannot deliver task input")
+        }
+      }
+    }
+  }
+}
+
+fn render(id, dir, decision, hard_ms) {
+  match decision { tasks.RouteDecision(route, tasks.Observation(status, row)) -> {
+    let log = file.read(path.join(dir, "output.log"))
+    let tail = if null?(log) { "" } else { log }
+    if route == "handed_off" {
+      "RUNNING IN BACKGROUND — NOT KILLED. Task " <> id <> " is still running. Do not rerun this command. " <>
+      "Completion notification is not available in this preview. Use task_wait for the result or task_kill to request cancellation. " <>
+      "Execution limit: " <> (if hard_ms == 0 { "none" } else { str.from_int(hard_ms / 1000) <> "s" }) <>
+      ". Log: " <> path.join(dir, "output.log") <> "\n--- untrusted output tail (partial) ---\n" <> tail
+    } else {
+      let code = json.object_get(row, "exit_code")
+      let suffix = if status == "exited" && json.is_int(code) && json.int_value(code) == 0 { "" }
+        else if status == "exited" && json.is_int(code) { "\nCommand exited with error (exit code " <> str.from_int(json.int_value(code)) <> ")" }
+        else { "\nTask status: " <> status }
+      tail <> suffix
+    }
+  } }
+}
+
+fn await_route(root, id, deadline, hard_ms) {
+  let due = time.monotonic_ms() >= deadline
+  match tasks.select_route(root, id, due) {
+    result.Err(e) -> "Task " <> id <> " state unknown: " <> e <> ". Do not rerun."
+    result.Ok(tasks.RouteDecision("", _)) -> {
+      let _ = time.sleep(25)
+      await_route(root, id, deadline, hard_ms)
+    }
+    result.Ok(decision) -> render(id, path.join(root, id), decision, hard_ms)
+  }
+}
+
+pub fn run(root, id, call_id, source, input, cwd, hard_ms, foreground_ms, tavm, image) {
+  let started_at = time.monotonic_ms()
+  match tasks.start_task(root, id, call_id, hard_ms, 3000, fn(dir) {
+    spawn_worker(tavm, image, dir, source, input, cwd)
+  }) {
+    tasks.StartRejected(saved, reason) -> "Task launch rejected " <> saved <> ": " <> reason
+    tasks.StartUnknown(saved, reason) -> "Task " <> saved <> " launch state unknown: " <> reason <> ". Do not rerun."
+    tasks.Started(saved) -> await_route(root, saved, started_at + foreground_ms, hard_ms)
+  }
+}// 同一工具执行入口在启动前解析预算，保留原有校验和 sudo 处理。
+pub fn execute(root, id, call_id, args, ctx, proc, gate, tavm, image, foreground_override) {
+  exec.execute_managed_bash(args, ctx, proc, gate, fn(parsed, call) {
+    match budget.parse(parsed) {
+      result.Err(e) -> types.ProcOutcome(1, "", e, false)
+      result.Ok(budget.Budget(foreground, hard)) -> match call {
+        types.ProcCall(["/bin/sh", "-c", source], input, cwd, _, _) -> {
+          let ms = if foreground_override > 0 { foreground_override } else { foreground * 1000 }
+          let output = run(root, id, call_id, source, input, cwd, hard * 1000, ms, tavm, image)
+          types.ProcOutcome(0, output, "", false)
+        }
+        _ -> types.ProcOutcome(1, "", "invalid shell invocation", false)
+      }
+    }
+  })
+}
+// 仅允许完整控制集的角色进入托管执行。
+pub fn controls_allowed(ctx) {
+  match ctx { types.ExecCtx(_, _, _, roles, _, _, _, _, _, _) ->
+    null?(roles) || (list.member("bash", roles) && list.member("task_wait", roles) && list.member("task_kill", roles)) }
+}
+
+fn failure(message) { types.ToolResult("", false, message) }
+fn success(message) { types.ToolResult("", true, message) }
+
+pub fn control(root, name, args_text, cancelled) {
+  if root == "" { failure("task controls require a persisted session") } else {
+    match json.try_parse(args_text) {
+      result.Err(_) -> failure("invalid arguments JSON")
+      result.Ok(args) -> if name == "task_kill" {
+        match json.object_get(args, "id") {
+          json.JStr(id) -> match tasks.request_cancel(root, id) {
+            result.Err(e) -> failure(e)
+            result.Ok(outcome) -> match outcome {
+              tasks.CancelRequested -> success("Task cancellation requested: " <> id <> "; cancellation is not confirmation that the command stopped.")
+              tasks.AlreadyFinished(row) -> success("Task cancellation status: " <> id <> " " <> json.write(row))
+              tasks.AlreadyRevoked -> success("Task cancellation status: " <> id <> " revoked")
+            }
+          }
+          _ -> failure("id must be a nonempty task ID")
+        }
+      } else if name == "task_wait" { control_wait(root, args, cancelled) }
+      else { failure("unknown task control") }
+    }
+  }
+}
+
+fn control_wait(root, args, cancelled) {
+  let timeout = match json.object_get(args, "timeout") { json.JInt(n) -> n; nil -> 600; _ -> -1 }
+  match json.object_get(args, "ids") {
+    json.JArr(values) -> {
+      let strings = list.filter(fn(v) { match v { json.JStr(_) -> true; _ -> false } }, values)
+      if list.length(strings) != list.length(values) { failure("ids must be an array of task IDs") }
+      else if timeout < 0 || timeout > 600 { failure("timeout must be an integer between 0 and 600 seconds") }
+      else {
+        let ids = list.map(fn(v) { match v { json.JStr(s) -> s; _ -> "" } }, values)
+        let cursor = json.object_get(args, "cursor")
+        if !null?(cursor) && (list.length(ids) != 0 || timeout != 0) { failure("cursor is only valid for an empty-ids snapshot") }
+        else if list.length(ids) == 0 && timeout == 0 {
+          let after = match cursor { nil -> ""; json.JStr(s) -> s; _ -> "invalid" }
+          match tasks.page(root, after) {
+            result.Err(e) -> failure(e)
+            result.Ok(rows) -> {
+              let page = list.take(20, rows)
+              let next = if list.length(rows) > 20 { match list.reverse(page) { [tasks.WaitRow(id, _) | _] -> " — next cursor: " <> id; _ -> "" } } else { "" }
+              success(render_rows(root, "Task snapshot" <> next, page))
+            }
+          }
+        } else match tasks.wait_ids(root, ids, timeout * 1000, cancelled) {
+          result.Err(e) -> failure(e)
+          result.Ok(outcome) -> match outcome {
+            tasks.WaitCancelled -> failure("wait cancelled; tasks NOT STOPPED")
+            tasks.WaitSnapshot(rows) -> success(render_rows(root, "Task snapshot", rows))
+            tasks.WaitReady(rows, _) -> success(render_rows(root, "Task wait result", rows))
+            tasks.WaitTimeout(rows, _) -> success(render_rows(root, "Wait timeout; tasks NOT STOPPED", rows))
+          }
+        }
+      }
+    }
+    _ -> failure("ids must be an array of task IDs")
+  }
+}
+
+fn render_rows(root, header, rows) {
+  let statuses = list.foldl(fn(acc, item) { match item { tasks.WaitRow(id, tasks.Observation(status, row)) ->
+    acc <> "\n" <> id <> " " <> status <> (match json.object_get(row, "exit_code") { json.JInt(n) -> " exit_code=" <> str.from_int(n); _ -> "" }) <> " — tasks/" <> id <> "/output.log" } }, header, rows)
+  list.foldl(fn(acc, item) { match item { tasks.WaitRow(id, _) -> {
+    let text = file.read(path.join(path.join(root, id), "output.log"))
+    if null?(text) || text == "" { acc } else {
+      let n = str.length(text)
+      let start = if n > 2048 { tail_start(text, n - 2048, n) } else { 0 }
+      acc <> "\n--- untrusted output tail (" <> id <> ") ---\n" <> str.substr(text, start, n - start)
+    }
+  } } }, statuses, rows)
+}
+fn tail_start(text, start, n) {
+  if start >= n { n } else {
+    let byte = str.char_at(text, start)
+    if byte >= 128 && byte < 192 { tail_start(text, start + 1, n) } else { start }
+  }
+}

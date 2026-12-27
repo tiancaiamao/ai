@@ -18,17 +18,13 @@ on:
       - 'pkg/app/rpc_*.go'
       - 'pkg/app/tool_batch_test.go'
       - 'cmd/ai/*.go'
-      - '6/modules/tools/task_launch.ta'
+      - '6/modules/tools/task_*.ta'
       - '6/modules/session/**'
       - '6/tests/session_test.ta'
       - '6/modules/task_clock.ta'
       - '6/src/deps.ta'
       - '6/src/task_*.ta'
-      - '6/tests/task_launch_test.ta'
-      - '6/tests/task_route_preview.ta'
-      - '6/tests/task_wait_preview.ta'
-      - '6/tests/task_start_preview.ta'
-      - '6/tests/task_worker*'
+      - '6/tests/task_*'
       - '6/tinyactor.*'
       - '.github/workflows/managed-shell.yml'
 
@@ -130,4 +126,7 @@ jobs:
           "$TINYACTOR_HOME/tinyactor" run tests/session_test.ta
           "$TINYACTOR_HOME/tinyactor" run tests/task_worker_preview.ta
           TA="$TINYACTOR_HOME/tinyactor" sh tests/task_worker_offline.sh
+          "$TINYACTOR_HOME/tinyactor" run tests/task_budget_test.ta
+          "$TINYACTOR_HOME/tinyactor" run tests/task_control_test.ta
+          TA="$TINYACTOR_HOME/tinyactor" sh tests/task_live_offline.sh
           "$TINYACTOR_HOME/tinyactor" build src/main.ta "$RUNNER_TEMP/ai6.tabc"

@@ -61,6 +61,8 @@ fn truncate(s: String, maxChars: Int) -> String
 
 ## 6. 行为规则
 
+- **R3.16（托管预览）** 使用 turn 会话 ID 和原始 WAL 调用 ID；独立 worker 认领任务后，前台终态或交接须先持久化选路，禁止重跑。默认不启用；仅在设置 `AI6_MANAGED_BASH_PREVIEW=1`、`AI6_TASK_TAVM` 和 `AI6_TASK_WORKER_IMAGE`（分别为预览 tavm 与独立编译的 `src/task_worker_main.ta` 字节码的绝对路径）后启用。预览允许本会话的 `task_wait` 查询或等待、`task_kill` 请求取消；角色需同时允许 `bash` 和两项控制才交接。尚不提供自动通知，不用于生产。
+- **R3.15（托管预览）** 启动前区分省略 timeout 与显式零：前台预算最多 120 秒；省略时硬截止 14400 秒、显式零无截止，正整数上限 14400 秒。非法值拒绝启动。默认直接执行仍遵循 R3.1。
 - **R3.1** `bash`：shell 固定 `/bin/sh`，不是 bash；`timeout` 单位是秒；超时硬杀进程组并返回部分 stdout + 超时说明。
 - **R3.2** `bash` 执行完毕后做 AfterTool 守卫（与原版 `destructive_guard.go` 一致）：扫描 output 的 text 内容，命中 `rm -rf` / `rm -fr` / `rm -r` / `kill -9` / `mkfs` / `dd if=` / fork-bomb 模式时，在原文后追加 `\n\n⚠️ WARNING: Destructive command detected in output. Please verify before proceeding.`，原内容与退出码保持不变；不阻止执行。
 - **R3.3** 路径解析：`~` 前缀展开为 HOME；相对路径相对 `ExecCtx.cwd`；解析后必须仍在允许根目录内，否则拒绝。
