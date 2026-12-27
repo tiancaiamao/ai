@@ -391,6 +391,110 @@ pub fn select_route(root, id, prefer_handoff) {
   }
 }
 
+pub type Completion { Completion(id : String, call_id : String, terminal : json.Json) }
+
+// 不读取日志，不改变路由，也不替 session 判断 WAL 是否已配对。
+pub fn handed_off_terminal(root) {
+  match fs.list_dir(root) {
+    result.Ok(ids) -> collect_completions(root, ids, nil)
+    result.Err(e) -> match fs.list_dir(path.dirname(root)) {
+      result.Ok(names) -> if list.member(path.basename(root), names) { result.Err(e) } else { result.Ok(nil) }
+      result.Err(_) -> result.Err(e)
+    }
+  }
+}
+
+fn collect_completions(root, ids, acc) {
+  match ids {
+    [] -> result.Ok(list.reverse(acc))
+    [id | rest] -> if id == ".registry.lock" {
+      collect_completions(root, rest, acc)
+    } else if !valid_id(id) { result.Err("invalid task store entry: " <> id) }
+    else {
+      match completion_in(path.join(root, id), id, acc) {
+        result.Ok(next) -> collect_completions(root, rest, next)
+        result.Err(e) -> result.Err(id <> ": " <> e)
+      }
+    }
+  }
+}
+
+fn completion_in(dir, id, acc) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+        result.Ok(names) -> match read_route(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(route) -> if route != "handed_off" { result.Ok(acc) } else {
+        match read_receipt(dir, id, names) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(received) -> if received { result.Ok(acc) } else {
+            match read_result_in(dir, names) {
+              result.Err(e) -> result.Err(e)
+              result.Ok(found) -> match found {
+                Recorded(status, row) -> if terminal(status) {
+                  match completion_call_id(dir, names) {
+                    result.Ok(call) -> result.Ok(cons(Completion(id, call, row), acc))
+                    result.Err(e) -> result.Err(e)
+                  }
+                } else { result.Ok(acc) }
+                Missing -> result.Ok(acc)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn completion_call_id(dir, names) {
+  if !list.member("meta.json", names) { result.Ok("") } else {
+    match json.try_load(path.join(dir, "meta.json")) {
+      result.Ok(row) -> if valid_intent(row) { result.Ok(string_field(row, "call_id")) }
+        else { result.Err("invalid task intent") }
+      result.Err(_) -> result.Err("cannot read task intent")
+    }
+  }
+}
+
+fn string_field(row, key) {
+  match json.object_get(row, key) { json.JStr(s) -> s; _ -> "" }
+}
+
+pub fn completion_event_id(id) { id <> ":terminal" }
+
+fn read_receipt(dir, id, names) {
+  if !list.member("receipt.json", names) { result.Ok(false) } else {
+    match json.try_load(path.join(dir, "receipt.json")) {
+      result.Err(_) -> result.Err("cannot read receipt.json")
+      result.Ok(row) -> if string_field(row, "event_id") == completion_event_id(id) &&
+          string_field(row, "input_entry") != "" && string_field(row, "response_entry") != "" {
+        result.Ok(true)
+      } else { result.Err("invalid completion receipt") }
+    }
+  }
+}
+
+// 调用方持有跨运行时的会话 turn 锁，并已确认输入与模型响应的 WAL 引用。
+pub fn acknowledge(root, id, input, response) {
+  if !valid_id(id) || input == "" || response == "" { result.Err("invalid completion receipt") }
+  else {
+    let dir = path.join(root, id)
+    match fs.list_dir(dir) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(names) -> match read_receipt(dir, id, names) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(true) -> result.Ok(0)
+        result.Ok(false) -> {
+          let fields = [dict.Entry("event_id", json.JStr(completion_event_id(id))),
+            dict.Entry("input_entry", json.JStr(input)), dict.Entry("response_entry", json.JStr(response))]
+          fs.write_sync(path.join(dir, "receipt.json"), json.write(json.JObj(dict.str_from_list(fields))))
+        }
+      }
+    }
+  }
+}
+
 fn select_locked(dir, prefer_handoff) {
   match fs.list_dir(dir) {
     result.Err(e) -> result.Err(e)
