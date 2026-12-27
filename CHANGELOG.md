@@ -9,8 +9,9 @@ The isolated Go dogfood build can return a session task ID instead of
 terminating long-running `bash` work at the foreground budget. Session-scoped
 wait and cancel controls and durable completion receipts let the model pick
 up the result without repeating the command. ACP clients distinguish an
-internal task wake from their own prompts. Normal builds are unchanged;
-production rollout requires TinyActor parity.
+internal task wake from their own prompts. The TinyActor preview now connects
+real detached worker completions to the shared agent, including durable receipts,
+retry after a failed wake, and ACP connection isolation. Both remain opt-in.
 
 ## Session tool-call durability (#558)
 

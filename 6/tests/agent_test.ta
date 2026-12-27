@@ -1391,7 +1391,7 @@ fn task_wake_case() {
     fn(_sid, _ids, _input, _response) { result.Ok(0) })
   let d = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
   let pid = loop.spawn_idle(d, fake_agent.sink(ff))
-  let _ = loop.try_task_wake(pid, "wake-sid", fake_agent.sink(wake), "wake-id")
+  let _ = loop.try_task_wake(pid, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "wake-id")
   let _ = fake_agent.wait_events(wake, 4, 3000)
   let _ = loop.stop(pid)
   let wal = fake_agent.wal_entries(ff)
@@ -1407,7 +1407,7 @@ fn task_wake_empty_case() {
   let ff = fake_agent.new(input)
   let wake = fake_agent.new(input)
   let actor = loop.spawn_idle(fake_agent.deps(ff, input), fake_agent.sink(ff))
-  let _ = loop.try_task_wake(actor, "wake-sid", fake_agent.sink(wake), "empty-id")
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "empty-id")
   let accepted = loop.try_prompt_if_idle(actor, prompt_of(input))
   let _ = fake_agent.wait_events(ff, 4, 3000)
   let _ = loop.stop(actor)
@@ -1426,9 +1426,11 @@ fn task_wake_failure_case() {
       result.Ok(0)
     })
   let actor = loop.spawn_idle(types.with_task_inbox(fake_agent.deps(ff, input), inbox), fake_agent.sink(ff))
-  let _ = loop.try_task_wake(actor, "wake-sid", fake_agent.sink(wake), "failed-id")
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "failed-id")
   let _ = fake_agent.wait_events(wake, 3, 3000)
-  // 外层发送 TurnEnd 后再回答消息快照请求；快照相当于本轮结束屏障。
+    // 外层发送 TurnEnd 后再回答消息快照请求；快照相当于本轮结束屏障。
+  let _ = loop.messages_snapshot(actor)
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "duplicate-hint")
   let _ = loop.messages_snapshot(actor)
   let _ = loop.stop(actor)
   harness.expect_list_str("agent/task-wake: failed response does not acknowledge or retry",
@@ -1445,7 +1447,7 @@ fn task_wake_isolation_case() {
     else { result.Ok(nil) }
   }, fn(_sid, _ids, _input, _response) { result.Ok(0) })
   let actor = loop.spawn_idle(types.with_task_inbox(fake_agent.deps(ff, input), inbox), fake_agent.sink(ff))
-  let _ = loop.try_task_wake(actor, "wake-sid", fake_agent.sink(wake), "wake-id")
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "wake-id")
   let started = fake_agent.wait_events(wake, 2, 3000)
   let _ = loop.cancel(actor)
   let _ = loop.steer(actor, prompt_of(input))

@@ -20,6 +20,9 @@ on:
       - 'cmd/ai/*.go'
       - '6/modules/tools/task_*.ta'
       - '6/modules/acp/**'
+      - '6/modules/agent/**'
+      - '6/modules/context/**'
+      - '6/Makefile'
       - '6/modules/transport/**'
       - '6/tests/acp*'
       - '6/src/main.ta'
@@ -133,9 +136,11 @@ jobs:
           "$TINYACTOR_HOME/tinyactor" run tests/task_budget_test.ta
           "$TINYACTOR_HOME/tinyactor" run tests/task_control_test.ta
           TA="$TINYACTOR_HOME/tinyactor" sh tests/task_live_offline.sh
-          "$TINYACTOR_HOME/tinyactor" build src/main.ta "$RUNNER_TEMP/ai6.tabc"
+          "$TINYACTOR_HOME/tinyactor" build src/task_worker_main.ta "$RUNNER_TEMP/task-worker.tabc"
       - name: Run real-process ACP isolation smoke
         env:
           TINYACTOR_HOME: ${{ github.workspace }}/ta-home
           TMPDIR: /tmp
-        run: make -C 6 test-acp
+        run: |
+          make -C 6 test-acp
+          python3 6/tests/task_wake_smoke.py "$PWD/6/bin/ai" "$RUNNER_TEMP/task-worker.tabc" "$TINYACTOR_HOME/tavm"

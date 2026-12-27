@@ -6,7 +6,11 @@ The [managed shell workflow](../.github/workflows/managed-shell.yml) runs
 race-enabled task tests and focused tagged Go integration tests on macOS and
 Linux. The app tests use an offline fake model and isolated sessions to check
 handoff, wake, explicit wait and retry after a failed model response without
-re-executing the shell. ACP and socket tests cover peer isolation and EOF.
+re-executing the shell. The same workflow runs TinyActor's
+[`task_wake_smoke.py`](../6/tests/task_wake_smoke.py) on both platforms against a
+real detached worker and fake model. It checks stdio/Unix wake correlation,
+legacy filtering, connection-scoped cancellation, and failed-wake recovery
+without repeating the command or acknowledging a failed reply.
 
 ## Overview
 

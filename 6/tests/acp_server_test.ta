@@ -802,13 +802,14 @@ fn run_wake_negotiation() {
     let advertised = jbool(jobj(result(init), "_meta"), "turn_correlation", false)
   match fx {
     Fixture(_, _, pid) -> {
-      let _ = send(pid, types.IdentifiedTurnEvent("wake-2", "task_wake", types.TurnEnd("done")))
+            let _ = send(pid, types.TaskWakeFinished("source-sid", "wake-2", "done"))
       0
     }
   }
   let update_msg = list.nth(msgs(fx, 4), 3)
     harness.expect_bool(lab(id, "initialize advertises correlation"), advertised, true) +
     harness.expect_str(lab(id, "wake has observational end variant"), variant(update_msg), "_task_wake_end") +
+    harness.expect_str(lab(id, "wake uses admission session"), js(jobj(update_msg, "params"), "sessionId", ""), "source-sid") +
     harness.expect_str(lab(id, "wake has stable ID"), js(jobj(update(update_msg), "_meta"), "turn_id", ""), "wake-2")
 }
 

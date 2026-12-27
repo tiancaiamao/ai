@@ -79,7 +79,7 @@ type SizeReply { SizeReply(bytes : Int) }
 type EnsureMsg { EnsureMsg(reply : Pid) }
 // R：恢复可见上下文（压缩口径）——与 actor 自己持有的状态无关。
 type ContextMsg { ContextMsg(reply : Pid) }
-type RecoverContextMsg { RecoverContextMsg(sid : String, hold : Bool, reply : Pid) }
+type RecoverContextMsg { RecoverContextMsg(sid : String, hold : Bool, current_only : Bool, reply : Pid) }
 type EndTurnMsg { EndTurnMsg(reply : Pid) }
 type PairedTaskCallsMsg { PairedTaskCallsMsg(sid : String, ids : List(String), reply : Pid) }
 type TaskResponseMsg { TaskResponseMsg(sid : String, ids : List(String), input : String, response : String, reply : Pid) }
@@ -1366,7 +1366,10 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
     // 不能复用 s：进程内刚压缩（apply 保留全部 messages）或 ensure_fully_loaded 升级过
     // 的 s 都含压缩前的整段历史，拿去水合会把被压掉的旧历史复活。这里重走一次 lazy
     // 扫描取视图，不动 actor 自己的 s（全量状态仍留给 /messages、ai history）。
-    RecoverContextMsg(target, hold, reply) -> {
+    RecoverContextMsg(target, hold, current_only, reply) -> if current_only && (target == "" || target != id) {
+      let _ = error(reply, "stale", target)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+    } else {
       let next_id = if target == "" { id } else { target }
       let next_dir = if next_id == id { dir } else { session_dir(deps_home(deps), deps_git_root(deps), next_id) }
       let wal = path.join(next_dir, "messages.jsonl")
@@ -1607,10 +1610,15 @@ pub fn context_state(store) -> json.Json {
 // 仅在激活空闲会话时调用；普通历史查询不补写。
 pub fn recover_context(store) -> Reply { activate(store, "", false) }
 
-pub fn activate(store, sid, hold) -> Reply {
+pub fn activate(store, sid, hold) -> Reply { recover(store, sid, hold, false) }
+
+// 唤醒是观察，不允许改变 owner 当前会话。
+pub fn begin_current_turn(store, sid) -> Reply { recover(store, sid, true, true) }
+
+fn recover(store, sid, hold, current_only) -> Reply {
   match store {
     Store(pid) -> {
-      let _ = send(pid, RecoverContextMsg(sid, hold, self()))
+      let _ = send(pid, RecoverContextMsg(sid, hold, current_only, self()))
       await_reply()
     }
   }

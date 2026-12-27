@@ -122,10 +122,13 @@ are sent only to opted-in peers. They never settle a `session/prompt` request.
 `send --wait` waits for its JSON-RPC response; `watch` observes turn updates.
 Synchronous slash responses do not create a turn.
 
-TinyActor correlates user turns on stdio and Unix sockets. Wake emission is
-covered by injection tests; the live completion inbox is not yet connected.
-A busy TinyActor `steer` cancels the current turn and runs the replacement
-under a new turn ID without taking over the original request's response slot.
+TinyActor correlates user turns on stdio and Unix sockets. In managed-shell
+preview, both transports share the outer agent with legacy control. A wake
+uses its admitted session ID and has no prompt response slot. On Unix, only
+the connection that owns a live prompt may cancel it, run `/abort`, or steer
+it; a peer's steer is queued without interrupting the active turn. An owner's
+steer runs the replacement under a new turn ID without taking over the
+original response slot.
 
 ## Session recovery
 

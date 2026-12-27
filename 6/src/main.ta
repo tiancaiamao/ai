@@ -1471,7 +1471,7 @@ fn core_on_crash(rd, cdep, run_id, acp_reg) {
 // legacy loopback 控制面继续由 ctl server 提供，二者并存（W2-4 之前不改 CLI）。
 fn serve_acp_socket(rd, dir, cdep, run_id) {
   let sock = paths.control_socket(dir)
-  let h = hub.new()
+  let h = hub.new_acp()
     match unix.listen(sock, h) {
     // 长 TMPDIR 导致 sun_path 超限时只放弃 UDS 入口；legacy loopback 与 agent loop 必须照常跑。
     result.Err(e) -> {
@@ -2582,6 +2582,7 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let acp_broker = acp_reuse_broker_with_sink(acp_registry, agent_pid)
   let models = acp_models(cfg)
   let acp_cmds = acp_commands(cfg)
+  let shared = deps.managed_bash_preview()
   let new_session = fn() { deps.sid_box_get(sid_box) }
   let has_session = fn(sid) {
     // W15-fix4：idle serve（无 prompt）的 messages.jsonl 惰性落盘前不存在；本进程
@@ -2607,7 +2608,8 @@ pub fn acp_runtime_with_registry(rd, owner) {
       session_actor.Replay(state) -> {
         let _ = deps.sid_box_set(sid_box, load_sid)
         let _ = send(agent_pid, deps.AgentSessionSwitch(load_sid))
-        acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, agent_pid, state)
+        if shared { true }
+        else { acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, agent_pid, state) }
       }
       session_actor.Error(kind, detail) -> {
         let _ = acp_io.log(str.concat("recover session tool batch: ", str.concat(kind, str.concat(": ", detail))))
@@ -2619,10 +2621,14 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let cmd_deps = deps.command_deps_of(rd)
   let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
-    let hydrate = fn() { acp_turn_hydrate(store_ref, sid_box, agent_pid, acp_registry,
-      prompt_sid, agent_pid) }
-    acp_reuse_start_hydrated(acp_broker, deps.agent_deps_of_pid(agent_pid),
-      prompt_sid, expanded, sink, hydrate)
+    if shared {
+      deps.enqueue_acp(agent_pid, agent_types.Prompt(prompt_sid, expanded, "user", acp_max_turns(), "acp"), sink)
+    } else {
+      let hydrate = fn() { acp_turn_hydrate(store_ref, sid_box, agent_pid, acp_registry,
+        prompt_sid, agent_pid) }
+      acp_reuse_start_hydrated(acp_broker, deps.agent_deps_of_pid(agent_pid),
+        prompt_sid, expanded, sink, hydrate)
+    }
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {
@@ -2685,7 +2691,7 @@ fn acp_register_and_listen(rd) {
   let sock = paths.control_socket(dir)
   let _ = servectl.register_acp_run(cdep, id, "acp", id, created_at)
   let _ = servectl.record_session(cdep, id, deps.session_id(rd))
-  let h = hub.new()
+  let h = hub.new_acp()
   match unix.listen(sock, h) {
     result.Err(e) -> {
       acp_io.log(str.concat("acp socket listen failed: ", e))
@@ -2722,7 +2728,8 @@ fn real_acp(args) {
             result.Ok(rd) -> {
         let socket_server = acp_register_and_listen(rd)
         let rt = acp_runtime(rd, self())
-        let _ = start_bound_acp(rd, rt, acp_io.start_conn(), false)
+        let stdio = start_bound_acp(rd, rt, acp_io.start_conn(), false)
+        let _ = deps.wire_task_wake_fanout(rd, stdio)
         // 只等 owner 面的收口信号（stdio EOF → rt_shutdown → Closed；ctl stop → 'stopped）。
         // 通配 receive 会让任何误达消息（如 ctl 回执）提前触发进程退出。
         receive {

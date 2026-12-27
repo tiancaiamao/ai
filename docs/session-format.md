@@ -361,7 +361,11 @@ the entire originating batch and validate the event/`task_wait` input and
 assistant response on the persisted parent chain. The TinyActor model loop
 appends a completion input at the next request boundary, after any compaction
 and durable tool-result batch. Only an actionable model response with a real
-WAL entry ID can acknowledge that request's completion input.
+WAL entry ID can acknowledge that request's completion input. The input's
+`metadata.agentVisible: false` excludes it from automatic model history;
+the inbox supplies it explicitly to the request whose response can acknowledge
+it. Failed wakes pause automatic delivery until a new turn is admitted for the
+same session. That turn can rebuild the input without rerunning `bash`.
 
 ## Compaction Persistence Flow
 

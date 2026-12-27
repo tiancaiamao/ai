@@ -8,6 +8,8 @@ pub type Conn {
 
 // Line 是 Conn → actor 的入站消息；'eof 表示连接结束。
 pub type Line { Line(text : String) }
+// Hub 在 ACP 专用入口保留连接身份，不把内部身份写入 JSON。
+pub type RoutedLine { RoutedLine(owner : Int, text : String) }
 
 pub fn id(c) {
   match c { Conn(value, _, _, _) -> value }
