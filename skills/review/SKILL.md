@@ -231,7 +231,7 @@ Spawn/watch/kill 的常见陷阱详见 `subagent` 技能的 `references/troubles
 |------|----------|
 | PR 不存在 | 提示用户检查 PR 链接 |
 | 无变更 | 输出 "No changes to review" |
-| Agent 超时 | 增加 `timeout` 值或简化 review 范围 |
+| Agent 超时 | 先区分客户端等待超时与已确认的执行期限到期；前者按 `subagent` 技能继续观察，不重发 prompt。确认执行已结束后再考虑调整期限或简化 review 范围 |
 | JSON 解析失败 | 尝试修复 JSON 或要求 agent 重试 |
 | id 文件为空 | 增加 sleep 等待时间或检查 serve 是否启动失败 |
 
