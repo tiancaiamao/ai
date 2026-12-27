@@ -144,7 +144,13 @@ fn control_wait(root, args, cancelled) {
           result.Ok(outcome) -> match outcome {
             tasks.WaitCancelled -> failure("wait cancelled; tasks NOT STOPPED")
             tasks.WaitSnapshot(rows) -> success(render_rows(root, "Task snapshot", rows))
-            tasks.WaitReady(rows, _) -> success(render_rows(root, "Task wait result", rows))
+            tasks.WaitReady(rows, _) -> {
+              let terminal = list.filter(fn(row) { match row {
+                tasks.WaitRow(_, tasks.Observation(status, _)) -> status != "unknown"
+              } }, rows)
+              let ids = list.map(fn(row) { match row { tasks.WaitRow(id, _) -> id } }, terminal)
+              types.TaskWaitResult(render_rows(root, "Task wait result", rows), ids)
+            }
             tasks.WaitTimeout(rows, _) -> success(render_rows(root, "Wait timeout; tasks NOT STOPPED", rows))
           }
         }

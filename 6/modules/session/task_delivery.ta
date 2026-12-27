@@ -93,7 +93,7 @@ fn includes_wait(reversed, parent, wait) {
       else if text(e, "id") != parent { includes_wait(rest, parent, wait) }
       else if parent == wait { true }
       else {
-                let msg = field(e, "message")
+        let msg = field(e, "message")
         let pass = text(msg, "role") == "toolResult" || task_event(msg)
         pass && includes_wait(rest, text(e, "parentId"), wait)
       }
@@ -101,7 +101,15 @@ fn includes_wait(reversed, parent, wait) {
   }
 }
 
-fn response(entries, input, response_id, past, seen) {
+fn has_task_ids(msg, ids) {
+  let bound = field(field(msg, "metadata"), "taskCompletionIds")
+    if !json.is_array(bound) { false } else {
+    let strings = list.map(fn(v) { if json.is_string(v) { json.string_value(v) } else { "" } }, json.array_items(bound))
+    null?(list.filter(fn(id) { id == "" || !list.member(id, strings) }, ids))
+  }
+}
+
+fn response(entries, ids, input, response_id, past, seen) {
   match entries {
     nil -> false
     cons(e, rest) -> {
@@ -113,20 +121,20 @@ fn response(entries, input, response_id, past, seen) {
         if text(msg, "role") != "assistant" || reason == "error" || reason == "aborted" { false }
         else { match seen {
           option.None -> false
-          option.Some(m) -> if task_event(m) { parent == input } else {
+          option.Some(m) -> has_task_ids(m, ids) && (if task_event(m) { parent == input } else {
             let err = field(m, "isError")
             text(m, "role") == "toolResult" && text(m, "toolName") == "task_wait" &&
               (!json.is_bool(err) || !json.bool_value(err)) && includes_wait(past, parent, input)
-          }
+          })
         } }
       } else {
-        response(rest, input, response_id, cons(e, past),
+        response(rest, ids, input, response_id, cons(e, past),
           if id == input { option.Some(field(e, "message")) } else { seen })
       }
     }
   }
 }
 
-pub fn response_input(entries, input, response_id) {
-  input != "" && response_id != "" && response(entries, input, response_id, nil, option.None)
+pub fn response_input(entries, ids, input, response_id) {
+  !null?(ids) && input != "" && response_id != "" && response(entries, ids, input, response_id, nil, option.None)
 }

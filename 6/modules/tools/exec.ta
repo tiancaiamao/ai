@@ -333,6 +333,7 @@ fn finish(res, ctx) {
     types.ExecCtx(_, _, max_chars, _, _, _, _, _, _, _) -> match res {
       types.ToolResult(id, ok, output) ->
         types.ToolResult(id: id, ok: ok, output: truncate(output, max_chars))
+      types.TaskWaitResult(output, ids) -> types.TaskWaitResult(truncate(output, max_chars), ids)
     }
   }
 }

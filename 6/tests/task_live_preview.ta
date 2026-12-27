@@ -21,8 +21,8 @@ fn main() {
       let proc = types.Proc(fn(_) { types.ProcOutcome(1, "unexpected direct execution", "", false) })
       let first_result = live.execute(root, a, "original-call", "{\"command\":\"printf \\\"$TEST_VALUE\\\"\"}", ctx, proc, concurrency.unlimited(), tavm, image, 2000)
       let second_result = live.execute(root, b, "other-call", "{\"command\":\"sleep 1; printf later\"}", ctx, proc, concurrency.unlimited(), tavm, image, 40)
-      let first = match first_result { types.ToolResult(_, _, text) -> text }
-      let second = match second_result { types.ToolResult(_, _, text) -> text }
+      let first = match first_result { types.ToolResult(_, _, text) -> text; types.TaskWaitResult(_, _) -> "unexpected task wait result" }
+      let second = match second_result { types.ToolResult(_, _, text) -> text; types.TaskWaitResult(_, _) -> "unexpected task wait result" }
       let meta = file.read(root <> "/" <> a <> "/meta.json")
       let route = file.read(root <> "/" <> a <> "/route.json")
       let route2 = file.read(root <> "/" <> b <> "/route.json")
@@ -30,7 +30,7 @@ fn main() {
       let later = file.read(root <> "/" <> b <> "/output.log")
             let c = "33333333333333333333333333333333"
       let bad = live.execute(root, c, "bad-call", "{\"command\":\"printf should-not-run\",\"timeout\":-1}", ctx, proc, concurrency.unlimited(), tavm, image, 40)
-      let bad_text = match bad { types.ToolResult(_, _, text) -> text }
+      let bad_text = match bad { types.ToolResult(_, _, text) -> text; types.TaskWaitResult(_, _) -> "unexpected task wait result" }
       let checks = harness.check("invalid budget never launches", str.index_of(bad_text, "invalid timeout") >= 0 && null?(file.read(root <> "/" <> c <> "/meta.json"))) +
         harness.check("foreground completed with original call ID", str.index_of(first, "inherited") >= 0 && str.index_of(meta, "original-call") >= 0 && str.index_of(route, "foreground") >= 0) +
         harness.check("handoff persisted before returning", str.index_of(second, b) >= 0 && str.index_of(second, "NOT KILLED") >= 0 && str.index_of(route2, "handed_off") >= 0 && str.index_of(later, "later") >= 0)

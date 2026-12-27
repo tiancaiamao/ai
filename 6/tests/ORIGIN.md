@@ -63,8 +63,9 @@ S14（规格推导；组合预览的 `src/main.ta` 编译验证不透明 `FileLo
 | `task-launch/route` | 规格推导 | S18；未认领、已到期及取消中不交接；真实锁竞争后交接一次；终态先落盘必走前台；坏锁和坏路由不产生交接 | 未认领与运行分开 | `tests/task_route_preview.ta`（内联，预览工具链） |
 | `task-launch/receipt` | 规格推导 | S21；只返回交接后的合法终态，使用 Go 回执字段，写入后不再投递但仍可查询，拒绝坏回执且重复写入保留首个引用 | 不覆盖模型投递，TA 的原子写同步文件但不另行同步父目录 | `tests/task_launch_test.ta`（内联） |
 | `session/task-delivery-proof` | 规格推导 | S22；压缩不抹去真实配对，部分批次不可投递；仅本会话持锁时验证成功响应和事件/等待输入的父链 | — | `tests/session_test.ta`（内联） |
-| `session/task-delivery-adapter` | 规格推导 | S21/S22；只暴露整批配对后的终态；未提交响应保留候选，成功响应写回执后不再投递 | 此向量不启动模型或 shell | `tests/session_test.ta`（内联） |
+| `session/task-delivery-adapter` | 规格推导 | S21/S22；live inbox 检查 active sid 和会话 turn 锁（含空目录），只暴露整批配对后的终态；未提交响应或未绑定 ID 不得写回执；成功响应写回执后不再投递 | 此向量不启动模型或 shell | `tests/session_test.ta`（内联） |
 | `agent/task-completion-input` | 规格推导 | S23；请求含已提交的事件，成功响应使用返回的真实 WAL ID 写回执；流错误不确认 | fake 不访问任务目录；真实 WAL 证据由 session 向量覆盖 | `tests/agent_test.ta`（内联） |
+| `agent/task-wait-delivery` | 规格推导 | S23；当前请求内的阻塞等待结果优先认领，不重复投递事件；仅成功响应确认，工具结果写入失败或流失败不确认 | 结构化 ID 由真实工具向量覆盖；零预算快照不认领 | `tests/agent_test.ta`、`tests/task_control_test.ta`（内联） |
 | `agent/task-wake` | 规格推导 | S24；仅空闲时准入，无候选不发请求、不附加空 user WAL；失败不确认或自重试，旧取消不打断唤醒，用户排队后独立完成 | 外层准入测试；未连接 ACP 和完成信号来源 | `tests/agent_test.ta`（内联） |
 
 ## 统一 trace 事件流迁移（2026-12，规则状态）

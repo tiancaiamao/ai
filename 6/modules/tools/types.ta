@@ -54,6 +54,8 @@ pub type EnvView {
 
 pub type ToolResult {
   ToolResult(id : String, ok : Bool, output : String)
+  // 仅显式等待返回可信终态 ID；工具输出文本不得用来推断投递。
+  TaskWaitResult(output : String, terminal_ids : List(String))
 }
 
 // ProcCall 比文档多 timeoutSec：R3.1 要求 timeout 值可被假 Proc 观察。

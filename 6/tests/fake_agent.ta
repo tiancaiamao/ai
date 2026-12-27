@@ -762,7 +762,17 @@ pub fn deps(ff, input) {
           let _ = observe(obs, "tool_identity", str.join([sid, call_id, name, args], "|"))
           0
         } else { 0 }
-        tool_execute(rec, name, args, ctx)
+        let r = tool_execute(rec, name, args, ctx)
+        let specs = json.object_get(input, "tools")
+        let configured = if json.is_array(specs) { json.array_items(specs) } else { nil }
+        let ids = list.flat_map(fn(tool) {
+          let id = js(tool, "terminal_task_id", "")
+          if js(tool, "name", "") == name && id != "" { [id] } else { nil }
+        }, configured)
+        match r {
+          tools.ToolResult(_, true, output) -> if null?(ids) { r } else { tools.TaskWaitResult(output, ids) }
+          _ -> r
+        }
       }
       let ctx_build_fn = fn(system, messages) {
         let _ = send(rec, BuildIndexMsg(self()))

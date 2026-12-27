@@ -1461,8 +1461,44 @@ fn task_wake_isolation_case() {
   harness.expect_list_str("agent/task-wake: queued prompt completes separately", turn_end_reasons(fake_agent.events(ff)), ["done"])
 }
 
+fn task_wait_claim_case(script, reject_result, want_receipt) {
+  let input = json.parse("{\"prompt\":\"hello\",\"known_tools\":[\"task_wait\"],\"tools\":[{\"name\":\"task_wait\",\"ok\":true,\"output\":\"terminal from wait\",\"terminal_task_id\":\"task-1\"}],\"expected_concurrency\":1,\"release_order\":[0],\"reject_tool_result\":" <> (if reject_result { "true" } else { "false" }) <> ",\"llm_script\":[[\"start\",\"tool_call_delta:w1|task_wait|{}\",\"done\"]," <> script <> "]}")
+  let ff = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) {
+    if list.length(fake_agent.llm_requests(ff)) == 0 { result.Ok(nil) }
+    else { result.Ok([types.TaskCompletion("task-1", "exited", "")]) }
+  }, fn(_sid, ids, entry, response) {
+    let valid = list.length(ids) == 1 && list.member("task-1", ids) && entry == "entry-3" && response == "entry-4"
+    let _ = send(fake_agent.sink(ff), types.TurnEventValue(types.ThinkingDelta(if valid { "wait receipt" } else { "wrong receipt" })))
+    result.Ok(0)
+  })
+  let d = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
+  let actor = loop.run_turn(prompt_of(input), d, fake_agent.sink(ff))
+  let wanted = if reject_result { 4 } else if want_receipt { 8 } else { 6 }
+  let _ = fake_agent.wait_events(ff, wanted, 3000)
+  let _ = loop.messages_snapshot(actor)
+  let _ = loop.stop(actor)
+  let requests = request_details(fake_agent.llm_requests(ff))
+  let events = list.map(event_detail, fake_agent.events(ff))
+  let wal = fake_agent.wal_entries(ff)
+  let wait_inputs = list.filter(fn(e) {
+    let meta = json.object_get(e, "meta")
+    if !json.is_object(meta) { false } else {
+      let ids = json.object_get(meta, "taskCompletionIds")
+      js(e, "toolName", "") == "task_wait" && json.is_array(ids) && list.member("task-1", strings(ids))
+    }
+  }, wal)
+  harness.expect_bool("agent/task-wait: binds successful wait in WAL", !null?(wait_inputs), !reject_result) +
+    harness.expect_bool("agent/task-wait: no duplicate unsolicited notification", null?(list.filter(fn(text) { str.index_of(text, "task-1:terminal:") >= 0 }, requests)), true) +
+    harness.expect_bool("agent/task-wait: receipt belongs to the wait and successful response", list.member("ThinkingDelta:wait receipt", events), want_receipt) +
+    harness.expect_bool("agent/task-wait: no receipt for another input", list.member("ThinkingDelta:wrong receipt", events), false)
+}
+
 fn main() {
   let failures =
+    task_wait_claim_case("[\"start\",\"text_delta:hi\",\"done\"]", false, true) +
+    task_wait_claim_case("[\"start\",\"error:transport|broken\"]", false, false) +
+    task_wait_claim_case("[]", true, false) +
     task_wake_case() + task_wake_empty_case() + task_wake_failure_case() + task_wake_isolation_case() +
     task_delivery_case("[\"start\",\"text_delta:hi\",\"done\"]", 5, "done") +
     task_delivery_case("[\"start\",\"error:transport|broken\"]", 3, "error") +
