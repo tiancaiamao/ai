@@ -11,6 +11,7 @@
 
 | 向量 ID | 来源 | 依据 | 归一化 | 文件 |
 |---|---|---|---|---|
+| `task-control/tools` | 原源码 | `pkg/tools/task_control.go` 的 `TaskWaitTool.Execute`、`TaskKillTool.Execute`，`pkg/tools/bash_managed.go` 的 `taskControlsAllowed` | 取消信号由上层接入；预览通知未接入 | `tests/task_control_test.ta` |
 | `task-live/wrapper` | 规格推导 | 共享设计 §2–4；实际独立 worker 使用原调用 ID、前台完成或持久交接；不依赖默认运行路径 | 前台预算在测试注入短值 | `tests/task_live_preview.ta` |
 | `task-budget/parse` | 规格推导 | 共享设计 §3.1；省略、30、120、600、零、上限及非法参数区分，非法参数不得启动 | — | `tests/task_budget_test.ta` |
 

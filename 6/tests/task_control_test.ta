@@ -1,0 +1,45 @@
+import "ai6:src/task_live" as live
+import "ai6:modules/tools/types" as types
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/time" as time
+import "tinyactor:lib/result" as result
+import "ai6:modules/tools/task_launch" as launch
+
+fn ctx(roles) {
+  types.ExecCtx("/tmp", 120, 100000, roles, nil, "", types.Fs(fn(_) { nil }, fn(_, _) { 0 }, fn(_) { 0 }), nil, types.EnvView(fn() { types.EnvTable(nil, nil) }), nil)
+}
+fn contains(xs, x) { match xs { [] -> false; [a | rest] -> a == x || contains(rest, x) } }
+fn main() {
+  let allow = live.controls_allowed(ctx(["bash", "task_wait", "task_kill"]))
+  let deny = live.controls_allowed(ctx(["bash", "task_wait"]))
+  let missing = live.control("", "task_wait", "{\"ids\":[],\"timeout\":0}", fn() { false })
+  let invalid = live.control("/tmp", "task_kill", "{\"id\":\"../escape\"}", fn() { false })
+  let root = "tests/tmp/control-" <> str.from_int(time.monotonic_ms())
+  let id = "00000000000000000000000000000001"
+  let _ = fs.mkdir_p(root <> "/" <> id)
+  let _ = fs.write_sync(root <> "/" <> id <> "/meta.json", "{}")
+  let _ = fs.write_sync(root <> "/" <> id <> "/result.json", "{\"status\":\"exited\",\"exit_code\":7}")
+  let wait = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":0}", fn() { false })
+  let kill = live.control(root, "task_kill", "{\"id\":\"" <> id <> "\"}", fn() { false })
+  let bad_timeout = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":601}", fn() { false })
+  let bad_cursor = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":0,\"cursor\":\"x\"}", fn() { false })
+  let _ = fs.write_sync(root <> "/" <> id <> "/output.log", "untrusted output")
+  let with_tail = live.control(root, "task_wait", "{\"ids\":[\"" <> id <> "\"],\"timeout\":0}", fn() { false })
+  let active = "00000000000000000000000000000002"
+  let dir = root <> "/" <> active
+  let _ = fs.mkdir_p(dir)
+  let _ = fs.write_sync(dir <> "/meta.json", "{}")
+  let _ = fs.write_sync(dir <> "/launch", "")
+  let _ = launch.claim(dir)
+  let killed = live.control(root, "task_kill", "{\"id\":\"" <> active <> "\"}", fn() { false })
+  let marked = match fs.list_dir(dir) { result.Ok(names) -> contains(names, "cancel"); _ -> false }
+  let snap = live.control(root, "task_wait", "{\"ids\":[],\"timeout\":0}", fn() { false })
+  let checks = harness.expect_bool("kill writes request marker", match killed { types.ToolResult(_, true, _) -> marked; _ -> false }, true) + harness.expect_bool("reject invalid timeout and cursor", match bad_timeout { types.ToolResult(_, false, _) -> match bad_cursor { types.ToolResult(_, false, _) -> true; _ -> false }; _ -> false }, true) +
+    harness.expect_bool("wait includes marked output", match with_tail { types.ToolResult(_, true, text) -> str.index_of(text, "untrusted output tail") >= 0 && str.index_of(text, "untrusted output") >= 0; _ -> false }, true) + harness.expect_bool("wait exposes exit code", match wait { types.ToolResult(_, true, text) -> str.index_of(text, "exit_code=7") >= 0; _ -> false }, true) +
+    harness.expect_bool("kill returns terminal result", match kill { types.ToolResult(_, true, text) -> str.index_of(text, "exited") >= 0; _ -> false }, true) + harness.expect_bool("empty snapshot lists tasks", match snap { types.ToolResult(_, true, text) -> str.index_of(text, id) >= 0 && str.index_of(text, "exited") >= 0; _ -> false }, true) + harness.expect_bool("all controls required for handoff", allow && !deny, true) +
+    harness.expect_bool("persistent session required", match missing { types.ToolResult(_, false, _) -> true; _ -> false }, true) +
+    harness.expect_bool("invalid task id rejected", match invalid { types.ToolResult(_, false, _) -> true; _ -> false }, true)
+  harness.finish("task control", checks)
+}
