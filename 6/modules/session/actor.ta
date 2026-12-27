@@ -82,7 +82,7 @@ type ContextMsg { ContextMsg(reply : Pid) }
 type RecoverContextMsg { RecoverContextMsg(sid : String, hold : Bool, reply : Pid) }
 type EndTurnMsg { EndTurnMsg(reply : Pid) }
 type PairedTaskCallsMsg { PairedTaskCallsMsg(sid : String, ids : List(String), reply : Pid) }
-type TaskResponseMsg { TaskResponseMsg(sid : String, input : String, response : String, reply : Pid) }
+type TaskResponseMsg { TaskResponseMsg(sid : String, ids : List(String), input : String, response : String, reply : Pid) }
 type DeliveryReply { DeliveryReply(value) }
 type Recovered {
   Recovered(view : json.Json, state : json.Json, header : String, log : String)
@@ -1012,6 +1012,9 @@ fn message_object(payload, ts) {
   let meta_all = if json.is_object(meta) && jb(meta, "agentVisible", true) == false {
     list.append(kind_entries, cons(dict.Entry("agentVisible", json.JBool(false)), nil))
   } else { kind_entries }
+    let task_ids = if json.is_object(meta) { json.object_get(meta, "taskCompletionIds") } else { json.JNull }
+  let task_entries = if json.is_array(task_ids) { [dict.Entry("taskCompletionIds", task_ids)] } else { nil }
+  let meta_all = list.append(meta_all, task_entries)
   let f2 = if list.length(meta_all) == 0 { f1 } else {
     list.append(f1, cons(dict.Entry("metadata", obj(meta_all)), nil))
   }
@@ -1404,10 +1407,10 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
       let _ = send(reply, DeliveryReply(proof))
       owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
-    TaskResponseMsg(target, input, response, reply) -> {
+    TaskResponseMsg(target, ids, input, response, reply) -> {
       let proof = match delivery_entries(deps, wal_path, id, target, turn_lock) {
         result.Err(e) -> result.Err(e)
-        result.Ok(entries) -> result.Ok(task_delivery.response_input(entries, input, response))
+        result.Ok(entries) -> result.Ok(task_delivery.response_input(entries, ids, input, response))
       }
       let _ = send(reply, DeliveryReply(proof))
       owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
@@ -1622,10 +1625,10 @@ pub fn paired_task_calls(store, sid, calls) {
   }
 }
 
-pub fn task_response_input(store, sid, input, response) {
+pub fn task_response_input(store, sid, ids, input, response) {
   match store {
     Store(pid) -> {
-      let _ = send(pid, TaskResponseMsg(sid, input, response, self()))
+      let _ = send(pid, TaskResponseMsg(sid, ids, input, response, self()))
       receive { DeliveryReply(proof) -> proof }
     }
   }

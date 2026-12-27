@@ -3157,6 +3157,7 @@ fn progressive_wiring_vector(path) {
     tools.Proc(fn(_) { tools.ProcOutcome(0, "", "", false) }))
   let output = match res {
     tools.ToolResult(_, _, text) -> text
+    tools.TaskWaitResult(_, _) -> "unexpected task wait result"
   }
   let usage_calls = ss_calls(ss_state(usage_pid))
   let used = skill_stats.load(p, usage_io)

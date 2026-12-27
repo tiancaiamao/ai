@@ -378,7 +378,7 @@ fn finish_message(fields, m) {
   if absent(metadata) {
     result.Ok(obj(fields))
   } else if json.is_object(metadata) {
-    let known = pick(metadata, ["agentVisible", "userVisible", "priority", "kind"])
+    let known = pick(metadata, ["agentVisible", "userVisible", "priority", "kind", "taskCompletionIds"])
     if list.length(known) == 0 {
       result.Ok(obj(fields))
     } else {

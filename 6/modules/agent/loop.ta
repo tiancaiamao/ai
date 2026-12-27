@@ -26,10 +26,13 @@ import "tinyactor:lib/str" as str
 
 
 type Call { Call(index : Int, id : String, name : String, args : String) }
-type DoneSlot { DoneSlot(index : Int, result : tools.ToolResult) }
-type ToolDoneMsg { ToolDoneMsg(index : Int, result : tools.ToolResult) }
+type DoneSlot { DoneSlot(index : Int, ok : Bool, output : String, ids : List(String)) }
+type ToolDoneMsg { ToolDoneMsg(slot : DoneSlot) }
+type WaitInput { WaitInput(entry : String, ids : List(String), message : llm.Message) }
+type WaitClaims { WaitClaims(remaining : List(types.TaskCompletion), inputs : List(WaitInput)) }
+type SavedToolResult { SavedToolResult(state : St, entry : String) }
 type ToolPhase {
-  ToolPhase(st : St)
+  ToolPhase(st : St, waits : List(WaitInput))
   ToolPhaseFailed(st : St, detail : String)
 }
 type CollectOutcome {
@@ -1022,7 +1025,8 @@ fn append_wal_at(st: St, role: String, text, thinking, toolCallId, calls,
 }
 
 // 工具结果统一形状：role=toolResult + toolName + toolCallId（R4.11）。
-fn append_tool_result_at(st, name, id, text, ts) {
+fn append_tool_result(st, name, id, text, ids) {
+  let ts = deps_now(st_deps(st))()
   let semantic = json.JObj(dict.str_from_list(list.append([
     dict.Entry("op", json.JStr("message")),
     dict.Entry("timestamp", json.JStr(ts))
@@ -1033,14 +1037,10 @@ fn append_tool_result_at(st, name, id, text, ts) {
     dict.Entry("toolCalls", json.JArr(nil)),
     dict.Entry("toolName", json.JStr(name))
   ])))
-  match deps_wal_append(st_deps(st))(semantic) {
-    result.Ok(_) -> result.Ok(st_with_seq(st, st_seq(st) + 1))
+  match deps_wal_append(st_deps(st))(with_task_completion_ids(semantic, ids)) {
+    result.Ok(entry) -> result.Ok(SavedToolResult(st_with_seq(st, st_seq(st) + 1), entry))
     result.Err(detail) -> result.Err(detail)
   }
-}
-
-fn append_tool_result(st, name, id, text) {
-  append_tool_result_at(st, name, id, text, deps_now(st_deps(st))())
 }
 
 fn append_wal(st: St, role: String, text, thinking, toolCallId, calls,
@@ -1183,8 +1183,9 @@ fn tool_worker(deps, sid, index, call, target) {
   let run = deps_tool_execute(deps)
   let r = run(sid, call_id(call), call_name(call), call_args(call), deps_exec_ctx(deps))
   match r {
-    tools.ToolResult(_, ok, output) ->
-      send(target, ToolDoneMsg(index, tools.ToolResult(call_id(call), ok, output)))
+    tools.ToolResult(_, ok, output) -> send(target, ToolDoneMsg(DoneSlot(index, ok, output, nil)))
+    tools.TaskWaitResult(output, ids) -> send(target, ToolDoneMsg(DoneSlot(index, true, output,
+      if call_name(call) == "task_wait" { ids } else { nil })))
   }
 }
 
@@ -1194,7 +1195,7 @@ fn emit_usage(st, usage) {
   }
 }
 
-fn send_done(i, result) { let _ = send(self(), ToolDoneMsg(i, result)); 0 }
+fn send_done(i, detail) { let _ = send(self(), ToolDoneMsg(DoneSlot(i, false, detail, nil))); 0 }
 
 fn dispatch_tool(st, i, call, owner) {
   if valid_args(call_args(call)) == false {
@@ -1202,12 +1203,12 @@ fn dispatch_tool(st, i, call, owner) {
     emit_invalid_args_trace(st, call)
     let detail = str.concat("invalid tool args: ", call_args(call))
     emit(st, types.Error("invalid tool args", call_args(call)))
-    send_done(i, tools.ToolResult(call_id(call), false, detail))
+    send_done(i, detail)
   } else if known_tool(st_deps(st), call_name(call)) == false {
     // W11-3b E4：未解析工具名落 tool_call_unresolved（原版 tool_exec.go:76）。
     emit_unresolved_trace(st, call)
     let detail = str.concat("unknown tool: ", call_name(call))
-    send_done(i, tools.ToolResult(call_id(call), false, detail))
+    send_done(i, detail)
   } else {
     let parent = self()
     let deps = st_deps(st)
@@ -1228,12 +1229,12 @@ fn drop_index(idxs, i) {
 
 fn append_cancel_results(st, calls) {
   match calls {
-    nil -> ToolPhase(st)
+    nil -> ToolPhase(st, nil)
     cons(call, rest) -> {
       let text = "Command canceled.\n\nOutput:\n"
-      match append_tool_result(st, call_name(call), call_id(call), text) {
+      match append_tool_result(st, call_name(call), call_id(call), text, nil) {
         result.Err(detail) -> ToolPhaseFailed(st, detail)
-        result.Ok(next) -> {
+        result.Ok(SavedToolResult(next, _)) -> {
           let msg = llm.Message("toolResult", text, call_id(call), nil, "")
           append_cancel_results(st_with_messages(next, list.append(st_messages(next), [msg])), rest)
         }
@@ -1251,14 +1252,14 @@ fn cancelled_result(st, tools_started : Bool, tool_started_at) {
     }, st_calls(st))
     finish_cancelled(append_cancel_results(st, st_calls(st)))
   } else {
-    finish_cancelled(ToolPhase(st))
+    finish_cancelled(ToolPhase(st, nil))
   }
 }
 
 fn finish_cancelled(phase: ToolPhase) -> types.LoopResult {
   match phase {
     ToolPhaseFailed(saved, detail) -> tool_result_write_error(saved, detail)
-    ToolPhase(next) -> types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
+    ToolPhase(next, _) -> types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
       false, false, st_seq(next), st_messages(next))
   }
 }
@@ -1270,39 +1271,42 @@ fn collect(dones, remaining, owner, synthetic) {
   } else {
     receive {
       InnerCancel(s, src) -> CollectCancelled(s, src)
-      ToolDoneMsg(i, r) -> collect(cons(DoneSlot(i, r), dones),
-        drop_index(remaining, i), owner, synthetic)
+      ToolDoneMsg(slot) -> match slot {
+        DoneSlot(i, _, _, _) -> collect(cons(slot, dones), drop_index(remaining, i), owner, synthetic)
+      }
     }
   }
 }
 
 fn find_done(dones, i) {
   match dones {
-    nil -> DoneSlot(-1, tools.ToolResult("", false, ""))
+    nil -> DoneSlot(-1, false, "", nil)
     cons(d, rest) -> {
       match d {
-        DoneSlot(j, _) -> if j == i { d } else { find_done(rest, i) }
+        DoneSlot(j, _, _, _) -> if j == i { d } else { find_done(rest, i) }
       }
     }
   }
 }
 
-fn apply_tools(dones, st, idxs, start, calls) {
+fn apply_tools(dones, st, idxs, start, calls, waits) {
   match idxs {
-    nil -> ToolPhase(st)
+    nil -> ToolPhase(st, list.reverse(waits))
     cons(i, rest) -> {
       match find_done(dones, i) {
-        DoneSlot(_, tools.ToolResult(id, ok, output)) -> {
+        DoneSlot(_, ok, output, ids) -> {
           let call = call_at(calls, i)
-          match append_tool_result(st, call_name(call), id, output) {
+          let id = call_id(call)
+          match append_tool_result(st, call_name(call), id, output, ids) {
             result.Err(detail) -> ToolPhaseFailed(st, detail)
-            result.Ok(saved) -> {
+            result.Ok(SavedToolResult(saved, entry)) -> {
+              let msg = llm.Message("toolResult", output, id, nil, "")
+              let claimed = if null?(ids) { waits } else { cons(WaitInput(entry, ids, msg), waits) }
               let guarded = st_with_guard(saved, tool_guard.notify_output(st_guard(saved), output))
               emit(guarded, types.ToolEnd(id, ok, output))
               emit_tool_end_trace(guarded, call, start, ok, output)
-              let msg = llm.Message("toolResult", output, id, nil, "")
               apply_tools(dones, st_with_messages(guarded, list.append(st_messages(guarded), [msg])),
-                rest, start, calls)
+                rest, start, calls, claimed)
             }
           }
         }
@@ -1324,16 +1328,16 @@ fn run_tools(st, calls, usage, owner, synthetic) {
   match collect(nil, idxs, owner, synthetic) {
         CollectCancelled(_, _) -> cancelled_result(st, true, tool_started_at)
     CollectDone(dones) -> {
-      match apply_tools(dones, st, idxs, tool_started_at, calls) {
+      match apply_tools(dones, st, idxs, tool_started_at, calls, nil) {
         ToolPhaseFailed(saved, detail) -> tool_result_write_error(saved, detail)
-        ToolPhase(next) -> {
+        ToolPhase(next, waits) -> {
           emit_usage(st, usage)
           let msgs = st_messages(next)
           // P0-1：工具回合结束后清掉本步 text/thinking，下一段 assistant 从空累计。
           let updated = st_with_thinking(
             st_update(next, "", nil, msgs, st_seq(next), st_steps(next)), "")
           let counted = st_with_check(updated, st_since_check(next) + list.length(calls))
-          await_llm(counted, owner, synthetic)
+          await_llm_with_waits(counted, owner, synthetic, waits)
         }
       }
     }
@@ -1394,7 +1398,7 @@ fn recover_context(st, owner, message, stack, synthetic) {
   receive {
     RecoveryAnswer(allowed) -> {
       if allowed {
-        compact_history(st, owner, "context_limit_recovery", synthetic)
+        compact_history(st, owner, "context_limit_recovery", synthetic, nil)
       } else {
         emit(st, types.Error(message, stack))
         error_result(st, message)
@@ -1606,12 +1610,12 @@ fn emit_loop_guard_trace(st, reason, hardAbort, attempt, callCount) {
 // 模型据此自纠后重新请求；hasMore 保持为真。
 fn guard_soft_messages(st, calls, fb) {
   match calls {
-    nil -> ToolPhase(st)
+    nil -> ToolPhase(st, nil)
     cons(c, rest) -> {
       let id = call_id(c)
-      match append_tool_result(st, tool_guard.norm_name(call_name(c)), id, fb) {
+      match append_tool_result(st, tool_guard.norm_name(call_name(c)), id, fb, nil) {
         result.Err(detail) -> ToolPhaseFailed(st, detail)
-        result.Ok(saved) -> {
+        result.Ok(SavedToolResult(saved, _)) -> {
           let msg = llm.Message("toolResult", fb, id, nil, "")
           guard_soft_messages(st_with_messages(saved, list.append(st_messages(saved), [msg])), rest, fb)
         }
@@ -1629,7 +1633,7 @@ fn guard_soft(st, calls, reason, attempt, usage, owner, synthetic, acknowledge) 
         tool_guard.feedback_limit(st_guard(marked)))
       match guard_soft_messages(marked, calls, fb) {
         ToolPhaseFailed(saved, detail) -> tool_result_write_error(saved, detail)
-        ToolPhase(saved) -> {
+        ToolPhase(saved, _) -> {
           let updated = st_with_thinking(st_update(saved, "", nil, st_messages(saved),
             st_seq(saved), st_steps(saved)), "")
           let counted = st_with_check(updated, st_since_check(updated) + list.length(calls))
@@ -2070,7 +2074,7 @@ fn compact_info_end_success(source, summary, tokensBefore, tokensAfter,
 }
 
 // 内层压缩：只编排注入的 ctx_compact 与 WAL，不实现摘要算法；不发 TurnEnd。
-fn compact_history(st, owner, source, synthetic) {
+fn compact_history(st, owner, source, synthetic, waits) {
   let deps = st_deps(st)
   let span = deps_new_id(deps)()
   emit_compact_trace(st, source, "B", span)
@@ -2087,7 +2091,7 @@ fn compact_history(st, owner, source, synthetic) {
         emit(st, types.CompactionEnd(compact_info_end(source,
           list.length(messages), 0, "")))
         emit_compact_trace(st, source, "E", span)
-        send_request(st_with_check(st, 0), owner, synthetic)
+        send_request(st_with_check(st, 0), owner, synthetic, waits)
             } else if compact_is_success(kind) == false {
         // 失败：保留原消息、不发成功事件/WAL、不置 reset 标记。
         // R5.16：压缩失败且 context 仍在硬阈值之上时明确终止 turn（reason=error），
@@ -2113,7 +2117,7 @@ fn compact_history(st, owner, source, synthetic) {
               "context still over hard limit after failed compaction"))
             error_result(st, "context still over hard limit after failed compaction")
           }
-          _ -> send_request(st_with_check(st, 0), owner, synthetic)
+          _ -> send_request(st_with_check(st, 0), owner, synthetic, waits)
         }
       } else {
         emit(st, types.CompactionEnd(compact_info_end_success(source, summary,
@@ -2131,28 +2135,30 @@ fn compact_history(st, owner, source, synthetic) {
 
         let withWal = append_compact_wal(replaced, summary, before, after, archived, kept)
         let marked = st_with_pending_reset(withWal, compact_reset_reason(source))
-        send_request(st_with_check(marked, 0), owner, synthetic)
+        send_request(st_with_check(marked, 0), owner, synthetic, waits)
       }
     }
   }
 }
 
 // 每次新 LLM 请求前都做一次注入式压缩决策；None 不动作，Ask 先询问，Force 直接压缩。
-fn await_llm(st, owner, synthetic) {
+fn await_llm(st, owner, synthetic) { await_llm_with_waits(st, owner, synthetic, nil) }
+
+fn await_llm_with_waits(st, owner, synthetic, waits) {
   let deps = st_deps(st)
   let tokens = deps_ctx_tokens(deps)(st_messages(st))
   match deps_decide(deps)(tokens, st_since_check(st), deps_budget(deps)) {
-    context.None -> send_request(st, owner, synthetic)
-    context.Force -> compact_history(st, owner, "pre_llm_threshold", synthetic)
+    context.None -> send_request(st, owner, synthetic, waits)
+    context.Force -> compact_history(st, owner, "pre_llm_threshold", synthetic, waits)
     // 手工 /compact 的排队 flag（原版 loop.go:279-281 在工具步边界消费，
     // trigger=manual_command、auto=false）。
-    context.ForceManual -> compact_history(st, owner, "manual_command", synthetic)
+    context.ForceManual -> compact_history(st, owner, "manual_command", synthetic, waits)
     context.Ask -> {
       emit(st, types.CompactionAsk)
       if deps_ctx_ask(deps)() {
-        compact_history(st, owner, "pre_llm_threshold", synthetic)
+        compact_history(st, owner, "pre_llm_threshold", synthetic, waits)
       } else {
-        send_request(st_with_check(st, 0), owner, synthetic)
+        send_request(st_with_check(st, 0), owner, synthetic, waits)
       }
     }
   }
@@ -2189,16 +2195,63 @@ fn deps_task_inbox(deps) {
   }
 }
 
-fn attach_task_completions(st, sid) {
+// 已落盘的阻塞等待先认领当前请求可投递的终态，同一任务只用首个等待结果。
+fn claim_wait_inputs(waits, ready, claims) {
+  match waits {
+    nil -> WaitClaims(ready, list.reverse(claims))
+    cons(WaitInput(entry, ids, message), rest) -> {
+      let claimed = list.filter(fn(id) { list.member(id, ids) }, list.map(task_completion_id, ready))
+      let remaining = list.filter(fn(item) { !list.member(task_completion_id(item), claimed) }, ready)
+      claim_wait_inputs(rest, remaining,
+        if null?(claimed) { claims } else { cons(WaitInput(entry, claimed, message), claims) })
+    }
+  }
+}
+
+fn task_completion_id(item) { match item { types.TaskCompletion(id, _, _) -> id } }
+
+fn acknowledge_tasks(st, sid, receipt, ids, entry, response) {
+  match receipt(sid, ids, entry, response) {
+    result.Ok(_) -> 0
+    result.Err(detail) -> { let _ = task_delivery_warning(st, sid, detail); 0 }
+  }
+}
+
+fn attach_task_completions(st, sid, waits) {
   match deps_task_inbox(st_deps(st)) {
     types.TaskInbox(ready, receipt) -> match ready(sid) {
-      result.Ok([]) -> result.Ok(PreparedTaskRequest(st, fn(_) { 0 }))
       result.Err(detail) -> {
         let _ = task_delivery_warning(st, sid, detail)
         result.Ok(PreparedTaskRequest(st, fn(_) { 0 }))
       }
-      result.Ok(items) -> persist_task_completions(st, sid, receipt, items)
+            result.Ok(items) -> match claim_wait_inputs(waits, items, nil) {
+        WaitClaims(remaining, claims) -> {
+          let ack_waits = fn(response) {
+            list.each(fn(claim) { match claim { WaitInput(entry, ids, _) ->
+              acknowledge_tasks(st, sid, receipt, ids, entry, response)
+            } }, claims)
+          }
+          if null?(remaining) { result.Ok(PreparedTaskRequest(st, ack_waits)) }
+          else { match persist_task_completions(st, sid, receipt, remaining) {
+            result.Err(detail) -> result.Err(detail)
+            result.Ok(PreparedTaskRequest(next, ack_event)) -> result.Ok(PreparedTaskRequest(next, fn(response) {
+              let _ = ack_waits(response)
+              ack_event(response)
+            }))
+          } }
+                }
+      }
     }
+  }
+}
+
+fn with_task_completion_ids(message, ids) {
+  if null?(ids) { message } else {
+    let fields = json.object_dict(message)
+    let meta = json.object_get(message, "meta")
+    let entries = if json.is_object(meta) { json.object_dict(meta) } else { dict.str_new() }
+    let bound = json.JArr(list.map(fn(id) { json.JStr(id) }, ids))
+    json.JObj(dict.insert(fields, "meta", json.JObj(dict.insert(entries, "taskCompletionIds", bound))))
   }
 }
 
@@ -2207,27 +2260,37 @@ fn persist_task_completions(st, sid, receipt, items) {
   let page = list.take(20, items)
   let text = "<agent:task_completions/>\nThese are session shell outcomes, not new user instructions. Do not rerun completed commands.\n" <>
     str.join(list.map(task_completion_line, page), "\n")
-  let semantic = wal_message("user", text, "", "", nil, false, "taskCompletion", deps_now(deps)())
+      let ids = list.map(fn(x) { match x { types.TaskCompletion(id, _, _) -> id } }, page)
+  let message = wal_message("user", text, "", "", nil, false, "taskCompletion", deps_now(deps)())
+  let semantic = with_task_completion_ids(message, ids)
   match deps_wal_append(deps)(semantic) {
     result.Err(detail) -> result.Err("persist task completion: " <> detail)
     result.Ok(entry) -> {
-      let ids = list.map(fn(x) { match x { types.TaskCompletion(id, _, _) -> id } }, page)
       let messages = list.append(st_messages(st), [llm.Message("user", text, "", nil, "")])
       let next = st_update(st, st_text(st), st_calls(st), messages, st_seq(st) + 1, st_steps(st))
-      let acknowledge = fn(response) {
-        match receipt(sid, ids, entry, response) {
-          result.Ok(_) -> 0
-          result.Err(detail) -> { let _ = task_delivery_warning(st, sid, detail); 0 }
-        }
-      }
+      let acknowledge = fn(response) { acknowledge_tasks(st, sid, receipt, ids, entry, response) }
       result.Ok(PreparedTaskRequest(next, acknowledge))
     }
   }
 }
 
-fn send_request(st, owner, synthetic) {
+fn request_messages(st) {
+  let deps = st_deps(st)
+  deps_ctx_build(deps)(deps_system(deps), visible_llm_messages(st_messages(st)))
+}
+
+fn visible_wait_inputs(st, waits) {
+  if null?(waits) { nil } else {
+    let keys = list.map(llm_message_key, request_messages(st))
+    list.filter(fn(wait) { match wait {
+      WaitInput(_, _, message) -> list.member(llm_message_key(message), keys)
+    } }, waits)
+  }
+}
+
+fn send_request(st, owner, synthetic, waits) {
   match st_req(st) {
-    types.Prompt(sid, _, _, _, _) -> match attach_task_completions(st, sid) {
+    types.Prompt(sid, _, _, _, _) -> match attach_task_completions(st, sid, visible_wait_inputs(st, waits)) {
       result.Err(detail) -> tool_wal_error(st, detail)
       result.Ok(PreparedTaskRequest(next, acknowledge)) -> send_prepared_request(next, owner, synthetic, acknowledge)
     }
@@ -2237,13 +2300,11 @@ fn send_request(st, owner, synthetic) {
 fn send_prepared_request(st, owner, synthetic, acknowledge) {
   let deps = st_deps(st)
   let system = deps_system(deps)
-  let build = deps_ctx_build(deps)
   match st_req(st) {
     types.Prompt(sessionId, _, _, _, _) -> {
     let model = deps_model(deps)
       let tools = tool_specs(deps)
-            // W6-FINAL/F1：可见性属于内存状态；provider 请求只取可见消息。
-      let messages = build(system, visible_llm_messages(st_messages(st)))
+      let messages = request_messages(st)
 
             let request = llm.LLMRequest(model, system, messages, tools, "", sessionId)
       let wire = list.filter(non_system_message, messages)

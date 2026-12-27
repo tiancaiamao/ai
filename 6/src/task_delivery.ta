@@ -1,5 +1,6 @@
 // 组装层在会话 turn 锁内关联任务目录终态与 WAL 证据。
 import "ai6:modules/session/actor" as session
+import "ai6:modules/agent/types" as agent_types
 import "ai6:modules/tools/task_launch" as tasks
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -8,10 +9,26 @@ import "tinyactor:lib/str" as str
 
 pub type Completion { Completion(id : String, status : String, exit_suffix : String) }
 
+pub fn inbox(store, root_for_sid, active_sid) {
+  let check = fn(sid) { sid != "" && sid == active_sid() }
+  agent_types.TaskInbox(fn(sid) {
+    if !check(sid) { result.Err("task inbox session mismatch") } else {
+      match ready(store, root_for_sid(sid), sid) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(rows) -> result.Ok(list.map(fn(row) { match row {
+          Completion(id, status, suffix) -> agent_types.TaskCompletion(id, status, suffix)
+        } }, rows))
+      }
+    }
+  }, fn(sid, ids, input, response) {
+    if !check(sid) { result.Err("task inbox session mismatch") }
+    else { acknowledge(store, root_for_sid(sid), sid, ids, input, response) }
+  })
+}
+
 pub fn ready(store, root, sid) {
   match tasks.handed_off_terminal(root) {
     result.Err(detail) -> result.Err(detail)
-    result.Ok([]) -> result.Ok([])
     result.Ok(rows) -> {
       let calls = list.map(fn(x) { match x { tasks.Completion(_, call, _) -> call } }, rows)
       match session.paired_task_calls(store, sid, calls) {
@@ -37,9 +54,9 @@ fn completion(candidate) {
 }
 
 pub fn acknowledge(store, root, sid, ids, input, response) {
-  match session.task_response_input(store, sid, input, response) {
+  match session.task_response_input(store, sid, ids, input, response) {
     result.Err(detail) -> result.Err(detail)
-            result.Ok(verified) -> if verified { write_receipts(root, ids, input, response) }
+    result.Ok(verified) -> if verified { write_receipts(root, ids, input, response) }
       else { result.Err("task completion requires committed input and successful response") }
   }
 }

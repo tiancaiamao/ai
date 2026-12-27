@@ -2,6 +2,7 @@
 // 所有文件/进程/网络/时钟副作用集中在 adapters；modules/* 继续只经注入函数使用它们。
 
 import "ai6:modules/task_clock" as task_clock
+import "ai6:src/task_delivery" as task_delivery
 import "tinyactor:lib/file" as file
 import "ai6:modules/agent/hydrate" as hydrate
 import "ai6:modules/agent/loop" as agent_loop
@@ -4020,7 +4021,9 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                   if !tools_registry.role_allows(ctx, name) { tools.ToolResult("", false, "tool not allowed: " <> name) }
                   else {
                     let root = if sid == "" { "" } else { path.join(session_actor.session_dir(home, session_repo_root, sid), "tasks") }
-                    task_live.control(root, name, args, fn() { false })
+                    task_live.control(root, name, args, fn() {
+                      match recv_after(0) { agent_types.CancelSignal -> true; _ -> false }
+                    })
                   }
                 } else if managed_preview && name == "bash" && !tools_registry.role_allows(ctx, "bash") {
                   tools.ToolResult("", false, "tool not allowed: bash")
@@ -4156,7 +4159,10 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               }, llm_specs,
               fn() { agent_types.RuntimeIdentity(run_id, role,
                 meta_cwd_get(meta_cwd), session_repo_root) },
-              fn() { runtime_state_lookup(store) }, turn_journal, agent_types.no_task_inbox())
+                            fn() { runtime_state_lookup(store) }, turn_journal,
+              if managed_preview { task_delivery.inbox(store,
+                fn(sid) { path.join(session_actor.session_dir(home, session_repo_root, sid), "tasks") },
+                fn() { sid_box_get_safe(sid_box) }) } else { agent_types.no_task_inbox() })
               let agent_deps = recompute_deps(initial_deps, resolved, recompute_spec)
               // W6-F3c: queued manual compaction is consumed by ctx_decide at the next tool boundary.
               // WAL pressure reuses the same flag to create one anchor at that boundary.
