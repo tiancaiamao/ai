@@ -1,4 +1,5 @@
 import "ai6:modules/task_clock" as clock
+import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/fs" as fs
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
@@ -16,6 +17,115 @@ pub fn reserve_task_dir(dir : String) -> result.Result(Int, String) {
       let code = process.wait(p)
       let _ = process.close(p)
       if code == 0 { result.Ok(0) } else { result.Err("cannot reserve task directory") }
+    }
+  }
+}
+
+pub type StartOutcome { Started(String); StartRejected(String, String); StartUnknown(String, String) }
+
+// 调用方提供会话任务根和新 ID。spawn 只请求派生，不等待命令执行。
+pub fn start_task(root, id, call_id, limit_ms, startup_ms, spawn) {
+  if str.char_at(root, 0) != '/' || !valid_id(id) || limit_ms < 0 || limit_ms > 14400000 ||
+      startup_ms < 0 || startup_ms > 3000 {
+    StartRejected("", "invalid task root, ID or deadline")
+  } else {
+    // mkdir 与其他 launcher 的创建可以竞争；随后加锁并做完整扫描。
+    match fs.list_dir(root) {
+      result.Ok(_) -> start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn)
+      result.Err(_) -> {
+        let _ = reserve_task_dir(root)
+        start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn)
+      }
+    }
+  }
+}
+
+fn start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn) {
+  // 等待 worker 认领时会让出调度器；竞争者也必须让出而不是阻塞 VM 线程。
+  match fs.try_lock(path.join(root, ".registry.lock")) {
+    result.Err("busy") -> {
+      let _ = time.sleep(25)
+      start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn)
+    }
+    result.Err(e) -> StartRejected("", "cannot lock task registry: " <> e)
+    result.Ok(lock) -> {
+      let outcome = start_locked(root, id, call_id, limit_ms, startup_ms, spawn)
+      let _ = fs.unlock(lock)
+      outcome
+    }
+  }
+}
+
+fn start_locked(root, id, call_id, limit_ms, startup_ms, spawn) {
+  match recover_active_reservations(root) {
+    result.Err(e) -> StartRejected("", e)
+    result.Ok(active) -> if list.length(active) >= 10 {
+      StartRejected("", "task capacity 10 reached; inspect or cancel: " <> str.join(active, ", "))
+    } else {
+      let dir = path.join(root, id)
+      match reserve_task_dir(dir) {
+        result.Err(e) -> StartRejected("", e)
+        result.Ok(_) -> {
+          match write_launch(dir, call_id, limit_ms) {
+            result.Err(e) -> start_failed(dir, id, e)
+            result.Ok(_) -> match spawn(dir) {
+              result.Err(e) -> reject_unclaimed(dir, id, e)
+              result.Ok(_) -> await_claim(dir, id, time.monotonic_ms() + startup_ms)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn write_launch(dir, call_id, limit_ms) {
+  let now = time.now_ms()
+  let entries = [dict.Entry("call_id", json.JStr(call_id)), dict.Entry("launched_at", json.JStr(clock.timestamp_from_ms(now)))]
+  let fields = if limit_ms == 0 { entries } else {
+    cons(dict.Entry("deadline", json.JStr(clock.timestamp_from_ms(now + limit_ms))), entries)
+  }
+  match fs.write_sync(path.join(dir, "meta.json"), json.write(json.JObj(dict.str_from_list(fields)))) {
+    result.Err(e) -> result.Err("cannot persist task intent: " <> e)
+    result.Ok(_) -> match fs.write_sync(path.join(dir, "launch"), "") {
+      result.Err(e) -> result.Err("cannot persist launch permit: " <> e)
+      result.Ok(n) -> result.Ok(n)
+    }
+  }
+}
+
+fn start_failed(dir, id, reason) {
+  let row = json.JObj(dict.str_from_list([dict.Entry("status", json.JStr("start_failed")), dict.Entry("reason", json.JStr(reason)),
+    dict.Entry("finished_at", json.JStr(clock.timestamp_from_ms(time.now_ms())))]))
+  match publish_result(dir, row) {
+    result.Err(e) -> StartRejected(id, reason <> "; cannot persist start failure: " <> e)
+    result.Ok(_) -> StartRejected(id, reason)
+  }
+}
+
+fn claimed_only(names) {
+  list.member("claimed", names) && !list.member("launch", names) && !list.member("revoked", names)
+}
+
+fn reject_unclaimed(dir, id, reason) {
+  match revoke(dir) {
+    result.Ok(_) -> start_failed(dir, id, reason)
+    result.Err(e) -> match fs.list_dir(dir) {
+      result.Ok(names) -> if claimed_only(names) { Started(id) } else { StartUnknown(id, reason <> "; cannot revoke: " <> e) }
+      result.Err(scan) -> StartUnknown(id, reason <> "; cannot confirm permit: " <> scan)
+    }
+  }
+}
+
+fn await_claim(dir, id, deadline) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> reject_unclaimed(dir, id, "cannot check launch permit: " <> e)
+    result.Ok(names) -> if claimed_only(names) { Started(id) } else {
+      let remaining = deadline - time.monotonic_ms()
+      if remaining <= 0 { reject_unclaimed(dir, id, "worker launch not confirmed before startup deadline") } else {
+        let _ = time.sleep(if remaining < 25 { remaining } else { 25 })
+        await_claim(dir, id, deadline)
+      }
     }
   }
 }
@@ -461,7 +571,7 @@ fn recover_markers(dir, names) {
       result.Ok(_) -> result.Ok(true)
       result.Err(e) -> match fs.list_dir(dir) {
         result.Ok(after) ->
-          if list.member("claimed", after) && !list.member("launch", after) && !list.member("revoked", after) {
+          if claimed_only(after) {
             result.Ok(false)
           } else { result.Err(e) }
         result.Err(_) -> result.Err(e)
