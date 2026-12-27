@@ -1,0 +1,132 @@
+// 投递证据只来自真实 WAL；快照可能包含合成 ID 或省略原调用。
+import "ai6:modules/session/format" as format
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+fn field(v, key) {
+  if json.is_object(v) { json.object_get(v, key) } else { json.JNull }
+}
+
+fn text(v, key) {
+  let x = field(v, key)
+  if json.is_string(x) { json.string_value(x) } else { "" }
+}
+
+fn rows(lines, acc) {
+  match lines {
+    cons(line, cons(next, rest)) -> {
+      if str.trim(line) == "" { rows(cons(next, rest), acc) } else {
+        match format.decode_entry(line) {
+          result.Err(_) -> result.Err("invalid task delivery WAL entry")
+          result.Ok(e) -> rows(cons(next, rest), cons(e, acc))
+        }
+      }
+    }
+    // 最后一段没有换行，不作为已提交的记录。
+    _ -> result.Ok(list.reverse(acc))
+  }
+}
+
+pub fn entries(wal, sid) {
+  match str.split(wal, "\n") {
+    cons(head, rest) -> match format.decode_header(head) {
+      result.Ok(h) -> if text(h, "id") == sid { rows(rest, nil) } else {
+        result.Err("task delivery WAL session mismatch")
+      }
+      result.Err(_) -> result.Err("invalid task delivery WAL header")
+    }
+    nil -> result.Err("missing task delivery WAL")
+  }
+}
+
+fn calls(msg) {
+  let content = field(msg, "content")
+  if json.is_array(content) {
+    list.map(fn(b) { text(b, "id") }, list.filter(fn(b) {
+      text(b, "type") == "toolCall"
+    }, json.array_items(content)))
+  } else { nil }
+}
+
+fn pair(entries, batch, missing, ready, wanted) {
+  match entries {
+    nil -> ready
+    cons(e, rest) -> {
+      let msg = field(e, "message")
+      let role = text(msg, "role")
+      if role == "assistant" {
+        let ids = calls(msg)
+        pair(rest, list.filter(fn(id) { dict.has_key(wanted, id) }, ids),
+          dict.str_from_list(list.map(fn(id) { dict.Entry(id, true) }, ids)), ready, wanted)
+      } else if role == "toolResult" && !null?(batch) {
+        let call = text(msg, "toolCallId")
+        let left = if call == "" { missing } else { dict.remove(missing, call) }
+        if dict.size(left) == 0 {
+          let done = list.foldl(fn(acc, id) { dict.insert(acc, id, true) }, ready, batch)
+          pair(rest, nil, left, done, wanted)
+        } else { pair(rest, batch, left, ready, wanted) }
+      } else { pair(rest, batch, missing, ready, wanted) }
+    }
+  }
+}
+
+pub fn paired(entries, ids) {
+  let wanted = dict.str_from_list(list.map(fn(id) { dict.Entry(id, true) }, ids))
+  let ready = pair(entries, nil, dict.str_new(), dict.str_new(), wanted)
+  list.filter(fn(id) { id != "" && dict.has_key(ready, id) }, ids)
+}
+
+fn task_event(msg) {
+  text(msg, "role") == "user" && text(field(msg, "metadata"), "kind") == "taskCompletion"
+}
+
+// 沿响应的实际父链倒查，避免把较早的等待结果误认成本轮输入。
+fn includes_wait(reversed, parent, wait) {
+  match reversed {
+    nil -> false
+    cons(e, rest) -> {
+      if parent == "" { false }
+      else if text(e, "id") != parent { includes_wait(rest, parent, wait) }
+      else if parent == wait { true }
+      else {
+                let msg = field(e, "message")
+        let pass = text(msg, "role") == "toolResult" || task_event(msg)
+        pass && includes_wait(rest, text(e, "parentId"), wait)
+      }
+    }
+  }
+}
+
+fn response(entries, input, response_id, past, seen) {
+  match entries {
+    nil -> false
+    cons(e, rest) -> {
+      let id = text(e, "id")
+      if id == response_id {
+        let msg = field(e, "message")
+        let reason = text(msg, "stopReason")
+        let parent = text(e, "parentId")
+        if text(msg, "role") != "assistant" || reason == "error" || reason == "aborted" { false }
+        else { match seen {
+          option.None -> false
+          option.Some(m) -> if task_event(m) { parent == input } else {
+            let err = field(m, "isError")
+            text(m, "role") == "toolResult" && text(m, "toolName") == "task_wait" &&
+              (!json.is_bool(err) || !json.bool_value(err)) && includes_wait(past, parent, input)
+          }
+        } }
+      } else {
+        response(rest, input, response_id, cons(e, past),
+          if id == input { option.Some(field(e, "message")) } else { seen })
+      }
+    }
+  }
+}
+
+pub fn response_input(entries, input, response_id) {
+  input != "" && response_id != "" && response(entries, input, response_id, nil, option.None)
+}

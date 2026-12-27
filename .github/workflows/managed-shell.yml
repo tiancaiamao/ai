@@ -19,6 +19,8 @@ on:
       - 'pkg/app/tool_batch_test.go'
       - 'cmd/ai/*.go'
       - '6/modules/tools/task_launch.ta'
+      - '6/modules/session/**'
+      - '6/tests/session_test.ta'
       - '6/modules/task_clock.ta'
       - '6/src/deps.ta'
       - '6/src/task_*.ta'
