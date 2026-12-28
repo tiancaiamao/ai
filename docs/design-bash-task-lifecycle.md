@@ -147,7 +147,7 @@ The identity `(session_id, task_id, terminal)` is stable across restarts. Notifi
 
 ## 6. ACP turn isolation and skill boundaries
 
-TinyActor's stdio and Unix socket ACP servers allocate the user turn ID in the same state transition that records the pending response. A queued prompt retains its event sink and connection owner. Only that connection may steer or cancel its active turn. The bridge exits after forwarding its terminal event. The shared outer actor delivers completions with the session ID captured at wake admission.
+TinyActor's stdio and Unix socket ACP servers allocate the user turn ID in the same state transition that records the pending response. A queued prompt retains its event sink and connection owner. A peer may steer or use `/abort`; ACP `session/cancel` remains owner-scoped. The bridge exits after forwarding its terminal event. The shared outer actor delivers completions with the session ID captured at wake admission.
 
 An autonomous wake must not settle an unrelated prompt, clear its pending slot or accept its cancellation. Use additive, negotiated `turn_id` and origin (`user` or `task_wake`) metadata on existing ACP messages. Correlate responses by connection and request, and observed completions by turn ID. Keep an unbound watch observational. Do not expose an autonomous `_turn_end` as the answer to a legacy waiter. Apply the same isolation to stdio and Unix sockets. Synchronous slash responses do not fabricate turns.
 

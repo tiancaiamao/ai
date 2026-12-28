@@ -47,19 +47,25 @@ func (app *App) handleFollowUpSlash(args string) (any, error) {
 	}
 
 	slog.Info("Received follow-up command")
+	app.managedMu.Lock()
+	defer app.managedMu.Unlock()
+	if app.managedTurnID != "" {
+		return nil, fmt.Errorf("follow-up is unavailable during a managed turn; send a prompt with streamingBehavior followUp")
+	}
 	app.stateMu.Lock()
 	streaming := app.isStreaming
+	mode := app.followUpMode
 	app.stateMu.Unlock()
 
 	if !streaming {
 		return nil, fmt.Errorf("agent is not busy")
 	}
 
-	if app.followUpMode != "one-at-a-time" && app.followUpMode != "queue" {
-		return nil, fmt.Errorf("follow-up mode is '%s', not enabled", app.followUpMode)
+	if mode != "one-at-a-time" && mode != "queue" {
+		return nil, fmt.Errorf("follow-up mode is '%s', not enabled", mode)
 	}
 
-	if app.followUpMode == "one-at-a-time" && app.ag.GetPendingFollowUps() > 0 {
+	if mode == "one-at-a-time" && app.ag.GetPendingFollowUps() > 0 {
 		return nil, fmt.Errorf("follow-up queue already has a pending message")
 	}
 

@@ -38,6 +38,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -165,11 +166,29 @@ type acpServer struct {
 	pendingMu     sync.Mutex
 	pendingPrompt json.RawMessage // id of the in-flight session/prompt (nil when idle)
 	pendingTurn   string
+	settling      bool
+	loading       bool
+	admitting     bool
+	cancelOnAdmit bool
+	promptQueue   []queuedACPPrompt
+	drain         chan struct{}
 	wakeOptIn     bool
 	wakeMu        sync.Mutex
 	wakeStopped   bool
 	cancelled     bool // set when the pending turn was cancelled
 }
+
+type queuedACPPrompt struct {
+	id            json.RawMessage
+	message       string
+	behavior      string
+	echoed        bool
+	cancelOnAdmit bool
+}
+
+// Bound retained prompt text and request identities while a turn or load is busy.
+const maxQueuedPrompts = 64
+const maxQueuedPromptBytes = 4 << 20
 
 // Run serves ACP over conn using an already initialized application runtime.
 // App construction and agent lifecycle belong to pkg/app.
@@ -184,8 +203,10 @@ func Run(ctx context.Context, conn Conn, runtime Runtime, timeout time.Duration)
 	go func() {
 		<-srv.ctx.Done()
 		srv.stopWakeBinding()
-		ag.Abort()
 		_ = conn.Close()
+		srv.pendingMu.Lock()
+		ag.Abort()
+		srv.pendingMu.Unlock()
 	}()
 	runtime.RegisterAllHandlers()
 	runtime.BuildSkillCommands()
@@ -211,6 +232,21 @@ func Run(ctx context.Context, conn Conn, runtime Runtime, timeout time.Duration)
 	// EOF still drains an accepted user prompt, but no new wake can be
 	// delivered once the binding has been torn down.
 	ag.AbortTaskWake()
+	srv.pendingMu.Lock()
+	drain := srv.drain
+	srv.pendingMu.Unlock()
+	if drain != nil {
+		select {
+		case <-drain:
+		case <-srv.ctx.Done():
+		}
+	}
+	// Synchronize shutdown with any admission that was already in progress.
+	if srv.ctx.Err() != nil {
+		srv.pendingMu.Lock()
+		ag.Abort()
+		srv.pendingMu.Unlock()
+	}
 	ag.Wait()
 	return runErr
 }
@@ -347,13 +383,25 @@ func (s *acpServer) handleSessionLoad(req acpRequest) {
 	// A load swaps the agent context; doing so while a prompt turn is running
 	// would race with the loop and interleave replay updates into that turn.
 	s.pendingMu.Lock()
-	busy := len(s.pendingPrompt) > 0
+	busy := len(s.pendingPrompt) > 0 || len(s.promptQueue) > 0 || s.settling || s.loading
+	if !busy {
+		s.loading = true
+	}
 	s.pendingMu.Unlock()
 	if busy {
 		s.sendError(req.ID, acpErrInvalidRequest, "cannot load session while a prompt is in flight")
 		return
 	}
 
+	defer func() {
+		s.pendingMu.Lock()
+		s.loading = false
+		if !s.settling && len(s.pendingPrompt) == 0 {
+			s.startNextPromptLocked()
+		}
+		s.signalDrainedLocked()
+		s.pendingMu.Unlock()
+	}()
 	s.setWakeBinding(false)
 	defer s.setWakeBinding(true)
 	newSess, _, err := s.app.LoadSession(params.SessionID)
@@ -468,8 +516,9 @@ func (s *acpServer) sendReplayText(updateKind string, blocks []agentctx.ContentB
 
 func (s *acpServer) handlePrompt(req acpRequest) {
 	var params struct {
-		SessionID string            `json:"sessionId"`
-		Prompt    []acpContentBlock `json:"prompt"`
+		SessionID         string            `json:"sessionId"`
+		Prompt            []acpContentBlock `json:"prompt"`
+		StreamingBehavior string            `json:"streamingBehavior"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		s.sendError(req.ID, acpErrInvalidParams, fmt.Sprintf("invalid session/prompt params: %v", err))
@@ -482,6 +531,11 @@ func (s *acpServer) handlePrompt(req acpRequest) {
 	message := buildACPMessage(params.Prompt)
 	if message == "" {
 		s.sendError(req.ID, acpErrInvalidParams, "empty prompt")
+		return
+	}
+
+	if len(req.ID) == 0 {
+		s.sendError(nil, acpErrInvalidRequest, "session/prompt requires an id")
 		return
 	}
 
@@ -504,58 +558,152 @@ func (s *acpServer) handlePrompt(req acpRequest) {
 		return
 	}
 
-	// Register the pending prompt; the response is deferred until the turn
-	// completes (agent_end event), see emit.
-	s.pendingMu.Lock()
-	if len(s.pendingPrompt) != 0 {
-		s.pendingMu.Unlock()
-		s.sendError(req.ID, acpErrInvalidRequest, "another prompt is in progress")
+	behavior := strings.TrimSpace(params.StreamingBehavior)
+	switch behavior {
+	case "", "steer", "followUp", "follow_up", "reject":
+	default:
+		s.sendError(req.ID, acpErrInvalidParams, "invalid streamingBehavior: "+behavior)
 		return
 	}
-	s.pendingPrompt = req.ID
-	turnID := ""
-	if _, ok := s.app.(interface {
-		HandlePromptTurn(string, bool, string, string) (any, error)
-	}); ok {
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			s.pendingPrompt = nil
-			s.pendingMu.Unlock()
-			s.sendError(req.ID, acpErrInvalidRequest, "cannot allocate turn identity")
-			return
-		}
-		turnID = fmt.Sprintf("%x", id)
-	}
-	s.pendingTurn = turnID
-	s.cancelled = false
-	s.pendingMu.Unlock()
 
-	// Echo the prompt to every attached peer as user_message_chunk so live
-	// watchers (ai watch, TUI) see the user's text — the load-time replay is
-	// not visible to clients that were already attached.
-	s.sendUpdate(acpUpdate{
-		SessionUpdate: "user_message_chunk",
-		Content:       map[string]string{"type": "text", "text": message},
-	})
-
-	// Everything else stays raw free text: ACP prompts may legitimately start
-	// with '/' without being a command (a Go comment does too), so only an
-	// explicit /skill:<name> prefix opts into skill-command parsing.
-	raw := !skill.IsSkillCommand(message)
-	var err error
-	if turnID != "" {
-		_, err = s.app.(interface {
-			HandlePromptTurn(string, bool, string, string) (any, error)
-		}).HandlePromptTurn(message, raw, "", turnID)
-	} else {
-		_, err = s.app.HandlePrompt(message, raw, "")
-	}
-	if err != nil {
-		s.pendingMu.Lock()
-		s.pendingPrompt = nil
-		s.pendingTurn = ""
+	// Keep each request until its own turn completes. A redirect interrupts
+	// only the currently admitted turn, never a queued successor.
+	s.pendingMu.Lock()
+	busy := len(s.pendingPrompt) != 0 || s.settling || s.loading || len(s.promptQueue) != 0
+	if busy && behavior == "reject" {
 		s.pendingMu.Unlock()
-		s.sendError(req.ID, acpErrInvalidParams, err.Error())
+		s.sendError(req.ID, acpErrInvalidRequest, "agent is busy; request rejected")
+		return
+	}
+	queuedBytes := len(req.ID) + len(message)
+	for _, p := range s.promptQueue {
+		queuedBytes += len(p.id) + len(p.message)
+	}
+	if len(s.promptQueue) >= maxQueuedPrompts || queuedBytes > maxQueuedPromptBytes {
+		s.pendingMu.Unlock()
+		s.sendError(req.ID, acpErrInvalidRequest, "prompt queue full; request rejected")
+		return
+	}
+	if s.drain == nil {
+		s.drain = make(chan struct{})
+	}
+	prompt := queuedACPPrompt{id: req.ID, message: message, behavior: behavior}
+	if behavior == "" || behavior == "steer" {
+		s.promptQueue = append([]queuedACPPrompt{prompt}, s.promptQueue...)
+	} else {
+		s.promptQueue = append(s.promptQueue, prompt)
+	}
+	if len(s.pendingPrompt) != 0 && (behavior == "" || behavior == "steer") {
+		if s.admitting {
+			s.cancelOnAdmit = true
+		} else if s.pendingTurn != "" {
+			if s.app.Agent().CancelTurn(s.pendingTurn) {
+				s.cancelled = true
+			}
+		} else {
+			s.cancelled = true
+			s.app.Agent().Abort()
+		}
+	} else if !s.settling && !s.loading {
+		s.startNextPromptLocked()
+	}
+	s.signalDrainedLocked()
+	s.pendingMu.Unlock()
+}
+
+// startNextPromptLocked admits queued prompts in priority order. The lock also
+// serializes admission and cancellation against delivery of the preceding end.
+func (s *acpServer) startNextPromptLocked() {
+	for len(s.promptQueue) > 0 && len(s.pendingPrompt) == 0 && !s.settling && !s.loading {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			s.promptQueue = nil
+			break
+		}
+		p := s.promptQueue[0]
+		s.promptQueue[0] = queuedACPPrompt{}
+		s.promptQueue = s.promptQueue[1:]
+		turnID := ""
+		managed, ok := s.app.(interface {
+			HandlePromptTurn(string, bool, string, string) (any, error)
+		})
+		if ok {
+			var id [16]byte
+			if _, err := rand.Read(id[:]); err != nil {
+				s.pendingMu.Unlock()
+				s.sendError(p.id, acpErrInvalidRequest, "cannot allocate turn identity")
+				s.pendingMu.Lock()
+				continue
+			}
+			turnID = fmt.Sprintf("%x", id)
+		}
+		s.pendingPrompt, s.pendingTurn, s.cancelled = p.id, turnID, false
+		s.admitting, s.cancelOnAdmit = true, p.cancelOnAdmit
+		owner, routed := s.conn.(interface{ AdmitPrompt([]byte) })
+		if routed {
+			owner.AdmitPrompt(p.id)
+		}
+		if !p.echoed {
+			s.pendingMu.Unlock()
+			s.sendUpdate(acpUpdate{SessionUpdate: "user_message_chunk", Content: map[string]string{"type": "text", "text": p.message}})
+			s.pendingMu.Lock()
+			p.echoed = true
+		}
+		if s.ctx != nil && s.ctx.Err() != nil {
+			if routed {
+				owner.AdmitPrompt(nil)
+			}
+			s.pendingPrompt, s.pendingTurn = nil, ""
+			s.admitting, s.cancelOnAdmit = false, false
+			s.promptQueue = nil
+			break
+		}
+		raw := !skill.IsSkillCommand(p.message)
+		var err error
+		if ok {
+			_, err = managed.HandlePromptTurn(p.message, raw, "", turnID)
+		} else {
+			_, err = s.app.HandlePrompt(p.message, raw, "")
+		}
+		s.admitting = false
+		if err != nil {
+			p.cancelOnAdmit = s.cancelOnAdmit
+			s.cancelOnAdmit = false
+			s.pendingPrompt, s.pendingTurn = nil, ""
+			if ok && errors.Is(err, agent.ErrAgentBusy) && p.behavior != "reject" {
+				s.promptQueue = append([]queuedACPPrompt{p}, s.promptQueue...)
+				if p.behavior != "followUp" && p.behavior != "follow_up" {
+					s.app.Agent().AbortTaskWake()
+				}
+				return
+			}
+			if routed {
+				owner.AdmitPrompt(nil)
+			}
+			if ok && errors.Is(err, agent.ErrAgentBusy) {
+				s.pendingMu.Unlock()
+				s.sendError(p.id, acpErrInvalidRequest, "agent is busy; request rejected")
+				s.pendingMu.Lock()
+				continue
+			}
+			s.pendingMu.Unlock()
+			s.sendError(p.id, acpErrInvalidParams, err.Error())
+			s.pendingMu.Lock()
+		} else if s.cancelOnAdmit {
+			s.cancelOnAdmit = false
+			if ok {
+				s.cancelled = s.app.Agent().CancelTurn(turnID)
+			} else {
+				s.cancelled = true
+				s.app.Agent().Abort()
+			}
+		}
+	}
+}
+
+func (s *acpServer) signalDrainedLocked() {
+	if len(s.pendingPrompt) == 0 && len(s.promptQueue) == 0 && s.drain != nil {
+		close(s.drain)
+		s.drain = nil
 	}
 }
 
@@ -690,13 +838,28 @@ func (s *acpServer) handleCancel(req acpRequest) {
 		return
 	}
 	s.pendingMu.Lock()
+	if len(s.pendingPrompt) == 0 {
+		for i, p := range s.promptQueue {
+			if !p.echoed || (len(req.HubPromptID) > 0 && string(req.HubPromptID) != string(p.id)) {
+				continue
+			}
+			s.promptQueue = append(s.promptQueue[:i], s.promptQueue[i+1:]...)
+			s.signalDrainedLocked()
+			s.pendingMu.Unlock()
+			s.sendResult(p.id, map[string]string{"stopReason": acpStopCancelled})
+			return
+		}
+	}
 	if len(req.HubPromptID) > 0 && string(req.HubPromptID) != string(s.pendingPrompt) {
 		s.pendingMu.Unlock()
 		return
 	}
 	hasPending := len(s.pendingPrompt) > 0
 	turnID := s.pendingTurn
-	if hasPending && turnID != "" {
+	if hasPending && s.admitting {
+		s.cancelOnAdmit = true
+		s.pendingMu.Unlock()
+	} else if hasPending && turnID != "" {
 		// Serialize the cancellation result against delivery of agent_end.
 		if s.app.Agent().CancelTurn(turnID) {
 			s.cancelled = true
@@ -843,6 +1006,7 @@ func (s *acpServer) emit(event agent.AgentEvent) {
 		var id json.RawMessage
 		cancelled := false
 		if matches {
+			s.settling = true
 			id = s.pendingPrompt
 			cancelled = s.cancelled
 			s.pendingPrompt = nil
@@ -851,6 +1015,7 @@ func (s *acpServer) emit(event agent.AgentEvent) {
 		}
 		wakeOptIn := s.wakeOptIn
 		s.pendingMu.Unlock()
+
 		// Legacy observers cannot distinguish autonomous wake completion.
 		if event.TurnOrigin == "task_wake" {
 			if routed, ok := s.conn.(interface{ SupportsWakeRouting() bool }); (ok && routed.SupportsWakeRouting()) || wakeOptIn {
@@ -860,6 +1025,12 @@ func (s *acpServer) emit(event agent.AgentEvent) {
 				}
 				s.sendUpdate(acpUpdate{SessionUpdate: "_task_wake_end", Meta: meta})
 			}
+			s.pendingMu.Lock()
+			if len(s.pendingPrompt) == 0 {
+				s.startNextPromptLocked()
+			}
+			s.signalDrainedLocked()
+			s.pendingMu.Unlock()
 			return
 		}
 
@@ -885,6 +1056,15 @@ func (s *acpServer) emit(event agent.AgentEvent) {
 			}
 			s.sendResult(id, map[string]string{"stopReason": stopReason})
 		}
+		s.pendingMu.Lock()
+		if matches {
+			s.settling = false
+		}
+		if len(s.pendingPrompt) == 0 && !s.settling {
+			s.startNextPromptLocked()
+		}
+		s.signalDrainedLocked()
+		s.pendingMu.Unlock()
 
 	}
 }

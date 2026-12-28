@@ -8,11 +8,15 @@
 
 ---
 
+## 当前契约：跨连接 steer 与 abort
+
+同一 run 的连接可用 steer 请求取消活动 turn，待其收尾后优先启动新输入；`/abort` 只请求取消，不提交新输入。follow-up 不取消。每个 prompt 保留独立响应槽；ACP `session/cancel` 仍受活动请求的连接归属限制。取消是协作式的，不能回滚副作用，取消 `task_wait` 不会停止其后台任务。
+
 ## #558：ACP 外层事件隔离
 
 stdio 与 Unix socket 的生产 ACP server 在启动外部 prompt 时分配 turn ID，并把 ID 和延迟响应一起记在 server 状态里。每个 turn 的独立桥持有自己的 sink，终态后退出，只将 `user` 事件镜像到 legacy ctl。只有当前绑定的 `user` 终态才能结束 prompt；`task_wake` 只向协商过的连接发送 `_task_wake_end`，不占用 prompt 响应槽。Unix socket 由 Hub 按连接记录协商结果。
 
-ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路由。忙时 `steer` 仍取消当前回合并优先执行新输入，不为 steer 请求增加独立响应。真实 wake 接入见下文「空闲唤醒准入」。
+ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路由。忙时 `steer` 取消当前回合并优先执行新输入，每个请求保留独立响应槽。真实 wake 接入见下文「空闲唤醒准入」。
 
 ## #558：默认托管执行
 

@@ -227,13 +227,21 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 			case <-ticker.C:
 				app.reconcileTasks()
 			case <-shutdownEmitter:
-				// Drain remaining events before cancelling the idle timer.
+				// Keep consuming while overflow reaches the channel, then drain it.
+				flushed := app.ag.FlushEvents()
 				for {
 					select {
 					case event := <-app.ag.Events():
 						processEvent(event)
-					default:
-						return
+					case <-flushed:
+						for {
+							select {
+							case event := <-app.ag.Events():
+								processEvent(event)
+							default:
+								return
+							}
+						}
 					}
 				}
 			}

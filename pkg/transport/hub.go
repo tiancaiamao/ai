@@ -34,6 +34,7 @@ type Hub struct {
 	wakePeers    map[int]bool
 	nextID       int64
 	incoming     chan inbound
+	readAck      chan struct{}
 	done         chan struct{}
 }
 
@@ -58,8 +59,9 @@ type loadRoute struct {
 
 // inbound is one message read off a peer conn.
 type inbound struct {
-	connIdx int
-	msg     []byte
+	connIdx   int
+	msg       []byte
+	promptAck chan struct{}
 }
 
 // NewHub returns an empty hub ready to accept peers via AddConn.
@@ -101,6 +103,19 @@ func (h *Hub) readLoop(idx int, c Conn) {
 		}
 
 		out := msg
+		if requestMethod(msg) == "session/cancel" {
+			h.mu.Lock()
+			rt, ok := h.routes[h.activePrompt]
+			if !ok || rt.connIdx != idx {
+				h.mu.Unlock()
+				continue
+			}
+			out, err = addHubPromptID(msg, h.activePrompt)
+			h.mu.Unlock()
+			if err != nil {
+				continue
+			}
+		}
 		if origID, isReq := extractRequestID(msg); isReq {
 			load := requestMethod(msg) == "session/load"
 			h.mu.Lock()
@@ -120,10 +135,26 @@ func (h *Hub) readLoop(idx int, c Conn) {
 			}
 		}
 
+		// ACP handles each message before its next ReadMessage call. Pause this
+		// peer after a prompt until then, so an immediately following cancel is
+		// tagged against the admission decision, not the preceding owner.
+		var ack chan struct{}
+		if requestMethod(msg) == "session/prompt" {
+			if _, isReq := extractRequestID(msg); isReq {
+				ack = make(chan struct{})
+			}
+		}
 		select {
-		case h.incoming <- inbound{connIdx: idx, msg: out}:
+		case h.incoming <- inbound{connIdx: idx, msg: out, promptAck: ack}:
 		case <-h.done:
 			return
+		}
+		if ack != nil {
+			select {
+			case <-ack:
+			case <-h.done:
+				return
+			}
 		}
 	}
 }
@@ -131,39 +162,45 @@ func (h *Hub) readLoop(idx int, c Conn) {
 // ReadMessage implements Conn. It blocks until the next peer message is
 // available, returning io.EOF once the hub is closed.
 func (h *Hub) ReadMessage() ([]byte, error) {
+	h.mu.Lock()
+	if h.readAck != nil {
+		close(h.readAck)
+		h.readAck = nil
+	}
+	h.mu.Unlock()
 	for {
 		select {
 		case ib := <-h.incoming:
 			method := requestMethod(ib.msg)
 			h.mu.Lock()
+			h.readAck = ib.promptAck
 			if uid, ok := requestID(ib.msg); ok {
 				if rt, exists := h.routes[uid]; exists {
 					if method == "session/load" {
 						h.activeLoad = &loadRoute{uid: uid, connIdx: rt.connIdx, aborted: rt.aborted}
 					}
-					if rt.prompt && h.activePrompt == 0 {
-						h.activePrompt = uid
-					}
 				}
-			}
-			if method == "session/cancel" {
-				rt, ok := h.routes[h.activePrompt]
-				if !ok || rt.connIdx != ib.connIdx {
-					h.mu.Unlock()
-					continue
-				}
-				msg, err := addHubPromptID(ib.msg, h.activePrompt)
-				h.mu.Unlock()
-				if err != nil {
-					continue
-				}
-				return msg, nil
 			}
 			h.mu.Unlock()
 			return ib.msg, nil
 		case <-h.done:
 			return nil, io.EOF
 		}
+	}
+}
+
+// AdmitPrompt records ACP's admission attempt, or clears it for a failed
+// attempt when id is nil. An absent route cannot acquire ownership.
+func (h *Hub) AdmitPrompt(id []byte) {
+	uid, err := int64ID(id)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.activePrompt = 0
+	if err != nil {
+		return
+	}
+	if rt, ok := h.routes[uid]; ok && rt.prompt {
+		h.activePrompt = uid
 	}
 }
 
