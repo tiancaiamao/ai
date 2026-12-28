@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -13,9 +14,21 @@ import (
 	tui "github.com/tiancaiamao/ai/subcommand/run/tui"
 )
 
-// defaultRun6Backend 是 `ai run6` 的默认 agent 后端：同仓库 6/ 下的 TinyActor
-// 重写版。可用 --backend 覆盖，便于测试或将来替换实现。
-const defaultRun6Backend = "/Users/genius/project/ai/6/bin/ai"
+var run6BundleID string
+
+func resolveRun6Backend(override, executable string) (string, error) {
+	if backend := strings.TrimSpace(override); backend != "" {
+		return backend, nil
+	}
+	resolved, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		return "", fmt.Errorf("resolve ai executable: %w", err)
+	}
+	if run6BundleID == "" {
+		return "", fmt.Errorf("this ai binary has no bundled ai6 backend; run make install or specify --backend")
+	}
+	return filepath.Join(filepath.Dir(resolved), "ai6", run6BundleID, "bin", "ai"), nil
+}
 
 func run6Usage() string {
 	return `ai run6 - interactive TUI frontend for the ai6 backend
@@ -24,7 +37,7 @@ Usage:
   ai run6 [flags]
 
 Flags:
-  --backend <path>         ai6 backend binary (default: /Users/genius/project/ai/6/bin/ai)
+  --backend <path>         ai6 backend binary (default: installed alongside ai)
   --id <run-id>            Force the ai6 run id (otherwise ai6 generates one)
   --session <path>         Session file path (forwarded to ai6 serve)
   --system-prompt <text>   Custom system prompt (forwarded to ai6 serve)
@@ -38,6 +51,7 @@ Flags:
   -h, --help               Print this help
 
 The frontend is the original Go bubbletea TUI; only the served agent is ai6.
+Install the bundled backend with make install, or specify --backend explicitly.
 `
 }
 
@@ -52,7 +66,7 @@ func Run6Subcommand(_ string) {
 	}
 
 	fs := flag.NewFlagSet("run6", flag.ExitOnError)
-	backendFlag := fs.String("backend", defaultRun6Backend, "ai6 backend binary")
+	backendFlag := fs.String("backend", "", "ai6 backend binary")
 	idFlag := fs.String("id", "", "ai6 run id")
 	sessionFlag := fs.String("session", "", "Session file path")
 	systemPromptFlag := fs.String("system-prompt", "", "Custom system prompt")
@@ -93,9 +107,22 @@ func Run6Subcommand(_ string) {
 		Model:        *modelFlag,
 	}
 
-	backend := strings.TrimSpace(*backendFlag)
-	if backend == "" {
-		backend = defaultRun6Backend
+	executable := ""
+	if strings.TrimSpace(*backendFlag) == "" {
+		executable, err = os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: cannot locate ai executable: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	backend, err := resolveRun6Backend(*backendFlag, executable)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if _, err := os.Stat(backend); err != nil && strings.TrimSpace(*backendFlag) == "" {
+		fmt.Fprintf(os.Stderr, "error: cannot access bundled ai6 backend at %s: %v; run make install or specify --backend\n", backend, err)
+		os.Exit(1)
 	}
 	sp, err := startRun6ServeProcess(backend, cfg, idFile.Name(), strings.TrimSpace(*idFlag))
 	if err != nil {

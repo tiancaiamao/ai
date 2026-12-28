@@ -3,6 +3,13 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Paired `run6` installation
+
+`make install` now installs the Go frontend with a versioned TinyActor backend,
+VM, native modules and worker image. The frontend selects its own bundle instead
+of a hardcoded checkout; `--backend` remains available for development. A plain
+`go install` frontend requires an explicit backend for `run6`.
+
 ## Session-owned shell tasks (#558)
 
 Foreground execution timeouts now identify the terminated task in both runtimes;
