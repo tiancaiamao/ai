@@ -7,9 +7,9 @@ all: build
 build:
 	go build ./...
 
-# Install all binaries to GOBIN (default: ~/go/bin)
+# Install the Go frontend and matching TinyActor backend to GOBIN.
 install:
-	go install ./cmd/ai
+	sh scripts/install.sh
 
 # Run tests with coverage
 test:

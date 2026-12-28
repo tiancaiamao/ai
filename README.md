@@ -5,10 +5,19 @@
 ## Build & Install
 
 ```bash
-go install ./cmd/ai
+make install
 ```
 
-This produces the `ai` binary. Requires Go 1.24+.
+This builds and installs `ai` and a matching TinyActor backend into `GOBIN`
+(default: the first `GOPATH` entry's `bin` directory). The install requires Go
+1.24+ and the pinned TinyActor toolchain; see `6/README.md` for bootstrapping.
+Each install retains its versioned backend bundle so running or previously copied
+frontends do not silently switch backend versions. Old bundles under `GOBIN/ai6`
+may be removed manually once no installed or running frontend needs them.
+
+`go install ./cmd/ai` installs only the Go frontend. In that case `ai run6`
+requires an explicit `--backend /path/to/6/bin/ai`; it will not use a backend
+left by another install. `ai run` and the other Go commands remain available.
 
 ## CLI Usage
 
@@ -23,6 +32,7 @@ ai <subcommand> [flags]
 | Subcommand | Description |
 |------------|-------------|
 | `run` | Start agent with interactive TUI (serves + watches in one process) |
+| `run6` | Start the installed TinyActor backend with the Go interactive TUI; `--backend` overrides it |
 | `serve` | Start agent as a background daemon (foreground process, redirect I/O to files) |
 | `acp` | ACP (Agent Client Protocol) agent over stdio (agent-shell, Zed, etc.); registers a run so `ai ls`/`send`/`watch`/`history` can address it |
 | `ls` | List running and recent agent instances |
