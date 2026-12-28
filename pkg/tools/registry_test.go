@@ -42,6 +42,20 @@ func TestRegistry_RegisterMultiple(t *testing.T) {
 	}
 }
 
+func TestRegistry_AllInRegistrationOrder(t *testing.T) {
+	r := NewRegistry()
+	r.Register(&mockTool{name: "z"})
+	r.Register(&mockTool{name: "a"})
+	r.Register(&mockTool{name: "b"})
+	r.Register(&mockTool{name: "a", description: "replacement"})
+	for i := 0; i < 100; i++ {
+		got := r.All()
+		if len(got) != 3 || got[0].Name() != "z" || got[1].Description() != "replacement" || got[2].Name() != "b" {
+			t.Fatalf("registry order changed: %+v", got)
+		}
+	}
+}
+
 func TestRegistry_All(t *testing.T) {
 	r := NewRegistry()
 	r.Register(&mockTool{name: "a"})

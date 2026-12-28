@@ -33,6 +33,14 @@ The registry maps tool names to implementations. `ToLLMTools()` converts all reg
 | `find_skill` | `find_skill.go` | Search and load agent skills |
 | `change_workspace` | `change_workspace.go` | Change working directory |
 
+## Session-owned shell tasks
+
+By default, persistent sessions that permit `bash`,
+`task_wait` and `task_kill` expose all three to the model. An allowlist is
+never widened to enable handoff. The same model-facing tool view is used for
+prompt construction, token estimates and compaction. See the
+[task guide](../tasks/README.md) for deadlines and control semantics.
+
 ## Workspace
 
 ```go

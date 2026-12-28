@@ -100,10 +100,13 @@ successes use the sparse `{auto?,before,after,trigger}` shape of `compactNow`
 `_turn_end` carries the completed turn metadata used by local clients to know
 when a live prompt has finished. Its live `_meta.reason` is `cancelled` for a cancelled turn, `error` for a failed
 turn, and `end_turn` for normal completion (TinyActor extension; Go carries no
-`reason`: only `success` plus `error` on failure). Replayed `_turn_end` entries use `done`/`error`. Local
-`send --wait` treats `cancelled` and any `error` as non-zero exits; normal
-completion is zero. This exit-code behaviour is a TinyActor extension: Go's
-`send --wait` returns 0 on any `_turn_end`; the two trees are not equivalent here.
+`reason`: only `success` plus `error` on failure). An individual tool error is
+returned to the model and does not by itself fail a successfully completed turn;
+prompt errors, failed turn messages, and cancellation retain their failure or
+cancellation semantics. Replayed `_turn_end` entries use `done`/`error`. Local
+`send --wait` treats `cancelled` and any `error` as non-zero exits in
+TinyActor. Go instead waits for the response to its own `session/prompt`
+request and exits non-zero on a request or transport error.
 
 `ai watch --follow` reports the same distinction through its exit code: 3 when
 the turn ended in `error`, 0 for a normal or cancelled turn, 2 on the
@@ -111,6 +114,24 @@ the turn ended in `error`, 0 for a normal or cancelled turn, 2 on the
 failing `session/load` (the server rejects the replay while a prompt is in
 flight) is not fatal — the client prints a warning and keeps consuming live
 updates, so only the `_turn_end` reason decides the exit code.
+
+### Turn correlation (Go and TinyActor)
+
+Local clients opt in with `initialize.params._meta.turn_correlation: true`.
+The server advertises support with `initialize.result._meta.turn_correlation`.
+Live correlated `_turn_end` updates carry `_meta.turn_id` and `_meta.origin`
+(`user`). Internal completions use `_task_wake_end` with origin `task_wake` and
+are sent only to opted-in peers. They never settle a `session/prompt` request.
+`send --wait` waits for its JSON-RPC response; `watch` observes turn updates.
+Synchronous slash responses do not create a turn.
+
+TinyActor correlates user turns on stdio and Unix sockets. Both transports
+share the outer agent with legacy control. A wake
+uses its admitted session ID and has no prompt response slot. On Unix, only
+the connection that owns a live prompt may cancel it, run `/abort`, or steer
+it; a peer's steer is queued without interrupting the active turn. An owner's
+steer runs the replacement under a new turn ID without taking over the
+original response slot.
 
 ## Session recovery
 

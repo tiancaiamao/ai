@@ -12,6 +12,9 @@
 
 ## 1. 不变量（违反即为 bug）
 
+单个工具调用失败作为工具结果返回给模型，不单独决定外层 turn 失败；
+最终 turn 的取消或失败仍按自身终态报告。
+
 | # | 不变量 | 原版锚点 |
 |---|---|---|
 | C1 | **控制面说 ACP**：`send/watch/kill/run/acp` 是 ACP client / server，`ls` 是 ACP-aware 的 run 发现（只读 run meta，见 §2.2）；ctl JSONL 私有协议退场，不存在第二套控制语义。 | `pkg/protocol/acp.go:231-252`、`subcommand/send/send.go:71-84`、`subcommand/send/send.go:207-212`、`subcommand/ls/ls.go:26-58`（Q2） |

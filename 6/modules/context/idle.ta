@@ -64,6 +64,14 @@ fn cancel_timer(state, deps) {
   }
 }
 
+// 生产 wrapper 同步执行压缩；回到邮箱后可直接准入，不再自投 release。
+pub fn invalidate(state, deps) {
+  match cancel_timer(state, deps) {
+    IdleState(epoch, armed, running, auto, queued) ->
+      IdleState(epoch + 1, armed, running, auto, queued)
+  }
+}
+
 // turn_end: epoch+1；先取消旧 timer，再按 delay 与 auto 决定是否安排一次。
 pub fn turn_end(state, delay, deps) {
   match cancel_timer(state, deps) {

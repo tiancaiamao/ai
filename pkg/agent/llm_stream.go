@@ -82,8 +82,12 @@ func streamAssistantResponse(
 		llmMessages = insertBeforeFirstUserMessage(llmMessages, prefixMsg)
 	}
 
+	if summary, ok := ctx.Value(outstandingTasksKey{}).(string); ok {
+		llmMessages = append(llmMessages, llm.LLMMessage{Role: "user", Content: summary})
+	}
+
 	// Convert tools to LLM format
-	llmTools := agentctx.ConvertToolsToLLM(agentCtx.Tools)
+	llmTools := agentctx.ConvertToolsToLLM(agentCtx.ModelTools())
 
 	llmCtxParams := llm.LLMContext{
 		SystemPrompt:  systemPrompt,

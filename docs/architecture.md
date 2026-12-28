@@ -4,6 +4,14 @@
 
 The `ai` project is a Go-based AI coding agent with an ACP-first architecture, optimized for editor integration and multi-agent orchestration. The system uses a subcommand-based CLI, code-driven task scheduling, and focused agent workers.
 
+## Session-owned shell tasks
+
+The Go runtime separates shell execution (`pkg/tasks`) from
+foreground waiting (`pkg/tools`) and model delivery (`pkg/agent`, `pkg/app`).
+The session journal prevents command replay; the task registry stores launch,
+route, outcome and delivery records. See the
+[shared design](design-bash-task-lifecycle.md) for the ownership boundaries.
+
 ## Architecture Philosophy
 
 **Core Principle:** Code-driven infrastructure, focused agent workers
@@ -91,6 +99,7 @@ The `ai` project is a Go-based AI coding agent with an ACP-first architecture, o
 |---------|---------------|
 | `pkg/config` | Configuration loading, API key resolution, model specs |
 | `pkg/session` | Append-only JSONL session storage, fork support, lazy loading |
+| `pkg/tasks` | Go prototype for per-session shell execution and recorded results; test-only, not wired to the CLI |
 | `pkg/prompt` | System prompt construction, skill expansion, thinking instructions |
 | `pkg/skill` | Skill discovery, loading (frontmatter parsing), formatting |
 | `pkg/compact` | LLM-driven compaction with cache-friendly summarization (LLMDecide mode) |

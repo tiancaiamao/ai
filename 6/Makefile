@@ -55,6 +55,7 @@ ta-gate: | toolchain
 	exit 1
 
 BUILD := build/ai6.tabc
+TASK_WORKER := build/task_worker.tabc
 # 编译输入全集：src 入口 + modules 全图；tinyactor.lock 也算（工具链升级必须
 # 重编，防止旧 tavm 的字节码配新 lib）。build 原是 phony——同一棵树每次调用
 # 都全量重编，CI 的 smoke 步因此每次多付一遍 ai6 树编译。改成文件规则后，
@@ -129,8 +130,12 @@ $(BUILD): $(BUILD_SRCS) | vendor toolchain ta-gate
 	@chmod +x bin/ai
 	@echo "build: $(BUILD) + bin/ai"
 
-# 便捷入口（phony）：真正产物是 $(BUILD)，输入没变就不重编。
-build: $(BUILD)
+$(TASK_WORKER): $(BUILD_SRCS) | vendor toolchain ta-gate
+	@mkdir -p build
+	@$(TA) build src/task_worker_main.ta $@
+
+# 无论哪个入口调用 build，两份映像都必须与当前源码及 pin 配套。
+build: $(BUILD) $(TASK_WORKER)
 
 # 每个向量必须有必填字段，并在 ORIGIN.md 中有同 ID 条目；
 # 另跑 W9-1 双向门（tests/origin_check.ta，W15 起为 ta 实现）：

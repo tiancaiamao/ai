@@ -1142,6 +1142,24 @@ fn run_session_load_hydrate() {
 
 // ---- W13-M：/model 切换后常驻 actor 的 deps 同步（逐请求 GetModel 语义） ----
 
+fn run_queued_prompt_sinks() {
+  let id = "acp/queued-prompt-sinks"
+  let input = jparse("{\"llm_script\":[[\"gate\",\"text_delta:first\",\"done:1:1\"],[\"text_delta:second\",\"done:1:1\"]]}")
+  let first = fake_agent.new(input)
+  let second = fake_agent.new(input)
+  let d = fake_agent.deps(first, input)
+  let broker = main.acp_reuse_broker_new(main.acp_agent_registry_new())
+  let a = main.acp_real_start_turn_reuse_broker(broker, d, "shared", "first", fake_agent.sink(first))
+  let started = wait_events(first, 1)
+  let b = main.acp_real_start_turn_reuse_broker(broker, d, "shared", "second", fake_agent.sink(second))
+  let _ = fake_agent.release_stream(first)
+  let settled = wait_events(second, 4)
+  e_bool(id, "复用运行中的 actor", started && a == b, true) +
+    e_bool(id, "第二轮收敛", settled, true) +
+    e_int(id, "各自收到一个 TurnEnd（第一轮）", turn_end_count(first), 1) +
+    e_int(id, "各自收到一个 TurnEnd（第二轮）", turn_end_count(second), 1)
+}
+
 fn body_model(body) { js(jparse(body), "model", "") }
 
 // 同 sid 常驻 actor 完成第一 turn 后切模型（deps A → deps B）：
@@ -1183,15 +1201,8 @@ fn run_model_switch_reuse() {
       vbool(e, "second_body_has_first_assistant", true))
 }
 
-// 假 wrapper：接 SetAgentModel 并回答 AgentDepsAsk（生产 wrapper 的活跃 deps 口径）。
-fn fake_wrapper_current(adeps) {
-  receive {
-    deps.SetAgentModel(model, _) -> fake_wrapper_current(deps.with_model(adeps, model))
-    deps.AgentDepsAsk(reply) -> {
-      let _ = send(reply, adeps)
-      fake_wrapper_current(adeps)
-    }
-  }
+fn start_wrapper(adeps) {
+  deps.wrapper_start(adeps, deps.api_key_holder_new(""), deps.with_model)
 }
 
 // 最小 config：默认模型 m1/p1 + 备选 m2/p2，供 acp_model_from_value 解析 "p2/m2"。
@@ -1221,7 +1232,7 @@ fn run_model_switch_derived() {
   let ff_wrap = fake_agent.new(input_wrap)
   let deps_static = fake_agent.deps(ff_static, input_static)
   let deps_wrap = fake_agent.deps(ff_wrap, input_wrap)
-  let wrapper = spawn(fn { fake_wrapper_current(deps_wrap) })
+  let wrapper = start_wrapper(deps_wrap)
   let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", deps_static,
     cfg_with_models(), nil, "", nil, nil)
   let rt = main.acp_runtime(rd, self())
@@ -1259,7 +1270,7 @@ fn run_model_slash_switch_live_deps() {
   let deps_static = fake_agent.deps(ff, input)
   let m2 = config.Model(js(input, "model_b_id", ""), "p2", "url2", "api", 200, 20,
     false, nil, "")
-  let wrapper = spawn(fn { fake_wrapper_current(deps_static) })
+  let wrapper = start_wrapper(deps_static)
   let unused1 = fn(_a) { result.Err("unused") }
   let slash_set_model = fn(_args) {
     let _ = send(wrapper, deps.SetAgentModel(m2, "key2"))
@@ -1380,11 +1391,11 @@ fn run_turn_hydrates_old_session() {
   let store = session_actor.new(sd)
   let input = jparse("{\"llm_script\":[[\"start\",\"text_delta:HYDRATE-OK\",\"done:1:1\"]],\"known_tools\":[],\"tools\":[],\"expected_concurrency\":1,\"release_order\":[],\"system\":\"sys\"}")
   let ff = fake_agent.new(input)
-  let adeps = fake_agent.deps(ff, input)
   // 本 run 的 sid_box 拿的是新 run id（serve/ctl 的 session-<run_id>-<ts>），
   // 与要复用的旧 session 不同 —— 水合必须自己切 sid_box + session store。
   let box = deps.sid_box_new("session-新-run-2")
-  let wrapper = spawn(fn { fake_wrapper_current(adeps) })
+  let adeps = fake_agent.deps_with_journal(ff, input, deps.session_turn_journal(store, box))
+  let wrapper = start_wrapper(adeps)
   let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, home, adeps,
     cfg_with_models(), box, "", nil, store)
   let rt = main.acp_runtime(rd, self())
@@ -1481,9 +1492,9 @@ fn run_turn_hydrates_compacted() {
   let _ = session_actor.ensure_fully_loaded(store)
   let input = jparse("{\"llm_script\":[[\"start\",\"text_delta:COMPACT-OK\",\"done:1:1\"]],\"known_tools\":[],\"tools\":[],\"expected_concurrency\":1,\"release_order\":[],\"system\":\"sys\"}")
   let ff = fake_agent.new(input)
-  let adeps = fake_agent.deps(ff, input)
   let box = deps.sid_box_new(sid)
-  let wrapper = spawn(fn { fake_wrapper_current(adeps) })
+  let adeps = fake_agent.deps_with_journal(ff, input, deps.session_turn_journal(store, box))
+  let wrapper = start_wrapper(adeps)
   let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, home, adeps,
     cfg_with_models(), box, "", nil, store)
   let rt = main.acp_runtime(rd, self())
@@ -1570,7 +1581,7 @@ fn main() {
     let failures = run_prompt_wiring() + run_cancel_wiring() + run_enqueue_wiring() +
     run_skill_prompt_expansion() + run_slash_last_line_conditions() +
     run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
-    run_queued_actor_continuity() + run_cancel_same_actor() +
+        run_queued_actor_continuity() + run_queued_prompt_sinks() + run_cancel_same_actor() +
     run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
         run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
     run_model_slash_switch_live_deps() + run_sid_cell_steal_guard() +

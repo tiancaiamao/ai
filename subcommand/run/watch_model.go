@@ -585,10 +585,14 @@ func turnEndReason(u protocol.ACPUpdate) string {
 	return ""
 }
 
+func isObservedTurnEnd(u protocol.ACPUpdate) bool {
+	return u.SessionUpdate == "_turn_end" || u.SessionUpdate == "_task_wake_end"
+}
+
 // prettyEvent formats an ACP update for --pretty output. A failed turn must
 // never be reported as "turn complete".
 func prettyEvent(u protocol.ACPUpdate) *tui.FormattedEvent {
-	if u.SessionUpdate == "_turn_end" && turnEndReason(u) == "error" {
+	if isObservedTurnEnd(u) && turnEndReason(u) == "error" {
 		errMsg := ""
 		if meta, ok := u.Meta.(map[string]any); ok {
 			errMsg, _ = meta["error"].(string)
@@ -597,6 +601,9 @@ func prettyEvent(u protocol.ACPUpdate) *tui.FormattedEvent {
 			return &tui.FormattedEvent{Kind: tui.KindMeta, Role: "ai", Text: "ai: turn ended with error: " + errMsg}
 		}
 		return &tui.FormattedEvent{Kind: tui.KindMeta, Role: "ai", Text: "ai: turn ended with error"}
+	}
+	if u.SessionUpdate == "_task_wake_end" {
+		return &tui.FormattedEvent{Kind: tui.KindMeta, Role: "ai", Text: "ai: task wake complete"}
 	}
 	return tui.ParseACPUpdate(u)
 }
@@ -705,7 +712,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 			}
 			fmt.Println(string(env))
 			seq++
-			if u.SessionUpdate == "_turn_end" {
+			if isObservedTurnEnd(u) {
 				ended = true
 				endReason = turnEndReason(u)
 				break
@@ -780,7 +787,7 @@ func followWatch(meta *tui.RunMeta, fromSeq uint64, pretty bool, summary bool, w
 		// On _turn_end: always exit — the turn is complete.
 		// The --timeout flag controls maximum wait time for the agent to
 		// finish, not how long to wait after it finishes.
-		if u.SessionUpdate == "_turn_end" {
+		if isObservedTurnEnd(u) {
 			ended = true
 			endReason = turnEndReason(u)
 			fmt.Println()
@@ -832,7 +839,7 @@ func followWatchSummaryWithReason(updates <-chan protocol.ACPUpdate, fromSeq uin
 			break
 		}
 		seq++
-		if u.SessionUpdate == "_turn_end" {
+		if isObservedTurnEnd(u) {
 			ended = true
 			endReason = turnEndReason(u)
 			if currentAssistantText.Len() > 0 {

@@ -47,6 +47,11 @@ pub type TurnEvent {
 // sink 只接收这一层包装：agent 不假设 sink 的其他消息协议。
 pub type TurnEventValue { TurnEventValue(event : TurnEvent) }
 
+// 外层桥接携带 turn 身份；旧 TurnEventValue 仍为未绑定路径。
+pub type IdentifiedTurnEvent {
+  IdentifiedTurnEvent(turn_id : String, origin : String, event : TurnEvent)
+}
+
 // 控制消息：外层 actor 独占 cancel 标志与 prompt 队列（docs §3/§4）。
 pub type CancelSignal { CancelSignal }
 pub type AgentCommand {
@@ -85,8 +90,27 @@ pub type Deps {
     execCtx : tools.ExecCtx, budget : context.BudgetCfg,
         ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
     toolSpecs : List(llm.ToolSpec),
-        runtime_identity, runtime_state_lookup, turn_journal)
+                runtime_identity, runtime_state_lookup, turn_journal, task_inbox : TaskInbox)
+}
+
+pub type TaskCompletion {
+  TaskCompletion(id : String, status : String, exit_suffix : String)
+}
+
+pub type TaskInbox { TaskInbox(ready, acknowledge) }
+
+pub fn no_task_inbox() {
+  TaskInbox(fn(_sid) { result.Ok(nil) }, fn(_sid, _ids, _input, _response) { result.Ok(0) })
+}
+
+pub fn with_task_inbox(deps, inbox) {
+  match deps {
+    Deps(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,_) ->
+      Deps(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,inbox)
+  }
 }
 
 // 空实现用于不落盘的 loop harness。
-pub fn no_turn_journal(_sid, _begin) { result.Ok(json.JNull) }
+pub type JournalAction { BeginPrompt; BeginWake; EndTurn }
+
+pub fn no_turn_journal(_sid, _action) { result.Ok(json.JNull) }

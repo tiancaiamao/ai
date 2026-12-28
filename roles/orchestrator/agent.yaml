@@ -6,6 +6,10 @@ tools:
     enabled: true
   - name: bash
     enabled: true
+  - name: task_wait
+    enabled: true
+  - name: task_kill
+    enabled: true
   - name: write
     enabled: true
   - name: grep

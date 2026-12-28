@@ -1,0 +1,122 @@
+// 组装层在会话 turn 锁内关联任务目录终态与 WAL 证据。
+import "ai6:modules/session/actor" as session
+import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/tools/task_launch" as tasks
+import "tinyactor:lib/down" as down
+import "tinyactor:lib/time" as time
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+
+pub type Completion { Completion(id : String, status : String, exit_suffix : String) }
+
+pub fn inbox(store, root_for_sid, active_sid) {
+  let check = fn(sid) { sid != "" && sid == active_sid() }
+  agent_types.TaskInbox(fn(sid) {
+    if !check(sid) { result.Err("task inbox session mismatch") } else {
+      match ready(store, root_for_sid(sid), sid) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(rows) -> result.Ok(list.map(fn(row) { match row {
+          Completion(id, status, suffix) -> agent_types.TaskCompletion(id, status, suffix)
+        } }, rows))
+      }
+    }
+  }, fn(sid, ids, input, response) {
+    if !check(sid) { result.Err("task inbox session mismatch") }
+    else { acknowledge(store, root_for_sid(sid), sid, ids, input, response) }
+  })
+}
+
+pub fn ready(store, root, sid) {
+  match tasks.handed_off_terminal(root) {
+    result.Err(detail) -> result.Err(detail)
+    result.Ok(rows) -> {
+      let calls = list.map(fn(x) { match x { tasks.Completion(_, call, _) -> call } }, rows)
+      match session.paired_task_calls(store, sid, calls) {
+        result.Err(detail) -> result.Err(detail)
+        result.Ok(paired) -> result.Ok(list.map(completion, list.filter(fn(x) {
+          match x { tasks.Completion(_, call, _) -> list.member(call, paired) }
+        }, rows)))
+      }
+    }
+  }
+}
+
+fn completion(candidate) {
+  match candidate {
+    tasks.Completion(id, _, row) -> {
+      let status = json.string_value(json.object_get(row, "status"))
+      let code = json.object_get(row, "exit_code")
+      let suffix = if json.is_int(code) { " (exit " <> str.from_int(json.int_value(code)) <> ")" }
+        else { "" }
+      Completion(id, status, suffix)
+    }
+  }
+}
+
+pub fn acknowledge(store, root, sid, ids, input, response) {
+  match session.task_response_input(store, sid, ids, input, response) {
+    result.Err(detail) -> result.Err(detail)
+    result.Ok(verified) -> if verified { write_receipts(root, ids, input, response) }
+      else { result.Err("task completion requires committed input and successful response") }
+  }
+}
+
+fn write_receipts(root, ids, input, response) {
+  match ids {
+    [] -> result.Ok(0)
+    [id | rest] -> match tasks.acknowledge(root, id, input, response) {
+      result.Err(detail) -> result.Err(id <> ": " <> detail)
+      result.Ok(_) -> write_receipts(root, rest, input, response)
+    }
+  }
+}
+
+// 磁盘扫描只产生提示；外层拿到当前 sid 的 turn 锁才验证 WAL 和收据。
+pub fn watch(active_sid, root_for_sid, hint) {
+  let _ = time.sleep(250)
+  let sid = active_sid()
+  let _ = if sid == "" { 0 } else {
+    match tasks.handed_off_terminal(root_for_sid(sid)) {
+      result.Ok(rows) -> if null?(rows) { 0 } else { hint(sid) }
+      result.Err(_) -> 0
+    }
+  }
+  watch(active_sid, root_for_sid, hint)
+}
+
+type WakeSink { WakeSink(pid : Pid, ref) }
+type AddWakeSink { AddWakeSink(pid : Pid) }
+
+fn fanout(sinks) {
+  receive {
+    AddWakeSink(pid) -> fanout(cons(WakeSink(pid, monitor(pid)), sinks))
+    down.Down(ref, _, _) -> fanout(list.filter(fn(s) { match s { WakeSink(_, r) -> r != ref } }, sinks))
+    agent_types.TaskWakeFinished(sid, id, reason) -> {
+      let _ = list.each(fn(s) {
+        match s {
+          WakeSink(pid, _) -> {
+            let _ = send(pid, agent_types.TaskWakeFinished(sid, id, reason))
+            0
+          }
+        }
+      }, sinks)
+      fanout(sinks)
+    }
+  }
+}
+
+pub fn wake_sinks() { spawn(fn { fanout(nil) }) }
+pub fn add_wake_sink(owner, pid) { let _ = send(owner, AddWakeSink(pid)); 0 }
+
+pub fn wake_bridge(owner, sid, id) {
+  spawn(fn {
+    receive {
+      agent_types.TurnEventValue(agent_types.TurnEnd(reason)) -> {
+        let _ = send(owner, agent_types.TaskWakeFinished(sid, id, reason))
+        0
+      }
+    }
+  })
+}

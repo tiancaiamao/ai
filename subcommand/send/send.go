@@ -89,11 +89,11 @@ func SendSubcommand() {
 }
 
 // sendAndWait sends a message and blocks until the agent finishes processing
-// it (_turn_end), streaming the response in real-time.
+// its own session/prompt response, streaming updates in real-time.
 //
 // Returns a process exit code: 0 = turn completed; 2 = timed out (the agent's
 // turn is still in flight — the response is incomplete); 1 = error (stream
-// closed without _turn_end, or request error). Callers MUST propagate it,
+// closed without a prompt response, or request error). Callers MUST propagate it,
 // otherwise a timed-out wait looks like success to the agent.
 func sendAndWait(client *protocol.ACPClient, sid, message string, summary bool, timeout time.Duration, runID string) int {
 	updates := client.Updates()
@@ -102,7 +102,7 @@ func sendAndWait(client *protocol.ACPClient, sid, message string, summary bool, 
 		deadline = time.After(timeout)
 	}
 
-	if err := client.PromptAsync(sid, message); err != nil {
+	if err := client.PromptAsyncTracked(sid, message); err != nil {
 		fmt.Fprintf(os.Stderr, "error sending message: %v\n", err)
 		return 1
 	}
@@ -114,9 +114,9 @@ func sendAndWait(client *protocol.ACPClient, sid, message string, summary bool, 
 		select {
 		case u, ok := <-updates:
 			if !ok {
-				// Stream closed without _turn_end (e.g. agent process exited).
+				// Stream closed without a prompt response (e.g. agent process exited).
 				finishSend(summary, currentText.String())
-				fmt.Fprintln(os.Stderr, "--- agent stream ended without turn completion (agent exited or connection lost) ---")
+				fmt.Fprintln(os.Stderr, "--- agent stream ended without prompt response (agent exited or connection lost) ---")
 				return 1
 			}
 			if u.SessionUpdate == protocol.ACPUpdateRequestError {
@@ -125,7 +125,7 @@ func sendAndWait(client *protocol.ACPClient, sid, message string, summary bool, 
 				}
 				return 1
 			}
-			if u.SessionUpdate == "_turn_end" {
+			if u.SessionUpdate == protocol.ACPUpdatePromptResult {
 				finishSend(summary, currentText.String())
 				return 0
 			}

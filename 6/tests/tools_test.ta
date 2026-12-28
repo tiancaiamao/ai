@@ -303,6 +303,7 @@ fn check_result(v, path, expect, result) {
       let want_ok = bool_field(expect, "ok")
       vec_bool(v, path, "ok", ok, want_ok) + check_output(v, path, expect, output)
     }
+    types.TaskWaitResult(_, _) -> vec_bool(v, path, "unexpected task wait result", true, false)
   }
 }
 
@@ -555,6 +556,7 @@ fn run_sudo_runtime_checks(n) {
   let outputs = list.map(fn(r) {
     match r {
       types.ToolResult(_, _, output) -> output
+      types.TaskWaitResult(output, _) -> output
     }
   }, cons(r1, cons(r2, cons(r3, nil))))
   let n3 = bool_check(n2, "sudo/runtime no secret in full argv",
@@ -667,6 +669,7 @@ fn check_indexed_results(v, path, n, expect_results, results) {
         vec_bool(v, path, str.concat(at, " ok"), ok,
           bool_field(want, "ok")) +
           check_output(v, path, want, output)
+      types.TaskWaitResult(_, _) -> vec_bool(v, path, "unexpected task wait result", true, false)
     }
   }
 }

@@ -51,8 +51,11 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 
 ## 4. 状态归属与并发
 
-- 一个 `ai acp` 进程 = 一个 acp server actor，独占 `sessionId` 绑定、pending prompt 的 request id、`cancelled` 标志。
-- `pendingPrompt` 只有一个槽位（与原版一致）；`session/load` 在槽位占用时拒绝（`-32600`），原版未在协议层拒绝第二个 prompt，ai6 也不额外声明该保护。
+- stdio 与 Unix socket 各有 ACP server actor；每个 actor 独占当前 `sessionId`、活动 prompt 的 request ID 与延迟 follow-up 队列。Unix Hub 按连接路由响应。
+- 生产入口在启动 prompt 的同一状态转换内绑定 turn ID 与响应槽。排队 prompt 保留独立 sink；只有匹配 ID 的用户终态可结束该槽。忙时 `session/load` 仍拒绝；`steer` 取消活动回合并优先启动替代回合，不占原请求的响应槽。
+- stdio、Unix socket 与 legacy 控制共用长寿命 wrapper 和外层 agent；ACP prompt 按回合携带独立 sink。`session/load` 先激活目标会话并回放；下一轮由共享 agent 在 turn 锁内读取压缩后的可见历史并水合。
+- `initialize.params._meta.turn_correlation: true` 仅为该连接启用 `_task_wake_end`。唤醒终态使用准入时的 sid，不结束用户 prompt，也不广播给未协商连接。
+- Unix Hub 提供可信连接编号，排队 prompt 保留原编号；只有活动请求的连接能取消或 `/abort`。其他连接的 `steer` 按普通 follow-up 排队。
 - 所有 stdout 写入经单一 `write_line` 串行；事件从 agent 回流到 `session/update` 的映射由注入的 emitter 调用 actor，不跨 actor 直接改状态。
 - stdin EOF 由最外层 IO adapter 转成 actor 消息：清 pending、通知 Runtime 关闭、退出。
 

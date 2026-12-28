@@ -26,7 +26,7 @@ ai: error: LLM stream read error: read tcp ...: connection reset by peer
 ai: turn ended with error
 ```
 
-**关键认知：这不是任务失败，是网络抖动。** 子 agent 进程通常还活着，上下文还在。处理流程：
+**关键认知：** 确认这是子 agent 的 turn 错误，而不是本地 watch 客户端断线；客户端断线或超时不能证明远端 turn 失败。若 `bash` 交接了运行中的 task ID，先等待原客户端或等完成通知，不要重新 watch 或重发 prompt。确认 turn 因网络中断结束后，子 agent 进程通常还活着，上下文还在。处理流程：
 
 1. 确认进程还活着：`ai ls --all | grep <id>` 或 `ps aux | grep 'ai serve'`
 2. 如果活着 → 用 `ai send` 让它从断点继续：
@@ -74,7 +74,7 @@ ai: turn ended with error
 |----------|----------|
 | `ai serve ... &` (用 bash `&` 后台) | ⛔ **禁止用 `&`**，bash tool 的 pipe 会卡死；必须用 tmux |
 | `ai serve ... \| head -1` (pipe breaks serve) | `--id-file` captures ID without pipe |
-| watch 后不 kill | watch 返回后 kill subagent 文件中的所有 ID |
+| watch 后不 kill | 确认任务结束或决定停止后，cleanup subagent 文件中的自有 ID；watch 超时或交接不等于任务结束 |
 | spawn 空壳不带 `--input` | 推荐带 `--input`；如不带，务必安排后续 `ai send`，避免遗忘空跑 |
 | 用 `ai ls` status 判断完成 | `ai serve` status 永远 `running`，用 `watch --follow` 或 `send --wait` 判断 |
 | `ai send` + `ai watch` 两步操作 | `ai send --wait` 一步完成发送+等待回复 |
@@ -91,7 +91,8 @@ ai: turn ended with error
 | 用 `ai send` 查询正在干活的子 agent 进度 | ⛔ `send` 会注入新 prompt **打断**子 agent；用 `watch --follow --pretty` 观察 |
 | `ai watch` 不加 `--pretty` | ⛔ 非 TUI 环境（tmux/脚本）不加 `--pretty` 会无输出 |
 | watch 超时后立即 kill | ⛔ 超时 ≠ 失败；先 `git diff` 检查产出，有变化就再 watch 一轮 |
-| `ai watch` 不传 bash `timeout` 或 bash timeout < `--timeout` | ⛔ bash 会先硬杀 watch，吞掉优雅退出消息和 exit code；bash timeout 必须 > `--timeout` + 60~120s margin（如 `--timeout 10m` 配 bash timeout: 700） |
+| `bash` 返回运行中的 task ID | 客户端还在运行；用 `task_wait` 或等完成通知，不要重启 watch 或重发 prompt |
+| bash 硬执行上限短于 `ai watch --timeout` | 客户端可能先被杀，拿不到正常退出码。给客户端留足退出时间；这不是远端任务失败的证据 |
 | `--input` 内联多行长文本 | ⚠️ tmux quoting 会导致 serve 立即退出。长文本（>100 chars）必须用 `--input-file /tmp/task.md` |
 | kill 前不确认子 agent 是否在推进 | 连续两轮 watch 无输出且 `git diff` 无变化才考虑 kill |
 | kill 后发现有产出却从零重做 | ⛔ 先 `git diff` 检查子 agent 产出，在此基础上继续 |

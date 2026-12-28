@@ -271,7 +271,8 @@ The original session is never modified.
 ### Tool dispatch
 
 Persist and acknowledge the complete ordered assistant tool-call batch as one
-ordinary message entry before any worker starts. A write error fails the turn
+ordinary message entry before any worker starts. Pass that turn's session ID
+and the corresponding persisted call ID to the worker. A write error fails the turn
 without dispatching any call or publishing the rejected batch to live context.
 Persist tool results in call order. This does not add a transcript entry type.
 
@@ -340,6 +341,31 @@ On crash or restart:
 1. Load messages from `sess.GetMessages()` (handles compaction snapshots)
 2. Restore the workspace CWD from `meta.json` (`SessionMeta.CurrentWorkdir`)
 3. Continue; the remaining AgentState is recomputed from messages
+
+## Managed task completions
+
+The session journal remains the source of tool-call pairing across compaction.
+`tasks/<id>/route.json` distinguishes foreground from handed-off results.
+Handed-off results on a fully paired branch can be included in a model turn;
+completion context uses message metadata kind `taskCompletion`. The registry
+writes `tasks/<id>/receipt.json` with `event_id`, `input_entry` and
+`response_entry` after a successful durable response. Compaction snapshots are
+not receipts, and a failed model response does not acknowledge delivery.
+
+TinyActor uses the same receipt fields and `<task-id>:terminal` event ID. A
+valid receipt suppresses delivery, not task inspection. Corrupt receipts fail
+candidate scans; a repeat acknowledgement cannot overwrite the first receipt.
+The record layer does not verify WAL pairing. TinyActor's session owner reads
+`messages.jsonl` only on demand under the matching session turn lock to check
+the entire originating batch and validate the event/`task_wait` input and
+assistant response on the persisted parent chain. The TinyActor model loop
+appends a completion input at the next request boundary, after any compaction
+and durable tool-result batch. Only an actionable model response with a real
+WAL entry ID can acknowledge that request's completion input. The input's
+`metadata.agentVisible: false` excludes it from automatic model history;
+the inbox supplies it explicitly to the request whose response can acknowledge
+it. Failed wakes pause automatic delivery until a new turn is admitted for the
+same session. That turn can rebuild the input without rerunning `bash`.
 
 ## Compaction Persistence Flow
 

@@ -29,6 +29,18 @@ func TestAddRecentAndAddMessage(t *testing.T) {
 	}
 }
 
+func TestWhitelistFiltersToolTokenEstimates(t *testing.T) {
+	ctx := NewAgentContext("system")
+	ctx.Tools = []Tool{&fakeTool{name: "bash"}, &fakeTool{name: "task_wait"}, &fakeTool{name: "task_kill"}}
+	ctx.SetAllowedTools([]string{"bash"})
+	if got, want := ctx.EstimateToolsTokens(), EstimateToolsTokens(ctx.Tools[:1]); got != want {
+		t.Fatalf("tool estimate includes denied tools: got %d, want %d", got, want)
+	}
+	if got, want := ctx.EstimateTokens(), EstimateTokens(ctx.SystemPrompt, ctx.Tools[:1], nil); got != want {
+		t.Fatalf("context estimate includes denied tools: got %d, want %d", got, want)
+	}
+}
+
 func TestAgentContextEstimateTokensAndPercent(t *testing.T) {
 	ctx := NewAgentContext("system")
 	ctx.Tools = []Tool{&fakeTool{name: "x"}}

@@ -20,6 +20,7 @@ import "tinyactor:lib/str" as str
 type SinkEventMsg { SinkEventMsg(event : types.TurnEvent) }
 type FetchEventsMsg { FetchEventsMsg(reply : Pid) }
 type WaitEventsMsg { WaitEventsMsg(n : Int, reply : Pid) }
+type WaitEventsReply { WaitEventsReply(waiter : Pid, ok : Bool) }
 type EventsReply { EventsReply(events : List(types.TurnEvent)) }
 type BoolReply { BoolReply(ok : Bool) }
 type LlmStreamMsg { LlmStreamMsg(request : llm.LLMRequest, target : Pid, reply : Pid) }
@@ -58,6 +59,7 @@ type CompactMsg { CompactMsg(count : Int, reply : Pid) }
 type CompactReply { CompactReply(result : compact.CompactResult) }
 // W5-11b：身份/去重 seam 的 fake 探针；身份按 turn 步号递增，去重写从 WAL 语义 payload。
 type IdentityAsk { IdentityAsk(reply : Pid) }
+type IdentityReply { IdentityReply(identity : types.RuntimeIdentity) }
 type IdentityUsedAsk { IdentityUsedAsk(reply : Pid) }
 type RuntimeStateMsg { RuntimeStateMsg(payload : json.Json) }
 type RuntimeLookupAsk { RuntimeLookupAsk(reply : Pid) }
@@ -308,7 +310,7 @@ fn observer(observations, tokens, decisions, askYes, result, identities, identit
           list.nth(identities, list.length(identities) - 1)
         } else { types.RuntimeIdentity("", "", "", "") }
       } else { step }
-      let _ = send(reply, id)
+      let _ = send(reply, IdentityReply(id))
       observer(observations, tokens, decisions, askYes, result, identities,
         identityUsed + 1, runtimeText)
     }
@@ -487,7 +489,7 @@ fn recorder(events, waits, requests, scripts, nextScript, wal, traces,
         pending, released, ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
     }
     WalMsg(payload, reply) -> {
-      let _ = send(reply, Ack)
+      let _ = send(reply, TextReply("entry-" <> str.from_int(list.length(wal) + 1)))
       recorder(events, waits, requests, scripts, nextScript,
         list.append(wal, cons(payload, nil)), traces, toolCalls, pending, released,
         ready, outputs, releaseOrder, expected, concurrent, nextId, cancels, cancelWaits, hold, lastStream, toolOuts)
@@ -635,7 +637,7 @@ fn sink_loop(events, waits) {
 
 fn llm_stream(rec, req, target) {
   let _ = send(rec, LlmStreamMsg(req, target, self()))
-  match recv() {
+  receive {
     StreamReply(pid) -> pid
   }
 }
@@ -717,17 +719,17 @@ fn injection_messages(input, system) {
 
 fn observe(obs, kind, detail) {
   let _ = send(obs, ObserveMsg(kind, detail, self()))
-  match recv() { Ack -> 0 }
+  receive { Ack -> 0 }
 }
 
 fn ctx_tokens(obs) {
   let _ = send(obs, TokensMsg(self()))
-  match recv() { TokenReply(n) -> n }
+  receive { TokenReply(n) -> n }
 }
 
 fn ctx_decide(obs, tokens, since, cfg) {
   let _ = send(obs, DecideMsg(tokens, since, cfg, self()))
-    let word = match recv() { DecideReply(w) -> w }
+  let word = receive { DecideReply(w) -> w }
   if word == "force" { context.Force }
   else if word == "ask" { context.Ask }
   else { context.None }
@@ -735,12 +737,12 @@ fn ctx_decide(obs, tokens, since, cfg) {
 
 fn ctx_ask(obs) {
   let _ = send(obs, AskDecisionMsg(self()))
-  match recv() { BoolReply(ok) -> ok }
+  receive { BoolReply(ok) -> ok }
 }
 
 fn ctx_compact(obs, messages) {
   let _ = send(obs, CompactMsg(list.length(messages), self()))
-  match recv() { CompactReply(result) -> result }
+  receive { CompactReply(result) -> result }
 }
 
 fn exec_ctx(names) {
@@ -751,13 +753,33 @@ fn exec_ctx(names) {
 }
 
 pub fn deps(ff, input) {
+  deps_with_journal(ff, input, types.no_turn_journal)
+}
+
+pub fn deps_with_journal(ff, input, journal) {
   match ff {
         Fake(_, rec, obs) -> {
       let names = strings(json.object_get(input, "known_tools"))
       let now = js(input, "now", "t-fake")
       let budget = budget_of(input)
       let llm_stream_fn = fn(req, target) { llm_stream(rec, req, target) }
-      let tool_execute_fn = fn(name, args, ctx) { tool_execute(rec, name, args, ctx) }
+      let tool_execute_fn = fn(sid, call_id, name, args, ctx) {
+        if jb(input, "observe_tool_identity", false) {
+          let _ = observe(obs, "tool_identity", str.join([sid, call_id, name, args], "|"))
+          0
+        } else { 0 }
+        let r = tool_execute(rec, name, args, ctx)
+        let specs = json.object_get(input, "tools")
+        let configured = if json.is_array(specs) { json.array_items(specs) } else { nil }
+        let ids = list.flat_map(fn(tool) {
+          let id = js(tool, "terminal_task_id", "")
+          if js(tool, "name", "") == name && id != "" { [id] } else { nil }
+        }, configured)
+        match r {
+          tools.ToolResult(_, true, output) -> if null?(ids) { r } else { tools.TaskWaitResult(output, ids) }
+          _ -> r
+        }
+      }
       let ctx_build_fn = fn(system, messages) {
         let _ = send(rec, BuildIndexMsg(self()))
         let idx = receive {
@@ -779,7 +801,7 @@ pub fn deps(ff, input) {
         } else {
           let _ = send(rec, WalMsg(payload, self()))
           let _ = send(obs, RuntimeStateMsg(payload))
-                    receive { Ack -> result.Ok(0) }
+                    receive { TextReply(entry) -> result.Ok(entry) }
         }
       }
       let trace_emit_fn = fn(event) { send(rec, TraceMsg(event)) }
@@ -791,7 +813,7 @@ pub fn deps(ff, input) {
       let now_fn = fn() { now }
       let new_id_fn = fn() {
         let _ = send(rec, NextIdMsg(self()))
-        match recv() {
+        receive {
           TextReply(text) -> text
         }
       }
@@ -803,13 +825,11 @@ pub fn deps(ff, input) {
       let ask_fn = fn() { ctx_ask(obs) }
       let identity_fn = fn() {
         let _ = send(obs, IdentityAsk(self()))
-        match recv() {
-          id -> id
-        }
+        receive { IdentityReply(id) -> id }
       }
       let lookup_fn = fn() {
         let _ = send(obs, RuntimeLookupAsk(self()))
-        match recv() {
+        receive {
           TextReply(text) -> text
         }
       }
@@ -818,7 +838,7 @@ pub fn deps(ff, input) {
         trace_emit_fn, now_fn, new_id_fn, model(),
         js(input, "system", ""), names, exec_ctx(names), budget,
                 tokens_fn, ctx_compact_ctx, ask_fn, events_mirror_fn,
-        llm_tool_specs(input), identity_fn, lookup_fn, types.no_turn_journal)
+        llm_tool_specs(input), identity_fn, lookup_fn, journal, types.no_task_inbox())
 
     }
   }
@@ -831,11 +851,13 @@ pub fn sink(ff) {
 pub fn wait_events(ff, n, ms) {
   match ff {
     Fake(s, _, _) -> {
-      let _ = send(s, WaitEventsMsg(n, self()))
-      match recv_after(ms) {
-        BoolReply(ok) -> ok
-        nil -> false
-      }
+      let caller = self()
+      let token = spawn(fn {
+        let _ = send(s, WaitEventsMsg(n, self()))
+        let ok = match recv_after(ms) { BoolReply(value) -> value; nil -> false }
+        send(caller, WaitEventsReply(self(), ok))
+      })
+      receive { WaitEventsReply(pid, ok) when pid == token -> ok }
     }
   }
 }
@@ -844,7 +866,7 @@ pub fn events(ff) {
   match ff {
     Fake(s, _, _) -> {
       let _ = send(s, FetchEventsMsg(self()))
-      match recv() {
+      receive {
         EventsReply(xs) -> xs
       }
     }
@@ -855,7 +877,7 @@ pub fn llm_requests(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, FetchLlmMsg(self()))
-      match recv() {
+      receive {
         LlmReply(xs) -> xs
       }
     }
@@ -866,7 +888,7 @@ pub fn wal_entries(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, FetchWalMsg(self()))
-      match recv() {
+      receive {
         WalReply(xs) -> xs
       }
     }
@@ -877,7 +899,7 @@ pub fn trace_events(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, FetchTraceMsg(self()))
-      match recv() {
+      receive {
         TraceReply(xs) -> xs
       }
     }
@@ -888,7 +910,7 @@ pub fn tool_calls(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, FetchToolMsg(self()))
-      match recv() {
+      receive {
         ToolReply(calls, _) -> calls
       }
     }
@@ -899,7 +921,7 @@ pub fn tool_concurrent(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, FetchToolMsg(self()))
-      match recv() {
+      receive {
         ToolReply(_, ok) -> ok
       }
     }
@@ -909,7 +931,7 @@ pub fn cancel_records(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, FetchCancelMsg(self()))
-      match recv() {
+      receive {
         CancelReply(xs) -> xs
       }
     }
@@ -932,7 +954,7 @@ pub fn release_stream(ff) {
   match ff {
     Fake(_, rec, _) -> {
       let _ = send(rec, ReleaseStreamMsg(self()))
-      match recv() {
+      receive {
         Ack -> 0
       }
     }
@@ -943,7 +965,7 @@ pub fn observations(ff) {
   match ff {
     Fake(_, _, obs) -> {
       let _ = send(obs, FetchObserveMsg(self()))
-      match recv() {
+      receive {
         ObserveReply(items) -> items
       }
     }
@@ -954,7 +976,7 @@ pub fn identity_steps_used(ff) {
   match ff {
     Fake(_, _, obs) -> {
       let _ = send(obs, IdentityUsedAsk(self()))
-      match recv() {
+      receive {
         TokenReply(n) -> n
       }
     }

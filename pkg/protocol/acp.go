@@ -36,6 +36,7 @@ package protocol
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,10 +70,11 @@ const (
 
 // acpRequest is an incoming JSON-RPC request or notification.
 type acpRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
+	JSONRPC     string          `json:"jsonrpc"`
+	ID          json.RawMessage `json:"id"`
+	Method      string          `json:"method"`
+	Params      json.RawMessage `json:"params"`
+	HubPromptID json.RawMessage `json:"_hub_prompt_id,omitempty"`
 }
 
 // isNotification reports whether the message has no id (fire-and-forget).
@@ -157,11 +159,16 @@ type acpServer struct {
 	cancel context.CancelFunc
 	conn   Conn
 
+	sessionMu sync.RWMutex
 	sessionID string
 
 	pendingMu     sync.Mutex
 	pendingPrompt json.RawMessage // id of the in-flight session/prompt (nil when idle)
-	cancelled     bool            // set when the pending turn was cancelled
+	pendingTurn   string
+	wakeOptIn     bool
+	wakeMu        sync.Mutex
+	wakeStopped   bool
+	cancelled     bool // set when the pending turn was cancelled
 }
 
 // Run serves ACP over conn using an already initialized application runtime.
@@ -176,20 +183,21 @@ func Run(ctx context.Context, conn Conn, runtime Runtime, timeout time.Duration)
 	defer srv.cancel()
 	go func() {
 		<-srv.ctx.Done()
-		_ = conn.Close()
+		srv.stopWakeBinding()
 		ag.Abort()
+		_ = conn.Close()
 	}()
 	runtime.RegisterAllHandlers()
 	runtime.BuildSkillCommands()
 	shutdownEmitter, eventEmitterDone := runtime.InitEventEmitter(srv.emit)
-	defer func() { close(shutdownEmitter); <-eventEmitterDone }()
+	srv.setWakeBinding(true)
+	defer func() { srv.stopWakeBinding(); close(shutdownEmitter); <-eventEmitterDone }()
 	if timeout > 0 {
 		go func() {
 			select {
 			case <-time.After(timeout):
 				slog.Warn("[ACP] Timeout reached, aborting agent", "timeout", timeout)
 				srv.markCancelled()
-				ag.Abort()
 				srv.cancel()
 			case <-srv.ctx.Done():
 			}
@@ -199,6 +207,10 @@ func Run(ctx context.Context, conn Conn, runtime Runtime, timeout time.Duration)
 	provider, modelID := runtime.ModelName()
 	slog.Info("ACP server started", "provider", provider, "model", modelID, "cwd", runtime.CurrentWorkdir())
 	runErr := srv.run()
+	srv.stopWakeBinding()
+	// EOF still drains an accepted user prompt, but no new wake can be
+	// delivered once the binding has been torn down.
+	ag.AbortTaskWake()
 	ag.Wait()
 	return runErr
 }
@@ -253,10 +265,20 @@ func (s *acpServer) handleRequest(req acpRequest) {
 }
 
 func (s *acpServer) handleInitialize(req acpRequest) {
+	var params struct {
+		Meta struct {
+			TurnCorrelation bool `json:"turn_correlation"`
+		} `json:"_meta"`
+	}
+	_ = json.Unmarshal(req.Params, &params)
+	s.pendingMu.Lock()
+	s.wakeOptIn = params.Meta.TurnCorrelation
+	s.pendingMu.Unlock()
 	// Client version is ignored: we answer with the latest version we
 	// support and let the client decide whether to proceed.
 	s.sendResult(req.ID, map[string]any{
 		"protocolVersion": acpProtocolVersion,
+		"_meta":           map[string]any{"turn_correlation": true},
 		"agentCapabilities": map[string]any{
 			// Cross-restart resume: session/load replays persisted history.
 			"loadSession": true,
@@ -288,8 +310,8 @@ func (s *acpServer) handleSessionNew(req acpRequest) {
 			"requested", params.CWD, "actual", s.app.CurrentWorkdir())
 	}
 
-	s.sessionID = s.app.SessionID()
-	result := map[string]any{"sessionId": s.sessionID}
+	s.setSessionID(s.app.SessionID())
+	result := map[string]any{"sessionId": s.currentSessionID()}
 	if catalog := acpModelCatalog(s.app); len(catalog) > 0 {
 		// configOptions is the ACP v1 field; config_options is the snake_case
 		// spelling read by hosts like aioncore (captured into handshake meta).
@@ -332,12 +354,14 @@ func (s *acpServer) handleSessionLoad(req acpRequest) {
 		return
 	}
 
+	s.setWakeBinding(false)
+	defer s.setWakeBinding(true)
 	newSess, _, err := s.app.LoadSession(params.SessionID)
 	if err != nil {
 		s.sendError(req.ID, acpErrInvalidParams, fmt.Sprintf("failed to load session %s: %v", params.SessionID, err))
 		return
 	}
-	s.sessionID = params.SessionID
+	s.setSessionID(params.SessionID)
 	slog.Info("[ACP] session loaded", "id", params.SessionID, "messages", len(newSess.GetMessages()))
 
 	s.replayHistory(newSess.GetMessages())
@@ -451,7 +475,7 @@ func (s *acpServer) handlePrompt(req acpRequest) {
 		s.sendError(req.ID, acpErrInvalidParams, fmt.Sprintf("invalid session/prompt params: %v", err))
 		return
 	}
-	if params.SessionID != "" && params.SessionID != s.sessionID {
+	if params.SessionID != "" && params.SessionID != s.currentSessionID() {
 		s.sendError(req.ID, acpErrInvalidParams, "unknown sessionId")
 		return
 	}
@@ -483,7 +507,26 @@ func (s *acpServer) handlePrompt(req acpRequest) {
 	// Register the pending prompt; the response is deferred until the turn
 	// completes (agent_end event), see emit.
 	s.pendingMu.Lock()
+	if len(s.pendingPrompt) != 0 {
+		s.pendingMu.Unlock()
+		s.sendError(req.ID, acpErrInvalidRequest, "another prompt is in progress")
+		return
+	}
 	s.pendingPrompt = req.ID
+	turnID := ""
+	if _, ok := s.app.(interface {
+		HandlePromptTurn(string, bool, string, string) (any, error)
+	}); ok {
+		var id [16]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			s.pendingPrompt = nil
+			s.pendingMu.Unlock()
+			s.sendError(req.ID, acpErrInvalidRequest, "cannot allocate turn identity")
+			return
+		}
+		turnID = fmt.Sprintf("%x", id)
+	}
+	s.pendingTurn = turnID
 	s.cancelled = false
 	s.pendingMu.Unlock()
 
@@ -499,9 +542,18 @@ func (s *acpServer) handlePrompt(req acpRequest) {
 	// with '/' without being a command (a Go comment does too), so only an
 	// explicit /skill:<name> prefix opts into skill-command parsing.
 	raw := !skill.IsSkillCommand(message)
-	if _, err := s.app.HandlePrompt(message, raw, ""); err != nil {
+	var err error
+	if turnID != "" {
+		_, err = s.app.(interface {
+			HandlePromptTurn(string, bool, string, string) (any, error)
+		}).HandlePromptTurn(message, raw, "", turnID)
+	} else {
+		_, err = s.app.HandlePrompt(message, raw, "")
+	}
+	if err != nil {
 		s.pendingMu.Lock()
 		s.pendingPrompt = nil
+		s.pendingTurn = ""
 		s.pendingMu.Unlock()
 		s.sendError(req.ID, acpErrInvalidParams, err.Error())
 	}
@@ -628,12 +680,36 @@ func (s *acpServer) sendAvailableCommands() {
 // turn. The pending session/prompt gets its response from emit when the
 // agent_end event arrives.
 func (s *acpServer) handleCancel(req acpRequest) {
+	var params struct {
+		SessionID string `json:"sessionId"`
+	}
+	if len(req.Params) > 0 && json.Unmarshal(req.Params, &params) != nil {
+		return
+	}
+	if params.SessionID != "" && params.SessionID != s.currentSessionID() {
+		return
+	}
 	s.pendingMu.Lock()
-	s.cancelled = true
+	if len(req.HubPromptID) > 0 && string(req.HubPromptID) != string(s.pendingPrompt) {
+		s.pendingMu.Unlock()
+		return
+	}
 	hasPending := len(s.pendingPrompt) > 0
-	s.pendingMu.Unlock()
-	if hasPending {
-		s.app.Agent().Abort()
+	turnID := s.pendingTurn
+	if hasPending && turnID != "" {
+		// Serialize the cancellation result against delivery of agent_end.
+		if s.app.Agent().CancelTurn(turnID) {
+			s.cancelled = true
+		}
+		s.pendingMu.Unlock()
+	} else {
+		if hasPending {
+			s.cancelled = true
+		}
+		s.pendingMu.Unlock()
+		if hasPending {
+			s.app.Agent().Abort()
+		}
 	}
 }
 
@@ -763,17 +839,39 @@ func (s *acpServer) emit(event agent.AgentEvent) {
 		// idle; clearing first keeps session/load from seeing a stale in-flight
 		// prompt after ls reports idle.
 		s.pendingMu.Lock()
-		id := s.pendingPrompt
-		cancelled := s.cancelled
-		s.pendingPrompt = nil
-		s.cancelled = false
+		matches := event.TurnOrigin != "task_wake" && ((s.pendingTurn == "" && event.TurnID == "") || (s.pendingTurn != "" && s.pendingTurn == event.TurnID && event.TurnOrigin == "user"))
+		var id json.RawMessage
+		cancelled := false
+		if matches {
+			id = s.pendingPrompt
+			cancelled = s.cancelled
+			s.pendingPrompt = nil
+			s.pendingTurn = ""
+			s.cancelled = false
+		}
+		wakeOptIn := s.wakeOptIn
 		s.pendingMu.Unlock()
+		// Legacy observers cannot distinguish autonomous wake completion.
+		if event.TurnOrigin == "task_wake" {
+			if routed, ok := s.conn.(interface{ SupportsWakeRouting() bool }); (ok && routed.SupportsWakeRouting()) || wakeOptIn {
+				meta := map[string]any{"turn_id": event.TurnID, "origin": event.TurnOrigin, "success": event.Error == ""}
+				if event.Error != "" {
+					meta["error"] = event.Error
+				}
+				s.sendUpdate(acpUpdate{SessionUpdate: "_task_wake_end", Meta: meta})
+			}
+			return
+		}
 
 		// ACP extension: universal turn-end signal. Emitted before the prompt
 		// result so every client observes it before the response arrives.
 		// Consumers: `ai watch` / `ai send --wait` exit detection, `ai ls`
 		// idle detection (via the mirrored events.jsonl), TUI status.
 		meta := map[string]any{"success": event.Error == ""}
+		if event.TurnID != "" {
+			meta["turn_id"] = event.TurnID
+			meta["origin"] = event.TurnOrigin
+		}
 		if event.Error != "" {
 			meta["error"] = event.Error
 		}
@@ -794,7 +892,7 @@ func (s *acpServer) emit(event agent.AgentEvent) {
 // sendUpdate emits a session/update notification for the current session.
 func (s *acpServer) sendUpdate(update acpUpdate) {
 	s.sendNotification("session/update", acpSessionUpdateParams{
-		SessionID: s.sessionID,
+		SessionID: s.currentSessionID(),
 		Update:    update,
 	})
 }
@@ -872,4 +970,37 @@ func toolCallKind(toolName string) string {
 	default:
 		return "other"
 	}
+}
+
+func (s *acpServer) setWakeBinding(bound bool) {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if bound && s.wakeStopped {
+		return
+	}
+	if app, ok := s.app.(interface{ SetTaskWakeBinding(bool) }); ok {
+		app.SetTaskWakeBinding(bound)
+	}
+}
+func (s *acpServer) stopWakeBinding() {
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	if s.wakeStopped {
+		return
+	}
+	s.wakeStopped = true
+	if app, ok := s.app.(interface{ SetTaskWakeBinding(bool) }); ok {
+		app.SetTaskWakeBinding(false)
+	}
+}
+
+func (s *acpServer) currentSessionID() string {
+	s.sessionMu.RLock()
+	defer s.sessionMu.RUnlock()
+	return s.sessionID
+}
+func (s *acpServer) setSessionID(id string) {
+	s.sessionMu.Lock()
+	s.sessionID = id
+	s.sessionMu.Unlock()
 }

@@ -29,6 +29,11 @@ if [ -z "$ta_home" ] || [ ! -x "$ta_home/tavm" ]; then
     exit 1
 fi
 
+# 独立 worker 与主映像配套，使用同一个已解析的 tavm。进程工作目录可变。
+AI6_WORKER_TAVM=$(CDPATH= cd -- "$ta_home" && pwd)/tavm
+AI6_WORKER_IMAGE="$root/build/task_worker.tabc"
+export AI6_WORKER_TAVM AI6_WORKER_IMAGE
+
 # ---- serve / acp：stderr 落盘 <run>/stderr.log --------------------------------
 # 现场报告（tinyactor C 层的 `** CRASH ...` 栈与 'oom autopsy：arena walk +
 # mailbox bytes，vendor/tinyactor/src/scheduler.c crash_report_write /

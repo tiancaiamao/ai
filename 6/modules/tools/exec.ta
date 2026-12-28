@@ -235,7 +235,10 @@ fn bash_output(code, stdout, stderr, timed_out, timeout_sec) {
   }
 }
 
-pub fn bash(args, ctx, proc) {
+pub fn bash(args, ctx, proc) { bash_using(args, ctx, proc, nil) }
+
+// 托管执行复用完全相同的校验、环境快照和 sudo 重写。
+fn bash_using(args, ctx, proc, managed) {
   // 对齐原版 pkg/tools/bash.go:113-118：参数错误文案与空命令检查。
   let command = json.object_get(args, "command")
   if json.is_string(command) == false {
@@ -269,7 +272,7 @@ pub fn bash(args, ctx, proc) {
               timeoutSec: timeout_sec, env: table)
             match proc {
               types.Proc(run) -> {
-                let outcome = run(call)
+                let outcome = if null?(managed) { run(call) } else { managed(args, call) }
                 match outcome {
                   types.ProcOutcome(code, stdout, stderr, timed_out) -> {
                     // ok 语义对齐原版：非零退出/超时仍算 completed（文本携带退出码），
@@ -291,6 +294,18 @@ pub fn bash(args, ctx, proc) {
         }
       }
     }
+  }
+}
+
+// 托管 bash 使用同一并发门和参数解析。
+pub fn execute_managed_bash(args_json, ctx, proc, gate, managed) {
+  if concurrency.acquire(gate) == false { result(false, "tool queue full", 0) } else {
+    let res = match json.try_parse(args_json) {
+      result.Err(msg) -> result(false, str.concat("invalid arguments JSON: ", msg), 0)
+      result.Ok(args) -> bash_using(args, ctx, proc, managed)
+    }
+    let _ = concurrency.release(gate)
+    res
   }
 }
 
@@ -318,6 +333,7 @@ fn finish(res, ctx) {
     types.ExecCtx(_, _, max_chars, _, _, _, _, _, _, _) -> match res {
       types.ToolResult(id, ok, output) ->
         types.ToolResult(id: id, ok: ok, output: truncate(output, max_chars))
+      types.TaskWaitResult(output, ids) -> types.TaskWaitResult(truncate(output, max_chars), ids)
     }
   }
 }

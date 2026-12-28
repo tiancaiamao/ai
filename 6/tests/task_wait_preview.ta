@@ -1,0 +1,113 @@
+import "ai6:modules/tools/task_launch" as tasks
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+const A = "00000000000000000000000000000001"
+const B = "00000000000000000000000000000002"
+const C = "00000000000000000000000000000003"
+const MISSING = "00000000000000000000000000000004"
+
+fn ok(reply) { match reply { result.Ok(_) -> true; result.Err(_) -> false } }
+fn active(dir) {
+  fs.mkdir_p(dir) >= 0 && ok(fs.write_sync(dir <> "/meta.json", "{}")) &&
+    ok(fs.write_sync(dir <> "/launch", "")) && ok(tasks.claim(dir))
+}
+type Status { Status(String, String) }
+
+fn matches(rows, expected) {
+  match rows {
+    [] -> list.length(expected) == 0
+    [tasks.WaitRow(id, observation) | rest] -> match expected {
+      [] -> false
+      [Status(want_id, want_status) | more] -> match observation {
+        tasks.Observation(status, _) -> id == want_id && status == want_status && matches(rest, more)
+      }
+    }
+  }
+}
+fn absent(dir, name) {
+  match fs.list_dir(dir) {
+    result.Err(_) -> false
+    result.Ok(entries) -> !list.member(name, entries)
+  }
+}
+fn clean(dir) {
+  let _ = fs.remove(dir <> "/owner.lock")
+  let _ = fs.remove(dir <> "/claimed")
+  let _ = fs.remove(dir <> "/meta.json")
+  let _ = fs.remove(dir <> "/result.json")
+  fs.remove(dir)
+}
+
+fn cases(root, a, b, c) {
+  let never = fn() { false }
+  let snapshot = match tasks.wait_ids(root, [A, B, A], 0, never) {
+    result.Ok(tasks.WaitSnapshot(rows)) -> matches(rows, [Status(A, "running"), Status(B, "running")])
+    _ -> false
+  }
+  let timeout = match tasks.wait_ids(root, [A, B], 30, never) {
+    result.Ok(tasks.WaitTimeout(rows, waited)) -> waited > 0 && matches(rows, [Status(A, "running"), Status(B, "running")])
+    _ -> false
+  }
+  let stop_at = time.monotonic_ms() + 60
+  let cancelled = match tasks.wait_ids(root, [A, B], 1000, fn() { time.monotonic_ms() >= stop_at }) {
+    result.Ok(tasks.WaitCancelled) -> true
+    _ -> false
+  }
+  let _ = spawn(fn {
+    let _ = time.sleep(70)
+    let _ = fs.write_sync(c <> "/result.json", "{\"status\":\"timed_out\"}")
+    fs.write_sync(b <> "/result.json", "{\"status\":\"exited\",\"exit_code\":7}")
+  })
+  let first = match tasks.wait_ids(root, [A, B], 1000, never) {
+    result.Ok(tasks.WaitReady(rows, waited)) -> waited > 0 && matches(rows, [Status(B, "exited")])
+    _ -> false
+  }
+  let all = match tasks.wait_ids(root, [A, C, B], 1000, never) {
+    result.Ok(tasks.WaitReady(rows, 0)) -> matches(rows, [Status(C, "timed_out"), Status(B, "exited")])
+    _ -> false
+  }
+  let invalid = !ok(tasks.wait_ids(root, [B, "../outside"], 0, never)) &&
+    !ok(tasks.wait_ids(root, [MISSING], 0, never)) && !ok(tasks.wait_ids(root, [], 10, never))
+  let quiet = absent(a, "cancel") && absent(b, "cancel") && absent(a, "route.json") &&
+    absent(b, "route.json") && absent(a, "route.lock") && absent(b, "route.lock")
+  harness.expect_bool("zero budget snapshots all requested IDs", snapshot, true) +
+    harness.expect_bool("timeout returns a fresh snapshot without stopping tasks", timeout, true) +
+    harness.expect_bool("cancelling a running wait only cancels the waiter", cancelled, true) +
+    harness.expect_bool("wait for A and B returns B first and preserves result", first && all, true) +
+    harness.expect_bool("malformed, missing and empty blocking IDs fail", invalid, true) +
+    harness.expect_bool("wait creates no route, route lock or cancellation marker", quiet, true)
+}
+
+fn main() {
+  let root = "tests/tmp/task-wait-" <> str.from_int(time.monotonic_ms())
+  let a = root <> "/" <> A
+  let b = root <> "/" <> B
+  let c = root <> "/" <> C
+  let prepared = active(a) && active(b) && active(c)
+  let out = match fs.lock(a <> "/owner.lock") {
+    result.Ok(owner_a) -> match fs.lock(b <> "/owner.lock") {
+      result.Ok(owner_b) -> {
+        let checks = cases(root, a, b, c)
+        let _ = fs.unlock(owner_a)
+        let _ = fs.unlock(owner_b)
+        let unknown = match tasks.wait_ids(root, [A], 1000, fn() { false }) {
+          result.Ok(tasks.WaitReady(rows, 0)) -> matches(rows, [Status(A, "unknown")])
+          _ -> false
+        }
+        checks + harness.expect_bool("claimed but no owner remains inspectable as unknown", unknown, true)
+      }
+      result.Err(_) -> { let _ = fs.unlock(owner_a); harness.expect_bool("owner B fixture", false, true) }
+    }
+    result.Err(_) -> harness.expect_bool("owner A fixture", false, true)
+  }
+  let _ = clean(a)
+  let _ = clean(b)
+  let _ = clean(c)
+  let _ = fs.remove(root)
+  harness.finish("task wait", out + harness.expect_bool("fixture", prepared, true))
+}

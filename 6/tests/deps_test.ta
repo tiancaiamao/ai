@@ -1079,6 +1079,8 @@ type F3aSetAnswer { F3aSetAnswer(events : List(llm.LLMEvent)) }
 type F3aGetAnswer { F3aGetAnswer(reply : Pid) }
 type F3aPushReq { F3aPushReq(req : llm.LLMRequest) }
 type F3aGetReqs { F3aGetReqs(reply : Pid) }
+type F3aAnswer { F3aAnswer(events : List(llm.LLMEvent)) }
+type F3aRequests { F3aRequests(reqs : List(llm.LLMRequest)) }
 
 fn f3a_done() { llm.Done(llm.Usage(1, 1, -1)) }
 
@@ -1089,7 +1091,7 @@ fn f3a_probe_loop(rec) {
     }
     F3aGetAnswer(reply) -> match rec {
       F3aRec(evs, _) -> {
-        let _ = send(reply, evs)
+        let _ = send(reply, F3aAnswer(evs))
         f3a_probe_loop(rec)
       }
     }
@@ -1098,7 +1100,7 @@ fn f3a_probe_loop(rec) {
     }
     F3aGetReqs(reply) -> match rec {
       F3aRec(_, reqs) -> {
-        let _ = send(reply, list.reverse(reqs))
+        let _ = send(reply, F3aRequests(list.reverse(reqs)))
         f3a_probe_loop(rec)
       }
     }
@@ -1118,7 +1120,7 @@ fn f3a_probe_stream(probe) {
   fn(req, target) {
     let _ = send(probe, F3aPushReq(req))
     let _ = send(probe, F3aGetAnswer(self()))
-    let events = match recv() { evs -> evs }
+    let events = receive { F3aAnswer(evs) -> evs }
     spawn(fn {
       f3a_emit(target, events)
     })
@@ -1134,7 +1136,7 @@ fn f3a_emit(target, events) {
 
 fn f3a_probe_reqs(probe) {
   let _ = send(probe, F3aGetReqs(self()))
-  match recv() { reqs -> reqs }
+  receive { F3aRequests(reqs) -> reqs }
 }
 
 fn f3a_stream(events) {
@@ -1197,7 +1199,7 @@ fn f3a_tool_names() { cons("bash", nil) }
 fn f3a_fs() { tools.Fs(fn(_) { "" }, fn(_, _) { 0 }, fn(_) { 0 }) }
 
 fn f3a_base_deps(model, system, cfg, stream) {
-  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+  agent_types.Deps(stream, fn(_, _, _, _, _) { tools.ToolResult("", true, "") },
     fn(_sys, msgs) {
       cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs)
     },
@@ -1210,7 +1212,7 @@ fn f3a_base_deps(model, system, cfg, stream) {
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
       fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn f3a_spec(stream, sid_fn, prefix_cache, ask_ctx, seed) {
@@ -1378,7 +1380,7 @@ fn f3a_nth(l, n) { if n == 0 { car(l) } else { f3a_nth(cdr(l), n - 1) } }
 
 // 与 f3a_base_deps 同源，仅把 traceEmit 换成 W6g 收集器以便断言事件流。
 fn f3a_trace_deps(model, system, cfg, stream, collector) {
-  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+  agent_types.Deps(stream, fn(_, _, _, _, _) { tools.ToolResult("", true, "") },
     fn(_sys, msgs) {
       cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs)
     },
@@ -1393,7 +1395,7 @@ fn f3a_trace_deps(model, system, cfg, stream, collector) {
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
       fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn f3a_ask_trace_vector() {
@@ -1620,13 +1622,11 @@ fn f3a_recompute_vector() {
   let holder = deps.api_key_holder_new("k1")
   let wrapper = deps.wrapper_start(d1, holder, fn(d, m) { deps.recompute_deps(d, m, spec) })
   let _ = send(wrapper, deps.SetAgentModel(m2, "k2"))
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let d2 = match recv() { d -> d }
+  let d2 = deps.agent_deps_of_pid(wrapper)
   let shape2 = compact.deps_shape(deps.deps_compact_ctx(d2))
   let _ = deps.sid_box_set(sid_box, "s2")
   let _ = send(wrapper, deps.AgentSessionSwitch("s2"))
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let d3 = match recv() { d -> d }
+  let d3 = deps.agent_deps_of_pid(wrapper)
   let shape3 = compact.deps_shape(deps.deps_compact_ctx(d3))
   harness.check("F3a recompute: reasoning model drops thinking instruction",
     deps.deps_system(d2) == "BASE") +
@@ -1710,14 +1710,14 @@ fn f3b_prompt_vector(spec) {
   let p = agent_types.Prompt("s1", "follow up", "user", 0, "user")
   let _ = send(wrapper, agent_types.EnqueueAgent(p))
   let cancelled = f3b_wait_prefix("F3b prompt cancel", rec, "cancel|")
-  let released = f3b_wait_prefix("F3b prompt release", rec, "release|")
+  let released = f3b_wait_prefix("F3b prompt request", rec, "request|")
   let _ = send(wrapper, deps.IdleTimerFire(1))
   let fired = f3b_wait_prefix("F3b prompt stale fire", rec, "note|idle.stale")
 
   harness.expect_int("F3b prompt arms once", list.length(armed), 1) +
   harness.check("F3b prompt cancels timer", list.member("cancel|now", cancelled)) +
   harness.check("F3b prompt enqueued", list.length(list.filter(fn(s) {
-    common.starts_with(s, "release|")
+    common.starts_with(s, "request|")
   }, released)) == 1) +
   harness.check("F3b prompt epoch invalidates timer",
     list.member("note|idle.stale@1", fired)) +
@@ -1744,7 +1744,7 @@ fn f3b_gate_loop(released, waiters) {
   }
 }
 
-// run() 阻塞期间新 prompt 留在 wrapper 邮箱；finish 之后才经 release 回调入队。
+// run() 阻塞期间新 prompt 留在 wrapper 邮箱；finish 后才向模型发请求。
 fn f3b_queued_vector(spec) {
   let rec = f3b_recorder()
   let gate = spawn(fn { f3b_gate_loop(false, nil) })
@@ -1772,14 +1772,15 @@ fn f3b_queued_vector(spec) {
   let blocked = f3b_calls(rec)
   let _ = send(gate, F3bRelease)
   let ended = f3b_wait_prefix("F3b queued run ends", rec, "run|end")
-  let released = f3b_wait_prefix("F3b queued prompt release", rec, "release|")
+  let released = f3b_wait_prefix("F3b queued prompt request", rec, "request|")
 
   harness.check("F3b blocking fire started", list.member("run|start", started)) +
   harness.check("F3b queued prompt waits for finish",
-    list.length(list.filter(fn(s) { common.starts_with(s, "release|") }, blocked)) == 0) +
+    list.length(list.filter(fn(s) { common.starts_with(s, "request|") }, blocked)) == 0) +
   harness.check("F3b queued prompt enqueued after finish",
     list.member("run|end", ended) &&
-    list.length(list.filter(fn(s) { common.starts_with(s, "release|") }, released)) == 1)
+    w81_first_index(released, "request|", 0) > w81_first_index(released, "run|end", 0) &&
+    list.length(list.filter(fn(s) { common.starts_with(s, "request|") }, released)) == 1)
 }
 
 fn f3b_real_config(rec, msgs) {
@@ -1801,8 +1802,7 @@ fn f3b_real_config(rec, msgs) {
           result.Ok(0)
         },
         fn(_) { 0 })
-    },
-    fn(text) { f3b_note(rec, "release", text) })
+    })
 }
 
 // fire 门禁通过后复用 recompute 的 ask/summary/shape 跑真压缩；事件 source=idle，落 WAL。
@@ -1904,22 +1904,17 @@ fn f3c_flag_vector(exp) {
 fn f3c_compact_refuses_live_turn() {
   let sid = "compact-busy"
   let home = "/home/compact-busy"
-  let hfs = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
-    fn() { sid }, fn() { "e1" }, fake_session.fs(hfs), fn() { home },
-    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
-  let store = session_actor.new(sd)
-  let rival = session_actor.new(sd)
-  let _ = session_actor.activate(rival, sid, true)
+  let lock_path = str.concat(session_actor.messages_path(home, home, sid), ".turn.lock")
+  let hfs = fake_session.new_fs_locked(dict.str_new(), nil, lock_path)
+  let store = rr_store(hfs, home, sid, fn() { "e1" })
   let model = f3a_model("m", 10000, false)
   let d = f3a_base_deps(model, "BASE", f3a_budget(10000), f3a_stream(nil))
   let events = f3b_recorder()
   let reply = deps.cmd_compact_manual(d, store, fn() { false }, deps.compact_flag_new(),
     fn(_) { f3b_note(events, "compact", "hydrate"); 0 },
     fn(_) { f3b_note(events, "compact", "event"); 0 })
-  let _ = session_actor.end_turn(rival)
-  harness.expect_bool("F3c active WAL owner rejects manual compaction",
-    str.index_of(f3c_reply_text(reply), "busy") >= 0, true) +
+  harness.expect_str("F3c active WAL owner rejects manual compaction", f3c_reply_text(reply),
+    str.concat("busy: ", lock_path)) +
     harness.expect_int("F3c rejected compaction emits no events", list.length(f3b_calls(events)), 0)
 }
 
@@ -1982,12 +1977,19 @@ fn f3c_auto_off_vector(exp) {
     f3b_config(rec, "success", 9999),
     deps.idle_agent_box_new())
   let _ = send(wrapper, ctl.AgentConfigMsg("auto_compaction", false))
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let d = match recv() { v -> v }
+  let query = harness.wait_call("wrapper deps preserves mailbox", 500, "wrapper", "", nil, fn() {
+    let _ = send(self(), 'unrelated_deps_message)
+    let current = deps.agent_deps_of_pid(wrapper)
+    match recv_after(0) { 'unrelated_deps_message -> current; _ -> nil }
+  })
+  let d = harness.value(query)
   let _ = deps.compact_flag_set(flag)
   // 手工 flag 投 ForceManual（trigger/auto 与自动路径区分，issue #518）。
+  harness.check("F3c wrapper deps leaves unrelated messages queued", !null?(d)) +
   harness.expect_str("F3c manual ignores auto_compaction=false",
-    f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d))), "force-manual") +
+    if null?(d) { "missing deps" } else {
+      f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d)))
+    }, "force-manual") +
   harness.check("F3c auto-off has no idle compaction",
     list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, f3b_calls(rec))) == 0)
 }
@@ -2076,6 +2078,8 @@ type W6gTraceMsg { W6gTraceMsg(event : trace_types.TraceEvent) }
 type W6gGetTrace { W6gGetTrace(reply : Pid) }
 type W6gSemanticMsg { W6gSemanticMsg(payload : json.Json) }
 type W6gGetSemantics { W6gGetSemantics(reply : Pid) }
+type W6gTraceReply { W6gTraceReply(events : List(trace_types.TraceEvent)) }
+type W6gSemanticReply { W6gSemanticReply(items : List(json.Json)) }
 
 const W6G_PAYLOAD =
   "W6G-OLD-CONVERSATION-0123456789012345678901234567890123456789012345678901234567890123456789"
@@ -2084,7 +2088,7 @@ fn w6g_trace_loop(events) {
   receive {
     W6gTraceMsg(e) -> w6g_trace_loop(cons(e, events))
     W6gGetTrace(reply) -> {
-      let _ = send(reply, list.reverse(events))
+      let _ = send(reply, W6gTraceReply(list.reverse(events)))
       w6g_trace_loop(events)
     }
   }
@@ -2094,7 +2098,7 @@ fn w6g_trace_new() { spawn(fn { w6g_trace_loop(nil) }) }
 
 fn w6g_trace_events(actor) {
   let _ = send(actor, W6gGetTrace(self()))
-  match recv() { es -> es }
+  receive { W6gTraceReply(es) -> es }
 }
 
 fn w6g_trace_json(events) {
@@ -2105,7 +2109,7 @@ fn w6g_semantic_loop(items) {
   receive {
     W6gSemanticMsg(v) -> w6g_semantic_loop(cons(v, items))
     W6gGetSemantics(reply) -> {
-      let _ = send(reply, list.reverse(items))
+      let _ = send(reply, W6gSemanticReply(list.reverse(items)))
       w6g_semantic_loop(items)
     }
   }
@@ -2115,12 +2119,12 @@ fn w6g_semantic_new() { spawn(fn { w6g_semantic_loop(nil) }) }
 
 fn w6g_semantics(actor) {
   let _ = send(actor, W6gGetSemantics(self()))
-  match recv() { vs -> vs }
+  receive { W6gSemanticReply(vs) -> vs }
 }
 
 // 与 f3a_base_deps 同形，只把 trace sink 换成可观察的 collector。
 fn w6g_base_deps(model, system, cfg, stream, emit) {
-  agent_types.Deps(stream, fn(_, _, _) { tools.ToolResult("", true, "") },
+  agent_types.Deps(stream, fn(_, _, _, _, _) { tools.ToolResult("", true, "") },
     fn(_sys, msgs) { cons(llm.Message("user", "PREFIX@s1", "", nil, ""), msgs) },
     fn(msgs, _ctx) { compact.CompactResult("", 0, 0, 0, 0, "noop", msgs) },
     budget.decide, fn(_) { 0 }, emit, fn() { "0" }, fn() { "id" },
@@ -2131,7 +2135,7 @@ fn w6g_base_deps(model, system, cfg, stream, emit) {
     compact.ContextDeps("old", f3a_tool_defs(), cfg, fn(_) { result.Err("no") },
       fn(_) { result.Err("no") }, fn(_) { 0 }, fn(_) { result.Ok(0) }, 0),
     fn() { false }, fn(_, _) { 0 }, nil,
-    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal)
+    fn() { agent_types.RuntimeIdentity("run", "role", "/w", "/root") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn w6g_pair(i) {
@@ -2516,7 +2520,7 @@ fn w11_prod_filter_vector() {
 fn w6g_fail_compact_kind(d) {
   match d {
     agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _, _) ->
       agent_types.Deps(stream, tool, build,
         fn(msgs, c) {
           match compactFn(msgs, c) {
@@ -2525,7 +2529,7 @@ fn w6g_fail_compact_kind(d) {
           }
         },
         decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
-        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -2536,12 +2540,12 @@ fn w6g_fail_compact_kind(d) {
 fn w6g_with_real_compact(fakeD, realD) {
   match fakeD {
     agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _, _) ->
       agent_types.Deps(stream, tool,
         fn(_sys, msgs) { list.append(w6g_messages(60), msgs) },
         deps.deps_ctx_compact(realD), decide, wal, trace, now, newId,
         model, system, names, exec, cfg, tokens, deps.deps_compact_ctx(realD),
-        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -2576,7 +2580,7 @@ fn w6g_production_loop_vector() {
   harness.check("W6G A1 production loop writes compaction WAL",
     js(wal, "op", "") == "compaction") +
   harness.expect_int("W6G A1 production loop tokensBefore equals converted size",
-    json.int_value(json.object_get(wal, "tokensBefore")), expectedBefore) +
+    common.json_int(wal, "tokensBefore", -1), expectedBefore) +
     harness.check("W6G A1 production loop archived non-empty",
     json.array_size(json.object_get(wal, "archived")) > 0) +
   // W6-FINAL/F6：一次压缩只有 loop 的一组 span，不存在 deps 的第二组。
@@ -2724,12 +2728,12 @@ fn w6g_reset_vector() {
 fn w6g_with_real_compact_no_prefix(fakeD, realD) {
   match fakeD {
     agent_types.Deps(stream, tool, _, _, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, _, ask, mirror, specs, identity, lookup, _, _) ->
       match realD {
         agent_types.Deps(_, _, build, compactFn, _, _, _, _, _, _, _, _, _, _, _, ctx,
-          _, _, _, _, _, _) ->
+          _, _, _, _, _, _, _) ->
           agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+            model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
       }
   }
 }
@@ -2737,7 +2741,7 @@ fn w6g_with_real_compact_no_prefix(fakeD, realD) {
 fn w6g_noop_compact_kind(d) {
   match d {
     agent_types.Deps(stream, tool, build, compactFn, decide, wal, trace, now, newId,
-      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _) ->
+      model, system, names, exec, cfg, tokens, ctx, ask, mirror, specs, identity, lookup, _, _) ->
       agent_types.Deps(stream, tool, build,
         fn(msgs, c) {
           match compactFn(msgs, c) {
@@ -2746,7 +2750,7 @@ fn w6g_noop_compact_kind(d) {
           }
         },
         decide, wal, trace, now, newId, model, system, names, exec, cfg, tokens, ctx,
-        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal)
+        ask, mirror, specs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -3157,6 +3161,7 @@ fn progressive_wiring_vector(path) {
     tools.Proc(fn(_) { tools.ProcOutcome(0, "", "", false) }))
   let output = match res {
     tools.ToolResult(_, _, text) -> text
+    tools.TaskWaitResult(_, _) -> "unexpected task wait result"
   }
   let usage_calls = ss_calls(ss_state(usage_pid))
   let used = skill_stats.load(p, usage_io)
@@ -3350,6 +3355,8 @@ fn f3a_ask_request_json_vector() {
       json.int_value(json.object_get(json.JObj(trace_types.fields(req)), "bytes")),
       str.length(body)) +
     harness.check("ask: body is a request with messages", msgs > 0) +
+    harness.check("ask: timestamp is decimal text",
+      str.to_int(trace_types.ts(req)) > 0) +
     harness.expect_bool("ask: event fits the ring",
       str.length(trace_types.to_payload(req)) <= trace_types.max_payload_bytes(), true)
     // summary：同一条 d 跑真压缩，请求体同样要进 trace。
@@ -3363,6 +3370,8 @@ fn f3a_ask_request_json_vector() {
   harness.check("summary: request body reaches trace", list.length(sumReqs) >= 1) +
   harness.expect_str("summary: span matches compact_llm_call", trace_types.span_id(sum),
     "auto-compaction-s1-summary") +
+  harness.check("summary: timestamp is decimal text",
+    str.to_int(trace_types.ts(sum)) > 0) +
   harness.expect_bool("summary: request body is the compact prompt",
     str.length(blob_field(sum, "json")) > 1000, true)
 }
@@ -3405,7 +3414,11 @@ fn f3a_compact_usage_vector() {
   let beginF = json.JObj(trace_types.fields(
     if null?(begin) { trace_types.event("", "", "", "", "", "", "", dict.str_new()) }
     else { car(begin) }))
-  harness.expect_int("compact usage: ask E input_tokens",
+  harness.check("compact usage: ask E timestamp is decimal text",
+    str.to_int(trace_types.ts(askEnd)) > 0) +
+    harness.check("compact usage: summary E timestamp is decimal text",
+      str.to_int(trace_types.ts(sumEnd)) > 0) +
+    harness.expect_int("compact usage: ask E input_tokens",
     json.int_value(json.object_get(askF, "input_tokens")), 1000) +
     harness.expect_int("compact usage: ask E output_tokens",
       json.int_value(json.object_get(askF, "output_tokens")), 20) +
@@ -3766,8 +3779,7 @@ fn f3b_config_with(rec, kind, tokens, run) {
     fn() { f3b_note(rec, "cancel", "now") },
     fn(text) { f3b_note(rec, "note", text) },
     fn(_) { tokens },
-    run,
-    fn(text) { f3b_note(rec, "release", text) })
+    run)
 }
 
 fn f3b_config(rec, kind, tokens) {
@@ -3791,7 +3803,11 @@ fn f3b_wrapper(rec, provider, kind, tokens, spec) {
 }
 
 fn f3b_wrapper_cfg(rec, provider, model, spec, cfg) {
-  let base = f3a_base_deps(model, "SYS", f3a_budget(1000), f3a_stream(nil))
+  let stream = fn(req, target) {
+    let _ = f3b_note(rec, "request", "prompt")
+    f3a_stream([f3a_done()])(req, target)
+  }
+  let base = f3a_base_deps(model, "SYS", f3a_budget(1000), stream)
   let d = deps.recompute_deps(base, model, spec)
   deps.wrapper_start_idle(d, deps.api_key_holder_new(""),
     fn(cur, next) { deps.recompute_deps(cur, next, spec) }, cfg)
@@ -3852,6 +3868,7 @@ fn f3b_prod_idle_vector() {
 
 type W81AgentSt { W81AgentSt(switches, hydrates, seqs) }
 type W81AgentGet { W81AgentGet(reply : Pid) }
+type W81AgentReply { W81AgentReply(state : W81AgentSt) }
 
 fn w81_agent_loop(st) {
   match st {
@@ -3862,8 +3879,8 @@ fn w81_agent_loop(st) {
         deps.AgentResumeHydrated(hs, seq) ->
           w81_agent_loop(W81AgentSt(switches, cons(hs, hydrates), cons(seq, seqs)))
         W81AgentGet(reply) -> {
-          let _ = send(reply, W81AgentSt(list.reverse(switches),
-            list.reverse(hydrates), list.reverse(seqs)))
+          let _ = send(reply, W81AgentReply(W81AgentSt(list.reverse(switches),
+            list.reverse(hydrates), list.reverse(seqs))))
           w81_agent_loop(st)
         }
       }
@@ -3875,11 +3892,12 @@ fn w81_agent_new() { spawn(fn { w81_agent_loop(W81AgentSt(nil, nil, nil)) }) }
 
 fn w81_agent_snap(a) {
   let _ = send(a, W81AgentGet(self()))
-  match recv() { s -> s }
+  receive { W81AgentReply(s) -> s }
 }
 
 type W81SrvSt { W81SrvSt(ids) }
 type W81SrvGet { W81SrvGet(reply : Pid) }
+type W81SrvReply { W81SrvReply(ids : List(String)) }
 
 fn w81_server_loop(st) {
   match st {
@@ -3887,7 +3905,7 @@ fn w81_server_loop(st) {
       receive {
         ctl_server.ServerSession(sid) -> w81_server_loop(W81SrvSt(cons(sid, ids)))
         W81SrvGet(reply) -> {
-          let _ = send(reply, list.reverse(ids))
+          let _ = send(reply, W81SrvReply(list.reverse(ids)))
           w81_server_loop(st)
         }
       }
@@ -3899,7 +3917,7 @@ fn w81_server_new() { spawn(fn { w81_server_loop(W81SrvSt(nil)) }) }
 
 fn w81_server_ids(s) {
   let _ = send(s, W81SrvGet(self()))
-  match recv() { ids -> ids }
+  receive { W81SrvReply(ids) -> ids }
 }
 
 fn w81_hydrate_texts(hs) {
@@ -4013,9 +4031,9 @@ fn w81_tool_cwd_base(rec) {
   match f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), f3a_stream(nil)) {
     agent_types.Deps(stream, _, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit,
       now, newId, model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx,
-      askBool, eventsMirror, llmSpecs, identity, lookup, _) ->
+      askBool, eventsMirror, llmSpecs, identity, lookup, _, _) ->
       agent_types.Deps(stream,
-        fn(_name, _args, ctx) {
+        fn(_sid, _call_id, _name, _args, ctx) {
           match ctx {
             tools.ExecCtx(c, _, _, _, _, _, _, _, _, _) -> {
               let _ = f3b_note(rec, "toolcwd", c)
@@ -4025,7 +4043,7 @@ fn w81_tool_cwd_base(rec) {
           tools.ToolResult("", true, "")
         }, ctxBuild, ctxCompact, ctxDecide, walAppend, traceEmit, now, newId,
         model, system, toolNames, execCtx, budgetCfg, tokens, compactCtx, askBool,
-        eventsMirror, llmSpecs, identity, lookup, agent_types.no_turn_journal)
+        eventsMirror, llmSpecs, identity, lookup, agent_types.no_turn_journal, agent_types.no_task_inbox())
   }
 }
 
@@ -4054,8 +4072,8 @@ fn w81_resume_tool_cwd_vector() {
   let next = deps.recompute_deps(w81_tool_cwd_base(rec), f3b_model("anthropic"), spec)
   match next {
     agent_types.Deps(_, toolExec, _, _, _, _, _, _, _, _, _, _, ctx,
-      _, _, _, _, _, _, _, _, _) -> {
-      let _ = toolExec("bash", json.JObj(dict.str_new()), ctx)
+      _, _, _, _, _, _, _, _, _, _) -> {
+      let _ = toolExec("w81-next", "call-1", "bash", "{}", ctx)
       0
     }
   }
@@ -4267,24 +4285,6 @@ fn w81_wrapper_spec(rec, stream, sid_fn) {
     deps.ask_ctx_new(), stream, fn() { time.now_ms() })
 }
 
-// 生产同形 release：idle 把 prompt 交回 wrapper（build_common 同样发 IdlePromptRelease）。
-// f3b_config 的 release 只记录日志，无法驱动水合后的真实 agent。
-fn w81_wrapper_cfg(rec, wrapperBox) {
-  deps.IdleConfig(
-    fn(epoch, ms) {
-      f3b_note(rec, "arm", str.concat(str.from_int(epoch), str.concat("|", str.from_int(ms))))
-    },
-    fn() { f3b_note(rec, "cancel", "now") },
-    fn(text) { f3b_note(rec, "note", text) },
-    fn(_) { 9999 },
-    fn(_) { compact.CompactResult("idle-summary", 10, 1, 3, 2, "noop", nil) },
-    fn(text) {
-      let _ = f3b_note(rec, "release", text)
-      let _ = send(deps.idle_agent_box_get(wrapperBox), deps.IdlePromptRelease(text))
-      0
-    })
-}
-
 fn w81_first_index(xs, prefix, i) {
   match xs {
     nil -> -1
@@ -4310,18 +4310,19 @@ fn w81_wait_reqs_loop(probe, left) {
 fn w81_wrapper_hydrate_full_chain_vector() {
   let rec = f3b_recorder()
   let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
-  let stream = f3a_probe_stream(probe)
+  let stream = fn(req, target) {
+    let _ = f3b_note(rec, "request", "prompt")
+    f3a_probe_stream(probe)(req, target)
+  }
   let box = deps.sid_box_new("w81-old")
   let spec = w81_wrapper_spec(rec, stream, fn() { deps.sid_box_get_safe(box) })
   let base = f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), stream)
   let agentBox = deps.idle_agent_box_new()
-  let wrapperBox = deps.idle_agent_box_new()
   let wrapper = deps.wrapper_start_idle_with_box(base, deps.api_key_holder_new(""),
     fn(cur, next) {
       let _ = f3b_note(rec, "recompute", "resume")
       deps.recompute_deps(cur, next, spec)
-    }, w81_wrapper_cfg(rec, wrapperBox), agentBox)
-  let _ = deps.idle_agent_box_set(wrapperBox, wrapper)
+    }, f3b_config(rec, "noop", 9999), agentBox)
   let sink = spawn(fn { receive { _ -> 0 } })
   let _ = send(wrapper, deps.SetEventHolder(sink))
   // S5 ②→③④：先切 sid，再用新 store 状态解码历史（cmd_resume 同序）。
@@ -4342,9 +4343,8 @@ fn w81_wrapper_hydrate_full_chain_vector() {
   let reqs = w81_wait_reqs_loop(probe, 80)
   let text = w6g_request_text(reqs)
   let calls = f3b_wait_prefix("W8-1 wrapper prefix rebuilt", rec, "prefix|w81-next|/w")
-  let calls2 = f3b_wait_prefix("W8-1 wrapper prompt released", rec, "release|")
-  let hydrate_at = w81_first_index(calls2, "recompute|resume", 0)
-  let release_at = w81_first_index(calls2, "release|", 0)
+  let hydrate_at = w81_first_index(calls, "recompute|resume", 0)
+  let request_at = w81_first_index(calls, "request|", 0)
   harness.expect_bool("W8-1/wrapper: active swapped to hydrated actor",
     null?(active), false) +
   harness.expect_int("W8-1/wrapper: hydrate seq = lastSeq+1", seq, 2) +
@@ -4357,8 +4357,8 @@ fn w81_wrapper_hydrate_full_chain_vector() {
   harness.expect_bool("W8-1/wrapper: prefix rebuilt with new sid+cwd",
     list.length(list.filter(fn(s) { common.starts_with(s, "prefix|w81-next|/w") },
       calls)) > 0, true) +
-  harness.expect_bool("W8-1/wrapper: queued prompt released after hydration/recompute",
-    hydrate_at >= 0 && release_at > hydrate_at, true)
+  harness.expect_bool("W8-1/wrapper: model request follows hydration/recompute",
+    hydrate_at >= 0 && request_at > hydrate_at, true)
 }
 
 // AC2 压缩子句：曾压缩的 session（canonical replay 状态形状来源
@@ -4490,11 +4490,9 @@ fn w81_wrapper_compacted_vector() {
   let spec = w81_wrapper_spec(rec, stream, fn() { "w81-next" })
   let base = f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), stream)
   let agentBox = deps.idle_agent_box_new()
-  let wrapperBox = deps.idle_agent_box_new()
   let wrapper = deps.wrapper_start_idle_with_box(base, deps.api_key_holder_new(""),
     fn(cur, next) { deps.recompute_deps(cur, next, spec) },
-    w81_wrapper_cfg(rec, wrapperBox), agentBox)
-  let _ = deps.idle_agent_box_set(wrapperBox, wrapper)
+    f3b_config(rec, "noop", 9999), agentBox)
   let sink = spawn(fn { receive { _ -> 0 } })
   let _ = send(wrapper, deps.SetEventHolder(sink))
   let state = w81_compacted_state()

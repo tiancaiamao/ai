@@ -3,6 +3,20 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Session-owned shell tasks (#558)
+
+Empty task-wait cursors now work as omitted cursors in both runtimes. Go also
+matches TinyActor by not marking an otherwise successful correlated turn as
+failed after the model handles a tool error.
+
+Go and TinyActor now hand off long-running `bash` commands by default when
+both task controls are allowed. An explicit `timeout` still terminates the
+command at its execution deadline; the separate foreground wait never kills
+it. Session-scoped controls and durable receipts let the agent use results
+without repeating commands. ACP clients can negotiate correlation to distinguish
+an internal task wake from their prompts. Existing CI runs exercise the default
+paths without a separate workflow.
+
 ## Session tool-call durability (#558)
 
 Go and TinyActor persist each complete tool-call batch before dispatch and

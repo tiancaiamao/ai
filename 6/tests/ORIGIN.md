@@ -7,6 +7,29 @@
 ` 规格推导` （用户/ 设计约束，备注中写明依据）。归一化只能消除与被测行为无关的差异，
 不得掩盖事件顺序、载荷内容或副作用次数。
 
+## #558：ACP 外层事件隔离（首个切片）
+
+`acp/bound-prompt`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；每个外部 prompt 应持有独立桥和绑定 ID，交错投递的事件保留原 ID。`tests/acp_bound_prompt_test.ta` 验证桥的生命周期和事件隔离。
+
+
+`acp/wake-isolation`、`acp/wake-negotiation`（规格推导）：`docs/design-bash-task-lifecycle.md` §6；唤醒仅向协商客户端发独立终态，使用准入时的 session ID；旧桥接 wake 不得进入 legacy 广播或结束已绑定的用户 prompt，其他 ID 和无身份终态同样不得结束绑定 turn。内联于 `tests/acp_server_test.ta`，无归一化。此为注入测试；真实链路见 `acp/task-wake-live`。
+
+`acp/queued-prompt-sinks`（规格推导，设计 §6）：同一个真实外层 actor 在首轮流被阻塞时准入第二个 prompt，两个独立 sink 各收到自己的一个 `TurnEnd`；内联 `tests/acp_wiring_test.ta`，无归一化。
+
+`acp/production-turn-correlation`（规格推导，设计 §6）：`make test-acp` 验证真实 stdio prompt 终态含非空 ID、follow-up 与取消时两个延迟响应各自收口、steer 的替代回合使用新 ID；真实 Unix socket 验证协商及响应只回原连接。`tests/acp_bound_prompt_test.ta` 验证两个独立桥保持各自 ID 且在终态退出；无归一化。
+
+`acp/task-wake-live`（规格推导，设计 §3.1、§5–6）：既有 `make smoke` 从正常安装入口运行 `tests/task_wake_smoke.py`；使用同包的独立 worker 和离线 fake LLM。验证默认工具注册、交接只执行一次、stdio/Unix 的独立唤醒与 legacy 隔离、失败后由用户 prompt 重试且只确认一次。作为交接测试的归一化，缩短前台预算；显式短硬截止覆盖真实命令终止并写 `foreground` 路由，不改执行截止。
+
+`acp-wiring/turn-hydrate-old-session`（规格推导，S14）：真实共享 wrapper 的第一轮从持锁恢复的旧会话水合；fixture 用与生产相同的 journal 装配来验证换会话、压缩口径及拒绝忙会话。Go 与 TA 共用 WAL 口径，不要求 TA 的 actor 拓扑与 Go 一致。
+
+## #558：托管执行预算
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-control/tools` | 原源码 | `pkg/tools/task_control.go` 的 `TaskWaitTool.Execute`、`TaskKillTool.Execute`，`pkg/tools/bash_managed.go` 的 `taskControlsAllowed`；`pkg/tasks/query_test.go` 的 `TestPageResumesAfterCursorRecordIsRemoved` | 取消信号由上层接入；覆盖空 cursor 等同省略、非法类型/位置及游标对应记录移除后仍可翻页；外层工具错误不污染成功 turn 由 `tests/vectors/agent/unknown-tool.json` 验证 | `tests/task_control_test.ta` |
+| `task-live/wrapper` | 规格推导 | 共享设计 §2–4；实际独立 worker 使用原调用 ID、前台完成或持久交接；不依赖默认运行路径 | 前台预算在测试注入短值 | `tests/task_live_preview.ta` |
+| `task-budget/parse` | 规格推导 | 共享设计 §3.1；省略、30、120、600、零、上限及非法参数区分，非法参数不得启动 | — | `tests/task_budget_test.ta` |
+
 ## #558：工具调用批次确认
 
 | 向量 ID | 来源 | 依据 | 归一化 | 文件 |
@@ -15,9 +38,52 @@
 | `agent/tool-batch-wal-failure` | 规格推导 | `docs/design/session-and-resume.md` S13、`docs/modules/06-agent.md` R6.8；拒绝完整批次且无 worker、无第二轮 | `drop:ts` | `tests/vectors/agent/tool-batch-wal-failure.json` |
 | `session/wal/interrupted-tool-batch` | 规格推导 | `docs/design/session-and-resume.md` S13；按 ID 保留已提交结果、补齐缺口，重新打开不重复补写 | — | `tests/vectors/session/wal/interrupted-tool-batch.json` |
 
-`agent/tool-concurrent` 补充观察点：工具入口看到 WAL 内完整、有序的调用 ID；确认与工具启动的先后不做归一化。
+`agent/tool-concurrent` 补充观察点：工具入口看到 WAL 内完整、有序的调用 ID；并发入口接收当前 turn 的会话 ID、对应原始调用 ID 和原始工具参数。确认与工具启动的先后不做归一化；入口记录按内容排序以排除调度顺序。
 
-S14（规格推导）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 验证手工压缩拒绝活跃会话且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。
+S14（规格推导；依据 `docs/design/session-and-resume.md`）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 用预占的 WAL 锁验证完整 `busy` 回包且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。`f3c_auto_off_vector` 同时验证 wrapper 的 deps 问询不消费预先排队的无关消息。
+
+`tests/deps_test.ta` 的 W6G/W6-FINAL 与 W8-1 保留压缩 WAL、隐藏结果及 `/resume` 水合断言；夹具用带标签的回复或独立限时探针区分查询结果和异步消息。无 WAL 或 ACP 格式偏离。
+
+## #558：任务启动许可
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-launch/permit` | 原源码 | `pkg/tasks/launch_test.go` 的 `TestReserveTaskDir`、`TestLaunchPermitRevokedBeforeLateClaim`、`TestLaunchPermitClaimRacesRecovery`、`TestRecoverUnusedLaunch` | — | `tests/task_launch_test.ta`（内联） |
+| `task-launch/capacity-scan` | 规格推导 | `docs/design/session-and-resume.md` S15；按 Go 同名锁和终态字段扫描十个可撤销许可，重复恢复不重新授权；未知状态仍占用；无效记录使扫描失败 | 忽略目录枚举顺序 | `tests/task_launch_test.ta`（内联） |
+| `task-launch/cross-runtime` | 规格推导 | S15；TA 读取 Go worker 真实写入的结果、拒绝 Go 持有的锁，然后撤销 Go 创建的许可；Go 重新打开后读取撤销事实 | — | `tests/task_launch_test.ta`、`pkg/tasks/launch_interop_test.go`（`AI_TEST_TINYACTOR` 显式启用） |
+| `task-worker/claim-and-publish` | 原源码 | `pkg/tasks/worker.go` 的 `runWorker`、`pkg/tasks/registry.go` 的 `putResult`；坏意图不消耗许可，撤销或已有属主时不执行，回调在属主锁内只执行一次，Go 能读取 TA 写入的终态 | 本向量注入收尾结果；实际命令另验 | `tests/task_launch_test.ta`、`pkg/tasks/launch_interop_test.go` |
+| `task-worker/detached-stdin`（候选） | 规格推导 | `docs/design-bash-task-lifecycle.md` §2.1–2.2、Go `pkg/tools/bash_managed.go`：已批准输入仅经匿名管道传递，关闭写端后子进程在启动 VM 退出后仍可读取，随后得到 EOF | 上游 primitive 先验收，再用真实任务端到端验收 | TinyActor `test/run_detached_process_tests.sh` |
+| `task-launch/result-fields` | 原源码 | `pkg/tasks/registry.go` 的 `Result`、`readResult`；带偏移的时间和空可选字段可读；错误字段类型、错误时间及无效日历日阻止回收 | 只覆盖 writer 的字段名与时间格式，不模拟 Go 对手写变体的宽容解析 | `tests/task_launch_test.ta`（内联） |
+
+本切片不接入运行中的 `bash`。目录读取中途报错的覆盖依赖上游 TinyActor #684；独立执行、终态发布和路由不在上述向量的验证范围内。
+
+## #558：托管 shell 收尾
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-worker/shell` | 规格推导 | S16、共享设计 §2；保留管道、重定向、退出码、cwd 和继承环境，同一许可不重跑；合并 stderr 并截留日志尾部，区分真实信号与普通 137 | 不比较完成时间戳的具体值 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
+| `task-worker/stop` | 规格推导 | S16、共享设计 §3；已关闭输出的活进程仍受 deadline 与取消约束；到期意图不执行命令 | 时限断言只取宽界限 | `tests/task_worker_preview.ta`、`tests/task_worker_offline.sh` |
+| `task-worker/offline-stdin` | 规格推导 | S16、共享设计 §2.2；启动 VM 退出后独立 `tavm` 运行私有 worker 映像，命令仍能读取已交付的 stdin 并收到 EOF；cwd 由启动方传入 | 只记录校验和与文件标记，不落盘输入内容 | `tests/task_worker_offline.sh` |
+
+## #558：取消请求
+
+| 向量 ID | 来源 | 依据 | 归一化 | 文件 |
+|---|---|---|---|---|
+| `task-launch/cancel` | 规格推导 | S17；只接受当前任务库内的合法 ID，重复请求不覆盖标记，已有终态照原样返回，已撤销或损坏的记录不写标记；仅请求取消不释放名额 | — | `tests/task_launch_test.ta`（内联） |
+
+## #558：任务观察和原子交接
+
+| 用例 | 来源 | 依据 | 偏离 | 测试 |
+|---|---|---|---|---|
+| `task-launch/wait` | 规格推导 | S19；先完成 B、零预算、等待超时、取消等待、未知状态和非法 ID；等待不写路由和取消标记 | 回执由投递层接入 | `tests/task_wait_preview.ta`（内联，预览工具链） |
+| `task-launch/start` | 规格推导 | S20；检查上限先于派生，按序落盘，启动错误与确认超时只撤销未认领许可，已认领不重跑 | — | `tests/task_start_preview.ta`（内联，预览工具链） |
+| `task-launch/route` | 规格推导 | S18；未认领、已到期及取消中不交接；真实锁竞争后交接一次；终态先落盘必走前台；坏锁和坏路由不产生交接 | 未认领与运行分开 | `tests/task_route_preview.ta`（内联，预览工具链） |
+| `task-launch/receipt` | 规格推导 | S21；只返回交接后的合法终态，使用 Go 回执字段，写入后不再投递但仍可查询，拒绝坏回执且重复写入保留首个引用 | 不覆盖模型投递，TA 的原子写同步文件但不另行同步父目录 | `tests/task_launch_test.ta`（内联） |
+| `session/task-delivery-proof` | 规格推导 | S22；压缩不抹去真实配对，部分批次不可投递；仅本会话持锁时验证成功响应和事件/等待输入的父链 | — | `tests/session_test.ta`（内联） |
+| `session/task-delivery-adapter` | 规格推导 | S21/S22；live inbox 检查 active sid 和会话 turn 锁（含空目录），只暴露整批配对后的终态；未提交响应或未绑定 ID 不得写回执；成功响应写回执后不再投递 | 此向量不启动模型或 shell | `tests/session_test.ta`（内联） |
+| `agent/task-completion-input` | 规格推导 | S23；请求含已提交的事件，成功响应使用返回的真实 WAL ID 写回执；流错误不确认 | fake 不访问任务目录；真实 WAL 证据由 session 向量覆盖 | `tests/agent_test.ta`（内联） |
+| `agent/task-wait-delivery` | 规格推导 | S23；当前请求内的阻塞等待结果优先认领，不重复投递事件；仅成功响应确认，工具结果写入失败或流失败不确认 | 结构化 ID 由真实工具向量覆盖；零预算快照不认领 | `tests/agent_test.ta`、`tests/task_control_test.ta`（内联） |
+| `agent/task-wake` | 规格推导 | S24；仅空闲时准入，无候选不发请求、不附加空 user WAL；失败不确认或自重试，旧取消不打断唤醒，用户排队后独立完成 | 外层准入测试；未连接 ACP 和完成信号来源 | `tests/agent_test.ta`（内联） |
 
 ## 统一 trace 事件流迁移（2026-12，规则状态）
 
@@ -782,7 +848,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `acp/deviation/prompt-queue` | 原项目实测/ 设计推导| `/Users/genius/project/ai/pkg/protocol/acp.go:483-507`（原版`pendingPrompt` 单槽位直接覆盖）；`.pge/state.md` 「ACP Known Issues」第1 条；`docs/modules/06-agent.md` §3/§4（`agent/queue` 向量）| —| —| 有意偏离：ai6 把并发prompt 交给agent 外层队列按序执行（R5.10），不覆盖在途请求；原版「后到覆盖前到」语义未实现，不声称等价。ACP-2 Evaluator 已判非阻断，本轮按约定补记。|
 | `acp/deviation/token-usage-size` | 原项目实测/ 设计推导| `/Users/genius/project/ai/pkg/protocol/acp.go:674-692`（`used=Usage.TotalTokens`、`size=app.ContextWindow()`）；`modules/agent/types.ta:26` `TokenUsage(input, output)`；`.pge/state.md` 「ACP Known Issues」第2 条| —| —| 有意偏离：ai6 的`TokenUsage` 无context-window seam，`modules/acp/server.ta:328` 只能映射`used=input+output`、`size=input+output`；这不是原版ContextWindow，真实端点未验证。|
 | `acp/vector/4a-wiring` | 设计推导/ 任务书| `tests/acp_wiring_test.ta:1-8` 头注释（任务ACP-4a AC4a-1/AC4a-2 + `docs/modules/10-acp.md` §4/§7 + `docs/modules/06-agent.md` §3/§4）；`.pge/eval-acp-4a.md` AC4a-1/2（19 条断言，注错红测）| `sort:fields`, `replace:sessionId` | `tests/acp_wiring_test.ta` | 真实`agent_loop.run_turn` + fake LLM/工具；来源在4a 只写测试头注释，本轮按ACP-4a Evaluator 的跟进项统一登记。|
-| `acp/vector/4b-l3` | 设计推导/ 用户验收场景| 任务ACP-4b AC4b-4 + `.pge/DELIVERY_RULES.md` §1-3 + `docs/modules/10-acp.md` §2/§7（真实fd L3 端口）；`docs/design.md` P0 Feature 9 场景1-5 | `sort:fields`, `replace:sessionId`, `replace:port` | `tests/acp_smoke.sh` | 25 条断言：真实`bin/ai acp` 进程+ 真stdin/stdout fd + 真实agent_loop + 两个本地fake LLM HTTP provider（隔离HOME，无真实端点/凭据）；证据在`tests/tmp/acp_smoke/`。|
+| `acp/vector/4b-l3` | 设计推导/ 用户验收场景| 任务ACP-4b AC4b-4 + `.pge/DELIVERY_RULES.md` §1-3 + `docs/modules/10-acp.md` §2/§7（真实fd L3 端口）；`docs/design.md` P0 Feature 9 场景1-5 | `sort:fields`, `replace:sessionId`, `replace:port` | `tests/acp_smoke.sh` | 36 条断言：真实`bin/ai acp` 进程 + stdio/UDS + 真实 agent_loop + 两个本地 fake LLM HTTP provider（隔离 HOME，无真实端点/凭据）；证据在`tests/tmp/acp_smoke/`。|
 | `acp/deviation/replay-tool-order` | 原项目实测/ 任务书约束| `/Users/genius/project/ai/pkg/protocol/acp.go:365-411`（一次assistant 消息中先循环发全部`tool_call`，toolResult 消息随后发`tool_call_update`）；`modules/acp/protocol.ta:594` + `modules/acp/protocol.ta` 的`HistoryTool`（单条消息内pending/update 相邻，冻结文件不得改）；`modules/agent/loop.ta:388`（同一assistant 消息可含多个toolCalls）| —| `tests/acp_replay_test.ta`（单tool_call 等价断言）；`tests/tmp/acp_replay_alignment_probe.ta`（多tool_call 失败探针）| 有意偏离，仅影响「同一条assistant WAL 消息含>1 个tool call」的回放顺序：原版为全部pending 后全部update，ai6 为逐call 的pending+update 相邻。单call 与普通文本/thinking/悬空收尾严格等价；不改冻结的ACP-1 协议层，不声称多call 顺序等价。|
 
 ## Phase 4 —serve --model（R7.15）
@@ -3064,6 +3130,9 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 `llm_request_json` / phase `I` / category `llm` / span `auto-compaction-<sid>-<source>`，
 fields = `bytes`/`json`/`source`/`actor_pid`（`actor_pid` 与主 turn 同招：
 `str.from_int(car(cons(self(), nil)))`）。
+`TraceEvent.ts` 约定为字符串（`modules/trace/types.ta#TraceEvent`）；ask/summary 的
+请求事件和 `llm_call` 共用整数毫秒时钟，发事件时转十进制文本。`deps_test.ta` 的
+`f3a_ask_request_json_vector` 和 `f3a_compact_usage_vector` 分别验证请求事件和结束事件。
 
 | 向量 / 断言 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 |---|---|---|---|---|---|
@@ -3504,6 +3573,15 @@ sleep 25, seq 5)`、`ToolEnd(seq 6)`、`TextDelta("sleep finished", seq 7)`、
 `real_serve_started`：`inspect.serve_unix(...)`，best-effort——开失败不阻塞 serve。
 观测入口：`tinyactor attach <run-dir>/inspect.sock ps|where|mem|vm|flame`。
 原版（Go）无此通道（Go 侧无对应物），属 TA 专属能力增量，不是行为等价项；
+Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
+`feat/inspect@0a00cbe`（inspect 合入上游 main 后应改指 main）。
+
+实测向量：serve 起来后 `ls ~/.ai/runs/<id>/` 可见 `inspect.sock`；
+`tinyactor attach ... ps` 列出全部 actor（39 procs，wait_recv 态、mbox 0）；
+`vm` 返回 active_procs/nworkers/rq_count；`mem --top 3` 返回 peak RSS +
+arena sum + top actors；`where 7` 返回栈帧 `deps.prefix_freeze_loop`（D11
+prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace 反推的路径从此可直视）。
+��
 Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
 `feat/inspect@0a00cbe`（inspect 合入上游 main 后应改指 main）。
 

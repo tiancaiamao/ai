@@ -4,6 +4,7 @@
 // 文件 IO、now()、id 生成全部由 deps 注入；不 import 上层模块，不起网络/进程。
 
 import "ai6:modules/session/format" as format
+import "ai6:modules/session/task_delivery" as task_delivery
 import "ai6:modules/common" as common
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
@@ -61,6 +62,8 @@ pub type Reply {
 }
 
 type InitMsg { Init(reply : Pid) }
+type SessionReady { SessionReady }
+type SessionReply { SessionReply(reply : Reply) }
 type SwitchMsg { SwitchMsg(sid : String, reply : Pid) }
 type SwitchReply { SwitchReply(ok : Bool) }
 type AppendMsg { AppendMsg(payload : json.Json, reply : Pid) }
@@ -78,8 +81,11 @@ type SizeReply { SizeReply(bytes : Int) }
 type EnsureMsg { EnsureMsg(reply : Pid) }
 // R：恢复可见上下文（压缩口径）——与 actor 自己持有的状态无关。
 type ContextMsg { ContextMsg(reply : Pid) }
-type RecoverContextMsg { RecoverContextMsg(sid : String, hold : Bool, reply : Pid) }
+type RecoverContextMsg { RecoverContextMsg(sid : String, hold : Bool, current_only : Bool, reply : Pid) }
 type EndTurnMsg { EndTurnMsg(reply : Pid) }
+type PairedTaskCallsMsg { PairedTaskCallsMsg(sid : String, ids : List(String), reply : Pid) }
+type TaskResponseMsg { TaskResponseMsg(sid : String, ids : List(String), input : String, response : String, reply : Pid) }
+type DeliveryReply { DeliveryReply(value) }
 type Recovered {
   Recovered(view : json.Json, state : json.Json, header : String, log : String)
   RepairFailed(kind : String, detail : String)
@@ -1008,6 +1014,9 @@ fn message_object(payload, ts) {
   let meta_all = if json.is_object(meta) && jb(meta, "agentVisible", true) == false {
     list.append(kind_entries, cons(dict.Entry("agentVisible", json.JBool(false)), nil))
   } else { kind_entries }
+    let task_ids = if json.is_object(meta) { json.object_get(meta, "taskCompletionIds") } else { json.JNull }
+  let task_entries = if json.is_array(task_ids) { [dict.Entry("taskCompletionIds", task_ids)] } else { nil }
+  let meta_all = list.append(meta_all, task_entries)
   let f2 = if list.length(meta_all) == 0 { f1 } else {
     list.append(f1, cons(dict.Entry("metadata", obj(meta_all)), nil))
   }
@@ -1066,7 +1075,7 @@ fn write_meta(deps, id, created, updated, count) {
 }
 
 fn error(reply, kind, detail) {
-  let _ = send(reply, Error(kind, detail))
+  let _ = send_reply(reply, Error(kind, detail))
   0
 }
 
@@ -1173,6 +1182,16 @@ fn recover_locked(deps, id, dir, wal, s, header, log, created) {
 }
 
 // owner 是唯一的递归循环；所有状态都放在递归参数里，无共享可变变量。
+fn delivery_entries(deps, wal_path, id, target, turn_lock) {
+  if target != id || !option.is_some(turn_lock) {
+    result.Err("task delivery requires the current session turn lock")
+  } else {
+    let wal = fs_read(deps_fs(deps), wal_path)
+    if null?(wal) || wal == "" { result.Err("cannot read task delivery WAL") }
+    else { task_delivery.entries(wal, id) }
+  }
+}
+
 fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
   receive {
     Init(reply) -> {
@@ -1186,13 +1205,13 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
       let loaded = load_lazy(deps, new_id, wal)
       match loaded {
         Loaded(state, h, log) -> {
-          let _ = send(reply, 'ready)
+          let _ = send(reply, SessionReady)
           owner(deps, new_id, sid, wal, state, h, log, deps_now(deps), turn_lock)
         }
       }
     }
     SwitchMsg(next_id, reply) -> {
-      if int?(turn_lock) == false || turn_lock >= 0 {
+      if option.is_some(turn_lock) {
         let _ = send(reply, SwitchReply(false))
         owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
       } else {
@@ -1213,7 +1232,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
     AppendMsg(payload, reply) -> {
       match commit_message(deps, id, dir, wal_path, s, header, log_text, created, payload) {
         MessageCommitted(next, log, entry) -> {
-          let _ = send(reply, Appended(state_seq(next), entry))
+          let _ = send_reply(reply, Appended(state_seq(next), entry))
           owner(deps, id, dir, wal_path, next, header, log, created, turn_lock)
         }
         MessageCommitFailed(kind, detail) -> {
@@ -1278,7 +1297,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
                 }
                 let _ = write_meta(deps, id, created, deps_now(deps),
                   list.length(state_messages(next)))
-                let _ = send(reply, Appended(seq, parse_entry(line)))
+                let _ = send_reply(reply, Appended(seq, parse_entry(line)))
                 owner(deps, id, dir, wal_path, next, header, next_log, created, turn_lock)
               }
             }
@@ -1309,12 +1328,12 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
           result.Ok(x) -> x
           result.Err(_) -> s
         }
-        let _ = send(reply, Appended(seq, parse_entry(line)))
+        let _ = send_reply(reply, Appended(seq, parse_entry(line)))
         owner(deps, id, dir, wal_path, next, header, next_log, created, turn_lock)
       }
     }
     QueryMsg(reply) -> {
-      let _ = send(reply, Replay(s))
+      let _ = send_reply(reply, Replay(s))
       owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
     CountMsg(reply) -> {
@@ -1328,13 +1347,13 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
     }
     EnsureMsg(reply) -> {
       if jb(s, "fullyLoaded", false) {
-        let _ = send(reply, Replay(s))
+        let _ = send_reply(reply, Replay(s))
         owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
       } else {
         match load_state(deps, id, text_or_empty_nil(fs_read(deps_fs(deps), wal_path))) {
           Loaded(state, h, log) -> {
             let full = loaded_with_flag(state, true)
-            let _ = send(reply, Replay(full))
+            let _ = send_reply(reply, Replay(full))
             owner(deps, id, dir, wal_path, full, h, log, created, turn_lock)
           }
         }
@@ -1349,45 +1368,70 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
     // 不能复用 s：进程内刚压缩（apply 保留全部 messages）或 ensure_fully_loaded 升级过
     // 的 s 都含压缩前的整段历史，拿去水合会把被压掉的旧历史复活。这里重走一次 lazy
     // 扫描取视图，不动 actor 自己的 s（全量状态仍留给 /messages、ai history）。
-    RecoverContextMsg(target, hold, reply) -> {
+    RecoverContextMsg(target, hold, current_only, reply) -> if current_only && (target == "" || target != id) {
+      let _ = error(reply, "stale", target)
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+    } else {
       let next_id = if target == "" { id } else { target }
       let next_dir = if next_id == id { dir } else { session_dir(deps_home(deps), deps_git_root(deps), next_id) }
       let wal = path.join(next_dir, "messages.jsonl")
       let fs = deps_fs(deps)
       let lock_path = str.concat(wal, ".turn.lock")
-      let locked = int?(turn_lock) == false || turn_lock >= 0
-      let fd = if locked || fs_mkdir(fs, next_dir) != 1 { -1 } else { fs_try_lock(fs, lock_path) }
-      if int?(fd) && fd < 0 {
-        let _ = error(reply, "busy", lock_path)
-        owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
-      } else {
-        let same = next_id == id
-        let base = if same { s } else { empty_state(next_id, "", "") }
-        let base_log = if same { log_text } else { "" }
-        let stamp = if same { created } else { deps_now(deps) }
-        match recover_locked(deps, next_id, next_dir, wal, base, header, base_log, stamp) {
-          Recovered(view, next, next_header, log) -> {
-            let kept = if hold { fd } else { let _ = fs_unlock(fs, fd); -1 }
-            let _ = send(reply, Replay(view))
-            owner(deps, next_id, next_dir, wal, next, next_header, log, stamp, kept)
-          }
-          RepairFailed(kind, detail) -> {
-            let _ = fs_unlock(fs, fd)
-            let _ = error(reply, kind, detail)
-            owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+      let lock = if option.is_some(turn_lock) || fs_mkdir(fs, next_dir) != 1 { option.None }
+        else { fs_try_lock(fs, lock_path) }
+      match lock {
+        option.None -> {
+          let _ = error(reply, "busy", lock_path)
+          owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+        }
+                option.Some(fd) -> {
+          let same = next_id == id
+          let base = if same { s } else { empty_state(next_id, "", "") }
+          let base_log = if same { log_text } else { "" }
+          let stamp = if same { created } else { deps_now(deps) }
+          match recover_locked(deps, next_id, next_dir, wal, base, header, base_log, stamp) {
+            Recovered(view, next, next_header, log) -> {
+              let kept = if hold { lock } else { let _ = fs_unlock(fs, fd); option.None }
+              let _ = send_reply(reply, Replay(view))
+              owner(deps, next_id, next_dir, wal, next, next_header, log, stamp, kept)
+            }
+            RepairFailed(kind, detail) -> {
+              let _ = fs_unlock(fs, fd)
+              let _ = error(reply, kind, detail)
+              owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+            }
           }
         }
       }
     }
+    PairedTaskCallsMsg(target, calls, reply) -> {
+      let proof = match delivery_entries(deps, wal_path, id, target, turn_lock) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(entries) -> result.Ok(task_delivery.paired(entries, calls))
+      }
+      let _ = send(reply, DeliveryReply(proof))
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+    }
+    TaskResponseMsg(target, ids, input, response, reply) -> {
+      let proof = match delivery_entries(deps, wal_path, id, target, turn_lock) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(entries) -> result.Ok(task_delivery.response_input(entries, ids, input, response))
+      }
+      let _ = send(reply, DeliveryReply(proof))
+      owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
+    }
     EndTurnMsg(reply) -> {
-      let _ = if int?(turn_lock) && turn_lock < 0 { 0 } else { fs_unlock(deps_fs(deps), turn_lock) }
-      let _ = send(reply, Appended(0, json.JNull))
-      owner(deps, id, dir, wal_path, s, header, log_text, created, -1)
+      let _ = match turn_lock {
+        option.None -> 0
+        option.Some(fd) -> fs_unlock(deps_fs(deps), fd)
+      }
+      let _ = send_reply(reply, Appended(0, json.JNull))
+      owner(deps, id, dir, wal_path, s, header, log_text, created, option.None)
     }
     ContextMsg(reply) -> {
       match load_lazy(deps, id, wal_path) {
         Loaded(view, _, _) -> {
-          let _ = send(reply, Replay(view))
+          let _ = send_reply(reply, Replay(view))
           owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
         }
       }
@@ -1470,28 +1514,28 @@ fn archive_old_messages(deps, session_dir, archived) {
 fn wal_append(deps, wal_path, header, text) {
   let fs = deps_fs(deps)
   let lock_path = str.concat(wal_path, ".lock")
-  let fd = fs_lock(fs, lock_path)
-  if fd < 0 { -2 } else {
-    let code = if fs_size(fs, wal_path) <= 0 {
-      fs_write_sync(fs, wal_path, str.concat(header, text))
-    } else { fs_append(fs, wal_path, text) }
-    let _ = fs_unlock(fs, fd)
-    code
+  match fs_lock(fs, lock_path) {
+    option.None -> -2
+    option.Some(fd) -> {
+      let code = if fs_size(fs, wal_path) <= 0 {
+        fs_write_sync(fs, wal_path, str.concat(header, text))
+      } else { fs_append(fs, wal_path, text) }
+      let _ = fs_unlock(fs, fd)
+      code
+    }
   }
 }
 
 pub fn new(deps) {
-  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "", -1) })
+  let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "", option.None) })
   let _ = send(pid, Init(self()))
-  match recv() { 'ready -> Store(pid) }
+  receive { SessionReady -> Store(pid) }
 }
 
+fn send_reply(to, reply) { send(to, SessionReply(reply)) }
+
 fn await_reply() {
-  receive {
-    Appended(seq, e) -> Appended(seq, e)
-    Replay(s) -> Replay(s)
-    Error(kind, detail) -> Error(kind, detail)
-  }
+  receive { SessionReply(reply) -> reply }
 }
 
 // 语义追加：payload 只含业务字段；磁盘行由 owner + format 编码。
@@ -1566,11 +1610,34 @@ pub fn context_state(store) -> json.Json {
 // 仅在激活空闲会话时调用；普通历史查询不补写。
 pub fn recover_context(store) -> Reply { activate(store, "", false) }
 
-pub fn activate(store, sid, hold) -> Reply {
+pub fn activate(store, sid, hold) -> Reply { recover(store, sid, hold, false) }
+
+// 唤醒是观察，不允许改变 owner 当前会话。
+pub fn begin_current_turn(store, sid) -> Reply { recover(store, sid, true, true) }
+
+fn recover(store, sid, hold, current_only) -> Reply {
   match store {
     Store(pid) -> {
-      let _ = send(pid, RecoverContextMsg(sid, hold, self()))
+      let _ = send(pid, RecoverContextMsg(sid, hold, current_only, self()))
       await_reply()
+    }
+  }
+}
+
+pub fn paired_task_calls(store, sid, calls) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, PairedTaskCallsMsg(sid, calls, self()))
+      receive { DeliveryReply(proof) -> proof }
+    }
+  }
+}
+
+pub fn task_response_input(store, sid, ids, input, response) {
+  match store {
+    Store(pid) -> {
+      let _ = send(pid, TaskResponseMsg(sid, ids, input, response, self()))
+      receive { DeliveryReply(proof) -> proof }
     }
   }
 }

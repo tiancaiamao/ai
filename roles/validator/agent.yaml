@@ -5,6 +5,10 @@ tools:
     enabled: true
   - name: bash
     enabled: true
+  - name: task_wait
+    enabled: true
+  - name: task_kill
+    enabled: true
   - name: grep
     enabled: true
   - name: change_workspace

@@ -1,0 +1,26 @@
+// 外层 turn 独占桥；终态转发后或 ACP server 退出时回收。
+import "ai6:modules/agent/types" as types
+import "ai6:modules/ctl/server" as ctl
+import "tinyactor:lib/down" as down
+
+fn loop(acp, legacy, turn_id, origin, ref) {
+  receive {
+    types.TurnEventValue(event) -> {
+      let _ = send(acp, types.IdentifiedTurnEvent(turn_id, origin, event))
+            let _ = if origin == "user" && !null?(legacy) {
+        let _ = send(legacy, ctl.ServerEvent(event, self()))
+        0
+      } else { 0 }
+      match event {
+        types.TurnEnd(_) -> 0
+        _ -> loop(acp, legacy, turn_id, origin, ref)
+      }
+    }
+    ctl.ServerAck(_) -> loop(acp, legacy, turn_id, origin, ref)
+    down.Down(r, _, _) when r == ref -> 0
+  }
+}
+
+pub fn start(acp, legacy, turn_id, origin) {
+  spawn(fn { loop(acp, legacy, turn_id, origin, monitor(acp)) })
+}

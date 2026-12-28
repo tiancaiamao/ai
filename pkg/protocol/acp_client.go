@@ -45,6 +45,9 @@ const ACPUpdateSessionLoadEnd = "_session_load_end"
 
 const ACPUpdateRequestError = "_request_error"
 
+// ACPUpdatePromptResult is the response to a tracked asynchronous prompt.
+const ACPUpdatePromptResult = "_prompt_result"
+
 type ACPUpdateError struct {
 	Method  string `json:"method"`
 	Code    int    `json:"code"`
@@ -53,9 +56,10 @@ type ACPUpdateError struct {
 
 // ACPClient is a single-connection ACP client.
 type pendingRequest struct {
-	ch     chan json.RawMessage
-	method string
-	async  bool
+	ch          chan json.RawMessage
+	method      string
+	async       bool
+	trackPrompt bool
 }
 
 type ACPClient struct {
@@ -117,6 +121,7 @@ func (c *ACPClient) initializeWithTimeout(timeout time.Duration) error {
 	if err := c.requestWithTimeout("initialize", map[string]any{
 		"protocolVersion":    acpProtocolVersion,
 		"clientCapabilities": map[string]any{},
+		"_meta":              map[string]any{"turn_correlation": true},
 	}, &raw, timeout); err != nil {
 		return err
 	}
@@ -189,6 +194,28 @@ func (c *ACPClient) PromptAsync(sessionID, text string) error {
 		"sessionId": sessionID,
 		"prompt":    []acpContentBlock{{Type: "text", Text: text}},
 	})
+}
+
+// PromptAsyncTracked reports the prompt response through Updates, independently
+// of broadcast turn-end notifications from other prompts or internal wakes.
+func (c *ACPClient) PromptAsyncTracked(sessionID, text string) error {
+	id := atomic.AddInt64(&c.nextID, 1)
+	body, err := c.encodeRequest(id, "session/prompt", map[string]any{
+		"sessionId": sessionID, "prompt": []acpContentBlock{{Type: "text", Text: text}},
+	})
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.pending[id] = pendingRequest{method: "session/prompt", async: true, trackPrompt: true}
+	c.mu.Unlock()
+	if err := c.conn.WriteMessage(body); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Cancel aborts the in-flight turn (notification; no response).
@@ -469,7 +496,14 @@ func (c *ACPClient) readLoop() {
 				continue
 			}
 			if p.async {
-				if response.Error != nil {
+				if response.Error == nil && p.trackPrompt {
+					var result struct {
+						StopReason string `json:"stopReason"`
+					}
+					if json.Unmarshal(response.Result, &result) == nil && result.StopReason != "" {
+						c.enqueueUpdate(ACPUpdate{SessionUpdate: ACPUpdatePromptResult, Meta: result.StopReason})
+					}
+				} else if response.Error != nil {
 					c.enqueueUpdate(ACPUpdate{SessionUpdate: ACPUpdateRequestError, Meta: ACPUpdateError{Method: p.method, Code: response.Error.Code, Message: response.Error.Message}})
 				}
 				continue

@@ -19,6 +19,12 @@ type Config struct {
 }
 ```
 
+## Session-owned shell tasks
+
+Handoff is enabled by default. Role tool allowlists must permit `bash`,
+`task_wait`, and `task_kill` for handoff; a missing control keeps shell calls
+foreground-only. See the [task guide](../tasks/README.md).
+
 ## Model Configuration
 
 ```go

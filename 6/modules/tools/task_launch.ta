@@ -1,0 +1,700 @@
+import "ai6:modules/task_clock" as clock
+import "tinyactor:lib/dict" as dict
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/path" as path
+import "tinyactor:lib/process" as process
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+// 不创建父目录，不复用已存在的 ID。
+pub fn reserve_task_dir(dir : String) -> result.Result(Int, String) {
+  match process.run("/bin/mkdir", ["-m", "700", "--", dir]) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(p) -> {
+      let code = process.wait(p)
+      let _ = process.close(p)
+      if code == 0 { result.Ok(0) } else { result.Err("cannot reserve task directory") }
+    }
+  }
+}
+
+pub type StartOutcome { Started(String); StartRejected(String, String); StartUnknown(String, String) }
+
+// 调用方提供会话任务根和新 ID。spawn 只请求派生，不等待命令执行。
+pub fn start_task(root, id, call_id, limit_ms, startup_ms, spawn) {
+  if str.char_at(root, 0) != '/' || !valid_id(id) || limit_ms < 0 || limit_ms > 14400000 ||
+      startup_ms < 0 || startup_ms > 3000 {
+    StartRejected("", "invalid task root, ID or deadline")
+  } else {
+    // mkdir 与其他 launcher 的创建可以竞争；随后加锁并做完整扫描。
+    match fs.list_dir(root) {
+      result.Ok(_) -> start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn)
+      result.Err(_) -> {
+        let _ = reserve_task_dir(root)
+        start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn)
+      }
+    }
+  }
+}
+
+fn start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn) {
+  // 等待 worker 认领时会让出调度器；竞争者也必须让出而不是阻塞 VM 线程。
+  match fs.try_lock(path.join(root, ".registry.lock")) {
+    result.Err("busy") -> {
+      let _ = time.sleep(25)
+      start_with_registry(root, id, call_id, limit_ms, startup_ms, spawn)
+    }
+    result.Err(e) -> StartRejected("", "cannot lock task registry: " <> e)
+    result.Ok(lock) -> {
+      let outcome = start_locked(root, id, call_id, limit_ms, startup_ms, spawn)
+      let _ = fs.unlock(lock)
+      outcome
+    }
+  }
+}
+
+fn start_locked(root, id, call_id, limit_ms, startup_ms, spawn) {
+  match recover_active_reservations(root) {
+    result.Err(e) -> StartRejected("", e)
+    result.Ok(active) -> if list.length(active) >= 10 {
+      StartRejected("", "task capacity 10 reached; inspect or cancel: " <> str.join(active, ", "))
+    } else {
+      let dir = path.join(root, id)
+      match reserve_task_dir(dir) {
+        result.Err(e) -> StartRejected("", e)
+        result.Ok(_) -> {
+          match write_launch(dir, call_id, limit_ms) {
+            result.Err(e) -> start_failed(dir, id, e)
+            result.Ok(_) -> match spawn(dir) {
+              result.Err(e) -> reject_unclaimed(dir, id, e)
+              result.Ok(_) -> await_claim(dir, id, time.monotonic_ms() + startup_ms)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn write_launch(dir, call_id, limit_ms) {
+  let now = time.now_ms()
+  let entries = [dict.Entry("call_id", json.JStr(call_id)), dict.Entry("launched_at", json.JStr(clock.timestamp_from_ms(now)))]
+  let fields = if limit_ms == 0 { entries } else {
+    cons(dict.Entry("deadline", json.JStr(clock.timestamp_from_ms(now + limit_ms))), entries)
+  }
+  match fs.write_sync(path.join(dir, "meta.json"), json.write(json.JObj(dict.str_from_list(fields)))) {
+    result.Err(e) -> result.Err("cannot persist task intent: " <> e)
+    result.Ok(_) -> match fs.write_sync(path.join(dir, "launch"), "") {
+      result.Err(e) -> result.Err("cannot persist launch permit: " <> e)
+      result.Ok(n) -> result.Ok(n)
+    }
+  }
+}
+
+fn start_failed(dir, id, reason) {
+  let row = json.JObj(dict.str_from_list([dict.Entry("status", json.JStr("start_failed")), dict.Entry("reason", json.JStr(reason)),
+    dict.Entry("finished_at", json.JStr(clock.timestamp_from_ms(time.now_ms())))]))
+  match publish_result(dir, row) {
+    result.Err(e) -> StartRejected(id, reason <> "; cannot persist start failure: " <> e)
+    result.Ok(_) -> StartRejected(id, reason)
+  }
+}
+
+fn claimed_only(names) {
+  list.member("claimed", names) && !list.member("launch", names) && !list.member("revoked", names)
+}
+
+fn reject_unclaimed(dir, id, reason) {
+  match revoke(dir) {
+    result.Ok(_) -> start_failed(dir, id, reason)
+    result.Err(e) -> match fs.list_dir(dir) {
+      result.Ok(names) -> if claimed_only(names) { Started(id) } else { StartUnknown(id, reason <> "; cannot revoke: " <> e) }
+      result.Err(scan) -> StartUnknown(id, reason <> "; cannot confirm permit: " <> scan)
+    }
+  }
+}
+
+fn await_claim(dir, id, deadline) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> reject_unclaimed(dir, id, "cannot check launch permit: " <> e)
+    result.Ok(names) -> if claimed_only(names) { Started(id) } else {
+      let remaining = deadline - time.monotonic_ms()
+      if remaining <= 0 { reject_unclaimed(dir, id, "worker launch not confirmed before startup deadline") } else {
+        let _ = time.sleep(if remaining < 25 { remaining } else { 25 })
+        await_claim(dir, id, deadline)
+      }
+    }
+  }
+}
+
+pub fn claim(dir) {
+  fs.rename(path.join(dir, "launch"), path.join(dir, "claimed"))
+}
+
+pub fn revoke(dir) {
+  fs.rename(path.join(dir, "launch"), path.join(dir, "revoked"))
+}
+
+// run 必须在确认进程组收尾后才返回终态；Err 保留已认领的名额。
+pub fn run_worker(dir, run) {
+  match fs.try_lock(path.join(dir, "owner.lock")) {
+    result.Err(_) -> result.Err("cannot acquire owner.lock")
+    result.Ok(owner) -> {
+      let outcome = run_claimed(dir, run)
+      let _ = fs.unlock(owner)
+      outcome
+    }
+  }
+}
+
+fn run_claimed(dir, run) {
+  match json.try_load(path.join(dir, "meta.json")) {
+    result.Err(_) -> result.Err("cannot read task intent")
+    result.Ok(meta) -> if !valid_intent(meta) { result.Err("invalid task intent") } else {
+      match claim(dir) {
+        result.Err(_) -> result.Err("cannot claim launch permit")
+        result.Ok(_) -> match run(meta) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(row) -> publish_result(dir, row)
+        }
+      }
+    }
+  }
+}
+
+fn valid_intent(meta) {
+  if !json.is_object(meta) { false } else {
+    let call = json.object_get(meta, "call_id")
+    let launched = json.object_get(meta, "launched_at")
+    let deadline = json.object_get(meta, "deadline")
+    let call_ok = absent(call) || json.is_string(call)
+    let launched_ok = absent(launched) || (json.is_string(launched) && valid_finish_time(json.string_value(launched)))
+    let deadline_ok = absent(deadline) || (json.is_string(deadline) && valid_finish_time(json.string_value(deadline)))
+    call_ok && launched_ok && deadline_ok
+  }
+}
+
+fn publish_result(dir, row) {
+  match decode_result(row) {
+    result.Ok(Recorded(status, _)) -> if !terminal(status) { result.Err("worker did not confirm a terminal result") } else {
+      match fs.lock(path.join(dir, "route.lock")) {
+        result.Err(_) -> result.Err("cannot acquire route.lock")
+        result.Ok(route) -> {
+          let stored = fs.write_sync(path.join(dir, "result.json"), json.write(row))
+          let _ = fs.unlock(route)
+          stored
+        }
+      }
+    }
+    _ -> result.Err("invalid worker result")
+  }
+}
+
+fn hex_digits(id, i) {
+  if i == 32 { true } else {
+    let c = str.char_at(id, i)
+    let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    hex && hex_digits(id, i + 1)
+  }
+}
+
+pub fn valid_id(id) {
+  str.length(id) == 32 && hex_digits(id, 0)
+}
+
+// 调用方在同一次 .registry.lock 持有期内扫描、预留并发出许可。
+// 失败时不要使用部分结果；已撤销的标记仍然有效。
+pub fn recover_active_reservations(root) {
+  match fs.list_dir(root) {
+    result.Ok(ids) -> recover_reservations(root, ids, nil)
+    result.Err(e) -> result.Err(e)
+  }
+}
+
+fn recover_reservations(root, ids, active) {
+  match ids {
+    [] -> result.Ok(active)
+    [".registry.lock" | rest] -> recover_reservations(root, rest, active)
+    [id | rest] -> if valid_id(id) {
+      let dir = path.join(root, id)
+      match reservation_released(dir) {
+        result.Ok(released) -> recover_reservations(root, rest, if released { active } else { cons(id, active) })
+        result.Err(e) -> result.Err(str.concat(id, str.concat(": ", e)))
+      }
+    } else { result.Err(str.concat("invalid task store entry: ", id)) }
+  }
+}
+
+pub type TaskResult { Missing; Recorded(String, json.Json) }
+
+fn read_result_in(dir, names) {
+  if !list.member("result.json", names) { result.Ok(Missing) } else {
+    match file.read(path.join(dir, "result.json")) {
+      nil -> result.Err("cannot read result.json")
+      text -> match json.try_parse(text) {
+        result.Err(_) -> result.Err("invalid result.json")
+        result.Ok(row) -> decode_result(row)
+      }
+    }
+  }
+}
+
+fn decode_result(row) {
+  if !json.is_object(row) { result.Err("invalid result.json") } else {
+    let code = json.object_get(row, "exit_code")
+    let reason = json.object_get(row, "reason")
+    let finished = json.object_get(row, "finished_at")
+    if !(absent(code) || json.is_int(code)) { result.Err("invalid stored exit_code") }
+    else if !(absent(reason) || json.is_string(reason)) { result.Err("invalid stored reason") }
+    else if !(absent(finished) || (json.is_string(finished) && valid_finish_time(json.string_value(finished)))) {
+      result.Err("invalid stored finished_at")
+    } else {
+      match json.object_get(row, "status") {
+        json.JStr(status) ->
+          if terminal(status) || status == "unknown" { result.Ok(Recorded(status, row)) }
+          else { result.Err("invalid stored task status") }
+        _ -> result.Err("invalid stored task status")
+      }
+    }
+  }
+}
+
+fn absent(v) { null?(v) || json.is_null(v) }
+
+fn decimal(s, i, end, n) {
+  if i == end { n } else {
+    let c = str.char_at(s, i)
+    if c < '0' || c > '9' { -1 } else { decimal(s, i + 1, end, n * 10 + (c - '0')) }
+  }
+}
+
+fn number(s, i, len) { decimal(s, i, i + len, 0) }
+
+fn in_range(n, min, max) { n >= min && n <= max }
+
+fn month_days(year, month) {
+  if month == 2 {
+    if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) { 29 } else { 28 }
+  } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 }
+  else { 31 }
+}
+
+// 验证 Go writer 输出的 RFC3339Nano：可选小数及 Z 或带符号的偏移。
+fn valid_finish_time(s) {
+  let n = str.length(s)
+  if n < 20 { false } else {
+    let z = if str.char_at(s, n - 1) == 'Z' { n - 1 } else { n - 6 }
+    let zone_ok = z >= 19 && (z == n - 1 ||
+      ((str.char_at(s, z) == '+' || str.char_at(s, z) == '-') && str.char_at(s, z + 3) == ':' &&
+       in_range(number(s, z + 1, 2), 0, 23) && in_range(number(s, z + 4, 2), 0, 59)))
+    let fraction_ok = z == 19 || (z >= 21 && z <= 29 && str.char_at(s, 19) == '.' && decimal(s, 20, z, 0) >= 0)
+    let year = number(s, 0, 4)
+    let month = number(s, 5, 2)
+    zone_ok && fraction_ok && year >= 0 && in_range(month, 1, 12) &&
+      in_range(number(s, 8, 2), 1, month_days(year, month)) &&
+      str.char_at(s, 4) == '-' && str.char_at(s, 7) == '-' && str.char_at(s, 10) == 'T' &&
+      str.char_at(s, 13) == ':' && str.char_at(s, 16) == ':' &&
+      in_range(number(s, 11, 2), 0, 23) && in_range(number(s, 14, 2), 0, 59) &&
+      in_range(number(s, 17, 2), 0, 59)
+  }
+}
+
+pub fn read_result(dir) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> read_result_in(dir, names)
+  }
+}
+
+// 空路由表示继续等待；状态和持久记录一同返回，供等待者渲染。
+pub type Observation { Observation(String, json.Json) }
+pub type RouteDecision { RouteDecision(String, Observation) }
+pub type WaitRow { WaitRow(String, Observation) }
+pub type WaitOutcome {
+  WaitSnapshot(List(WaitRow)); WaitReady(List(WaitRow), Int); WaitTimeout(List(WaitRow), Int); WaitCancelled
+}
+
+// 显式等待不经选路；调用方提供当前会话的任务根和自己的取消信号。
+pub fn wait_ids(root, ids, timeout_ms, cancelled) {
+  let count = list.length(ids)
+  if count > 20 { result.Err("wait accepts at most 20 task IDs") }
+  else if list.length(list.filter(valid_id, ids)) != count { result.Err("unknown task ID") }
+  else if timeout_ms < 0 || timeout_ms > 600000 { result.Err("invalid wait timeout") }
+  else if count == 0 { result.Err("wait needs at least one task ID") }
+  else { poll_wait(root, unique_ids(ids, []), timeout_ms == 0, time.monotonic_ms() + timeout_ms, 0, cancelled) }
+}
+
+fn unique_ids(ids, seen) {
+  match ids {
+    [] -> list.reverse(seen)
+    [id | rest] -> unique_ids(rest, if list.member(id, seen) { seen } else { cons(id, seen) })
+  }
+}
+
+fn poll_wait(root, ids, snapshot, deadline, waited, cancelled) {
+  if cancelled() { result.Ok(WaitCancelled) } else {
+    match snapshot_ids(root, ids, []) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(rows) -> {
+        let ready = list.filter(wait_ready, rows)
+        let now = time.monotonic_ms()
+        if cancelled() { result.Ok(WaitCancelled) }
+        else if snapshot { result.Ok(WaitSnapshot(rows)) }
+        else if list.length(ready) > 0 { result.Ok(WaitReady(ready, waited)) }
+        else if now >= deadline { result.Ok(WaitTimeout(rows, waited)) }
+        else {
+          let remaining = deadline - now
+          let _ = time.sleep(if remaining < 25 { remaining } else { 25 })
+          poll_wait(root, ids, false, deadline, waited + time.monotonic_ms() - now, cancelled)
+        }
+      }
+    }
+  }
+}
+
+fn wait_ready(row) {
+  match row { WaitRow(_, Observation(status, _)) -> terminal(status) || status == "unknown" }
+}
+
+fn snapshot_ids(root, ids, rows) {
+  match ids {
+    [] -> result.Ok(list.reverse(rows))
+    [id | rest] -> {
+      let dir = path.join(root, id)
+      match fs.list_dir(dir) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(names) -> match observe(dir, names) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(observation) -> snapshot_ids(root, rest, cons(WaitRow(id, observation), rows))
+        }
+      }
+    }
+  }
+}
+
+pub fn select_route(root, id, prefer_handoff) {
+  if !valid_id(id) { result.Err("unknown task ID") } else {
+    let dir = path.join(root, id)
+    match fs.lock(path.join(dir, "route.lock")) {
+      result.Err(_) -> result.Err("cannot lock task route")
+      result.Ok(lock) -> {
+        let outcome = select_locked(dir, prefer_handoff)
+        match fs.unlock(lock) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(_) -> outcome
+        }
+      }
+    }
+  }
+}
+
+pub type Completion { Completion(id : String, call_id : String, terminal : json.Json) }
+
+// 不读取日志，不改变路由，也不替 session 判断 WAL 是否已配对。
+pub fn handed_off_terminal(root) {
+  match fs.list_dir(root) {
+    result.Ok(ids) -> collect_completions(root, ids, nil)
+    result.Err(e) -> match fs.list_dir(path.dirname(root)) {
+      result.Ok(names) -> if list.member(path.basename(root), names) { result.Err(e) } else { result.Ok(nil) }
+      result.Err(_) -> result.Err(e)
+    }
+  }
+}
+
+fn collect_completions(root, ids, acc) {
+  match ids {
+    [] -> result.Ok(list.reverse(acc))
+    [id | rest] -> if id == ".registry.lock" {
+      collect_completions(root, rest, acc)
+    } else if !valid_id(id) { result.Err("invalid task store entry: " <> id) }
+    else {
+      match completion_in(path.join(root, id), id, acc) {
+        result.Ok(next) -> collect_completions(root, rest, next)
+        result.Err(e) -> result.Err(id <> ": " <> e)
+      }
+    }
+  }
+}
+
+fn completion_in(dir, id, acc) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+        result.Ok(names) -> match read_route(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(route) -> if route != "handed_off" { result.Ok(acc) } else {
+        match read_receipt(dir, id, names) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(received) -> if received { result.Ok(acc) } else {
+            match read_result_in(dir, names) {
+              result.Err(e) -> result.Err(e)
+              result.Ok(found) -> match found {
+                Recorded(status, row) -> if terminal(status) {
+                  match completion_call_id(dir, names) {
+                    result.Ok(call) -> result.Ok(cons(Completion(id, call, row), acc))
+                    result.Err(e) -> result.Err(e)
+                  }
+                } else { result.Ok(acc) }
+                Missing -> result.Ok(acc)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn completion_call_id(dir, names) {
+  if !list.member("meta.json", names) { result.Ok("") } else {
+    match json.try_load(path.join(dir, "meta.json")) {
+      result.Ok(row) -> if valid_intent(row) { result.Ok(string_field(row, "call_id")) }
+        else { result.Err("invalid task intent") }
+      result.Err(_) -> result.Err("cannot read task intent")
+    }
+  }
+}
+
+fn string_field(row, key) {
+  match json.object_get(row, key) { json.JStr(s) -> s; _ -> "" }
+}
+
+pub fn completion_event_id(id) { id <> ":terminal" }
+
+fn read_receipt(dir, id, names) {
+  if !list.member("receipt.json", names) { result.Ok(false) } else {
+    match json.try_load(path.join(dir, "receipt.json")) {
+      result.Err(_) -> result.Err("cannot read receipt.json")
+      result.Ok(row) -> if string_field(row, "event_id") == completion_event_id(id) &&
+          string_field(row, "input_entry") != "" && string_field(row, "response_entry") != "" {
+        result.Ok(true)
+      } else { result.Err("invalid completion receipt") }
+    }
+  }
+}
+
+// 调用方持有跨运行时的会话 turn 锁，并已确认输入与模型响应的 WAL 引用。
+pub fn acknowledge(root, id, input, response) {
+  if !valid_id(id) || input == "" || response == "" { result.Err("invalid completion receipt") }
+  else {
+    let dir = path.join(root, id)
+    match fs.list_dir(dir) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(names) -> match read_receipt(dir, id, names) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(true) -> result.Ok(0)
+        result.Ok(false) -> {
+          let fields = [dict.Entry("event_id", json.JStr(completion_event_id(id))),
+            dict.Entry("input_entry", json.JStr(input)), dict.Entry("response_entry", json.JStr(response))]
+          fs.write_sync(path.join(dir, "receipt.json"), json.write(json.JObj(dict.str_from_list(fields))))
+        }
+      }
+    }
+  }
+}
+
+fn select_locked(dir, prefer_handoff) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> match read_route(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(saved) -> match observe(dir, names) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(observation) -> decide_route(dir, saved, observation, prefer_handoff)
+      }
+    }
+  }
+}
+
+fn read_route(dir, names) {
+  if !list.member("route.json", names) { result.Ok("") } else {
+    match json.try_load(path.join(dir, "route.json")) {
+      result.Err(_) -> result.Err("cannot read route.json")
+      result.Ok(row) -> match json.object_get(row, "route") {
+        json.JStr(route) -> if route == "foreground" || route == "handed_off" { result.Ok(route) }
+          else { result.Err("invalid task route") }
+        _ -> result.Err("invalid task route")
+      }
+    }
+  }
+}
+
+fn observe(dir, names) {
+  match read_result_in(dir, names) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(stored) -> match stored {
+      Recorded(status, row) -> result.Ok(Observation(status, row))
+      Missing -> observe_permit(dir, names)
+    }
+  }
+}
+
+fn observe_permit(dir, names) {
+  let pending = list.member("launch", names)
+  let claimed = list.member("claimed", names)
+  let revoked = list.member("revoked", names)
+  if (pending && claimed) || (pending && revoked) || (claimed && revoked) {
+    result.Ok(Observation("unknown", json.JNull))
+  } else if revoked { result.Ok(Observation("start_failed", json.JNull)) }
+  else if pending { result.Ok(Observation("pending", json.JNull)) }
+  else if !claimed || !list.member("owner.lock", names) { result.Ok(Observation("unknown", json.JNull)) }
+  else {
+    match fs.try_lock(path.join(dir, "owner.lock")) {
+      result.Ok(owner) -> match fs.unlock(owner) {
+        result.Err(e) -> result.Err(e)
+                        result.Ok(_) -> observe_released_owner(dir)
+      }
+      result.Err(e) -> if e == "busy" { observe_live(dir, names) }
+        else { result.Err("cannot probe owner.lock: " <> e) }
+    }
+  }
+}
+
+// 锁已不在 worker 手中，重读可能晚于首轮目录读取落盘的结果。
+fn observe_released_owner(dir) {
+  match read_result(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(record) -> match record {
+      Missing -> result.Ok(Observation("unknown", json.JNull))
+      Recorded(status, row) -> result.Ok(Observation(status, row))
+    }
+  }
+}
+
+fn observe_live(dir, names) {
+  if list.member("cancel", names) { result.Ok(Observation("cancelling", json.JNull)) }
+  else if !list.member("meta.json", names) { result.Err("missing task intent") }
+  else {
+    match json.try_load(path.join(dir, "meta.json")) {
+      result.Err(_) -> result.Err("cannot read task intent")
+      result.Ok(meta) -> if !valid_intent(meta) { result.Err("invalid task intent") } else {
+        let due = match clock.deadline_ms(meta) { json.JInt(ms) -> time.now_ms() >= ms; _ -> false }
+        result.Ok(Observation(if due { "cancelling" } else { "running" }, json.JNull))
+      }
+    }
+  }
+}
+
+fn decide_route(dir, saved, observation, prefer_handoff) {
+  match observation {
+    Observation(status, _) -> {
+      if saved != "" { result.Ok(RouteDecision(saved, observation)) } else {
+        let route = if terminal(status) || status == "unknown" { "foreground" }
+          else if status == "running" && prefer_handoff { "handed_off" }
+          else { "" }
+        let decision = RouteDecision(route, observation)
+        if route == "" { result.Ok(decision) } else {
+          match fs.write_sync(path.join(dir, "route.json"), "{\"route\":\"" <> route <> "\"}") {
+            result.Err(e) -> result.Err(e)
+            result.Ok(_) -> result.Ok(decision)
+          }
+        }
+      }
+    }
+  }
+}
+
+// root 由调用方绑定到当前会话；不接受路径，不根据磁盘 PID 发信号。
+pub type CancelResult { CancelRequested; AlreadyFinished(json.Json); AlreadyRevoked }
+
+pub fn request_cancel(root, id) {
+  if !valid_id(id) { result.Err("unknown task ID") } else {
+    let dir = path.join(root, id)
+    match fs.lock(path.join(dir, "route.lock")) {
+      result.Err(_) -> result.Err("cannot lock task route")
+      result.Ok(route) -> {
+        let outcome = cancel_locked(dir)
+        match fs.unlock(route) {
+          result.Err(e) -> result.Err(e)
+          result.Ok(_) -> outcome
+        }
+      }
+    }
+  }
+}
+
+fn cancel_locked(dir) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> match read_result_in(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(stored) -> match stored {
+        Recorded(status, row) -> if terminal(status) { result.Ok(AlreadyFinished(row)) } else { write_cancel(dir, names) }
+        Missing -> write_cancel(dir, names)
+      }
+    }
+  }
+}
+
+fn write_cancel(dir, names) {
+  if list.member("revoked", names) { result.Ok(AlreadyRevoked) }
+  else if list.member("cancel", names) { result.Ok(CancelRequested) }
+  else {
+    match fs.write_sync(path.join(dir, "cancel"), "") {
+      result.Err(e) -> result.Err(e)
+      result.Ok(_) -> result.Ok(CancelRequested)
+    }
+  }
+}
+
+fn terminal(status) {
+  status == "exited" || status == "timed_out" || status == "cancelled" || status == "start_failed"
+}
+
+fn reservation_released(dir) {
+  match fs.list_dir(dir) {
+    result.Err(e) -> result.Err(e)
+    result.Ok(names) -> match read_result_in(dir, names) {
+      result.Err(e) -> result.Err(e)
+      result.Ok(stored) -> match stored {
+        Recorded(status, _) -> if terminal(status) { result.Ok(true) } else { recover_markers(dir, names) }
+        Missing -> recover_markers(dir, names)
+      }
+    }
+  }
+}
+
+// worker 不持有 registry 锁，仍可与恢复竞争认领许可。
+pub fn recover_unused(dir) {
+  match fs.list_dir(dir) {
+    result.Ok(names) -> recover_markers(dir, names)
+    result.Err(e) -> result.Err(e)
+  }
+}
+
+fn recover_markers(dir, names) {
+  let pending = list.member("launch", names)
+  let claimed = list.member("claimed", names)
+  let revoked = list.member("revoked", names)
+  if claimed || (pending && revoked) { result.Ok(false) }
+  else if revoked { result.Ok(true) }
+  else if pending {
+    match revoke(dir) {
+      result.Ok(_) -> result.Ok(true)
+      result.Err(e) -> match fs.list_dir(dir) {
+        result.Ok(after) ->
+          if claimed_only(after) {
+            result.Ok(false)
+          } else { result.Err(e) }
+        result.Err(_) -> result.Err(e)
+      }
+    }
+  } else { result.Ok(false) }
+}
+// 字典序游标分页；只读取有效任务，游标不依赖先前记录仍存在。
+pub fn page(root, cursor) {
+  if cursor != "" && !valid_id(cursor) { result.Err("invalid task cursor") } else {
+    match fs.list_dir(root) {
+      result.Err(_) -> match fs.list_dir(path.dirname(root)) {
+        result.Ok(names) -> if list.member(path.basename(root), names) { result.Err("cannot read task store") } else { result.Ok([]) }
+        result.Err(e) -> result.Err(e)
+      }
+      result.Ok(names) -> {
+        let ids = list.sort(str.cmp, list.filter(fn(id) { valid_id(id) && str.cmp(id, cursor) > 0 }, names))
+        snapshot_ids(root, list.take(21, ids), [])
+      }
+    }
+  }
+}

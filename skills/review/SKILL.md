@@ -41,7 +41,7 @@ tools: [bash]
 6. **超时恢复** - `watch` 超时不等于 reviewer 失败：检查结果文件和 `git diff --stat`，若有输出/变化就继续 watch 下一轮；至少连续两轮无进展才考虑 kill
 7. **读取结果** - 只有在 reviewer 已收到 `_turn_end` 且结果 JSON 文件存在并可解析后，才能读取结果并执行 cleanup
 
-`ai watch --follow` 的退出码是编排信号：0 表示收到当前 turn 的 `_turn_end`，2 表示观察窗口超时且 agent 可能仍在运行，1 表示连接在未收到完成事件时关闭。`_session_load_end` 只表示历史回放完成，不表示当前 turn 完成。退出码为 2 或 1 时不得直接 cleanup；先按 `subagent` 技能检查进展。
+`ai watch --follow` 的退出码是编排信号：0 表示收到当前 turn 的 `_turn_end`，2 表示观察窗口超时且 agent 可能仍在运行，1 表示连接在未收到完成事件时关闭。`_session_load_end` 只表示历史回放完成，不表示当前 turn 完成。退出码为 2 或 1 时不得直接 cleanup；先按 `subagent` 技能检查进展。若 `bash` 返回运行中的 task ID，先等原来的 watch 客户端，不要重复启动。
 
 ## Diff 策略
 
@@ -231,7 +231,7 @@ Spawn/watch/kill 的常见陷阱详见 `subagent` 技能的 `references/troubles
 |------|----------|
 | PR 不存在 | 提示用户检查 PR 链接 |
 | 无变更 | 输出 "No changes to review" |
-| Agent 超时 | 增加 `timeout` 值或简化 review 范围 |
+| Agent 超时 | 先区分客户端等待超时与已确认的执行期限到期；前者按 `subagent` 技能继续观察，不重发 prompt。确认执行已结束后再考虑调整期限或简化 review 范围 |
 | JSON 解析失败 | 尝试修复 JSON 或要求 agent 重试 |
 | id 文件为空 | 增加 sleep 等待时间或检查 serve 是否启动失败 |
 

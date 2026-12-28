@@ -26,10 +26,13 @@ import "tinyactor:lib/str" as str
 
 
 type Call { Call(index : Int, id : String, name : String, args : String) }
-type DoneSlot { DoneSlot(index : Int, result : tools.ToolResult) }
-type ToolDoneMsg { ToolDoneMsg(index : Int, result : tools.ToolResult) }
+type DoneSlot { DoneSlot(index : Int, ok : Bool, output : String, ids : List(String)) }
+type ToolDoneMsg { ToolDoneMsg(slot : DoneSlot) }
+type WaitInput { WaitInput(entry : String, ids : List(String), message : llm.Message) }
+type WaitClaims { WaitClaims(remaining : List(types.TaskCompletion), inputs : List(WaitInput)) }
+type SavedToolResult { SavedToolResult(state : St, entry : String) }
 type ToolPhase {
-  ToolPhase(st : St)
+  ToolPhase(st : St, waits : List(WaitInput))
   ToolPhaseFailed(st : St, detail : String)
 }
 type CollectOutcome {
@@ -41,6 +44,11 @@ type CollectOutcome {
 type AgentControl {
   InnerCancel(synthetic : Bool, source : String)
   InnerDone(result : types.LoopResult)
+  TryTaskWake(sessionId : String, open_sink, turnId : String)
+  CancelTo(sink : Pid)
+  BusyAsk(reply : Pid)
+  BusyReply(busy : Bool)
+  TaskWakeAcknowledged(sid : String)
   StreamReady(pid : Pid)
   ToolReadyPid(pid : Pid)
   RecoveryAsk(reply : Pid)
@@ -48,18 +56,14 @@ type AgentControl {
   // W13-M：装配层切模型后投递活跃 deps；对齐原版 GetModel() 逐请求回读语义
   // （pkg/agent/loop.go:32 每次请求前取模型），消除 actor spawn 时的模型快照。
   DepsSet(next : types.Deps)
-  // W15-fix4：常驻 agent 复用时投递本 turn 的事件 sink。sink 原固化在 spawn 时的
-  // OuterState；reuse 分支（try_prompt_if_idle_timed）不经过 run_turn，sink 永远停
-  // 在首轮创建者手上，后续发起方（如事件镜像 actor）收不到任何 TurnEvent。
-  SinkSet(next : Pid)
+  EnqueueTo(p : types.Prompt, sink : Pid)
   MetaAsk(reply : Pid)
   // W6-FINAL/F1：测试观测点，只读外层持有的消息（隐藏标记保留）。
   MessagesAsk(reply : Pid)
   // 每次请求后把当前指纹交还外层；内层只持有副本，外层是唯一状态所有者。
   FingerprintUpdate(fp : prefix_cache.Fingerprint)
 }
-type MetaReply { MetaReply(snapshot : String) }
-type MessagesReply { MessagesReply(snapshot : String) }
+type SnapshotReply { SnapshotReply(snapshot : String) }
 
 // 旧协议回复：无 token，仅保留给异型消息负对照（陈旧消息不得被当接受）。
 pub type PromptAccepted { PromptAccepted(ok : Bool) }
@@ -82,19 +86,24 @@ type ProbeDone { ProbeDone(result : ProbeOutcome) }
 // start/duration 走注入时钟，message 是 prompt 原文。
 type PromptTrace {
   PromptTrace(span : String, agentSpan : String, loopSpan : String,
-    start : String, message : String, turnCount : Int)
+    start : String, message : String, turnCount : Int, sink : Pid)
+  TaskWakeTrace(sink : Pid)
 }
 
-fn empty_prompt_trace() { PromptTrace("", "", "", "", "", 0) }
+fn empty_prompt_trace() { PromptTrace("", "", "", "", "", 0, self()) }
+
+type QueuedPrompt { QueuedPrompt(prompt : types.Prompt, sink : Pid) }
+
+fn queued_text(item) { match item { QueuedPrompt(p, _) -> prompt_text(p) } }
 
 type OuterState {
-  OuterState(deps, sink, queue : List(types.Prompt), cancelled : Bool,
+  OuterState(deps, sink, queue : List(QueuedPrompt), cancelled : Bool,
     running : Bool, inner : Pid, streams : List(Pid), tools : List(Pid),
     messages : List(llm.Message), seq : Int, traceId : String,
     turnSpan : String, recovered : Bool, hydrated : Bool,
     meta : List(hydrate.Hydrated),
     fingerprint : option.Option(prefix_cache.Fingerprint),
-    promptTrace : PromptTrace)
+    promptTrace : PromptTrace, pausedWakes)
 }
 
 // St 是内层工具回合状态。seq 由外层传入：user 已用当前 seq 写 WAL。
@@ -183,25 +192,34 @@ fn session_id(st) {
 // spanId 全部由外层构造；duration 只在 span E 补，字段顺序由 dict 归一化。
 fn prompt_fields(pt) {
   match pt {
-    PromptTrace(_, _, _, _, message, _) ->
+    PromptTrace(_, _, _, _, message, _, _) ->
       dict.str_from_list([dict.Entry("message", json.JStr(message))])
+    TaskWakeTrace(_) -> dict.str_new()
   }
 }
 
 fn prompt_span(pt) {
-  match pt { PromptTrace(span, _, _, _, _, _) -> span }
+  match pt { PromptTrace(span, _, _, _, _, _, _) -> span
+    TaskWakeTrace(_) -> ""
+  }
 }
 
 fn agent_span(pt) {
-  match pt { PromptTrace(_, agent, _, _, _, _) -> agent }
+  match pt { PromptTrace(_, agent, _, _, _, _, _) -> agent
+    TaskWakeTrace(_) -> ""
+  }
 }
 
 fn loop_span(pt) {
-  match pt { PromptTrace(_, _, loop, _, _, _) -> loop }
+  match pt { PromptTrace(_, _, loop, _, _, _, _) -> loop
+    TaskWakeTrace(_) -> ""
+  }
 }
 
 fn prompt_start(pt) {
-  match pt { PromptTrace(_, _, _, start, _, _) -> start }
+  match pt { PromptTrace(_, _, _, start, _, _, _) -> start
+    TaskWakeTrace(_) -> ""
+  }
 }
 
 fn prompt_duration(pt, now) {
@@ -209,11 +227,15 @@ fn prompt_duration(pt, now) {
 }
 
 fn prompt_message(pt) {
-  match pt { PromptTrace(_, _, _, _, message, _) -> message }
+  match pt { PromptTrace(_, _, _, _, message, _, _) -> message
+    TaskWakeTrace(_) -> ""
+  }
 }
 
 fn turn_count(pt) {
-  match pt { PromptTrace(_, _, _, _, _, count) -> count }
+  match pt { PromptTrace(_, _, _, _, _, count, _) -> count
+    TaskWakeTrace(_) -> 0
+  }
 }
 
 fn emit_prompt_begin_trace(deps, traceId, pt) {
@@ -517,91 +539,91 @@ fn emit_cache_check(st) {
 
 
 fn deps_llm_stream(d) {
-  match d { types.Deps(a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_tool_execute(d) {
-  match d { types.Deps(_, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_ctx_build(d) {
-  match d { types.Deps(_, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_wal_append(d) {
-  match d { types.Deps(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_trace_emit(d) {
-  match d { types.Deps(_, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_now(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_new_id(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_model(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_system(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_tool_names(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_exec_ctx(d) {
-    match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a }
+    match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_budget(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_decide(d) {
-  match d { types.Deps(_, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_ctx_compact(d) {
-  match d { types.Deps(_, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_ctx_tokens(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_ctx_compact_ctx(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _, _) -> a }
 }
 
 fn deps_ctx_ask(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a }
 }
 
 fn deps_events_mirror(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _) -> a }
 }
 
 fn deps_tool_specs(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _) -> a }
 }
 
 fn deps_runtime_identity(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _) -> a }
 }
 
 fn deps_runtime_state_lookup(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _) -> a }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _) -> a }
 }
 
 fn deps_turn_journal(d) {
-  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, journal) -> journal }
+  match d { types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, journal, _) -> journal }
 }
 
 
@@ -671,6 +693,13 @@ fn st_with_seq(st, seq) {
   }
 }
 
+
+fn st_with_sink(st, sink) {
+  match st {
+    St(req, deps, _, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls, g, th) ->
+      St(req, deps, sink, messages, text, calls, seq, steps, sinceCheck, turnSpan, fp, v, pr, ls, g, th)
+  }
+}
 
 fn st_turn_span(st) {
   match st { St(_, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _, _, _) -> turnSpan }
@@ -765,109 +794,115 @@ fn bump_step(st) {
 }
 
 fn os_deps(st) {
-  match st { OuterState(deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
+  match st { OuterState(deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
 }
 
 fn os_sink(st) {
-  match st { OuterState(_, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
+  match st { OuterState(_, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
 }
 
 fn os_queue(st) {
-  match st { OuterState(_, _, queue, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> queue }
+  match st { OuterState(_, _, queue, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> queue }
 }
 
 fn os_running(st) {
-  match st { OuterState(_, _, _, _, running, _, _, _, _, _, _, _, _, _, _, _, _) -> running }
+  match st { OuterState(_, _, _, _, running, _, _, _, _, _, _, _, _, _, _, _, _, _) -> running }
 }
 
 fn os_cancelled(st) {
-  match st { OuterState(_, _, _, cancelled, _, _, _, _, _, _, _, _, _, _, _, _, _) -> cancelled }
+  match st { OuterState(_, _, _, cancelled, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> cancelled }
 }
 
 fn os_inner(st) {
-  match st { OuterState(_, _, _, _, _, inner, _, _, _, _, _, _, _, _, _, _, _) -> inner }
+  match st { OuterState(_, _, _, _, _, inner, _, _, _, _, _, _, _, _, _, _, _, _) -> inner }
 }
 
 fn os_streams(st) {
-  match st { OuterState(_, _, _, _, _, _, streams, _, _, _, _, _, _, _, _, _, _) -> streams }
+  match st { OuterState(_, _, _, _, _, _, streams, _, _, _, _, _, _, _, _, _, _, _) -> streams }
 }
 
 fn os_tools(st) {
-  match st { OuterState(_, _, _, _, _, _, _, tools, _, _, _, _, _, _, _, _, _) -> tools }
+  match st { OuterState(_, _, _, _, _, _, _, tools, _, _, _, _, _, _, _, _, _, _) -> tools }
 }
 
 fn os_messages(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, messages, _, _, _, _, _, _, _, _) -> messages }
+  match st { OuterState(_, _, _, _, _, _, _, _, messages, _, _, _, _, _, _, _, _, _) -> messages }
 }
 
 fn os_seq(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, seq, _, _, _, _, _, _, _) -> seq }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, seq, _, _, _, _, _, _, _, _) -> seq }
 }
 
 fn os_trace_id(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, traceId, _, _, _, _, _, _) -> traceId }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, traceId, _, _, _, _, _, _, _) -> traceId }
 }
 
 fn os_turn_span(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _, _) -> turnSpan }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _, _, _) -> turnSpan }
 }
 
 fn os_recovered(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, recovered, _, _, _, _) -> recovered }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, recovered, _, _, _, _, _) -> recovered }
 }
 
 fn os_hydrated(st) {
-    match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, hydrated, _, _, _) -> hydrated }
+    match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, hydrated, _, _, _, _) -> hydrated }
 }
 
 fn os_meta(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, meta, _, _) -> meta }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, meta, _, _, _) -> meta }
 }
 
 fn os_fingerprint(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, _) -> fp }
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, _, _) -> fp }
 }
 
 fn os_set_fingerprint(st, fp) {
   match st {
     OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, _, pt) ->
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, _, pt, paused) ->
       OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
   }
 }
 
 fn os_prompt_trace(st) {
   match st {
-    OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, pt) -> pt
+    OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, pt, _) -> pt
   }
 }
 
 fn os_set_prompt_trace(st, pt) {
   match st {
     OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, _) ->
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, _, paused) ->
       OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
   }
 }
 
 // W13-M：只换 deps（模型/派生字段），不动会话状态（messages/queue/cancel 语义）。
-fn os_set_sink(st, next) {
+fn os_wake_paused(st, sid) {
+  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, paused) ->
+    option.is_some(dict.get(paused, sid)) }
+}
+
+fn os_pause_wake(st, sid, pause) {
   match st {
-    OuterState(deps, _, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
-      OuterState(deps, next, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+    OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused) ->
+      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt,
+        if pause { dict.insert(paused, sid, true) } else { dict.remove(paused, sid) })
   }
 }
 
 fn os_set_deps(st, next) {
   match st {
     OuterState(_, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
+      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused) ->
       OuterState(next, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
   }
 }
 
@@ -879,9 +914,9 @@ fn os_update(st, queue, cancelled, running, inner, streams, tools, messages,
 
     seq, traceId, turnSpan, recovered, hydrated, meta) {
   match st {
-    OuterState(deps, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, pt) ->
+    OuterState(deps, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, pt, paused) ->
       OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
   }
 }
 
@@ -918,9 +953,9 @@ fn os_set_recovered(st, recovered) {
 
 fn os_idle(st, result, seq) {
   match st {
-    OuterState(deps, sink, _, _, _, inner, _, _, _, _, traceId, turnSpan, recovered, hydrated, meta, fp, pt) ->
+    OuterState(deps, sink, _, _, _, inner, _, _, _, _, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused) ->
       OuterState(deps, sink, nil, false, false, inner, nil, nil,
-        result_messages(result), seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt)
+        result_messages(result), seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
   }
 }
 
@@ -967,7 +1002,7 @@ fn jcall(c) {
 
 // P0-1：thinking 与 text 同属 assistant content blocks（顺序 thinking → text），
 // 其它 role 一律传 ""。
-fn append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls, emptyMeta, metaKind, ts) {
+fn wal_message(role, text, thinking, toolCallId, calls, emptyMeta, metaKind, ts) {
   let blocks = assistant_blocks(thinking, text)
   let assistantStop = if role == "assistant" {
     if null?(calls) { "stop" } else { "tool_calls" }
@@ -991,11 +1026,14 @@ fn append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls, emp
   let fields = if list.length(meta_all) == 0 { stopped } else {
     list.append(stopped, cons(dict.Entry("meta", json.JObj(dict.str_from_list(meta_all))), nil))
   }
-  let semantic = json.JObj(dict.str_from_list(list.append(fields, [
+  json.JObj(dict.str_from_list(list.append(fields, [
     dict.Entry("op", json.JStr("message")),
     dict.Entry("timestamp", json.JStr(ts))
   ])))
-  let _ = deps_wal_append(deps)(semantic)
+}
+
+fn append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls, emptyMeta, metaKind, ts) {
+  let _ = deps_wal_append(deps)(wal_message(role, text, thinking, toolCallId, calls, emptyMeta, metaKind, ts))
   seq + 1
 }
 
@@ -1012,7 +1050,8 @@ fn append_wal_at(st: St, role: String, text, thinking, toolCallId, calls,
 }
 
 // 工具结果统一形状：role=toolResult + toolName + toolCallId（R4.11）。
-fn append_tool_result_at(st, name, id, text, ts) {
+fn append_tool_result(st, name, id, text, ids) {
+  let ts = deps_now(st_deps(st))()
   let semantic = json.JObj(dict.str_from_list(list.append([
     dict.Entry("op", json.JStr("message")),
     dict.Entry("timestamp", json.JStr(ts))
@@ -1023,14 +1062,10 @@ fn append_tool_result_at(st, name, id, text, ts) {
     dict.Entry("toolCalls", json.JArr(nil)),
     dict.Entry("toolName", json.JStr(name))
   ])))
-  match deps_wal_append(st_deps(st))(semantic) {
-    result.Ok(_) -> result.Ok(st_with_seq(st, st_seq(st) + 1))
+  match deps_wal_append(st_deps(st))(with_task_completion_ids(semantic, ids)) {
+    result.Ok(entry) -> result.Ok(SavedToolResult(st_with_seq(st, st_seq(st) + 1), entry))
     result.Err(detail) -> result.Err(detail)
   }
-}
-
-fn append_tool_result(st, name, id, text) {
-  append_tool_result_at(st, name, id, text, deps_now(st_deps(st))())
 }
 
 fn append_wal(st: St, role: String, text, thinking, toolCallId, calls,
@@ -1044,7 +1079,7 @@ fn append_wal(st: St, role: String, text, thinking, toolCallId, calls,
 // P0-1：text/thinking 一并落盘并进内存消息——原版 buildContentBlocks 把
 // thinking + text + toolCall 装进同一条 assistant 消息（llm_stream_parse.go:190-222），
 // 下一步请求照常回灌；此前 ta 恒写空串，模型每步只看见自己一串无内容的 action。
-fn append_wal_assistant_calls(st, calls, text, thinking) {
+fn append_wal_assistant_calls(st, calls, text, thinking, acknowledge) {
   let blocks = assistant_blocks(thinking, text)
   let fields = [
     dict.Entry("role", json.JStr("assistant")),
@@ -1059,7 +1094,8 @@ fn append_wal_assistant_calls(st, calls, text, thinking) {
   ], fields)))
   match deps_wal_append(st_deps(st))(semantic) {
     result.Err(detail) -> result.Err(detail)
-    result.Ok(_) -> {
+    result.Ok(entry) -> {
+      let _ = acknowledge(entry)
       let assistant = llm.Message("assistant", text, "", list.map(llm_call, calls), thinking)
       result.Ok(st_with_messages(st_with_seq(st, st_seq(st) + 1),
         list.append(st_messages(st), cons(assistant, nil))))
@@ -1168,12 +1204,13 @@ fn valid_args(s) {
 fn known_tool(deps, name) { list.member(name, deps_tool_names(deps)) }
 
 
-fn tool_worker(deps, index, call, target) {
+fn tool_worker(deps, sid, index, call, target) {
   let run = deps_tool_execute(deps)
-  let r = run(call_name(call), call_args(call), deps_exec_ctx(deps))
+  let r = run(sid, call_id(call), call_name(call), call_args(call), deps_exec_ctx(deps))
   match r {
-    tools.ToolResult(_, ok, output) ->
-      send(target, ToolDoneMsg(index, tools.ToolResult(call_id(call), ok, output)))
+    tools.ToolResult(_, ok, output) -> send(target, ToolDoneMsg(DoneSlot(index, ok, output, nil)))
+    tools.TaskWaitResult(output, ids) -> send(target, ToolDoneMsg(DoneSlot(index, true, output,
+      if call_name(call) == "task_wait" { ids } else { nil })))
   }
 }
 
@@ -1183,7 +1220,7 @@ fn emit_usage(st, usage) {
   }
 }
 
-fn send_done(i, result) { let _ = send(self(), ToolDoneMsg(i, result)); 0 }
+fn send_done(i, detail) { let _ = send(self(), ToolDoneMsg(DoneSlot(i, false, detail, nil))); 0 }
 
 fn dispatch_tool(st, i, call, owner) {
   if valid_args(call_args(call)) == false {
@@ -1191,16 +1228,17 @@ fn dispatch_tool(st, i, call, owner) {
     emit_invalid_args_trace(st, call)
     let detail = str.concat("invalid tool args: ", call_args(call))
     emit(st, types.Error("invalid tool args", call_args(call)))
-    send_done(i, tools.ToolResult(call_id(call), false, detail))
+    send_done(i, detail)
   } else if known_tool(st_deps(st), call_name(call)) == false {
     // W11-3b E4：未解析工具名落 tool_call_unresolved（原版 tool_exec.go:76）。
     emit_unresolved_trace(st, call)
     let detail = str.concat("unknown tool: ", call_name(call))
-    send_done(i, tools.ToolResult(call_id(call), false, detail))
+    send_done(i, detail)
   } else {
     let parent = self()
     let deps = st_deps(st)
-    let child = spawn(fn { tool_worker(deps, i, call, parent) })
+    let sid = session_id(st)
+    let child = spawn(fn { tool_worker(deps, sid, i, call, parent) })
     let _ = deps_trace_emit(deps)(trace_sink.actor_spawn_event(child, "tool-worker"))
     let _ = send(owner, ToolReadyPid(child))
     0
@@ -1216,12 +1254,12 @@ fn drop_index(idxs, i) {
 
 fn append_cancel_results(st, calls) {
   match calls {
-    nil -> ToolPhase(st)
+    nil -> ToolPhase(st, nil)
     cons(call, rest) -> {
       let text = "Command canceled.\n\nOutput:\n"
-      match append_tool_result(st, call_name(call), call_id(call), text) {
+      match append_tool_result(st, call_name(call), call_id(call), text, nil) {
         result.Err(detail) -> ToolPhaseFailed(st, detail)
-        result.Ok(next) -> {
+        result.Ok(SavedToolResult(next, _)) -> {
           let msg = llm.Message("toolResult", text, call_id(call), nil, "")
           append_cancel_results(st_with_messages(next, list.append(st_messages(next), [msg])), rest)
         }
@@ -1239,14 +1277,14 @@ fn cancelled_result(st, tools_started : Bool, tool_started_at) {
     }, st_calls(st))
     finish_cancelled(append_cancel_results(st, st_calls(st)))
   } else {
-    finish_cancelled(ToolPhase(st))
+    finish_cancelled(ToolPhase(st, nil))
   }
 }
 
 fn finish_cancelled(phase: ToolPhase) -> types.LoopResult {
   match phase {
     ToolPhaseFailed(saved, detail) -> tool_result_write_error(saved, detail)
-    ToolPhase(next) -> types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
+    ToolPhase(next, _) -> types.LoopResult("cancelled", llm.Message("assistant", "", "", nil, ""),
       false, false, st_seq(next), st_messages(next))
   }
 }
@@ -1258,39 +1296,42 @@ fn collect(dones, remaining, owner, synthetic) {
   } else {
     receive {
       InnerCancel(s, src) -> CollectCancelled(s, src)
-      ToolDoneMsg(i, r) -> collect(cons(DoneSlot(i, r), dones),
-        drop_index(remaining, i), owner, synthetic)
+      ToolDoneMsg(slot) -> match slot {
+        DoneSlot(i, _, _, _) -> collect(cons(slot, dones), drop_index(remaining, i), owner, synthetic)
+      }
     }
   }
 }
 
 fn find_done(dones, i) {
   match dones {
-    nil -> DoneSlot(-1, tools.ToolResult("", false, ""))
+    nil -> DoneSlot(-1, false, "", nil)
     cons(d, rest) -> {
       match d {
-        DoneSlot(j, _) -> if j == i { d } else { find_done(rest, i) }
+        DoneSlot(j, _, _, _) -> if j == i { d } else { find_done(rest, i) }
       }
     }
   }
 }
 
-fn apply_tools(dones, st, idxs, start, calls) {
+fn apply_tools(dones, st, idxs, start, calls, waits) {
   match idxs {
-    nil -> ToolPhase(st)
+    nil -> ToolPhase(st, list.reverse(waits))
     cons(i, rest) -> {
       match find_done(dones, i) {
-        DoneSlot(_, tools.ToolResult(id, ok, output)) -> {
+        DoneSlot(_, ok, output, ids) -> {
           let call = call_at(calls, i)
-          match append_tool_result(st, call_name(call), id, output) {
+          let id = call_id(call)
+          match append_tool_result(st, call_name(call), id, output, ids) {
             result.Err(detail) -> ToolPhaseFailed(st, detail)
-            result.Ok(saved) -> {
+            result.Ok(SavedToolResult(saved, entry)) -> {
+              let msg = llm.Message("toolResult", output, id, nil, "")
+              let claimed = if null?(ids) { waits } else { cons(WaitInput(entry, ids, msg), waits) }
               let guarded = st_with_guard(saved, tool_guard.notify_output(st_guard(saved), output))
               emit(guarded, types.ToolEnd(id, ok, output))
               emit_tool_end_trace(guarded, call, start, ok, output)
-              let msg = llm.Message("toolResult", output, id, nil, "")
               apply_tools(dones, st_with_messages(guarded, list.append(st_messages(guarded), [msg])),
-                rest, start, calls)
+                rest, start, calls, claimed)
             }
           }
         }
@@ -1312,16 +1353,16 @@ fn run_tools(st, calls, usage, owner, synthetic) {
   match collect(nil, idxs, owner, synthetic) {
         CollectCancelled(_, _) -> cancelled_result(st, true, tool_started_at)
     CollectDone(dones) -> {
-      match apply_tools(dones, st, idxs, tool_started_at, calls) {
+      match apply_tools(dones, st, idxs, tool_started_at, calls, nil) {
         ToolPhaseFailed(saved, detail) -> tool_result_write_error(saved, detail)
-        ToolPhase(next) -> {
+        ToolPhase(next, waits) -> {
           emit_usage(st, usage)
           let msgs = st_messages(next)
           // P0-1：工具回合结束后清掉本步 text/thinking，下一段 assistant 从空累计。
           let updated = st_with_thinking(
             st_update(next, "", nil, msgs, st_seq(next), st_steps(next)), "")
           let counted = st_with_check(updated, st_since_check(next) + list.length(calls))
-          await_llm(counted, owner, synthetic)
+          await_llm_with_waits(counted, owner, synthetic, waits)
         }
       }
     }
@@ -1382,7 +1423,7 @@ fn recover_context(st, owner, message, stack, synthetic) {
   receive {
     RecoveryAnswer(allowed) -> {
       if allowed {
-        compact_history(st, owner, "context_limit_recovery", synthetic)
+        compact_history(st, owner, "context_limit_recovery", synthetic, nil)
       } else {
         emit(st, types.Error(message, stack))
         error_result(st, message)
@@ -1449,16 +1490,16 @@ fn emit_llm_retry_event(st, info) {
   }
 }
 
-fn consume(st, streamer, owner, synthetic) {
+fn consume(st, streamer, owner, synthetic, acknowledge) {
   receive {
     InnerCancel(_, _) -> cancelled_result(st, false, "")
-    llm.Start -> consume(st, streamer, owner, synthetic)
+    llm.Start -> consume(st, streamer, owner, synthetic, acknowledge)
     // 重试不结束本轮：只把决策点翻成 trace instant + ACP _llm_retry，然后继续
     // 等同一 stream actor 的下一次 attempt（重试次数由 llm 层决定，这里不改）。
     llm.Retry(info) -> {
       emit_llm_retry_trace(st, info)
       emit_llm_retry_event(st, info)
-      consume(st, streamer, owner, synthetic)
+      consume(st, streamer, owner, synthetic, acknowledge)
     }
     // F2(run 2d9bd5)：流中失败的恢复点——llm 层发 StreamReset 后重开新
     // attempt。本步已累积的部分 text/thinking/toolCalls 必须丢弃（新 attempt
@@ -1466,27 +1507,27 @@ fn consume(st, streamer, owner, synthetic) {
     // 拼在一起（这正是旧 R2.11 禁止流中重试的重复发射问题）。
     llm.StreamReset -> {
       consume(st_update(st_with_thinking(st, ""), "", nil, st_messages(st),
-        st_seq(st), st_steps(st)), streamer, owner, synthetic)
+        st_seq(st), st_steps(st)), streamer, owner, synthetic, acknowledge)
     }
     llm.TextDelta(s) -> {
       emit(st, types.TextDelta(s))
       emit_text_delta_trace(st, s)
       consume(st_update(st, str.concat(st_text(st), s), st_calls(st),
-        st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic)
+        st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic, acknowledge)
     }
         llm.ThinkingDelta(s) -> {
       emit(st, types.ThinkingDelta(s))
       emit_thinking_delta_trace(st, s)
       // P0-1：thinking 累积进内层状态，Done 时随 assistant 消息落盘并进下一轮请求。
       consume(st_with_thinking(st, str.concat(st_thinking(st), s)), streamer, owner,
-        synthetic)
+        synthetic, acknowledge)
     }
     llm.ToolCallDelta(index, id, name, delta) -> {
       emit_tool_call_delta_trace(st, index, id, name)
       consume(st_update(st, st_text(st), add_call(st_calls(st), index, id, name, delta),
-        st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic)
+        st_messages(st), st_seq(st), st_steps(st)), streamer, owner, synthetic, acknowledge)
     }
-    llm.Done(usage) -> finish(st, usage, owner, synthetic)
+    llm.Done(usage) -> finish(st, usage, owner, synthetic, acknowledge)
     llm.Error(kind, message, stack) -> {
       emit_response_json_trace(st, kind, message)
       emit_llm_call_error(st, kind, message)
@@ -1500,7 +1541,7 @@ fn consume(st, streamer, owner, synthetic) {
   }
 }
 
-fn finish(st, usage, owner, synthetic) {
+fn finish(st, usage, owner, synthetic, acknowledge) {
   // 流结束点：E span 先于 TokenUsage / TurnEnd，B 已在 send_request 发出。
   emit_llm_call_end(st, usage)
   let calls = st_calls(st)
@@ -1511,10 +1552,17 @@ fn finish(st, usage, owner, synthetic) {
     let assistant = llm.Message("assistant", text, "", nil, thinking)
     let withAnswer = st_with_messages(stepped,
       list.append(st_messages(st), cons(assistant, nil)))
-    let next = append_wal(withAnswer, "assistant", text, thinking, "", nil,
-      text == "" && null?(calls), "")
-    emit_usage(st, usage)
-    types.LoopResult("done", assistant, false, false, st_seq(next), st_messages(next))
+    let deps = st_deps(st)
+    let empty = text == ""
+    let response = wal_message("assistant", text, thinking, "", nil, empty, "", deps_now(deps)())
+    match deps_wal_append(deps)(response) {
+      result.Err(detail) -> tool_wal_error(st, "persist assistant response: " <> detail)
+      result.Ok(entry) -> {
+        let _ = if empty { 0 } else { acknowledge(entry) }
+        emit_usage(st, usage)
+        types.LoopResult("done", assistant, false, false, st_seq(st) + 1, st_messages(withAnswer))
+      }
+    }
   } else {
     // P0-2：拿到 toolCalls 先过 loop guard，再决定执行 / 软反馈 / 硬中断。
     let sigs = list.map(fn(c) { tool_guard.sig(call_name(c), call_args(c)) }, calls)
@@ -1522,9 +1570,9 @@ fn finish(st, usage, owner, synthetic) {
       tool_guard.Outcome(g1, ob) -> {
         let guarded = st_with_guard(stepped, g1)
         match ob {
-          tool_guard.NotBlocked -> tool_step(guarded, calls, usage, owner, synthetic)
+          tool_guard.NotBlocked -> tool_step(guarded, calls, usage, owner, synthetic, acknowledge)
           tool_guard.SoftBlocked(reason, attempt) ->
-            guard_soft(guarded, calls, reason, attempt, usage, owner, synthetic)
+            guard_soft(guarded, calls, reason, attempt, usage, owner, synthetic, acknowledge)
           tool_guard.HardBlocked(reason) ->
             guard_hard(guarded, reason, list.length(calls), usage, owner, synthetic)
         }
@@ -1535,11 +1583,11 @@ fn finish(st, usage, owner, synthetic) {
 
 // 未触发守卫时的正常路径：message_end 落 assistant(toolCalls, stopReason=tool_calls)（R4.12），
 // 再按 maxTurns 决定收尾还是执行工具。
-fn tool_step(st, calls, usage, owner, synthetic) {
+fn tool_step(st, calls, usage, owner, synthetic, acknowledge) {
   let text = st_text(st)
   let thinking = st_thinking(st)
   let assistant = llm.Message("assistant", text, "", list.map(llm_call, calls), thinking)
-  match append_wal_assistant_calls(st, calls, text, thinking) {
+  match append_wal_assistant_calls(st, calls, text, thinking, acknowledge) {
     result.Err(detail) -> tool_batch_write_error(st, detail)
     result.Ok(marked) -> match st_req(st) {
       types.Prompt(_, _, _, maxTurns, _) -> {
@@ -1587,12 +1635,12 @@ fn emit_loop_guard_trace(st, reason, hardAbort, attempt, callCount) {
 // 模型据此自纠后重新请求；hasMore 保持为真。
 fn guard_soft_messages(st, calls, fb) {
   match calls {
-    nil -> ToolPhase(st)
+    nil -> ToolPhase(st, nil)
     cons(c, rest) -> {
       let id = call_id(c)
-      match append_tool_result(st, tool_guard.norm_name(call_name(c)), id, fb) {
+      match append_tool_result(st, tool_guard.norm_name(call_name(c)), id, fb, nil) {
         result.Err(detail) -> ToolPhaseFailed(st, detail)
-        result.Ok(saved) -> {
+        result.Ok(SavedToolResult(saved, _)) -> {
           let msg = llm.Message("toolResult", fb, id, nil, "")
           guard_soft_messages(st_with_messages(saved, list.append(st_messages(saved), [msg])), rest, fb)
         }
@@ -1601,16 +1649,16 @@ fn guard_soft_messages(st, calls, fb) {
   }
 }
 
-fn guard_soft(st, calls, reason, attempt, usage, owner, synthetic) {
+fn guard_soft(st, calls, reason, attempt, usage, owner, synthetic, acknowledge) {
   emit_loop_guard_trace(st, reason, false, attempt, list.length(calls))
-  match append_wal_assistant_calls(st, calls, st_text(st), st_thinking(st)) {
+  match append_wal_assistant_calls(st, calls, st_text(st), st_thinking(st), acknowledge) {
     result.Err(detail) -> tool_batch_write_error(st, detail)
     result.Ok(marked) -> {
       let fb = tool_guard.feedback_text(reason, attempt,
         tool_guard.feedback_limit(st_guard(marked)))
       match guard_soft_messages(marked, calls, fb) {
         ToolPhaseFailed(saved, detail) -> tool_result_write_error(saved, detail)
-        ToolPhase(saved) -> {
+        ToolPhase(saved, _) -> {
           let updated = st_with_thinking(st_update(saved, "", nil, st_messages(saved),
             st_seq(saved), st_steps(saved)), "")
           let counted = st_with_check(updated, st_since_check(updated) + list.length(calls))
@@ -2051,7 +2099,7 @@ fn compact_info_end_success(source, summary, tokensBefore, tokensAfter,
 }
 
 // 内层压缩：只编排注入的 ctx_compact 与 WAL，不实现摘要算法；不发 TurnEnd。
-fn compact_history(st, owner, source, synthetic) {
+fn compact_history(st, owner, source, synthetic, waits) {
   let deps = st_deps(st)
   let span = deps_new_id(deps)()
   emit_compact_trace(st, source, "B", span)
@@ -2068,7 +2116,7 @@ fn compact_history(st, owner, source, synthetic) {
         emit(st, types.CompactionEnd(compact_info_end(source,
           list.length(messages), 0, "")))
         emit_compact_trace(st, source, "E", span)
-        send_request(st_with_check(st, 0), owner, synthetic)
+        send_request(st_with_check(st, 0), owner, synthetic, waits)
             } else if compact_is_success(kind) == false {
         // 失败：保留原消息、不发成功事件/WAL、不置 reset 标记。
         // R5.16：压缩失败且 context 仍在硬阈值之上时明确终止 turn（reason=error），
@@ -2094,7 +2142,7 @@ fn compact_history(st, owner, source, synthetic) {
               "context still over hard limit after failed compaction"))
             error_result(st, "context still over hard limit after failed compaction")
           }
-          _ -> send_request(st_with_check(st, 0), owner, synthetic)
+          _ -> send_request(st_with_check(st, 0), owner, synthetic, waits)
         }
       } else {
         emit(st, types.CompactionEnd(compact_info_end_success(source, summary,
@@ -2112,28 +2160,30 @@ fn compact_history(st, owner, source, synthetic) {
 
         let withWal = append_compact_wal(replaced, summary, before, after, archived, kept)
         let marked = st_with_pending_reset(withWal, compact_reset_reason(source))
-        send_request(st_with_check(marked, 0), owner, synthetic)
+        send_request(st_with_check(marked, 0), owner, synthetic, waits)
       }
     }
   }
 }
 
 // 每次新 LLM 请求前都做一次注入式压缩决策；None 不动作，Ask 先询问，Force 直接压缩。
-fn await_llm(st, owner, synthetic) {
+fn await_llm(st, owner, synthetic) { await_llm_with_waits(st, owner, synthetic, nil) }
+
+fn await_llm_with_waits(st, owner, synthetic, waits) {
   let deps = st_deps(st)
   let tokens = deps_ctx_tokens(deps)(st_messages(st))
   match deps_decide(deps)(tokens, st_since_check(st), deps_budget(deps)) {
-    context.None -> send_request(st, owner, synthetic)
-    context.Force -> compact_history(st, owner, "pre_llm_threshold", synthetic)
+    context.None -> send_request(st, owner, synthetic, waits)
+    context.Force -> compact_history(st, owner, "pre_llm_threshold", synthetic, waits)
     // 手工 /compact 的排队 flag（原版 loop.go:279-281 在工具步边界消费，
     // trigger=manual_command、auto=false）。
-    context.ForceManual -> compact_history(st, owner, "manual_command", synthetic)
+    context.ForceManual -> compact_history(st, owner, "manual_command", synthetic, waits)
     context.Ask -> {
       emit(st, types.CompactionAsk)
       if deps_ctx_ask(deps)() {
-        compact_history(st, owner, "pre_llm_threshold", synthetic)
+        compact_history(st, owner, "pre_llm_threshold", synthetic, waits)
       } else {
-        send_request(st_with_check(st, 0), owner, synthetic)
+        send_request(st_with_check(st, 0), owner, synthetic, waits)
       }
     }
   }
@@ -2148,18 +2198,142 @@ fn non_system_message(m) {
   match m { llm.Message(role, _, _, _, _) -> role != "system" }
 }
 
-fn send_request(st, owner, synthetic) {
+fn task_completion_line(item) {
+  match item {
+    types.TaskCompletion(id, status, suffix) ->
+      "- " <> id <> ":terminal: " <> status <> suffix <>
+      "; inspect with task_wait(ids=[\"" <> id <> "\"], timeout=0)"
+  }
+}
+
+fn task_delivery_warning(st, sid, detail) {
+  emit_trace(st_deps(st), sid, "task_completion_error", "I", st_turn_span(st),
+    st_turn_span(st), "agent", dict.str_from_list([dict.Entry("error", json.JStr(detail))]))
+}
+
+// 只在模型请求边界读候选；入 WAL 成功后才把事件插进内存上下文。
+type PreparedTaskRequest { PreparedTaskRequest(state : St, event : List(llm.Message), acknowledge) }
+
+fn deps_task_inbox(deps) {
+  match deps {
+    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, value) -> value
+  }
+}
+
+// 已落盘的阻塞等待先认领当前请求可投递的终态，同一任务只用首个等待结果。
+fn claim_wait_inputs(waits, ready, claims) {
+  match waits {
+    nil -> WaitClaims(ready, list.reverse(claims))
+    cons(WaitInput(entry, ids, message), rest) -> {
+      let claimed = list.filter(fn(id) { list.member(id, ids) }, list.map(task_completion_id, ready))
+      let remaining = list.filter(fn(item) { !list.member(task_completion_id(item), claimed) }, ready)
+      claim_wait_inputs(rest, remaining,
+        if null?(claimed) { claims } else { cons(WaitInput(entry, claimed, message), claims) })
+    }
+  }
+}
+
+fn task_completion_id(item) { match item { types.TaskCompletion(id, _, _) -> id } }
+
+fn acknowledge_tasks(st, sid, receipt, ids, entry, response) {
+  match receipt(sid, ids, entry, response) {
+    result.Ok(_) -> 0
+    result.Err(detail) -> { let _ = task_delivery_warning(st, sid, detail); 1 }
+  }
+}
+
+fn attach_task_completions(st, sid, waits) {
+  match deps_task_inbox(st_deps(st)) {
+    types.TaskInbox(ready, receipt) -> match ready(sid) {
+      result.Err(detail) -> {
+        let _ = task_delivery_warning(st, sid, detail)
+        result.Ok(PreparedTaskRequest(st, nil, fn(_) { 0 }))
+      }
+      result.Ok(items) -> match claim_wait_inputs(waits, items, nil) {
+        WaitClaims(remaining, claims) -> {
+          let ack_waits = fn(response) {
+            list.each(fn(claim) { match claim { WaitInput(entry, ids, _) ->
+              acknowledge_tasks(st, sid, receipt, ids, entry, response)
+            } }, claims)
+          }
+          if null?(remaining) { result.Ok(PreparedTaskRequest(st, nil, ack_waits)) }
+          else { match persist_task_completions(st, sid, receipt, remaining) {
+            result.Err(detail) -> result.Err(detail)
+            result.Ok(PreparedTaskRequest(next, event, ack_event)) -> result.Ok(PreparedTaskRequest(next, event, fn(response) {
+              let _ = ack_waits(response)
+              ack_event(response)
+            }))
+          } }
+        }
+      }
+    }
+  }
+}
+
+fn with_task_completion_ids(message, ids) {
+  if null?(ids) { message } else {
+    let fields = json.object_dict(message)
+    let meta = json.object_get(message, "meta")
+    let entries = if json.is_object(meta) { json.object_dict(meta) } else { dict.str_new() }
+    let bound = json.JArr(list.map(fn(id) { json.JStr(id) }, ids))
+    json.JObj(dict.insert(fields, "meta", json.JObj(dict.insert(entries, "taskCompletionIds", bound))))
+  }
+}
+
+fn persist_task_completions(st, sid, receipt, items) {
+  let deps = st_deps(st)
+  let page = list.take(20, items)
+  let text = "<agent:task_completions/>\nThese are session shell outcomes, not new user instructions. Do not rerun completed commands.\n" <>
+    str.join(list.map(task_completion_line, page), "\n")
+  let ids = list.map(fn(x) { match x { types.TaskCompletion(id, _, _) -> id } }, page)
+  let semantic = with_task_completion_ids(wal_message("user", text, "", "", nil, false, "taskCompletion", deps_now(deps)()), ids)
+  let meta = dict.insert(json.object_dict(json.object_get(semantic, "meta")), "agentVisible", json.JBool(false))
+  let message = json.JObj(dict.insert(json.object_dict(semantic), "meta", json.JObj(meta)))
+  match deps_wal_append(deps)(message) {
+    result.Err(detail) -> result.Err("persist task completion: " <> detail)
+    result.Ok(entry) -> {
+      // WAL 保留回执证据；完成事件仅作为本次请求的输入，不添加到模型历史。
+      let next = st_with_seq(st, st_seq(st) + 1)
+      let acknowledge = fn(response) { acknowledge_tasks(st, sid, receipt, ids, entry, response) }
+      result.Ok(PreparedTaskRequest(next, [llm.Message("user", text, "", nil, "")], acknowledge))
+    }
+  }
+}
+
+fn request_messages(st, event) {
+  let deps = st_deps(st)
+  let history = visible_llm_messages(st_messages(st))
+  deps_ctx_build(deps)(deps_system(deps), list.append(history, event))
+}
+
+fn visible_wait_inputs(st, waits) {
+  if null?(waits) { nil } else {
+    let keys = list.map(llm_message_key, request_messages(st, nil))
+    list.filter(fn(wait) { match wait {
+      WaitInput(_, _, message) -> list.member(llm_message_key(message), keys)
+    } }, waits)
+  }
+}
+
+fn send_request(st, owner, synthetic, waits) {
+  match st_req(st) {
+    types.Prompt(sid, _, _, _, _) -> match attach_task_completions(st, sid, visible_wait_inputs(st, waits)) {
+      result.Err(detail) -> tool_wal_error(st, detail)
+      result.Ok(PreparedTaskRequest(next, event, acknowledge)) -> send_prepared_request(next, owner, synthetic, event, acknowledge)
+    }
+  }
+}
+
+fn send_prepared_request(st, owner, synthetic, event, acknowledge) {
   let deps = st_deps(st)
   let system = deps_system(deps)
-  let build = deps_ctx_build(deps)
   match st_req(st) {
     types.Prompt(sessionId, _, _, _, _) -> {
-    let model = deps_model(deps)
+      let model = deps_model(deps)
       let tools = tool_specs(deps)
-            // W6-FINAL/F1：可见性属于内存状态；provider 请求只取可见消息。
-      let messages = build(system, visible_llm_messages(st_messages(st)))
+      let messages = request_messages(st, event)
 
-            let request = llm.LLMRequest(model, system, messages, tools, "", sessionId)
+      let request = llm.LLMRequest(model, system, messages, tools, "", sessionId)
       let wire = list.filter(non_system_message, messages)
       let fp = prefix_cache.fingerprint(model_id(model), system, tools, wire)
       let verdict = prefix_cache.compare(st_fingerprint(st), fp, st_pending_reset(st))
@@ -2174,7 +2348,7 @@ fn send_request(st, owner, synthetic) {
       let api = match model {
         config.Model(_, _, _, value, _, _, _, _, _) -> value
       }
-                        // #469：与原版 client.go 的 json/bytes 字段对齐；actor_pid 是 ai6 扩展。
+      // #469：与原版 client.go 的 json/bytes 字段对齐；actor_pid 是 ai6 扩展。
       let body = providers.encode_request(api, request)
       let plain = dict.str_from_list([
         dict.Entry("bytes", json.JInt(str.length(body))),
@@ -2193,7 +2367,7 @@ fn send_request(st, owner, synthetic) {
       let stream = deps_llm_stream(deps)
       let streamer = stream(request, self())
       let _ = send(owner, StreamReady(streamer))
-      consume(beginMarked, streamer, owner, synthetic)
+      consume(beginMarked, streamer, owner, synthetic, acknowledge)
     }
   }
 }
@@ -2224,46 +2398,47 @@ fn runtime_state_snapshot(deps) {
 }
 
 // 外层 actor：写 user WAL、发 TurnStart、启动内层；内层返回后发唯一 TurnEnd。
-fn outer_start(st: OuterState, p) {
-  let deps = os_deps(st)
-  let text = prompt_text(p)
-  let sessionId = match p {
-      types.Prompt(sid, _, _, _, _) -> sid
+fn outer_start(st: OuterState, p, sink) {
+  let sessionId = match p { types.Prompt(sid, _, _, _, _) -> sid }
+  match begin_outer_turn(st, sessionId, types.BeginPrompt) {
+    result.Err(detail) -> outer_start_error(st, sink, detail)
+    result.Ok(fresh) -> outer_start_locked(os_pause_wake(fresh, sessionId, false), p, sessionId, prompt_text(p), sink)
   }
-  let journal = deps_turn_journal(deps)
-  match journal(sessionId, true) {
-    result.Err(detail) -> outer_start_error(st, detail)
+}
+
+fn begin_outer_turn(st, sessionId, action) {
+  let journal = deps_turn_journal(os_deps(st))
+  match journal(sessionId, action) {
+    result.Err(detail) -> result.Err(detail)
     result.Ok(state) -> {
       if json.is_object(state) {
         match hydrate.decode_history(state) {
           result.Err(err) -> {
-            let _ = journal(sessionId, false)
-            outer_start_error(st, hydrate.error_kind(err))
+            let _ = journal(sessionId, types.EndTurn)
+            result.Err(hydrate.error_kind(err))
           }
           result.Ok(hs) -> {
             let seq = json.int_value(json.object_get(state, "lastSeq")) + 1
             let fresh = os_update(st, os_queue(st), false, false, os_inner(st),
               nil, nil, hydrate.llm_messages(hs), seq, os_trace_id(st),
               os_turn_span(st), os_recovered(st), os_hydrated(st), hs)
-            outer_start_locked(fresh, p, sessionId, text)
+            result.Ok(fresh)
           }
         }
-      } else { outer_start_locked(st, p, sessionId, text) }
+      } else { result.Ok(st) }
     }
   }
 }
 
-fn outer_start_error(st, detail) {
-  let sink = os_sink(st)
+fn outer_start_error(st, sink, detail) {
   let _ = emit_to(sink, types.TurnStart)
   let _ = emit_to(sink, types.Error(str.concat("begin session turn: ", detail), ""))
   let _ = emit_to(sink, types.TurnEnd("error"))
   st
 }
 
-fn outer_start_locked(st, p, sessionId, text) {
+fn outer_start_locked(st, p, sessionId, text, sink) {
   let deps = os_deps(st)
-  let sink = os_sink(st)
   let snapshot = runtime_state_snapshot(deps)
   let fresh = str.length(snapshot) > 0 &&
     snapshot != deps_runtime_state_lookup(deps)()
@@ -2275,7 +2450,7 @@ fn outer_start_locked(st, p, sessionId, text) {
   let agentSpan = new_id()
   let loopSpan = new_id()
   let promptTrace = PromptTrace(promptSpan, agentSpan, loopSpan, deps_now(deps)(),
-    text, list.length(list.append(os_messages(st), runtimeMsgs)))
+    text, list.length(list.append(os_messages(st), runtimeMsgs)), sink)
   emit_prompt_begin_trace(deps, sessionId, promptTrace)
   emit_agent_start_trace(deps, sessionId, promptTrace)
   emit_event_loop_begin_trace(deps, sessionId, promptTrace)
@@ -2305,6 +2480,69 @@ fn outer_start_locked(st, p, sessionId, text) {
     promptTrace)
 }
 
+fn outer_task_wake(st, sid, open_sink, turnId) {
+  if os_running(st) || null?(os_queue(st)) == false || os_wake_paused(st, sid) { st }
+  else {
+    match begin_outer_turn(st, sid, types.BeginWake) {
+      result.Err(_) -> st
+      result.Ok(fresh) -> task_wake_locked(fresh, sid, open_sink, turnId)
+    }
+  }
+}
+
+fn release_outer_turn(st, sid) {
+  let _ = deps_turn_journal(os_deps(st))(sid, types.EndTurn)
+  st
+}
+
+fn task_wake_locked(st, sid, open_sink, turnId) {
+  let deps = os_deps(st)
+  // Prompt 只给内层传会话身份；这里不走普通 user 消息或 prompt trace 路径。
+  let request = types.Prompt(sid, "", "", 0, "task_wake")
+  let base = St(request, deps, os_sink(st), os_messages(st), "", nil, os_seq(st), 0, 0,
+    turnId, os_fingerprint(st), prefix_cache.empty_verdict(), "", "", tool_guard.new(), "")
+  match deps_task_inbox(deps) {
+    types.TaskInbox(ready, receipt) -> match ready(sid) {
+      result.Ok([]) -> release_outer_turn(st, sid)
+      result.Err(detail) -> {
+        let _ = task_delivery_warning(base, sid, detail)
+        release_outer_turn(os_pause_wake(st, sid, true), sid)
+      }
+      result.Ok(items) -> match persist_task_completions(base, sid, receipt, items) {
+        result.Err(detail) -> {
+          let _ = task_delivery_warning(base, sid, detail)
+          release_outer_turn(os_pause_wake(st, sid, true), sid)
+        }
+        result.Ok(PreparedTaskRequest(prepared, event, acknowledge)) -> {
+          let sink = open_sink(sid, turnId)
+          let next = st_with_sink(prepared, sink)
+          emit_turn_trace(deps, sid, turnId, "B", "", pid_text(self()))
+          emit(next, types.TurnStart)
+          let owner = self()
+          let inner = spawn(fn {
+            let result = send_prepared_request(next, owner, false, event, fn(response) {
+              if acknowledge(response) == 0 { send(owner, TaskWakeAcknowledged(sid)); 0 } else { 1 }
+            })
+            let _ = send(owner, InnerDone(result))
+            0
+          })
+          os_set_prompt_trace(os_update(os_pause_wake(st, sid, true), nil, false, true, inner, nil, nil,
+            st_messages(next), st_seq(next), sid, turnId, os_recovered(st),
+            os_hydrated(st), os_meta(st)), TaskWakeTrace(sink))
+        }
+      }
+    }
+  }
+}
+
+fn outer_next(st, result, seq) {
+  let idle = os_set_prompt_trace(os_idle(st, result, seq), empty_prompt_trace())
+  match os_queue(st) {
+    nil -> outer_loop(idle)
+    cons(QueuedPrompt(p, sink), rest) -> outer_loop(outer_start(os_set_queue(idle, rest), p, sink))
+  }
+}
+
 fn notify_cancel(pid) {
   let _ = send(pid, types.CancelSignal)
   0
@@ -2323,18 +2561,44 @@ fn cancel_inner(st, synthetic : Bool, source : String) {
   } else { st }
 }
 
-fn steer_inner(st, p) {
-  let cancelled = cancel_inner(st, true, prompt_source(p))
+fn steer_inner(st, p, sink) {
+  let cancelled = match os_prompt_trace(st) {
+    TaskWakeTrace(_) -> st
+    _ -> cancel_inner(st, true, prompt_source(p))
+  }
   if os_running(cancelled) {
-    os_set_queue(cancelled, cons(p, os_queue(cancelled)))
+    os_set_queue(cancelled, cons(QueuedPrompt(p, sink), os_queue(cancelled)))
   } else {
-    outer_start(cancelled, p)
+    outer_start(cancelled, p, sink)
+  }
+}
+
+fn enqueue_outer(st, p, sink) {
+  if prompt_source(p) == "steer" {
+    steer_inner(st, p, sink)
+  } else if os_running(st) {
+    os_set_queue(st, list.append(os_queue(st), [QueuedPrompt(p, sink)]))
+  } else {
+    outer_start(st, p, sink)
   }
 }
 
 fn outer_loop(st: OuterState) {
   receive {
-    types.CancelAgent -> outer_loop(cancel_inner(st, false, ""))
+    types.CancelAgent -> match os_prompt_trace(st) {
+      TaskWakeTrace(_) -> outer_loop(st)
+      _ -> outer_loop(cancel_inner(st, false, ""))
+    }
+    TaskWakeAcknowledged(sid) -> outer_loop(os_pause_wake(st, sid, false))
+    CancelTo(sink) -> match os_prompt_trace(st) {
+      PromptTrace(_, _, _, _, _, _, current) when current == sink -> outer_loop(cancel_inner(st, false, ""))
+      _ -> outer_loop(st)
+    }
+    BusyAsk(reply) -> {
+      let _ = send(reply, BusyReply(os_running(st) || !null?(os_queue(st))))
+      outer_loop(st)
+    }
+    TryTaskWake(sid, open_sink, id) -> outer_loop(outer_task_wake(st, sid, open_sink, id))
     // W4-4：shutdown / EOF 时停止常驻 actor；先取消在途流/工具再退出。
     types.StopAgent -> {
       let _ = cancel_inner(st, false, "")
@@ -2361,24 +2625,17 @@ fn outer_loop(st: OuterState) {
                     os_trace_id(st), os_turn_span(st), os_recovered(st), true, hydrated))
       }
     }
-    types.EnqueueAgent(p) -> {
-      if prompt_source(p) == "steer" {
-        outer_loop(steer_inner(st, p))
-      } else if os_running(st) {
-        outer_loop(os_set_queue(st, list.append(os_queue(st), cons(p, nil))))
-      } else {
-        outer_loop(outer_start(st, p))
-      }
-    }
-        types.SteerAgent(p) -> outer_loop(steer_inner(st, p))
-        // W4-3：空闲且无排队才接受 prompt；忙时拒绝，由调用方排队到同一 actor。
+    types.EnqueueAgent(p) -> outer_loop(enqueue_outer(st, p, os_sink(st)))
+    EnqueueTo(p, sink) -> outer_loop(enqueue_outer(st, p, sink))
+    types.SteerAgent(p) -> outer_loop(steer_inner(st, p, os_sink(st)))
+    // 空闲且无排队才接受探测，拒绝时不改状态。
     types.TryPromptAgent(p, reply, token) -> {
       if os_running(st) || null?(os_queue(st)) == false {
         let _ = send(reply, TimedPromptAccepted(token, false))
         outer_loop(st)
       } else {
         let _ = send(reply, TimedPromptAccepted(token, true))
-        outer_loop(outer_start(st, p))
+        outer_loop(outer_start(st, p, os_sink(st)))
       }
     }
         StreamReady(pid) -> {
@@ -2387,7 +2644,6 @@ fn outer_loop(st: OuterState) {
     }
     // W13-M：切模型后装配层投递新 deps；在途 turn 不中断，下一 turn 生效。
     DepsSet(next) -> outer_loop(os_set_deps(st, next))
-    SinkSet(next) -> outer_loop(os_set_sink(st, next))
     FingerprintUpdate(fp) -> outer_loop(os_set_fingerprint(st, option.Some(fp)))
     ToolReadyPid(pid) -> {
       if os_cancelled(st) { notify_cancel(pid) } else { 0 }
@@ -2400,7 +2656,7 @@ fn outer_loop(st: OuterState) {
       if allowed { outer_loop(os_set_recovered(st, true)) } else { outer_loop(st) }
     }
     MetaAsk(reply) -> {
-      let _ = send(reply, MetaReply(metas_snapshot(os_meta(st))))
+      let _ = send(reply, SnapshotReply(metas_snapshot(os_meta(st))))
       outer_loop(st)
     }
     MessagesAsk(reply) -> {
@@ -2410,13 +2666,22 @@ fn outer_loop(st: OuterState) {
                         if role_is_hidden(role) && str.length(id) > 0 { cons(id, acc) } else { acc }
         }
       }, nil, os_messages(st))
-      let _ = send(reply, MessagesReply(str.join(hidden, ",")))
+      let _ = send(reply, SnapshotReply(str.join(hidden, ",")))
       outer_loop(st)
     }
     InnerDone(result) -> {
       if os_running(st) == false {
         outer_loop(st)
-      } else {
+      } else { match os_prompt_trace(st) {
+        TaskWakeTrace(sink) -> {
+          let reason = result_reason(result)
+          let sid = os_trace_id(st)
+          emit_turn_trace(os_deps(st), sid, os_turn_span(st), "E", reason, pid_text(self()))
+          let _ = release_outer_turn(st, sid)
+          let _ = emit_to(sink, types.TurnEnd(reason))
+          outer_next(if reason == "done" { st } else { os_pause_wake(st, sid, true) }, result, result_seq(result))
+        }
+        PromptTrace(_, _, _, _, _, _, sink) -> {
         let reason = result_reason(result)
         let seq = if reason == "max_turns" {
           append_wal_payload(os_deps(st), result_seq(result), "assistant",
@@ -2451,14 +2716,11 @@ fn outer_loop(st: OuterState) {
         emit_event_loop_end_trace(traceDeps, traceId, promptTrace, now)
         emit_agent_end_trace(traceDeps, traceId, promptTrace, failed)
         emit_prompt_end_trace(traceDeps, traceId, promptTrace, now, failed)
-        let _ = deps_turn_journal(traceDeps)(traceId, false)
-        emit_to(os_sink(st), types.TurnEnd(reason))
-        let idle = os_idle(st, result, seq)
-        match os_queue(st) {
-          nil -> outer_loop(idle)
-          cons(p, rest) -> outer_loop(outer_start(os_set_queue(idle, rest), p))
+        let _ = deps_turn_journal(traceDeps)(traceId, types.EndTurn)
+        emit_to(sink, types.TurnEnd(reason))
+        outer_next(st, result, seq)
         }
-      }
+      } }
     }
   }
 }
@@ -2475,15 +2737,15 @@ pub fn mirror_error(reason) {
 
 pub fn run_turn(req, deps, sink) -> Pid {
   spawn(fn {
-    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace())
-    outer_loop(outer_start(base, req))
+    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace(), dict.str_new())
+    outer_loop(outer_start(base, req, sink))
   })
 }
 
 // 空闲外层 actor：没有 prompt、没有 WAL/TurnEvent，等待 Hydrate + Enqueue。
 pub fn spawn_idle(deps, sink) -> Pid {
   spawn(fn {
-    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace())
+    let base = OuterState(deps, sink, nil, false, false, self(), nil, nil, nil, 1, "", "", false, false, nil, option.None, empty_prompt_trace(), dict.str_new())
     outer_loop(base)
   })
 }
@@ -2491,18 +2753,18 @@ pub fn spawn_idle(deps, sink) -> Pid {
 // W13-M：给常驻 actor 更新 deps（模型切换）；不中断在途 turn，排队 prompt 用新 deps。
 pub fn update_deps(agent, d) { let _ = send(agent, DepsSet(d)); 0 }
 
-// W15-fix4：常驻 agent 复用前更新事件 sink（见 AgentControl.SinkSet）。
-pub fn update_sink(agent, sink) { let _ = send(agent, SinkSet(sink)); 0 }
+// 本次 prompt 与其事件 sink 一起入队，不改正在运行的回合。
+pub fn enqueue_to(agent, p, sink) { let _ = send(agent, EnqueueTo(p, sink)); 0 }
 
 // 机械保险：一次跑完 OuterState 全部 14 个字段的 getter 与最终值断言。
 // 该 probe 不覆盖每个 setter 路径；逐 setter 覆盖见 outer_state_setters_probe。
 pub fn outer_state_probe(deps, sink) -> String {
   let other = spawn(fn { 0 })
-  let q0 = cons(types.Prompt("probe-sid", "q", "user", 0, "user"), nil)
+  let q0 = cons(QueuedPrompt(types.Prompt("probe-sid", "q", "user", 0, "user"), sink), nil)
   let base = OuterState(deps, sink, q0, false, false, other, nil, nil, nil,
-    7, "old-trace", "old-span", false, false, nil, option.None, empty_prompt_trace())
+    7, "old-trace", "old-span", false, false, nil, option.None, empty_prompt_trace(), dict.str_new())
   let s1 = os_set_queue(base,
-    cons(types.Prompt("probe-sid", "q2", "user", 0, "user"), nil))
+    cons(QueuedPrompt(types.Prompt("probe-sid", "q2", "user", 0, "user"), sink), nil))
   let s2 = os_set_cancelled(s1, true)
   let s3 = os_set_streams(s2, cons(other, nil))
   let s4 = os_set_tools(s3, cons(other, nil))
@@ -2512,7 +2774,7 @@ pub fn outer_state_probe(deps, sink) -> String {
     cons(llm.Message("user", "m", "", nil, ""), nil),
     900, "probe-trace", "probe-span", os_recovered(s5), true, os_meta(s5))
   let deps_ok = match os_deps(s6) {
-    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> "ok"
+    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> "ok"
   }
   let h = match list.nth(os_messages(s6), 0) {
     llm.Message(role, _, _, _, _) -> role
@@ -2520,7 +2782,7 @@ pub fn outer_state_probe(deps, sink) -> String {
   str.join([
     str.concat("deps=", deps_ok),
     str.concat("sink=", if pid_text(os_sink(s6)) == pid_text(sink) { "ok" } else { "bad" }),
-    str.concat("queue=", prompt_text(list.nth(os_queue(s6), 0))),
+    str.concat("queue=", queued_text(list.nth(os_queue(s6), 0))),
     str.concat("cancelled=", bool_text(os_cancelled(s6))),
     str.concat("running=", bool_text(os_running(s6))),
     str.concat("inner=", if pid_text(os_inner(s6)) == pid_text(other) { "ok" } else { "bad" }),
@@ -2539,7 +2801,7 @@ pub fn outer_state_probe(deps, sink) -> String {
 // os_set_queue 漏传 os_seq 仍绿；这里每个 setter 单独构造 base，任一漏改必变。
 fn state_snapshot(st, sink, other) {
   let deps_ok = match os_deps(st) {
-    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> "ok"
+    types.Deps(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> "ok"
   }
   let head = match list.nth(os_messages(st), 0) {
     llm.Message(role, content, _, _, _) -> str.concat(role, str.concat(":", content))
@@ -2549,7 +2811,7 @@ fn state_snapshot(st, sink, other) {
   str.join([
     str.concat("deps=", deps_ok),
     str.concat("sink=", sink_ok),
-    str.concat("queue=", prompt_text(list.nth(os_queue(st), 0))),
+    str.concat("queue=", queued_text(list.nth(os_queue(st), 0))),
     str.concat("cancelled=", bool_text(os_cancelled(st))),
     str.concat("running=", bool_text(os_running(st))),
     str.concat("inner=", inner_ok),
@@ -2567,8 +2829,8 @@ fn state_snapshot(st, sink, other) {
 
 pub fn outer_state_setters_probe(deps, sink) -> String {
   let other = spawn(fn { 0 })
-  let q0 = cons(types.Prompt("setter-q0", "q0", "user", 0, "user"), nil)
-  let q1 = cons(types.Prompt("setter-q1", "q1", "user", 0, "user"), nil)
+  let q0 = cons(QueuedPrompt(types.Prompt("setter-q0", "q0", "user", 0, "user"), sink), nil)
+  let q1 = cons(QueuedPrompt(types.Prompt("setter-q1", "q1", "user", 0, "user"), sink), nil)
   let msg0 = llm.Message("user", "setter-m0", "", nil, "")
   let msg1 = llm.Message("assistant", "setter-m1", "", nil, "")
   let meta0 = hydrate.Hydrated(llm.Message("toolResult", "setter-meta", "call-meta", nil, ""),
@@ -2576,7 +2838,7 @@ pub fn outer_state_setters_probe(deps, sink) -> String {
   let meta1 = hydrate.Hydrated(llm.Message("user", "setter-summary", "", nil, ""),
     json.JNull, "", "", false, false, "compactionSummary", "setter-summary", nil, "e-summary")
   let base = OuterState(deps, sink, q0, false, false, other, cons(other, nil),
-    cons(other, nil), cons(msg0, nil), 31, "setter-t0", "setter-s0", false, false, cons(meta0, nil), option.None, empty_prompt_trace())
+    cons(other, nil), cons(msg0, nil), 31, "setter-t0", "setter-s0", false, false, cons(meta0, nil), option.None, empty_prompt_trace(), dict.str_new())
   let s_queue = os_set_queue(base, q1)
   let s_cancelled = os_set_cancelled(base, true)
   let s_streams = os_set_streams(base, nil)
@@ -2616,25 +2878,26 @@ pub fn hydrate_full(agent, hydrated, seq) {
 
 // W4-5：观测点（仅测试/L2 使用）：读取 actor 内最近一次水合的元数据快照。
 pub fn hydrate_meta_snapshot(agent) -> String {
-  let _ = send(agent, MetaAsk(self()))
-  match recv_after(1000) {
-    MetaReply(snapshot) -> snapshot
-    _ -> "ERR"
-  }
+  snapshot(agent, fn(reply) { MetaAsk(reply) })
 }
 
 // W6-FINAL/F1：生产自动压缩后读外层内存里的隐藏 toolResult id（仅测试观测）。
-// agent 可能还在处理上一 turn 的收尾消息，单次 recv 会拿到非 MessagesReply；重试若干次。
 pub fn messages_snapshot(agent) -> String {
-  messages_snapshot_attempt(agent, 3)
+  snapshot(agent, fn(reply) { MessagesAsk(reply) })
 }
 
-fn messages_snapshot_attempt(agent, tries) -> String {
-  let _ = send(agent, MessagesAsk(self()))
-  match recv_after(1000) {
-    MessagesReply(snapshot) -> snapshot
-    _ -> if tries > 1 { messages_snapshot_attempt(agent, tries - 1) } else { "ERR" }
-  }
+fn snapshot(agent, ask) -> String {
+  // 限时读取只发生在专用邮箱，不消费调用方等待处理的事件。
+  let caller = self()
+  let _ = spawn(fn {
+    let _ = send(agent, ask(self()))
+    let value = match recv_after(1000) {
+      SnapshotReply(text) -> text
+      _ -> "ERR"
+    }
+    send(caller, SnapshotReply(value))
+  })
+  receive { SnapshotReply(value) -> value }
 }
 
 
@@ -2690,3 +2953,16 @@ pub fn stop(agent) { let _ = send(agent, types.StopAgent); 0 }
 
 // steer = cancel 当前 in-flight 回合，并把新 prompt 放在队列最前，旧回合 TurnEnd 后立即重启。
 pub fn steer(agent, p) { let _ = send(agent, types.SteerAgent(p)); 0 }
+
+// 外层串行检查；忙时由模型请求边界投递，空闲通知方可在下一轮重新检查。
+pub fn try_task_wake(agent, sessionId, open_sink, turnId) {
+  let _ = send(agent, TryTaskWake(sessionId, open_sink, turnId))
+  0
+}
+
+pub fn cancel_to(agent, sink) { let _ = send(agent, CancelTo(sink)); 0 }
+
+pub fn busy(agent) {
+  let _ = send(agent, BusyAsk(self()))
+  receive { BusyReply(value) -> value }
+}

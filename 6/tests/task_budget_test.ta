@@ -1,0 +1,20 @@
+import "ai6:modules/tools/task_budget" as budget
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/result" as result
+
+fn check(input, foreground, hard) {
+  match budget.parse(json.parse_or_fail(input)) {
+    result.Ok(budget.Budget(f, h)) -> f == foreground && h == hard
+    _ -> false
+  }
+}
+fn invalid(input) {
+  match budget.parse(json.parse_or_fail(input)) { result.Err(_) -> true; _ -> false }
+}
+fn main() {
+    harness.finish("task budget",
+    harness.expect_bool("omission and zero remain distinct", check("{}", 120, 14400) && check("{\"timeout\":0}", 120, 0), true) +
+    harness.expect_bool("explicit limits and cap", check("{\"timeout\":30}", 30, 30) && check("{\"timeout\":120}", 120, 120) && check("{\"timeout\":600}", 120, 600) && check("{\"timeout\":20000}", 120, 14400), true) +
+    harness.expect_bool("invalid timeout rejected", invalid("{\"timeout\":-1}") && invalid("{\"timeout\":\"30\"}") && invalid("{\"timeout\":null}") && invalid("{\"timeout\":1.5}"), true))
+}

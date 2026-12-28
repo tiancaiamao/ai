@@ -1,5 +1,15 @@
 # Test Strategy
 
+## Session-owned shell tasks
+
+The existing `make test` target covers Go worker deadlines, app handoff,
+completion, explicit wait and failed-wake retry without shell replay. TinyActor's
+existing `make -C 6 smoke` gate runs
+[`task_wake_smoke.py`](../6/tests/task_wake_smoke.py) against the standard CLI,
+its companion worker and an offline fake model. It checks the hard deadline,
+stdio/Unix wake correlation, legacy filtering, connection-scoped cancellation,
+and failed-wake recovery. Neither uses a separate workflow or build tag.
+
 ## Overview
 
 This document outlines the testing strategy for the `ai` project, covering unit tests, integration tests, regression tests, and E2E benchmark tests. ACP is the public protocol; direct protocol tests use `ai acp`, while Unix-socket lifecycle tests use `ai serve`, `ai watch`, and `ai send`.

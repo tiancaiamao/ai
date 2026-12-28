@@ -5,6 +5,8 @@
 import "ai6:modules/session/actor" as actor
 import "ai6:modules/session/catalog" as catalog
 import "ai6:modules/session/format" as format
+import "ai6:src/task_delivery" as delivery
+import "ai6:modules/agent/types" as agent_types
 
 import "ai6:tests/fake_session" as fake_session
 import "ai6:tests/harness" as harness
@@ -17,6 +19,7 @@ import "tinyactor:lib/option" as option
 import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
 
 // arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
 // on non-Json input, and a missing key hands back bare nil.
@@ -1950,8 +1953,135 @@ fn run_interrupted_batch(path) {
   vec_list(v, path, "reopen without duplicate results", signature(again), want)
 }
 
+fn delivery_append(store, text) {
+  match json.try_parse(text) {
+    result.Ok(msg) -> match actor.append_message(store, actor.message(msg)) {
+      actor.Appended(_, entry) -> js(entry, "id", "")
+      _ -> ""
+    }
+    result.Err(_) -> ""
+  }
+}
+
+fn delivery_calls(proof) {
+  match proof {
+    result.Ok(ids) -> str.join(ids, ",")
+    result.Err(detail) -> str.concat("error: ", detail)
+  }
+}
+
+fn delivery_response(proof) {
+  match proof {
+    result.Ok(value) -> if value { "yes" } else { "no" }
+    result.Err(detail) -> str.concat("error: ", detail)
+  }
+}
+
+fn run_task_delivery_proof() {
+  let id = "session/task-delivery-proof"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let store = lazy_store("/test", "/repo", "delivery", ff, "entry-")
+  let _ = actor.activate(store, "delivery", true)
+  let _ = delivery_append(store, "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"a\",\"name\":\"bash\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"b\",\"name\":\"task_wait\",\"arguments\":{}}]}")
+  let _ = delivery_append(store, "{\"role\":\"toolResult\",\"toolCallId\":\"a\",\"toolName\":\"bash\",\"content\":[]}")
+  let partial = actor.paired_task_calls(store, "delivery", ["a", "b", "other"])
+  let wait = delivery_append(store, "{\"role\":\"toolResult\",\"toolCallId\":\"b\",\"toolName\":\"task_wait\",\"meta\":{\"taskCompletionIds\":[\"wait-task\"]},\"content\":[]}")
+  let event = delivery_append(store, "{\"role\":\"user\",\"meta\":{\"kind\":\"taskCompletion\",\"taskCompletionIds\":[\"event-task\"]},\"content\":[{\"type\":\"text\",\"text\":\"completed\"}]}")
+  let success = delivery_append(store, "{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"ack\"}]}")
+  let plain = delivery_append(store, "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ordinary prompt\"}]}")
+  let failed_event = delivery_append(store, "{\"role\":\"user\",\"meta\":{\"kind\":\"taskCompletion\",\"taskCompletionIds\":[\"failed-task\"]},\"content\":[{\"type\":\"text\",\"text\":\"retry later\"}]}")
+  let failed = delivery_append(store, "{\"role\":\"assistant\",\"stopReason\":\"error\",\"content\":[{\"type\":\"text\",\"text\":\"error\"}]}")
+  let compacted = actor.append_compaction(store, "summary", json.JArr(nil), json.JArr(nil), 10)
+  let _ = actor.end_turn(store)
+  let resumed = lazy_store("/test", "/repo", "delivery", ff, "resumed-")
+  let unlocked = actor.paired_task_calls(resumed, "delivery", ["a"])
+  let stale_wake = actor.begin_current_turn(resumed, "old-session")
+  let current_after_wake = js(json.object_get(actor.replay(resumed), "header"), "id", "")
+  let _ = actor.activate(resumed, "delivery", true)
+  let paired = actor.paired_task_calls(resumed, "delivery", ["b", "other", "a"])
+  let stale = actor.paired_task_calls(resumed, "old-session", ["a"])
+  let valid = actor.task_response_input(resumed, "delivery", ["event-task"], event, success)
+  let waited = actor.task_response_input(resumed, "delivery", ["wait-task"], wait, success)
+  let wrong_task = actor.task_response_input(resumed, "delivery", ["event-task", "wait-task"], wait, success)
+  let bad = actor.task_response_input(resumed, "delivery", ["failed-task"], failed_event, failed)
+  let arbitrary = actor.task_response_input(resumed, "delivery", ["event-task"], plain, success)
+  let _ = actor.end_turn(resumed)
+  harness.expect_bool(str.concat(id, " compaction committed"), reply_seq(compacted) > 0, true) +
+  harness.expect_str(str.concat(id, " partial"), delivery_calls(partial), "") +
+  harness.expect_bool(str.concat(id, " stale wake cannot switch or hold session"),
+    (match stale_wake { actor.Error("stale", _) -> true; _ -> false }) && current_after_wake == "delivery" && !result.is_err(paired), true) +
+  harness.expect_str(str.concat(id, " compacted"), delivery_calls(paired), "b,a") +
+  harness.expect_bool(str.concat(id, " unlocked"), result.is_err(unlocked), true) +
+  harness.expect_bool(str.concat(id, " stale session"), result.is_err(stale), true) +
+  harness.expect_str(str.concat(id, " event proof"), delivery_response(valid), "yes") +
+  harness.expect_str(str.concat(id, " wait proof across event"), delivery_response(waited), "yes") +
+  harness.expect_str(str.concat(id, " rejects another input's task ID"), delivery_response(wrong_task), "no") +
+  harness.expect_str(str.concat(id, " failed response"), delivery_response(bad), "no") +
+  harness.expect_str(str.concat(id, " unrelated input"), delivery_response(arbitrary), "no")
+}
+
+fn run_task_delivery_adapter() {
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let store = lazy_store("/test", "/repo", "delivery", ff, "adapter-")
+  let root = "tests/tmp/task-inbox-" <> str.from_int(time.monotonic_ms())
+  let id = "00000000000000000000000000000001"
+  let dir = root <> "/" <> id
+  let inbox = delivery.inbox(store, fn(_sid) { root }, fn() { "delivery" })
+  let stale_empty = match inbox { agent_types.TaskInbox(ready, _) -> ready("old") }
+  let unlocked_empty = match inbox { agent_types.TaskInbox(ready, _) -> ready("delivery") }
+  let _ = fs.mkdir_p(dir)
+  let _ = fs.write_sync(dir <> "/meta.json", "{\"call_id\":\"call\"}")
+  let _ = fs.write_sync(dir <> "/result.json", "{\"status\":\"exited\",\"exit_code\":7}")
+  let _ = fs.write_sync(dir <> "/route.json", "{\"route\":\"handed_off\"}")
+  let _ = actor.activate(store, "delivery", true)
+  let _ = delivery_append(store, "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call\",\"name\":\"bash\",\"arguments\":{}},{\"type\":\"toolCall\",\"id\":\"other\",\"name\":\"read\",\"arguments\":{}}]}")
+  let _ = delivery_append(store, "{\"role\":\"toolResult\",\"toolCallId\":\"call\",\"toolName\":\"bash\",\"content\":[]}")
+  let partial = delivery.ready(store, root, "delivery")
+  let _ = delivery_append(store, "{\"role\":\"toolResult\",\"toolCallId\":\"other\",\"toolName\":\"read\",\"content\":[]}")
+  let stale = delivery.ready(store, root, "other-session")
+  let paired = delivery.ready(store, root, "delivery")
+  let live_paired = match inbox { agent_types.TaskInbox(ready, _) -> ready("delivery") }
+  let stale_ack = match inbox { agent_types.TaskInbox(_, ack) -> ack("old", [id], "input", "response") }
+  let input = delivery_append(store, "{\"role\":\"user\",\"meta\":{\"kind\":\"taskCompletion\"},\"content\":[{\"type\":\"text\",\"text\":\"event\"}]}")
+  let bad = delivery.acknowledge(store, root, "delivery", [id], input, "uncommitted")
+  let retry = delivery.ready(store, root, "delivery")
+    let response = delivery_append(store, "{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"handled\"}]}")
+  let unbound = delivery.acknowledge(store, root, "delivery", [id], input, response)
+  let bound = delivery_append(store, "{\"role\":\"user\",\"meta\":{\"kind\":\"taskCompletion\",\"taskCompletionIds\":[\"" <> id <> "\"]},\"content\":[{\"type\":\"text\",\"text\":\"event\"}]}")
+  let confirmed = delivery_append(store, "{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":\"handled\"}]}")
+  let ok = match inbox { agent_types.TaskInbox(_, ack) -> ack("delivery", [id], bound, confirmed) }
+  let received = delivery.ready(store, root, "delivery")
+  let _ = actor.end_turn(store)
+  let _ = list.each(fn(name) { fs.remove(dir <> "/" <> name) }, ["meta.json", "route.json", "result.json", "receipt.json"])
+  let _ = fs.remove(dir)
+  let _ = fs.remove(root)
+  let report = fn(reply) { match reply {
+    result.Ok(rows) -> str.join(list.map(fn(x) { match x { delivery.Completion(id, status, suffix) -> id <> ":" <> status <> suffix } }, rows), ",")
+    result.Err(detail) -> detail
+  } }
+  let live_report = match live_paired {
+    result.Ok(rows) -> str.join(list.map(fn(x) { match x { agent_types.TaskCompletion(id, status, suffix) -> id <> ":" <> status <> suffix } }, rows), ",")
+    result.Err(detail) -> detail
+  }
+  let expected = id <> ":exited (exit 7)"
+  harness.expect_str("task inbox: maps live completion", live_report, expected) +
+  harness.expect_bool("task inbox: rejects stale receipt", result.is_err(stale_ack), true) +
+  harness.expect_bool("task inbox: requires journal lock even when empty", result.is_err(unlocked_empty), true) +
+  harness.expect_bool("task inbox: rejects stale session even without task directory", result.is_err(stale_empty), true) +
+  harness.expect_str("task delivery adapter: hides partial batch", report(partial), "") +
+  harness.expect_bool("task delivery adapter: rejects stale session", result.is_err(stale), true) +
+  harness.expect_str("task delivery adapter: exposes paired terminal", report(paired), expected) +
+  harness.expect_bool("task delivery adapter: rejects missing response", result.is_err(bad), true) +
+  harness.expect_str("task delivery adapter: retains unacknowledged event", report(retry), expected) +
+    harness.expect_bool("task delivery adapter: rejects unbound task ID", result.is_err(unbound), true) +
+  harness.expect_bool("task delivery adapter: receipt accepts durable response", result.is_err(ok), false) +
+  harness.expect_str("task delivery adapter: suppresses acknowledged event", report(received), "")
+}
+
 fn main() {
   let failures =
+    run_task_delivery_adapter() +
+    run_task_delivery_proof() +
     run_vector("tests/vectors/session/wal/interrupted-tool-batch.json", run_interrupted_batch) +
     run_vector("tests/vectors/session/resume-list-g82.json", run_resume_list) +
     run_vector("tests/vectors/session/wal/bytes.json", run_bytes) +

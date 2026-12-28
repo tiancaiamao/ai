@@ -15,6 +15,7 @@ import "ai6:tests/harness" as harness
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/option" as option
 import "tinyactor:lib/json" as json
+import "tinyactor:lib/cmp" as cmp
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/os" as os
 import "tinyactor:lib/result" as result
@@ -915,6 +916,8 @@ fn run_vector(path) {
     expect_if_list(v, path, e, "compact_calls", observation_values(observations, "compact|")) +
     expect_if_list(v, path, e, "ask_calls", observation_values(observations, "ask|")) +
     expect_if_list(v, path, e, "tool_calls", fake_agent.tool_calls(ff)) +
+    expect_if_list(v, path, e, "tool_identities",
+      list.sort(cmp.str_cmp, observation_values(observations, "tool_identity|"))) +
     expect_if_bool(v, path, e, "tool_concurrency_reached", fake_agent.tool_concurrent(ff)) +
     vec_bool(v, path, "cancel records observed", cancel_ready, true) +
         expect_if_list(v, path, e, "cancel_records", fake_agent.cancel_records(ff)) +
@@ -1213,10 +1216,10 @@ fn deps_with_failing_compact(ff, input) {
   match fake_agent.deps(ff, input) {
     types.Deps(llmS, toolE, ctxB, _, decideF, walA, traceE, nowF, idF,
       model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
-      toolSpecs, identF, lookupF, journal) ->
+      toolSpecs, identF, lookupF, journal, _) ->
       types.Deps(llmS, toolE, ctxB, failing_compact, decideF, walA, traceE, nowF, idF,
         model, system, toolNames, execCtx, budget, tokensF, ctxCC, askF, mirrorF,
-        toolSpecs, identF, lookupF, types.no_turn_journal)
+        toolSpecs, identF, lookupF, types.no_turn_journal, types.no_task_inbox())
   }
 }
 
@@ -1354,10 +1357,153 @@ fn run_archived_cap_case(path) {
     str.index_of(shard_field_label(first), "user|user|archived-") >= 0, true)
 }
 
+fn task_delivery_case(script, wanted, wantReason) {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":" <> script <> "}")
+  let ff = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) { result.Ok([types.TaskCompletion("task-1", "exited", " (exit 0)")]) },
+    fn(_sid, ids, event, response) {
+      let entries = fake_agent.wal_entries(ff)
+                  let valid = list.length(ids) == 1 && list.member("task-1", ids) && event == "entry-2" && response == "entry-3" && list.length(entries) == 3
+      let detail = "invalid receipt " <> event <> "/" <> response <> "/" <> str.from_int(list.length(entries))
+      let _ = send(fake_agent.sink(ff), types.TurnEventValue(types.ThinkingDelta(if valid { "receipt" } else { detail })))
+      result.Ok(0)
+    })
+  let deps = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
+  let pid = loop.run_turn(prompt_of(input), deps, fake_agent.sink(ff))
+  let _ = fake_agent.wait_events(ff, wanted, 3000)
+  let events = fake_agent.events(ff)
+  let _ = send(pid, types.StopAgent)
+  let wal = fake_agent.wal_entries(ff)
+  let requests = request_details(fake_agent.llm_requests(ff))
+  let injected = !null?(list.filter(fn(s) { str.index_of(s, "task-1:terminal: exited (exit 0)") >= 0 }, requests))
+  let persisted = !null?(list.filter(fn(e) { js(json.object_get(e, "meta"), "kind", "") == "taskCompletion" }, wal))
+    let marks = list.filter(fn(s) { str.index_of(s, "ThinkingDelta:receipt") == 0 || str.index_of(s, "ThinkingDelta:invalid receipt") == 0 }, list.map(event_detail, events))
+  harness.expect_bool("agent/task-completion-input: model sees committed terminal event", injected && persisted, true) +
+    harness.expect_list_str("agent/task-completion-input: receipt requires successful response with real IDs", marks, if wantReason == "done" { ["ThinkingDelta:receipt"] } else { [] }) +
+    harness.expect_bool("agent/task-completion-input: turn ended", list.member("TurnEnd(" <> wantReason <> ")", list.map(event_label, events)), true)
+}
+
+fn task_wake_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"text_delta:hi\",\"done\"]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) { result.Ok([types.TaskCompletion("wake-task", "exited", " (exit 0)")]) },
+    fn(_sid, _ids, _input, _response) { result.Ok(0) })
+  let d = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
+  let pid = loop.spawn_idle(d, fake_agent.sink(ff))
+  let _ = loop.try_task_wake(pid, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "wake-id")
+  let _ = fake_agent.wait_events(wake, 4, 3000)
+  let _ = loop.stop(pid)
+  let wal = fake_agent.wal_entries(ff)
+  let kinds = list.map(fn(e) { js(json.object_get(e, "meta"), "kind", "") }, wal)
+  harness.expect_list_str("agent/task-wake: isolated wake events", list.map(event_label, fake_agent.events(wake)),
+    ["TurnStart", "TextDelta", "TokenUsage", "TurnEnd(done)"]) +
+  harness.expect_int("agent/task-wake: no legacy events", list.length(fake_agent.events(ff)), 0) +
+  harness.expect_list_str("agent/task-wake: completion and response only", kinds, ["taskCompletion", ""])
+}
+
+fn task_wake_empty_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"text_delta:hi\",\"done\"]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let actor = loop.spawn_idle(fake_agent.deps(ff, input), fake_agent.sink(ff))
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "empty-id")
+  let accepted = loop.try_prompt_if_idle(actor, prompt_of(input))
+  let _ = fake_agent.wait_events(ff, 4, 3000)
+  let _ = loop.stop(actor)
+  harness.expect_bool("agent/task-wake: empty inbox leaves prompt slot free", accepted, true) +
+  harness.expect_int("agent/task-wake: empty inbox emits no events", list.length(fake_agent.events(wake)), 0) +
+  harness.expect_int("agent/task-wake: empty inbox writes no WAL", list.length(fake_agent.wal_entries(ff)), 2)
+}
+
+fn task_wake_failure_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[\"start\",\"error:transport|broken\"]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) { result.Ok([types.TaskCompletion("wake-task", "exited", "")]) },
+    fn(_sid, _ids, _input, _response) {
+      let _ = send(fake_agent.sink(wake), types.TurnEventValue(types.ThinkingDelta("unexpected receipt")))
+      result.Ok(0)
+    })
+  let actor = loop.spawn_idle(types.with_task_inbox(fake_agent.deps(ff, input), inbox), fake_agent.sink(ff))
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "failed-id")
+  let _ = fake_agent.wait_events(wake, 3, 3000)
+    // 外层发送 TurnEnd 后再回答消息快照请求；快照相当于本轮结束屏障。
+  let _ = loop.messages_snapshot(actor)
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "duplicate-hint")
+  let _ = loop.messages_snapshot(actor)
+  let _ = loop.stop(actor)
+  harness.expect_list_str("agent/task-wake: failed response does not acknowledge or retry",
+    list.map(event_label, fake_agent.events(wake)), ["TurnStart", "Error", "TurnEnd(error)"]) +
+  harness.expect_int("agent/task-wake: failed response issues one request", list.length(fake_agent.llm_requests(ff)), 1)
+}
+
+fn task_wake_isolation_case() {
+  let input = json.parse("{\"prompt\":\"hello\",\"llm_script\":[[\"start\",\"text_delta:before\",\"gate\",\"text_delta:after\",\"done\"],[\"start\",\"text_delta:user\",\"done\"]]}")
+  let ff = fake_agent.new(input)
+  let wake = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(sid) {
+    if sid == "wake-sid" { result.Ok([types.TaskCompletion("wake-task", "exited", "")]) }
+    else { result.Ok(nil) }
+  }, fn(_sid, _ids, _input, _response) { result.Ok(0) })
+  let actor = loop.spawn_idle(types.with_task_inbox(fake_agent.deps(ff, input), inbox), fake_agent.sink(ff))
+  let _ = loop.try_task_wake(actor, "wake-sid", fn(_, _) { fake_agent.sink(wake) }, "wake-id")
+  let started = fake_agent.wait_events(wake, 2, 3000)
+  let _ = loop.cancel(actor)
+  let _ = loop.steer(actor, prompt_of(input))
+  let busy = !loop.try_prompt_if_idle(actor, prompt_of(input))
+  let legacy_before = fake_agent.events(ff)
+  let _ = fake_agent.release_stream(ff)
+  let finished = fake_agent.wait_events(wake, 5, 3000)
+  let user_finished = fake_agent.wait_events(ff, 4, 3000)
+  let _ = loop.stop(actor)
+  harness.expect_bool("agent/task-wake: pending prompt does not interrupt wake", started && busy && finished, true) +
+  harness.expect_list_str("agent/task-wake: wake ignores legacy cancel", turn_end_reasons(fake_agent.events(wake)), ["done"]) +
+  harness.expect_bool("agent/task-wake: user starts after wake ends", null?(legacy_before) && user_finished, true) +
+  harness.expect_list_str("agent/task-wake: queued prompt completes separately", turn_end_reasons(fake_agent.events(ff)), ["done"])
+}
+
+fn task_wait_claim_case(script, reject_result, want_receipt) {
+  let input = json.parse("{\"prompt\":\"hello\",\"known_tools\":[\"task_wait\"],\"tools\":[{\"name\":\"task_wait\",\"ok\":true,\"output\":\"terminal from wait\",\"terminal_task_id\":\"task-1\"}],\"expected_concurrency\":1,\"release_order\":[0],\"reject_tool_result\":" <> (if reject_result { "true" } else { "false" }) <> ",\"llm_script\":[[\"start\",\"tool_call_delta:w1|task_wait|{}\",\"done\"]," <> script <> "]}")
+  let ff = fake_agent.new(input)
+  let inbox = types.TaskInbox(fn(_sid) {
+    if list.length(fake_agent.llm_requests(ff)) == 0 { result.Ok(nil) }
+    else { result.Ok([types.TaskCompletion("task-1", "exited", "")]) }
+  }, fn(_sid, ids, entry, response) {
+    let valid = list.length(ids) == 1 && list.member("task-1", ids) && entry == "entry-3" && response == "entry-4"
+    let _ = send(fake_agent.sink(ff), types.TurnEventValue(types.ThinkingDelta(if valid { "wait receipt" } else { "wrong receipt" })))
+    result.Ok(0)
+  })
+  let d = types.with_task_inbox(fake_agent.deps(ff, input), inbox)
+  let actor = loop.run_turn(prompt_of(input), d, fake_agent.sink(ff))
+  let wanted = if reject_result { 4 } else if want_receipt { 8 } else { 6 }
+  let _ = fake_agent.wait_events(ff, wanted, 3000)
+  let _ = loop.messages_snapshot(actor)
+  let _ = loop.stop(actor)
+  let requests = request_details(fake_agent.llm_requests(ff))
+  let events = list.map(event_detail, fake_agent.events(ff))
+  let wal = fake_agent.wal_entries(ff)
+  let wait_inputs = list.filter(fn(e) {
+    let meta = json.object_get(e, "meta")
+    if !json.is_object(meta) { false } else {
+      let ids = json.object_get(meta, "taskCompletionIds")
+      js(e, "toolName", "") == "task_wait" && json.is_array(ids) && list.member("task-1", strings(ids))
+    }
+  }, wal)
+  harness.expect_bool("agent/task-wait: binds successful wait in WAL", !null?(wait_inputs), !reject_result) +
+    harness.expect_bool("agent/task-wait: no duplicate unsolicited notification", null?(list.filter(fn(text) { str.index_of(text, "task-1:terminal:") >= 0 }, requests)), true) +
+    harness.expect_bool("agent/task-wait: receipt belongs to the wait and successful response", list.member("ThinkingDelta:wait receipt", events), want_receipt) +
+    harness.expect_bool("agent/task-wait: no receipt for another input", list.member("ThinkingDelta:wrong receipt", events), false)
+}
+
 fn main() {
-
-
   let failures =
+    task_wait_claim_case("[\"start\",\"text_delta:hi\",\"done\"]", false, true) +
+    task_wait_claim_case("[\"start\",\"error:transport|broken\"]", false, false) +
+    task_wait_claim_case("[]", true, false) +
+    task_wake_case() + task_wake_empty_case() + task_wake_failure_case() + task_wake_isolation_case() +
+    task_delivery_case("[\"start\",\"text_delta:hi\",\"done\"]", 5, "done") +
+    task_delivery_case("[\"start\",\"error:transport|broken\"]", 3, "error") +
     run_vector("tests/vectors/agent/text-only.json") +
     run_vector("tests/vectors/agent/tool-loop.json") +
     run_vector("tests/vectors/agent/tool-call-fragments.json") +

@@ -25,23 +25,28 @@ import (
 // Close, which is what a long-lived serve process needs (clients may attach
 // and detach at any time).
 type Hub struct {
-	mu         sync.Mutex
-	closed     bool
-	conns      []Conn
-	routes     map[int64]route
-	activeLoad *loadRoute
-	nextID     int64
-	incoming   chan inbound
-	done       chan struct{}
+	mu           sync.Mutex
+	closed       bool
+	conns        []Conn
+	routes       map[int64]route
+	activeLoad   *loadRoute
+	activePrompt int64
+	wakePeers    map[int]bool
+	nextID       int64
+	incoming     chan inbound
+	done         chan struct{}
 }
 
 // route remembers, for a hub-assigned id, which conn to answer on and what the
 // client's original id was.
 type route struct {
-	connIdx int
-	origID  []byte
-	load    bool
-	aborted bool
+	connIdx    int
+	origID     []byte
+	load       bool
+	aborted    bool
+	prompt     bool
+	wakeOptIn  bool
+	initialize bool
 }
 
 type loadRoute struct {
@@ -60,9 +65,10 @@ type inbound struct {
 // NewHub returns an empty hub ready to accept peers via AddConn.
 func NewHub() *Hub {
 	return &Hub{
-		routes:   make(map[int64]route),
-		incoming: make(chan inbound),
-		done:     make(chan struct{}),
+		routes:    make(map[int64]route),
+		wakePeers: make(map[int]bool),
+		incoming:  make(chan inbound),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -104,7 +110,8 @@ func (h *Hub) readLoop(idx int, c Conn) {
 			}
 			h.nextID++
 			uid := h.nextID
-			h.routes[uid] = route{connIdx: idx, origID: origID, load: load}
+			method := requestMethod(msg)
+			h.routes[uid] = route{connIdx: idx, origID: origID, load: load, prompt: method == "session/prompt", initialize: method == "initialize", wakeOptIn: wantsWake(msg)}
 
 			h.mu.Unlock()
 
@@ -124,19 +131,39 @@ func (h *Hub) readLoop(idx int, c Conn) {
 // ReadMessage implements Conn. It blocks until the next peer message is
 // available, returning io.EOF once the hub is closed.
 func (h *Hub) ReadMessage() ([]byte, error) {
-	select {
-	case ib := <-h.incoming:
-		if uid, ok := requestID(ib.msg); ok && requestMethod(ib.msg) == "session/load" {
+	for {
+		select {
+		case ib := <-h.incoming:
+			method := requestMethod(ib.msg)
 			h.mu.Lock()
-			if rt, exists := h.routes[uid]; exists {
-				h.activeLoad = &loadRoute{uid: uid, connIdx: rt.connIdx, aborted: rt.aborted}
+			if uid, ok := requestID(ib.msg); ok {
+				if rt, exists := h.routes[uid]; exists {
+					if method == "session/load" {
+						h.activeLoad = &loadRoute{uid: uid, connIdx: rt.connIdx, aborted: rt.aborted}
+					}
+					if rt.prompt && h.activePrompt == 0 {
+						h.activePrompt = uid
+					}
+				}
+			}
+			if method == "session/cancel" {
+				rt, ok := h.routes[h.activePrompt]
+				if !ok || rt.connIdx != ib.connIdx {
+					h.mu.Unlock()
+					continue
+				}
+				msg, err := addHubPromptID(ib.msg, h.activePrompt)
+				h.mu.Unlock()
+				if err != nil {
+					continue
+				}
+				return msg, nil
 			}
 			h.mu.Unlock()
+			return ib.msg, nil
+		case <-h.done:
+			return nil, io.EOF
 		}
-		return ib.msg, nil
-
-	case <-h.done:
-		return nil, io.EOF
 	}
 }
 
@@ -185,7 +212,11 @@ func (h *Hub) routeUpdate(msg []byte) error {
 		return nil
 	}
 	h.mu.Unlock()
-	h.broadcast(msg)
+	if isWakeUpdate(msg) {
+		h.broadcastWake(msg)
+	} else {
+		h.broadcast(msg)
+	}
 	return nil
 }
 
@@ -202,6 +233,12 @@ func (h *Hub) routeResponse(msg []byte, id []byte) error {
 	rt, ok := h.routes[uid]
 	if ok {
 		delete(h.routes, uid)
+		if h.activePrompt == uid {
+			h.activePrompt = 0
+		}
+		if rt.initialize && !responseHasError(msg) {
+			h.wakePeers[rt.connIdx] = rt.wakeOptIn
+		}
 	}
 	var c Conn
 	var replay [][]byte
@@ -266,9 +303,13 @@ func (h *Hub) removeConn(idx int) {
 	h.mu.Lock()
 	if idx < len(h.conns) {
 		h.conns[idx] = nil
+		delete(h.wakePeers, idx)
 	}
 	for uid, rt := range h.routes {
 		if rt.connIdx == idx {
+			if h.activePrompt == uid {
+				h.activePrompt = 0
+			}
 			if rt.load {
 				rt.aborted = true
 				h.routes[uid] = rt
@@ -383,4 +424,54 @@ func rewriteID(msg []byte, v any) ([]byte, error) {
 	}
 	m["id"] = raw
 	return json.Marshal(m)
+}
+
+// SupportsWakeRouting reports that wake events are filtered per negotiated peer.
+func (h *Hub) SupportsWakeRouting() bool { return true }
+
+func wantsWake(msg []byte) bool {
+	var m struct {
+		Params struct {
+			Meta struct {
+				TurnCorrelation bool `json:"turn_correlation"`
+			} `json:"_meta"`
+		} `json:"params"`
+	}
+	return json.Unmarshal(msg, &m) == nil && m.Params.Meta.TurnCorrelation
+}
+func isWakeUpdate(msg []byte) bool {
+	var m struct {
+		Params struct {
+			Update struct {
+				Kind string `json:"sessionUpdate"`
+			} `json:"update"`
+		} `json:"params"`
+	}
+	return json.Unmarshal(msg, &m) == nil && m.Params.Update.Kind == "_task_wake_end"
+}
+func addHubPromptID(msg []byte, id int64) ([]byte, error) {
+	m, err := parseObject(msg)
+	if err != nil {
+		return nil, err
+	}
+	m["_hub_prompt_id"], err = json.Marshal(id)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(m)
+}
+func (h *Hub) broadcastWake(msg []byte) {
+	h.mu.Lock()
+	var peers []Conn
+	for i, c := range h.conns {
+		if c != nil && h.wakePeers[i] {
+			peers = append(peers, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range peers {
+		if err := c.WriteMessage(msg); err != nil {
+			slog.Debug("[Hub] wake write failed", "error", err)
+		}
+	}
 }

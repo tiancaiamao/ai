@@ -1,0 +1,117 @@
+import "ai6:modules/tools/task_launch" as tasks
+import "ai6:tests/harness" as harness
+import "tinyactor:lib/fs" as fs
+import "tinyactor:lib/json" as json
+import "tinyactor:lib/list" as list
+import "tinyactor:lib/result" as result
+import "tinyactor:lib/str" as str
+import "tinyactor:lib/time" as time
+
+const FIRST = "00000000000000000000000000000001"
+const SECOND = "00000000000000000000000000000002"
+const THIRD = "00000000000000000000000000000003"
+const FOURTH = "00000000000000000000000000000004"
+const FIFTH = "00000000000000000000000000000005"
+
+fn ok(reply) { match reply { result.Ok(_) -> true; result.Err(_) -> false } }
+fn rejected(outcome, expected) {
+  match outcome { tasks.StartRejected(id, _) -> id == expected; _ -> false }
+}
+fn acknowledged(outcome, expected) {
+  match outcome { tasks.Started(id) -> id == expected; _ -> false }
+}
+fn clean(dir) {
+  let _ = fs.remove(dir <> "/claimed")
+  let _ = fs.remove(dir <> "/revoked")
+  let _ = fs.remove(dir <> "/meta.json")
+  let _ = fs.remove(dir <> "/result.json")
+  let _ = fs.remove(dir <> "/route.lock")
+  fs.remove(dir)
+}
+fn fill(root, n) {
+  if n >= 10 { true } else {
+    let dir = root <> "/1111111111111111111111111111111" <> str.from_int(n)
+    ok(tasks.reserve_task_dir(dir)) && ok(fs.write_sync(dir <> "/claimed", "")) && fill(root, n + 1)
+  }
+}
+fn clean_fill(root, n) {
+  if n >= 10 { 0 } else {
+    let _ = clean(root <> "/1111111111111111111111111111111" <> str.from_int(n))
+    clean_fill(root, n + 1)
+  }
+}
+fn start_failure(dir) {
+  match tasks.read_result(dir) { result.Ok(tasks.Recorded("start_failed", _)) -> true; _ -> false }
+}
+
+fn competing_launches(root) {
+  let caller = self()
+  let _ = spawn(fn {
+    let first = tasks.start_task(root, FIRST, "parallel-1", 0, 2000, fn(dir) {
+      let _ = send(caller, true)
+      let _ = spawn(fn { let _ = time.sleep(100); tasks.claim(dir) })
+      result.Ok(0)
+    })
+    send(caller, acknowledged(first, FIRST))
+  })
+  let ready = receive { value -> value }
+  let second = if ready {
+    tasks.start_task(root, SECOND, "parallel-2", 0, 100, fn(dir) {
+      match fs.list_dir(root <> "/" <> FIRST) {
+        result.Err(e) -> result.Err(e)
+        result.Ok(names) -> if list.member("claimed", names) { tasks.claim(dir) }
+          else { result.Err("parallel launcher entered before claim") }
+      }
+    })
+  } else { tasks.StartRejected("", "fixture did not start") }
+  let first = receive { value -> value }
+  let _ = clean(root <> "/" <> FIRST)
+  let _ = clean(root <> "/" <> SECOND)
+  ready && first && acknowledged(second, SECOND)
+}
+
+fn main() {
+  let root = "/tmp/ai6-task-start-" <> str.from_int(time.now_ms()) <> "-" <> str.from_int(time.monotonic_ms())
+  let first = tasks.start_task(root, FIRST, "call-1", 600000, 50, fn(dir) {
+    match json.try_load(dir <> "/meta.json") {
+      result.Err(e) -> result.Err(e)
+      result.Ok(meta) -> if json.string_value(json.object_get(meta, "call_id")) != "call-1" ||
+        !json.is_string(json.object_get(meta, "launched_at")) || !json.is_string(json.object_get(meta, "deadline")) {
+        result.Err("missing durable metadata")
+      } else { tasks.claim(dir) }
+    }
+  })
+  let fail = tasks.start_task(root, SECOND, "call-2", 0, 50, fn(_) { result.Err("failed fixture") })
+  let delayed = tasks.start_task(root, THIRD, "call-3", 0, 50, fn(_) { result.Ok(0) })
+  let claimed = tasks.start_task(root, FOURTH, "call-4", 0, 50, fn(dir) {
+    if ok(tasks.claim(dir)) { result.Err("ambiguous start") } else { result.Err("cannot claim fixture") }
+  })
+  let ambiguous = tasks.start_task(root, FIFTH, "call-5", 0, 50, fn(dir) {
+    let _ = fs.remove(dir <> "/launch")
+    result.Err("permit missing")
+  })
+  let retained = match ambiguous { tasks.StartUnknown(id, _) -> id == FIFTH; _ -> false }
+  let recorded = start_failure(root <> "/" <> SECOND) && start_failure(root <> "/" <> THIRD)
+  let revoked = !ok(tasks.claim(root <> "/" <> SECOND)) && !ok(tasks.claim(root <> "/" <> THIRD))
+  let _ = clean(root <> "/" <> FIRST)
+  let _ = clean(root <> "/" <> SECOND)
+  let _ = clean(root <> "/" <> THIRD)
+  let _ = clean(root <> "/" <> FOURTH)
+  let _ = clean(root <> "/" <> FIFTH)
+  let parallel = competing_launches(root)
+  let full = fill(root, 0)
+  let overflow = tasks.start_task(root, FIRST, "call-5", 0, 50, fn(_) {
+    fs.write_sync(root <> "/unexpected", "")
+  })
+  let not_spawned = fs.remove(root <> "/unexpected")
+  let _ = clean_fill(root, 0)
+  let _ = fs.remove(root <> "/.registry.lock")
+  let _ = fs.remove(root)
+  harness.finish("task start",
+    harness.expect_bool("startup sees persisted metadata and requires claim", acknowledged(first, FIRST), true) +
+    harness.expect_bool("startup failure and timeout revoke late claims", rejected(fail, SECOND) && rejected(delayed, THIRD) && revoked && recorded, true) +
+    harness.expect_bool("claim wins despite launcher error", acknowledged(claimed, FOURTH), true) +
+    harness.expect_bool("unconfirmed revocation reports the original ID as unknown", retained, true) +
+    harness.expect_bool("competing launch leaves worker claim schedulable", parallel, true) +
+    harness.expect_bool("capacity rejection occurs before spawn", full && rejected(overflow, "") && !ok(not_spawned), true))
+}

@@ -44,6 +44,43 @@ type Tool interface {
 
 type toolExecutionAgentContextKey struct{}
 type toolExecutionCallIDKey struct{}
+type toolExecutionSessionDirKey struct{}
+type taskWaitDeliveryKey struct{}
+type taskWaitBlockedKey struct{}
+
+// WithTaskWaitBlocked observes an actual wait, not a snapshot or an immediate result.
+func WithTaskWaitBlocked(ctx context.Context, blocked func()) context.Context {
+	return context.WithValue(ctx, taskWaitBlockedKey{}, blocked)
+}
+
+func MarkTaskWaitBlocked(ctx context.Context) {
+	if blocked, ok := ctx.Value(taskWaitBlockedKey{}).(func()); ok {
+		blocked()
+	}
+}
+
+// WithTaskWaitDelivery binds blocking wait results to the active turn.
+func WithTaskWaitDelivery(ctx context.Context, deliver func(callID, taskID string)) context.Context {
+	return context.WithValue(ctx, taskWaitDeliveryKey{}, deliver)
+}
+
+// DeliverTaskWait reports a terminal outcome returned by a blocking wait.
+func DeliverTaskWait(ctx context.Context, taskID string) {
+	if deliver, ok := ctx.Value(taskWaitDeliveryKey{}).(func(string, string)); ok {
+		deliver(ToolExecutionCallID(ctx), taskID)
+	}
+}
+
+// WithToolExecutionSessionDir binds tools to the journal of the active turn.
+func WithToolExecutionSessionDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, toolExecutionSessionDirKey{}, dir)
+}
+
+// ToolExecutionSessionDir returns the persisted turn's directory, if any.
+func ToolExecutionSessionDir(ctx context.Context) string {
+	dir, _ := ctx.Value(toolExecutionSessionDirKey{}).(string)
+	return dir
+}
 
 // WithToolExecutionAgentContext stores the current loop AgentContext in ctx so
 // tools can mutate the active turn state instead of stale outer pointers.
@@ -104,16 +141,15 @@ func (c *AgentContext) AddMessage(message AgentMessage) {
 	c.AddRecentMessage(message)
 }
 
-// EstimateToolsTokens estimates token count for all registered tool schemas.
-// Delegates to the package-level EstimateToolsTokens function.
+// EstimateToolsTokens estimates the token count of schemas sent to the model.
 func (c *AgentContext) EstimateToolsTokens() int {
-	return EstimateToolsTokens(c.Tools)
+	return EstimateToolsTokens(c.ModelTools())
 }
 
 // EstimateTokens estimates total token usage for the current context.
 // Delegates to the package-level EstimateTokens function.
 func (c *AgentContext) EstimateTokens() int {
-	return EstimateTokens(c.SystemPrompt, c.Tools, c.RecentMessages)
+	return EstimateTokens(c.SystemPrompt, c.ModelTools(), c.RecentMessages)
 }
 
 // EstimateTokenPercent returns token usage as a fraction of the limit.
@@ -181,6 +217,20 @@ func (c *AgentContext) IsToolAllowed(name string) bool {
 		return true
 	}
 	return c.allowedTools[name]
+}
+
+// ModelTools filters the registry in place order without changing the registry.
+func (c *AgentContext) ModelTools() []Tool {
+	if c.allowedTools == nil {
+		return c.Tools
+	}
+	var allowed []Tool
+	for _, tool := range c.Tools {
+		if tool != nil && c.IsToolAllowed(tool.Name()) {
+			allowed = append(allowed, tool)
+		}
+	}
+	return allowed
 }
 
 // GetAllowedTools returns the list of allowed tool names.

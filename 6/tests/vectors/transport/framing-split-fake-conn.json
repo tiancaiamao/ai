@@ -8,8 +8,8 @@
     "chunks": ["{\"jsonrpc\":\"2.0\",\"id\":1,", "\"method\":\"initialize\",\"params\":{}}\n"]
   },
   "expect": {
-        "writes": 1,
-    "frame": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}},\"protocolVersion\":1}}\n",
+    "writes": 1,
+    "frame": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"_meta\":{\"turn_correlation\":true},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"embeddedContext\":true}},\"protocolVersion\":1}}\n",
     "bytes_equal": true
   }
 }

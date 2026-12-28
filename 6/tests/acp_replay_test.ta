@@ -302,7 +302,7 @@ fn run_stop_reason_set(path) {
 
 fn fake_deps() {
   agent_types.Deps(
-  fn(_req, _target) { 0 }, fn(_a, _b, _c) { 0 }, fn(_a, _b) { nil },
+    fn(_req, _target) { 0 }, fn(_sid, _call, _a, _b, _c) { 0 }, fn(_a, _b) { nil },
   fn(_a, _b) { nil }, fn(_a) { 0 }, fn(_a) { 0 }, fn(_a) { 0 },
   fn() { "ts" }, fn() { "id" },
   config.Model("m1", "p1", "url1", "api", 100, 10, false, nil, ""),
@@ -311,7 +311,7 @@ fn fake_deps() {
   tools.EnvView(fn() { tools.EnvTable(nil, nil) }), nil),
   ctx_types.BudgetCfg(0, 0, 0, 0, 0, 0, 0, 0), fn(_a) { 0 }, fn() { 0 }, fn() { true },
   fn(_a, _b) { 0 }, nil,
-  fn() { agent_types.RuntimeIdentity("", "", "", "") }, fn() { "" }, agent_types.no_turn_journal)
+  fn() { agent_types.RuntimeIdentity("", "", "", "") }, fn() { "" }, agent_types.no_turn_journal, agent_types.no_task_inbox())
 }
 
 fn fake_cfg() {
@@ -407,16 +407,6 @@ fn run_serve_model_vector() {
 }
 
 // P1-2：假 wrapper 模拟 serve --model 已应用后的活跃 deps；acp_runtime 必须取它。
-fn fake_model_wrapper(adeps) {
-  receive {
-    deps.SetAgentModel(model, _) -> fake_model_wrapper(deps.with_model(adeps, model))
-    deps.AgentDepsAsk(reply) -> {
-      let _ = send(reply, adeps)
-      fake_model_wrapper(adeps)
-    }
-  }
-}
-
 fn run_serve_model_l1(path) {
   let v = harness.load_vector(path)
   let id = js_str(v, "id")
@@ -424,7 +414,7 @@ fn run_serve_model_l1(path) {
   let expect = json.object_get(v, "expect")
   let ff = fake_agent.new(input)
   let adeps = fake_agent.deps(ff, input)
-  let wrapper = spawn(fn { fake_model_wrapper(adeps) })
+  let wrapper = deps.wrapper_start(adeps, deps.api_key_holder_new(""), deps.with_model)
   // 只有 agent / cfg 参与这条装配链；其它字段用 nil 占位，避免真实 IO。
   let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", adeps, fake_cfg(),
   nil, "", nil, nil)
@@ -471,7 +461,7 @@ fn run_serve_model_flag_sync() {
   let input = json.object_get(v, "input")
   let ff = fake_agent.new(input)
   let adeps = fake_agent.deps(ff, input)
-  let wrapper = spawn(fn { fake_model_wrapper(adeps) })
+  let wrapper = deps.wrapper_start(adeps, deps.api_key_holder_new(""), deps.with_model)
   let recorder = spawn(fn { cmd_side_recorder_loop("") })
   let unused1 = fn(_a) { result.Err("unused") }
   let cmds = commands.Deps(
@@ -492,8 +482,7 @@ fn run_serve_model_flag_sync() {
     result.Err(msg) -> e_str(id, "apply error", msg, "")
   }
   // wrapper 侧：活跃 deps 的 model 已切换
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let current = receive { m -> m }
+  let current = deps.agent_deps_of_pid(wrapper)
   let f2 = e_str(id, "wrapper model id", match deps.model_of(current) {
     config.Model(mid, _, _, _, _, _, _, _, _) -> mid
   }, "m2")

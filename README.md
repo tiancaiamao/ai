@@ -169,6 +169,12 @@ Config file: `~/.ai/config.json`
 | `change_workspace` | Change working directory |
 | `find_skill` | Search and discover available skills |
 
+Go and TinyActor enable [session-owned shell tasks](pkg/tasks/README.md) by
+default. A command can outlive the 120-second foreground wait when the role
+permits `bash`, `task_wait`, and `task_kill`; an active session can receive its
+completion without a new prompt. An explicit `timeout` remains a hard
+execution limit, not a request to hand off.
+
 ## Skills System
 
 Skills are Markdown files (with optional YAML frontmatter) loaded from:

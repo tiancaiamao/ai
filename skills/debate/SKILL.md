@@ -86,7 +86,7 @@ Append your R${round} rebuttal to: $DEBATE_FILE
 Ground every claim in specific code.
 ```
 
-每轮顺序：Proposer `ai send --wait` → Opposer `ai send --wait`，交替执行。
+每轮顺序：Proposer `ai send --wait` → Opposer `ai send --wait`，交替执行。若 `bash` 交接了客户端，先按 `subagent` 技能等待原 task，不要重发同一轮的 prompt。
 
 ```bash
 # 完整示例：每轮发送

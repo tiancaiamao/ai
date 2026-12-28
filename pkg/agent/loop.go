@@ -51,6 +51,8 @@ type LoopConfig struct {
 	GetSessionID func() string
 	// GetSessionJournal binds persistence once per turn. A nil callback is for in-memory loops.
 	GetSessionJournal func() SessionJournal
+	// TaskCompletions enables the experimental managed-shell inbox.
+	TaskCompletions bool
 	// RunID is the run ID assigned by the parent ai serve process.
 	// Empty when running standalone (ai acp without ai serve).
 	RunID string
@@ -203,6 +205,7 @@ func RunLoop(
 			Tools:          agentCtx.Tools,
 			AgentState:     agentCtx.AgentState,
 		}
+		currentCtx.SetAllowedTools(agentCtx.GetAllowedTools())
 
 		stream.Push(NewAgentStartEvent())
 		stream.Push(NewTurnStartEvent())
@@ -251,6 +254,13 @@ func runInnerLoop(
 			return
 		}
 
+		taskClaims, err := state.appendTaskCompletions()
+		if err != nil {
+			stream.Push(NewErrorEvent(fmt.Errorf("prepare task completions: %w", err)))
+			state.end()
+			return
+		}
+
 		// Run BeforeModel hooks: fan-out, inject additional messages before LLM call.
 		config.Hooks.RunBeforeModel(HookContext{
 			Ctx:      ctx,
@@ -259,7 +269,7 @@ func runInnerLoop(
 		}, agentCtx.RecentMessages)
 
 		// Stream assistant response with retry logic.
-		msg, err := streamAssistantResponseWithRetry(ctx, agentCtx, config, stream)
+		msg, err := streamAssistantResponseWithRetry(state.withOutstandingTasks(ctx), agentCtx, config, stream)
 		if err != nil {
 			if llm.IsContextLengthExceeded(err) && config.Compactor != nil && state.compactionRecs < maxCompactionRecoveries {
 				_, recoveryErr := state.performCompaction(ctx, "context_limit_recovery", false, true, true)
@@ -296,9 +306,14 @@ func runInnerLoop(
 			ensureBatchCallIDs(msg)
 			guardResult = state.checkToolLoopGuard(msg)
 		}
-		if !state.persistMessage(*msg) {
+		responseID, err := journalEntry(journal, *msg)
+		if err != nil {
+			stream.Push(NewErrorEvent(err))
 			state.endPersistenceFailure()
 			return
+		}
+		if err := state.acknowledgeTaskCompletions(ctx, taskClaims, responseID, msg); err != nil {
+			stream.Push(NewErrorEvent(fmt.Errorf("record task completion receipt: %w", err)))
 		}
 		if config.GetSessionJournal != nil {
 			stream.Push(NewMessageEndEvent(*msg))
