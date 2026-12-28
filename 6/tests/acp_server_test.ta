@@ -256,7 +256,7 @@ fn fixture_routed(busy_mode, bound) {
     "sess-1"
   }
   let models = fn() { [acp.ModelSpec("m1", "Model 1", ""), acp.ModelSpec("m2", "Model 2", "")] }
-  let commands = fn() { [acp.Command("help", "Show help"), acp.Command("set", "Set option")] }
+  let commands = fn() { if bound { [acp.Command("help", "Show help"), acp.Command("set", "Set option"), acp.Command("abort", "Abort")] } else { [acp.Command("help", "Show help"), acp.Command("set", "Set option")] } }
   let has_session = fn(sid) { sid == "sess-1" || sid == "sess-old" }
   let hydrate = fn(sid, _sink) {
     let _ = send(rec, RecordCall("hydrate", sid))
@@ -659,6 +659,51 @@ fn run_queue() {
   f1 + f2 + f3 + f4 + f5
 }
 
+// 跨连接 steer 优先于 follow-up，且 cancel 仍仅限当前 owner。
+fn routed_feed(fx, source, line) {
+  match fx { Fixture(_, _, pid) -> { let _ = send(pid, transport_conn.RoutedLine(source, line)); 0 } }
+}
+
+fn run_cross_connection_steer() {
+  let id = "acp/cross-connection-steer"
+  let fx = fixture_routed("steer", true)
+  new_session(fx, 0)
+  routed_feed(fx, 1, prompt_line(2, "sess-1", "first"))
+  let _ = msgs(fx, 3)
+  routed_feed(fx, 2, prompt_line_behavior(3, "sess-1", "queued", "followUp"))
+  let _ = msgs(fx, 4)
+  routed_feed(fx, 2, notify("session/cancel", empty_obj()))
+  let _ = recv_after(30)
+  let f1 = harness.expect_bool(lab(id, "foreign cancel ignored"), list.member("cancel:", calls_now(fx)), false)
+  routed_feed(fx, 2, prompt_line_behavior(4, "sess-1", "redirect", "steer"))
+  let _ = msgs(fx, 5)
+  let f2 = harness.expect_bool(lab(id, "steer cancels"), list.member("cancel:", calls_now(fx)), true)
+  let _ = send(option.unwrap(agent_now(fx)), Emit([types.TurnEnd("cancelled")]))
+  let first = msgs(fx, 7)
+  let f3 = harness.expect_bool(lab(id, "first response and redirect first"),
+    list.member(2, resp_ids(first)) && list.member("start_turn:redirect", calls_now(fx)), true)
+  let _ = send(option.unwrap(agent_now(fx)), Emit([types.TurnEnd("done")]))
+  let second = msgs(fx, 9)
+  let f4 = harness.expect_bool(lab(id, "redirect response and follow-up starts"),
+    list.member(4, resp_ids(second)) && list.member("start_turn:queued", calls_now(fx)), true)
+  let _ = send(option.unwrap(agent_now(fx)), Emit([types.TurnEnd("done")]))
+  let third = msgs(fx, 11)
+  let f5 = harness.expect_bool(lab(id, "follow-up response"), list.member(3, resp_ids(third)), true)
+  f1 + f2 + f3 + f4 + f5
+}
+
+fn run_cross_connection_abort() {
+  let id = "acp/cross-connection-abort"
+  let fx = fixture_routed("steer", true)
+  new_session(fx, 0)
+  routed_feed(fx, 1, prompt_line(2, "sess-1", "first"))
+  let _ = msgs(fx, 3)
+  routed_feed(fx, 2, prompt_line(3, "sess-1", "/abort"))
+  let got = msgs(fx, 5)
+  harness.expect_bool(lab(id, "abort cancels and replies"),
+    list.member("cancel:", calls_now(fx)) && list.member(3, resp_ids(got)), true)
+}
+
 fn run_streaming_behavior() {
   let id = "acp/streaming-behavior"
   let fx = fixture()
@@ -679,9 +724,9 @@ fn run_streaming_behavior() {
       "invalid streamingBehavior: bogus", true)
   feed(fx, prompt_line_behavior(5, "sess-1", "steer-now", "steer"))
   let steered = msgs(fx, 6)
-  let f3 = harness.expect_bool(lab(id, "steer cancel + enqueue"),
+  let f3 = harness.expect_bool(lab(id, "steer cancel + deferred launch"),
         list.member("cancel:", calls_now(fx)) &&
-    list.member("agent_enqueue:steer-now:steer", calls_now(fx)) &&
+    !list.member("agent_enqueue:steer-now:steer", calls_now(fx)) &&
     list.length(steered) == 6, true)
   let fx2 = fixture_with("reject")
   new_session(fx2, 0)
@@ -814,7 +859,7 @@ fn run_wake_negotiation() {
 }
 
 pub fn run_all() {
-  run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
+  run_cross_connection_steer() + run_cross_connection_abort() + run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }

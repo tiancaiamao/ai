@@ -22,6 +22,8 @@ const (
 	traceFlushEvery  = 256
 	traceFlushWindow = 1 * time.Second
 	traceFlushTick   = 200 * time.Millisecond
+	// eventDataQueueLimit bounds overflow data events; terminal events are retained.
+	eventDataQueueLimit = 256
 
 	// eventDrainTimeout bounds how long processPrompt waits for the loop to
 	// finish pushing its tail events after the run's ctx was canceled
@@ -75,6 +77,12 @@ type Agent struct {
 	context       *agentctx.AgentContext
 	ctxMu         sync.RWMutex // Protects context.RecentMessages access
 	eventChan     chan AgentEvent
+	eventMu       sync.Mutex
+	eventQueue    []queuedEvent
+	eventStop     chan struct{}
+	eventStopped  bool
+	eventRunning  bool
+	eventDone     chan struct{}
 	currentStream *llm.EventStream[AgentEvent, []agentctx.AgentMessage]
 	streamMu      sync.RWMutex
 	// 	ctx             context.Context
@@ -136,6 +144,7 @@ func NewAgentFromConfigWithContext(model llm.Model, apiKey string, agentCtx *age
 		systemPrompt:  agentCtx.SystemPrompt,
 		context:       agentCtx,
 		eventChan:     make(chan AgentEvent, 100),
+		eventStop:     make(chan struct{}),
 		followUpQueue: make(chan string, 100),
 		runLoopFn:     RunLoop,
 		traceBuf:      traceBuf,
@@ -492,9 +501,34 @@ func (a *Agent) Wait() {
 	a.wg.Wait()
 }
 
-// Shutdown flushes and finalizes trace output.
+// Shutdown stops and joins event delivery, discards undelivered events, and finalizes tracing.
 func (a *Agent) Shutdown() {
-	a.shutdownTracing()
+	a.eventMu.Lock()
+	if !a.eventStopped {
+		a.eventStopped = true
+		close(a.eventStop)
+	}
+	done := a.eventDone
+	a.eventMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	a.eventMu.Lock()
+	for _, item := range a.eventQueue {
+		if item.barrier != nil {
+			close(item.barrier)
+		}
+	}
+	a.eventQueue = nil
+	for {
+		select {
+		case <-a.eventChan:
+		default:
+			a.eventMu.Unlock()
+			a.shutdownTracing()
+			return
+		}
+	}
 }
 
 // Steer interrupts the current execution and sends a new message.
@@ -704,11 +738,84 @@ func (a *Agent) GetPendingFollowUps() int {
 	return len(a.followUpQueue)
 }
 
+type queuedEvent struct {
+	event   AgentEvent
+	barrier chan struct{}
+}
+
+// FlushEvents reports when all events queued before this call have entered Events,
+// or when Shutdown aborts delivery. A consumer must be actively draining Events.
+func (a *Agent) FlushEvents() <-chan struct{} {
+	done := make(chan struct{})
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	if len(a.eventQueue) == 0 || a.eventStopped {
+		close(done)
+	} else {
+		a.eventQueue = append(a.eventQueue, queuedEvent{barrier: done})
+	}
+	return done
+}
+
 func (a *Agent) emitEvent(event AgentEvent) {
-	select {
-	case a.eventChan <- event:
-	default:
-		slog.Warn("[Agent] Event channel full, dropping event")
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	if a.eventStopped {
+		slog.Warn("[Agent] Event emitted after shutdown", "type", event.Type)
+		return
+	}
+	if len(a.eventQueue) == 0 {
+		select {
+		case a.eventChan <- event:
+			return
+		default:
+		}
+	}
+	// Overflow data is lossy so an unattended consumer cannot grow the queue
+	// without bound. Agent-end events are never dropped: their number is not
+	// bounded if callers repeatedly start turns without consuming events.
+	if event.Type != EventAgentEnd && len(a.eventQueue) >= eventDataQueueLimit {
+		return
+	}
+	a.eventQueue = append(a.eventQueue, queuedEvent{event: event})
+	if !a.eventRunning {
+		a.eventRunning = true
+		a.eventDone = make(chan struct{})
+		go a.deliverEvents()
+	}
+}
+
+func (a *Agent) deliverEvents() {
+	for {
+		a.eventMu.Lock()
+		if len(a.eventQueue) == 0 || a.eventStopped {
+			a.eventRunning = false
+			close(a.eventDone)
+			a.eventMu.Unlock()
+			return
+		}
+		item := a.eventQueue[0]
+		if item.barrier != nil {
+			close(item.barrier)
+			a.eventQueue[0] = queuedEvent{}
+			a.eventQueue = a.eventQueue[1:]
+			a.eventMu.Unlock()
+			continue
+		}
+		a.eventMu.Unlock()
+		select {
+		case a.eventChan <- item.event:
+		case <-a.eventStop:
+			a.eventMu.Lock()
+			a.eventRunning = false
+			close(a.eventDone)
+			a.eventMu.Unlock()
+			return
+		}
+		a.eventMu.Lock()
+		a.eventQueue[0] = queuedEvent{}
+		a.eventQueue = a.eventQueue[1:]
+		a.eventMu.Unlock()
 	}
 }
 

@@ -116,7 +116,12 @@ srv_b = make_server(PB, [
     {'text': 'QUEUED-ACP'},
     {'text': 'SHOULD-NOT-ARRIVE', 'delay_ms': 4000},
     {'text': 'STEER-ACP'},
-    {'text': 'UDS-ACP'}
+    {'text': 'UDS-ACP'},
+    {'text': 'UDS-CANCELLED', 'delay_ms': 4000},
+    {'text': 'UDS-STEER'},
+    {'text': 'UDS-FOLLOW'},
+    {'text': 'UDS-ABORTED', 'delay_ms': 4000},
+    {'text': 'UDS-AFTER-ABORT'}
 ], 'llm-m2.jsonl')
 open(os.path.join(WORK, 'marker.txt'), 'w', encoding='utf-8').write('ACP-MARKER\n')
 
@@ -368,6 +373,52 @@ with open(stderr_path, 'wb') as err:
                 _, observed = response(obs, 4)
                 check('UDS observer never receives peer prompt response',
                       all('id' not in m for m in observed), observed)
+
+                # 两条 socket 共享同一 server actor；复用 id 检验响应归属。
+                call(peer, 10, 'session/prompt', {'sessionId': sid, 'prompt': [
+                    {'type': 'text', 'text': 'cross original'}]})
+                check('UDS cross steer original started', wait_llm(os.path.join(EV, 'llm-m2.jsonl'), 8) == 8)
+                call(observer, 10, 'session/prompt', {'sessionId': sid, 'streamingBehavior': 'followUp',
+                     'prompt': [{'type': 'text', 'text': 'cross follow'}]})
+                # 通过同连接的同步请求确保 follow-up 已入队。
+                call(observer, 11, 'initialize', {})
+                _, pre = response(obs, 11)
+                check('UDS follow-up is pending', all(m.get('id') != 10 for m in pre), pre)
+                call(observer, 12, 'session/prompt', {'sessionId': sid, 'streamingBehavior': 'steer',
+                     'prompt': [{'type': 'text', 'text': 'cross steer'}]})
+                first, first_updates = response(rx, 10)
+                steer, steer_updates = response(obs, 12)
+                follow, follow_updates = response(obs, 10)
+                check('UDS cross steer cancels owner response', first.get('result', {}).get('stopReason') == 'cancelled', first)
+                check('UDS steer and follow-up complete on their connection',
+                      steer.get('result', {}).get('stopReason') == 'end_turn' and
+                      follow.get('result', {}).get('stopReason') == 'end_turn', (steer, follow))
+                all_updates = first_updates + steer_updates + follow_updates
+                # 更新是广播；仅从一个连接提取三次终态避免重复计数。
+
+                terminals = [(m.get('params', {}).get('update', {}).get('_meta') or {}) for m in steer_updates + follow_updates
+                             if m.get('params', {}).get('update', {}).get('sessionUpdate') == '_turn_end']
+                check('UDS cross turn correlation and order', len(terminals) == 3 and
+                      [x.get('reason') for x in terminals] == ['cancelled', 'end_turn', 'end_turn'] and
+                      len({x.get('turn_id') for x in terminals}) == 3 and
+                      all(x.get('turn_id') and x.get('origin') == 'user' for x in terminals), terminals)
+                check('UDS steer precedes follow-up', 'UDS-STEER' in json.dumps(steer_updates) and
+                      'UDS-FOLLOW' in json.dumps(follow_updates), all_updates)
+
+                call(peer, 20, 'session/prompt', {'sessionId': sid, 'prompt': [
+                    {'type': 'text', 'text': 'cross abort target'}]})
+                check('UDS cross abort target started', wait_llm(os.path.join(EV, 'llm-m2.jsonl'), 11) == 11)
+                call(observer, 20, 'session/prompt', {'sessionId': sid, 'prompt': [
+                    {'type': 'text', 'text': '/abort'}]})
+                aborted, _ = response(obs, 20)
+                target, _ = response(rx, 20)
+                check('UDS cross abort replies independently and cancels target',
+                      'error' not in aborted and target.get('result', {}).get('stopReason') == 'cancelled', (aborted, target))
+                call(observer, 21, 'session/prompt', {'sessionId': sid, 'prompt': [
+                    {'type': 'text', 'text': 'after abort'}]})
+                after, after_updates = response(obs, 21)
+                check('UDS prompt after abort completes', after.get('result', {}).get('stopReason') == 'end_turn'
+                      and 'UDS-AFTER-ABORT' in json.dumps(after_updates), (after, after_updates))
 
         check('stdout every line is JSON', len(raw_lines) == len(frames) and bool(raw_lines))
         stderr_text = open(stderr_path, encoding='utf-8', errors='replace').read()

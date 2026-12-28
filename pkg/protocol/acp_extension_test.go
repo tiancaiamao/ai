@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -189,17 +190,119 @@ func TestACPTurnEndNotification(t *testing.T) {
 	}
 }
 
-func TestACPPromptDoesNotOverwritePending(t *testing.T) {
+func TestACPBusyPromptsQueueAndCorrelate(t *testing.T) {
 	var buf bytes.Buffer
-	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), sessionID: "sess", app: &testRuntime{commands: command.New()}}
-	srv.pendingPrompt = json.RawMessage(`1`)
-	srv.handlePrompt(acpRequest{ID: json.RawMessage(`2`), Params: json.RawMessage(`{"sessionId":"sess","prompt":[{"type":"text","text":"second"}]}`)})
-	if string(srv.pendingPrompt) != "1" {
-		t.Fatalf("pending prompt overwritten: %s", srv.pendingPrompt)
+	ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+	defer ag.Shutdown()
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), sessionID: "sess", app: rt}
+	prompt := func(id, text string) {
+		srv.handlePrompt(acpRequest{ID: json.RawMessage(id), Params: json.RawMessage(fmt.Sprintf(`{"sessionId":"sess","prompt":[{"type":"text","text":%q}]}`, text))})
 	}
-	if !bytes.Contains(buf.Bytes(), []byte(`"error"`)) {
-		t.Fatalf("expected busy error, got %s", buf.String())
+	prompt(`1`, "first")
+	first := rt.ids[0]
+	prompt(`2`, "second")
+	prompt(`3`, "third")
+	if len(rt.ids) != 1 || bytes.Contains(buf.Bytes(), []byte(`"error"`)) {
+		t.Fatalf("busy requests not queued: ids=%v output=%s", rt.ids, buf.String())
 	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: "wake", TurnOrigin: "task_wake"})
+	if len(rt.ids) != 1 {
+		t.Fatal("wake advanced queue")
+	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: first, TurnOrigin: "user"})
+	if len(rt.ids) != 2 || !reflect.DeepEqual(rt.messages, []string{"first", "third"}) {
+		t.Fatalf("latest steer not admitted: %v", rt.messages)
+	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: rt.ids[1], TurnOrigin: "user"})
+	if len(rt.ids) != 3 || !reflect.DeepEqual(rt.messages, []string{"first", "third", "second"}) {
+		t.Fatalf("earlier steer not admitted: %v", rt.messages)
+	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: rt.ids[2], TurnOrigin: "user"})
+	for _, id := range []string{"1", "2", "3"} {
+		if !bytes.Contains(buf.Bytes(), []byte(`"id":`+id+`,"result"`)) {
+			t.Fatalf("missing response %s: %s", id, buf.String())
+		}
+	}
+}
+
+func TestACPBusyRedirectCancelsManagedTurn(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	httpServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer httpServer.Close()
+	defer close(release)
+	ag := agent.NewAgent(llm.Model{ID: "fake", API: "openai-completions", BaseURL: httpServer.URL}, "test", "test")
+	defer func() { ag.Wait(); ag.Shutdown() }()
+	if err := ag.PromptTurn("first", "active", "user"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn did not start")
+	}
+	var buf bytes.Buffer
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), app: rt, pendingPrompt: json.RawMessage(`1`), pendingTurn: "active"}
+	srv.handlePrompt(acpRequest{ID: json.RawMessage(`2`), Params: json.RawMessage(`{"prompt":[{"type":"text","text":"redirect"}]}`)})
+	done := make(chan struct{})
+	go func() { ag.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("redirect did not cancel active turn")
+	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: "active", TurnOrigin: "user"})
+	if !bytes.Contains(buf.Bytes(), []byte(`"id":1,"result":{"stopReason":"cancelled"}`)) {
+		t.Fatalf("wrong cancellation response: %s", buf.String())
+	}
+	if len(rt.ids) != 1 || rt.messages[0] != "redirect" {
+		t.Fatalf("redirect not admitted: %v", rt.messages)
+	}
+}
+
+func TestACPQueuedPromptWaitsForBusyWake(t *testing.T) {
+	var buf bytes.Buffer
+	ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+	defer ag.Shutdown()
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag, busy: true}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), sessionID: "sess", app: rt}
+	srv.handlePrompt(acpRequest{ID: json.RawMessage(`1`), Params: json.RawMessage(`{"prompt":[{"type":"text","text":"hello"}]}`)})
+	if bytes.Contains(buf.Bytes(), []byte(`"error"`)) {
+		t.Fatalf("busy wake rejected prompt: %s", buf.String())
+	}
+	rt.busy = false
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: "wake", TurnOrigin: "task_wake"})
+	if len(rt.ids) != 1 {
+		t.Fatalf("prompt not admitted after wake: %v", rt.ids)
+	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: rt.ids[0], TurnOrigin: "user"})
+	if !bytes.Contains(buf.Bytes(), []byte(`"id":1,"result"`)) {
+		t.Fatalf("missing response: %s", buf.String())
+	}
+}
+
+type queueRuntime struct {
+	*testRuntime
+	ag            *agent.Agent
+	ids, messages []string
+	busy          bool
+}
+
+func (r *queueRuntime) Agent() *agent.Agent { return r.ag }
+func (r *queueRuntime) HandlePromptTurn(message string, _ bool, _ string, id string) (any, error) {
+	if r.busy {
+		return nil, agent.ErrAgentBusy
+	}
+	r.ids = append(r.ids, id)
+	r.messages = append(r.messages, message)
+	return nil, nil
 }
 
 func TestACPCancelWrongSessionDoesNotMarkPending(t *testing.T) {
@@ -438,5 +541,187 @@ func TestACPHubTwoClientsWakeAndPromptIsolation(t *testing.T) {
 		case <-deadline:
 			t.Fatal("matching prompt did not complete")
 		}
+	}
+}
+
+func TestACPBusyNonWakeEndRetriesQueue(t *testing.T) {
+	var buf bytes.Buffer
+	ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+	defer ag.Shutdown()
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag, busy: true}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), app: rt}
+	srv.handlePrompt(acpRequest{ID: json.RawMessage(`1`), Params: json.RawMessage(`{"prompt":[{"type":"text","text":"hello"}]}`)})
+	rt.busy = false
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: "external", TurnOrigin: "user"})
+	if len(rt.ids) != 1 {
+		t.Fatal("queued prompt not retried after external turn")
+	}
+}
+
+func TestACPNoQueuedAdmissionAfterContextCancelled(t *testing.T) {
+	var buf bytes.Buffer
+	ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+	defer ag.Shutdown()
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag}
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &acpServer{ctx: ctx, conn: transport.NewStdio(bytes.NewReader(nil), &buf), app: rt}
+	for _, id := range []string{"1", "2"} {
+		srv.handlePrompt(acpRequest{ID: json.RawMessage(id), Params: json.RawMessage(`{"prompt":[{"type":"text","text":"hello"}]}`)})
+	}
+	cancel()
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: rt.ids[0], TurnOrigin: "user"})
+	if len(rt.ids) != 1 {
+		t.Fatal("admitted queued prompt after cancellation")
+	}
+}
+
+type blockingACPWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingACPWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return len(p), nil
+}
+func TestACPPendingLockNotHeldDuringOutput(t *testing.T) {
+	w := &blockingACPWriter{started: make(chan struct{}), release: make(chan struct{})}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), w), pendingPrompt: json.RawMessage(`1`), pendingTurn: "turn"}
+	done := make(chan struct{})
+	go func() {
+		srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: "turn", TurnOrigin: "user"})
+		close(done)
+	}()
+	<-w.started
+	marked := make(chan struct{})
+	go func() { srv.markCancelled(); close(marked) }()
+	select {
+	case <-marked:
+	case <-time.After(200 * time.Millisecond):
+		close(w.release)
+		<-done
+		t.Fatal("pending mutex held across output")
+	}
+	close(w.release)
+	<-done
+}
+
+func TestACPDoesNotAdmitNextWhileEndOutputBlocked(t *testing.T) {
+	w := &blockingACPWriter{started: make(chan struct{}), release: make(chan struct{})}
+	ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+	defer ag.Shutdown()
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), w), app: rt, pendingPrompt: json.RawMessage(`1`), pendingTurn: "one"}
+	done := make(chan struct{})
+	go func() {
+		srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: "one", TurnOrigin: "user"})
+		close(done)
+	}()
+	<-w.started
+	handled := make(chan struct{})
+	go func() {
+		srv.handlePrompt(acpRequest{ID: json.RawMessage(`2`), Params: json.RawMessage(`{"prompt":[{"type":"text","text":"next"}]}`)})
+		close(handled)
+	}()
+	select {
+	case <-handled:
+	case <-time.After(200 * time.Millisecond):
+		close(w.release)
+		<-done
+		<-handled
+		t.Fatal("new request blocked on end output")
+	}
+	if len(rt.ids) != 0 {
+		close(w.release)
+		<-done
+		t.Fatal("next turn admitted before preceding result")
+	}
+	close(w.release)
+	<-done
+	if len(rt.ids) != 1 {
+		t.Fatal("next turn not admitted")
+	}
+}
+
+func TestACPStreamingBehaviorQueueAndReject(t *testing.T) {
+	var buf bytes.Buffer
+	ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+	defer ag.Shutdown()
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), app: rt}
+	prompt := func(id, behavior string) {
+		srv.handlePrompt(acpRequest{ID: json.RawMessage(id), Params: json.RawMessage(fmt.Sprintf(`{"streamingBehavior":%q,"prompt":[{"type":"text","text":%q}]}`, behavior, id))})
+	}
+	prompt("1", "")
+	prompt("2", "followUp")
+	prompt("3", "follow_up")
+	prompt("4", "reject")
+	prompt("5", "invalid")
+	if len(srv.promptQueue) != 2 {
+		t.Fatalf("queue=%d; output=%s", len(srv.promptQueue), buf.String())
+	}
+	if !bytes.Contains(buf.Bytes(), []byte(`"id":4,"error"`)) || !bytes.Contains(buf.Bytes(), []byte(`"id":5,"error"`)) {
+		t.Fatalf("missing errors: %s", buf.String())
+	}
+	if srv.cancelled {
+		t.Fatal("follow-up cancelled active prompt")
+	}
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: rt.ids[0], TurnOrigin: "user"})
+	srv.emit(agent.AgentEvent{Type: agent.EventAgentEnd, TurnID: rt.ids[1], TurnOrigin: "user"})
+	if !reflect.DeepEqual(rt.messages, []string{"1", "2", "3"}) {
+		t.Fatalf("order: %v", rt.messages)
+	}
+}
+
+func TestACPFollowUpDoesNotCancelActiveTurn(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	httpServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer httpServer.Close()
+	ag := agent.NewAgent(llm.Model{ID: "fake", API: "openai-completions", BaseURL: httpServer.URL}, "test", "test")
+	defer func() { close(release); ag.Wait(); ag.Shutdown() }()
+	if err := ag.PromptTurn("first", "active", "user"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("not started")
+	}
+	var buf bytes.Buffer
+	rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag}
+	srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), app: rt, pendingPrompt: json.RawMessage(`1`), pendingTurn: "active"}
+	srv.handlePrompt(acpRequest{ID: json.RawMessage(`2`), Params: json.RawMessage(`{"streamingBehavior":"followUp","prompt":[{"type":"text","text":"next"}]}`)})
+	if srv.cancelled {
+		t.Fatal("follow-up cancelled active turn")
+	}
+	if !ag.CancelTurn("active") {
+		t.Fatal("active turn was lost")
+	}
+}
+
+func TestACPStreamingBehaviorExternalBusy(t *testing.T) {
+	for _, behavior := range []string{"reject", "followUp"} {
+		t.Run(behavior, func(t *testing.T) {
+			var buf bytes.Buffer
+			ag := agent.NewAgent(llm.Model{ID: "fake"}, "test", "test")
+			defer ag.Shutdown()
+			rt := &queueRuntime{testRuntime: &testRuntime{commands: command.New()}, ag: ag, busy: true}
+			srv := &acpServer{conn: transport.NewStdio(bytes.NewReader(nil), &buf), app: rt}
+			srv.handlePrompt(acpRequest{ID: json.RawMessage(`1`), Params: json.RawMessage(fmt.Sprintf(`{"streamingBehavior":%q,"prompt":[{"type":"text","text":"hi"}]}`, behavior))})
+			if behavior == "reject" && (len(srv.promptQueue) != 0 || !bytes.Contains(buf.Bytes(), []byte(`"id":1,"error"`))) {
+				t.Fatalf("busy reject was not rejected: %s", buf.String())
+			}
+			if behavior == "followUp" && len(srv.promptQueue) != 1 {
+				t.Fatalf("follow-up not queued: %s", buf.String())
+			}
+		})
 	}
 }

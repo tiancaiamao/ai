@@ -2,6 +2,7 @@ package transport
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -448,6 +449,7 @@ func TestHubCancelOwnedPromptOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	id, _ := extractRequestID(prompt)
+	hub.AdmitPrompt(id)
 	go func() {
 		_ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/cancel","params":{}}`))
 		_ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":2,"method":"other"}`))
@@ -536,6 +538,7 @@ func TestHubRejectedPromptCannotAcquireCancelOwnership(t *testing.T) {
 	go a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt"}`))
 	first, _ := hub.ReadMessage()
 	firstID, _ := extractRequestID(first)
+	hub.AdmitPrompt(firstID)
 	go b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt"}`))
 	second, _ := hub.ReadMessage()
 	secondID, _ := extractRequestID(second)
@@ -552,5 +555,51 @@ func TestHubRejectedPromptCannotAcquireCancelOwnership(t *testing.T) {
 	msg, _ := hub.ReadMessage()
 	if requestMethod(msg) != "other" {
 		t.Fatalf("rejected prompt claimed cancellation: %s (id %s)", msg, secondID)
+	}
+}
+
+func TestHubEarlyCancelWaitsForPromptHandling(t *testing.T) {
+	for _, previousOwner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous-owner-%t", previousOwner), func(t *testing.T) {
+			hub := NewHub()
+			defer hub.Close()
+			as, ac := net.Pipe()
+			bs, bc := net.Pipe()
+			defer ac.Close()
+			defer bc.Close()
+			hub.AddConn(NewNetConn(as))
+			hub.AddConn(NewNetConn(bs))
+			a, b := NewNetConn(ac), NewNetConn(bc)
+			if previousOwner {
+				go func() { _ = b.WriteMessage([]byte(`{"jsonrpc":"2.0","id":1,"method":"session/prompt"}`)) }()
+				previous, err := hub.ReadMessage()
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, _ := extractRequestID(previous)
+				hub.AdmitPrompt(id)
+			}
+			go func() {
+				_ = a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":2,"method":"session/prompt"}`))
+				_ = a.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/cancel"}`))
+				_ = a.WriteMessage([]byte(`{"jsonrpc":"2.0","id":3,"method":"marker"}`))
+			}()
+			prompt, err := hub.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, _ := extractRequestID(prompt)
+			// Give the peer reader time to consume the immediately following cancel
+			// before the server admits the prompt.
+			time.Sleep(100 * time.Millisecond)
+			hub.AdmitPrompt(id)
+			cancel, err := hub.ReadMessage()
+			if err != nil || requestMethod(cancel) != "session/cancel" {
+				t.Fatalf("early cancel lost: %s (%v)", cancel, err)
+			}
+			if got := msgField(t, cancel, "_hub_prompt_id"); string(got) != string(id) {
+				t.Fatalf("cancel identity = %s, want %s", got, id)
+			}
+		})
 	}
 }

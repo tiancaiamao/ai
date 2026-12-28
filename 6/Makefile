@@ -235,6 +235,7 @@ check-real: smoke-real test-e2e
 # L3：真实 fd 的 ai acp 进程 + 真实 agent_loop + 假 LLM provider。
 test-acp: build
 	@./tests/acp_smoke.sh
+	@python3 tests/task_wait_interrupt_smoke.py
 
 # L3：真模型端到端 case（答案级 oracle + 通用不变量），详见 tests/e2e/README.md。
 # 用法：make test-e2e [CASES="tests/e2e/cases/x.json ..."] [E2E_MODEL=<m>]
