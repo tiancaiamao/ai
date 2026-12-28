@@ -33,4 +33,21 @@ if [ -z "$log" ]; then
   exit 1
 fi
 grep -q 'empty baseUrl' "$log"
+# 回归：控制命令在非仓库 cwd 中不得执行 git 或加载 agent 配置。
+mkdir -p "$tmp/shim" "$tmp/watch-home/.ai"
+printf '%s\n' '#!/bin/sh' 'echo called >> "$GIT_CALL_LOG"' 'exit 1' > "$tmp/shim/git"
+chmod +x "$tmp/shim/git"
+rc=0
+out=$(env -u TINYACTOR_HOME HOME="$tmp/watch-home" GIT_CALL_LOG="$tmp/git-calls" PATH="$tmp/shim:$PATH" "$tmp/bin/ai" watch --id missing 2>&1) || rc=$?
+if [ "$rc" -eq 0 ] || [ -e "$tmp/git-calls" ]; then
+  printf '%s\n' "$out" >&2
+  echo 'install smoke: watch must not invoke git' >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -q 'no running run found'
+if printf '%s\n' "$out" | grep -Eq 'WARN (models|missing API key|legacy project skills)'; then
+  printf '%s\n' "$out" >&2
+  echo 'install smoke: watch must not initialize agent configuration' >&2
+  exit 1
+fi
 printf '%s\n' 'install smoke: PASS'

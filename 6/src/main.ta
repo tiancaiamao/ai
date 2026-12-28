@@ -1623,7 +1623,7 @@ fn wait_done(pid, deadline) {
   }
 }
 
-fn finish_watch(pid, deadline, timeout_text, rd, rid, from_seq) {
+fn finish_watch(pid, deadline, timeout_text, cdep, t, rid, from_seq) {
   let code = wait_done(pid, deadline)
   let _ = report_timeout("watch", timeout_text, code)
   // fetch/记账的上界：有 deadline 用 deadline，否则 60s 安全网（收尾绝不无界阻塞）。
@@ -1631,16 +1631,16 @@ fn finish_watch(pid, deadline, timeout_text, rd, rid, from_seq) {
   let result_code = client_fetch(pid, fetch_dl)
   // W3-2：watch 的 seq 接续点——终值 = from_seq + len(printed)（恒等式）；只 ACP 分支落盘。
   let _ = if str.length(rid) > 0 {
-    servectl.record_watch_seq(deps.deps_of(rd), rid, from_seq + client_fetch_count(pid, fetch_dl))
+    servectl.record_watch_seq(cdep, rid, from_seq + client_fetch_count(pid, fetch_dl))
   } else { 0 }
-  let _ = transport.close_all(deps.transport_of(rd))
+  let _ = transport.close_all(t)
   if code != 0 { code } else { result_code }
 }
 
 // W3-2：--since 字节旁路（原版 watch_model.go:503-532 machineWatch）——只读 events.jsonl，
 // 不解析 ACP socket、不建立连接；output 走 stdout（print 语义），warn 走 stderr。
-fn watch_since(rd, rid, since) {
-  let path = paths.events_path(paths.run_dir(deps.home_of(rd), rid))
+fn watch_since(home, rid, since) {
+  let path = paths.events_path(paths.run_dir(home, rid))
   let size_of = fn(p) {
     match fs_lib.stat(p) {
       result.Ok(st) -> result.Ok(fs_lib.stat_size(st))
@@ -1654,12 +1654,11 @@ fn watch_since(rd, rid, since) {
 fn real_watch(args) {
   match read_flags(args) {
     result.Err(msg) -> fail(msg)
-    result.Ok(f) -> match deps.build() {
-      result.Err(msg) -> fail(msg)
-      result.Ok(rd) -> {
+    result.Ok(f) -> {
+        let t = transport.new()
+        let cdep = deps.build_watch(t)
         let id = flags.string(f, "id", "")
         let explicit = flags.string(f, "id-file", "")
-        let cdep = deps.deps_of(rd)
         // W3-2：--since 与 --follow 的分支顺序按原版（watch_model.go:436/:460）：
         // --follow 优先走 ACP follow；只给 --since 时才走 events.jsonl 字节旁路。
         let follow = flags.bool(f, "follow")
@@ -1671,7 +1670,7 @@ fn real_watch(args) {
         match target {
           resolve.Failed(code, msg) -> fail_with(code, msg)
           resolve.Resolved(rid, fpath) -> if bypass {
-            watch_since(rd, rid, since)
+            watch_since(ctl.deps_home(cdep), rid, since)
           } else {
             let from = subscription_from(f)
             let timeout_text = if str.length(flags.string(f, "timeout", "")) > 0 {
@@ -1684,7 +1683,7 @@ fn real_watch(args) {
                                 let pid = acpclient.watch_render(c, sid, flags.bool(f, "follow"),
                   timeout_text, cdep, from_seq, flags.bool(f, "pretty"),
                   flags.bool(f, "summary"))
-                finish_watch(pid, deadline, timeout_text, rd, rid, from_seq)
+                finish_watch(pid, deadline, timeout_text, cdep, t, rid, from_seq)
               }
               acpclient.Legacy(addr) -> {
                 if str.length(addr) == 0 {
@@ -1692,15 +1691,14 @@ fn real_watch(args) {
                 } else {
                   let pid = client.watch(addr, from, flags.bool(f, "follow"),
                     timeout_text, cdep)
-                  let _ = transport.register(deps.transport_of(rd), addr, pid)
-                  finish_watch(pid, deadline, timeout_text, rd, "", -1)
+                  let _ = transport.register(t, addr, pid)
+                  finish_watch(pid, deadline, timeout_text, cdep, t, "", -1)
                 }
               }
               acpclient.Unusable(msg) -> fail_with(1, msg)
             }
           }
         }
-      }
     }
   }
 }

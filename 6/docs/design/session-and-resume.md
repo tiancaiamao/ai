@@ -14,7 +14,7 @@
 |---|---|---|
 | S1 | **`messages.jsonl` 只追加，永不重写历史**。唯一例外：首次落盘、旧格式迁移、fork（ai6 不支持 fork，见 §9）。 | `pkg/session/session.go:552-635` |
 | S2 | **首行是 `session` header**，其后每行一个 entry。header 缺失或版本不识别 → 加载失败，不猜测。 | `pkg/session/entries.go:33-47`、`:16` |
-| S3 | **会话目录由 `git rev-parse --show-toplevel` 的输出决定**（以 cwd 为工作目录执行），不在 git 仓库时回退到 cwd。**linked worktree 各得自己的目录**——原版注释写「shared across git worktrees」，但 `--show-toplevel` 在 linked worktree 里返回该 worktree 自身根，实测量行为是两个 worktree 落到不同目录；契约按**实测行为**，不按注释。 | `pkg/session/session.go:797-808`、实测 2026-11-27（`git -C <main> rev-parse --show-toplevel` ≠ `git -C <wt> rev-parse --show-toplevel`） |
+| S3 | 会话目录按 cwd 向上查找最近的 `.git` 目录或 worktree `.git` 文件得到工作树根；无匹配回退 cwd。解析不启动 Git 子进程；linked worktree 各得自己的目录。特殊 Git 环境变量、裸仓库与非标准 `.git` 布局不参与解析。 | 规格推导：运行期不依赖 Git；常规工作树对齐原版 `pkg/session/session.go:797-808` |
 | S4 | **`meta.json` 是会话的权威元数据**（含 `workspace` 与 `currentWorkdir`），可独立于 `messages.jsonl` 更新；缺失时可从目录与文件反推。 | `pkg/session/manager.go:14-29,391-405` |
 | S5 | **`/resume` 必须完整水合**：恢复 `currentWorkdir` → 重建 system prompt 与 agent-context prefix → 历史灌入 `RecentMessages` → 按新 session 目录重建 compactor。只回放 UI 不算 resume。 | `pkg/app/rpc_helpers.go:99-140`、`pkg/session/session.go:189-192` |
 | S6 | **压缩不改写历史**：旧消息原样留在 `messages.jsonl`，新增一条 `compaction` entry 指向 `compactions/compaction_<entryID>.jsonl` 快照。 | `pkg/session/session.go:206-223` |
@@ -51,7 +51,7 @@
     toolout/<call-id>.txt       超长工具输出全文（无 session 目录时回退 /tmp）
 ```
 
-- **根解析**：`git rev-parse --show-toplevel`（cwd 为工作目录）→ 成功用它，失败回退 cwd。
+- **根解析**：从 cwd 向上查找最近的 `.git` 目录或文件；没有则回退 cwd。解析不执行 Git，非标准布局和 Git 环境变量不在支持范围内。
   注意 linked worktree 会在各自根下得到**不同**的 `--…--` 目录（原版注释声称共享，实测不成立；
   ai6 按实测行为实现，见 §1 S3）。
 - **sanitize 规则**（逐字对齐原版 `pkg/session/session.go:815-824`）：取 git 根 → `filepath.Clean` → 去掉前导 `/` → 把 `/`、`\`、`:` 全部替换为 `-` → 用 `--…--` 包裹。

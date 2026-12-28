@@ -1,5 +1,10 @@
 # tests/ORIGIN.md —golden 向量来源与归一化
 
+## 运行期仓库发现与轻量 watch
+
+- 来源：规格推导（`docs/design/session-and-resume.md` S3，用户要求运行期不调用 Git）。`deps_test.ta` 覆盖普通仓库、worktree 标记及非仓库回退；`scripts/test-install.sh` 在隔离安装中以 Git shim 验证 watch 不调用 Git、不加载 agent 配置。
+- 有意偏离：不解析 Git 特殊环境变量、裸仓库与非标准布局；常规仓库和 linked worktree 的 session 根不变。
+
 > 历史 Go agent 源码与测试路径可在 [`go` 分支切换基点 2868ba8](https://github.com/tiancaiamao/ai/tree/2868ba89ac56a6b334c1285406a5d20c914c814c) 查阅；`main` 保留 Go TUI 前端但不再包含 Go agent。现有向量与偏离记录保持不变。
 
 本文件先于模块实现建立。` tests/vectors/**/*.json ` 的` id ` 必须与下表「向量ID 」一一对应；
@@ -1794,7 +1799,7 @@ B2 附属断言调整（同一撤销）：
 #### W8-4a 补登：`--id` root 来源（非等价修正）
 
 - **修正前**：`real_history` 传 `deps.current_git_root()`（CLI 调用时的 git root）给 `history_run`，`--id` 用它与 run.json 的 session 拼 WAL 路径——用户在其他目录执行会误报 `session WAL is missing`（send/ls/kill 经 socket/run.json 均跨目录可用）。该偏差未登记，属遗漏。
-- **修正后（与原版同口径）**：`--id` 的 session 根由命中 run.json 的 `cwd` 字段推导（`deps.git_root_of(cwd)`，即对该 cwd 跑 `git rev-parse --show-toplevel`，非 git 目录回退 cwd 本身，同契约 §1 S3）；run.json 无 `cwd`（旧 run）时回退 CLI 当前 git root（原版同位回退 `os.Getwd()`）。**残余非等价**：原版 `RunMeta.Session` 含路径分隔符时直连该路径（`resolve.go:82-86`），ai6 一律视作 sid 拼 canonical 布局（ai6 的 run.json `session` 恒为 sid，此分支实际不可达，保留原行为不变）。
+- **修正后（与原版同口径）**：`--id` 的 session 根由命中 run.json 的 `cwd` 字段推导（`deps.git_root_of(cwd)`，即从该 cwd 向上查找 `.git`，无匹配回退 cwd，同契约 §1 S3）；run.json 无 `cwd`（旧 run）时回退 CLI 当前 git root（原版同位回退 `os.Getwd()`）。**残余非等价**：原版 `RunMeta.Session` 含路径分隔符时直连该路径（`resolve.go:82-86`），ai6 一律视作 sid 拼 canonical 布局（ai6 的 run.json `session` 恒为 sid，此分支实际不可达，保留原行为不变）。
 
 #### `--session` 快照/归档根的更正（对应上方 W8-4b 更正条目）
 
