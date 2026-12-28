@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `watch --pretty/--summary` now renders on the legacy ctl face too (issue #596): the renderer moved from `modules/acp/client.ta` to a shared `modules/ctl/render.ta`, and the ctl watch client reshapes ctl update events into ACP session/update frames (tracking tool id → name for `tool: <name> done` lines). On hosts where the ACP socket is unavailable, `ai watch --follow --pretty` no longer dumps raw ctl frames.
 - `send --wait` no longer mistakes a busy-steer cancellation for its own completion: the `TurnEnd(cancelled)` emitted by the interrupted in-flight turn is ignored (text deltas from the dead turn are discarded), and the client keeps waiting for the steered turn's `TurnEnd`, bounded by `--timeout`. The busy-steer prompt ack now carries `steered: true`, and non-wait `ai send` prints `message sent to run <id> (steered: interrupted the in-flight turn)`. (#556)
 - Discover session worktree roots without spawning Git, and initialize `watch` as a lightweight control client without loading agent configuration.
 

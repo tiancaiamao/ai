@@ -4,6 +4,7 @@
 import "ai6:modules/agent/types" as types
 import "ai6:modules/ctl/flags" as flags
 import "ai6:modules/ctl/protocol" as protocol
+import "ai6:modules/ctl/render" as render
 import "ai6:modules/ctl/types" as ctl
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
@@ -45,7 +46,85 @@ fn js(v, key, default) {
   } else { default }
 }
 
+fn jb(v, key, default) {
+  if json.is_object(v) {
+    let x = json.object_get(v, key)
+    if json.is_bool(x) { json.bool_value(x) } else { default }
+  } else { default }
+}
+
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
+
+// #596：ctl update 事件 → ACP session/update 帧的 reshape。渲染器（modules/ctl/render）
+// 统一吃 session/update 形状；tool 名只在 ToolStart 帧上携带，ToolEnd 按 id 查表
+// 补 title（与 acp server 侧 tools 状态同构）。无 sessionUpdate 对应的事件
+// （TurnStart/usage 等）返回空行——渲染器按 PNone 只记账不打印。
+type ToolName { ToolName(id : String, name : String) }
+
+type Shaped { Shaped(line : String, tools : List(ToolName)) }
+
+fn tool_title(tools, id) {
+  list.foldl(fn(found, t) {
+    match t { ToolName(tid, name) -> if tid == id { name } else { found } }
+  }, "", tools)
+}
+
+fn session_update_line(update) {
+  json.write(obj([dict.Entry("method", json.JStr("session/update")),
+    dict.Entry("params", obj([dict.Entry("update", update)]))]))
+}
+
+fn text_content(text) {
+  obj([dict.Entry("type", json.JStr("text")), dict.Entry("text", json.JStr(text))])
+}
+
+fn to_session_line(line, tools) {
+  match json.try_parse(line) {
+    result.Err(_) -> Shaped("", tools)
+    result.Ok(v) -> {
+      let event = json.object_get(json.object_get(v, "params"), "event")
+      let kind = js(event, "type", "")
+      if kind == "TextDelta" {
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("agent_message_chunk")),
+          dict.Entry("content", text_content(js(event, "text", "")))])), tools)
+      } else if kind == "ThinkingDelta" {
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("agent_thought_chunk")),
+          dict.Entry("content", text_content(js(event, "text", "")))])), tools)
+      } else if kind == "ToolStart" {
+        let id = js(event, "id", "")
+        let name = js(event, "name", "")
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("tool_call")),
+          dict.Entry("id", json.JStr(id)), dict.Entry("title", json.JStr(name)),
+          dict.Entry("rawInput", json.object_get(event, "args"))])),
+          cons(ToolName(id, name), tools))
+      } else if kind == "ToolEnd" {
+        let id = js(event, "id", "")
+        let output = js(event, "output", "")
+        let tool_update = obj([dict.Entry("sessionUpdate", json.JStr("tool_call_update")),
+          dict.Entry("id", json.JStr(id)),
+          dict.Entry("title", json.JStr(tool_title(tools, id))),
+          dict.Entry("status", json.JStr(if jb(event, "ok", false) { "completed" } else { "failed" })),
+          dict.Entry("content", json.JArr([obj([dict.Entry("content", text_content(output))])]))])
+        Shaped(session_update_line(tool_update), tools)
+      } else if kind == "TurnEnd" {
+        let reason = js(event, "reason", "")
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("_turn_end")),
+          dict.Entry("_meta", obj([dict.Entry("success", json.JBool(reason == "done" || reason == "end_turn" || reason == "success")),
+            dict.Entry("reason", json.JStr(reason))]))])), tools)
+      } else if kind == "CompactionStart" || kind == "CompactionEnd" {
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("_compaction")),
+          dict.Entry("_meta", obj([dict.Entry("status", json.JStr(if kind == "CompactionStart" { "start" } else { "end" })),
+            dict.Entry("info", json.object_get(event, "info"))]))])), tools)
+      } else if kind == "Error" {
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("_error")),
+          dict.Entry("_meta", obj([dict.Entry("error", json.JStr(js(event, "message", "")))]))])), tools)
+      } else if kind == "LlmRetry" {
+        Shaped(session_update_line(obj([dict.Entry("sessionUpdate", json.JStr("_llm_retry")),
+          dict.Entry("_meta", json.object_get(event, "meta"))])), tools)
+      } else { Shaped("", tools) }
+    }
+  }
+}
 
 pub fn timeout_ms(text) { flags.duration_ms(text, 0) }
 
@@ -111,32 +190,44 @@ fn stop_timer(deps, timer_ms) {
   } else { 0 }
 }
 
-fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc) {
+fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools) {
   receive {
     ClientLine(line) -> {
       if done {
-        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools)
       } else if is_update(line) {
-        emit(deps, line)
-        let next = cons(line, printed)
-        let next_rc = bump_seq(rc, line)
-        if follow && is_turn_end(line) {
-          stop_timer(deps, timer_ms)
-          loop(deps, timer_ms, follow, next, 0, true, replay_done, next_rc)
-        } else {
-          loop(deps, timer_ms, follow, next, code, false, replay_done, next_rc)
+        match to_session_line(line, tools) {
+          Shaped(shaped, next_tools) -> {
+            // --pretty/--summary（#596）：事件行照原样记账（__seq 水位不变），
+            // 可读文本由 render_step 打印；raw 模式行为与旧版完全一致。
+            let r2 = if str.length(shaped) > 0 { render.render_step(deps, r, shaped) } else { r }
+            let next = if render.render_on(r2) { cons(line, printed) } else {
+              let _ = emit(deps, line)
+              cons(line, printed)
+            }
+            let next_rc = bump_seq(rc, line)
+            if follow && is_turn_end(line) {
+              stop_timer(deps, timer_ms)
+              let _ = render.render_end(deps, r2)
+              loop(deps, timer_ms, follow, next, 0, true, replay_done, next_rc, r2, next_tools)
+            } else {
+              loop(deps, timer_ms, follow, next, code, false, replay_done, next_rc, r2, next_tools)
+            }
+          }
         }
       } else if is_error(line) {
         emit(deps, line)
         stop_timer(deps, timer_ms)
-        loop(deps, timer_ms, follow, cons(line, printed), 2, true, replay_done, rc)
+        let _ = render.render_end(deps, r)
+        loop(deps, timer_ms, follow, cons(line, printed), 2, true, replay_done, rc, r, tools)
       } else {
         // 回放完成后 server 才回 subscribe result：非 follow 到此即可退出。
         if replay_done == false {
           stop_timer(deps, timer_ms)
-          loop(deps, timer_ms, follow, printed, 0, follow == false, true, rc)
+          let _ = render.render_end(deps, r)
+          loop(deps, timer_ms, follow, printed, 0, follow == false, true, rc, r, tools)
         } else {
-          loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+          loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools)
         }
       }
     }
@@ -147,39 +238,48 @@ fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc) {
             // 只重连一次；fromSeq 取最后一条 update 的 seq+1，避免全量重放。
             let _ = subscribe(deps, addr, last + 1, 2)
             loop(deps, timer_ms, follow, printed, code, done, false,
-              Reconnect(addr, from, last, true))
+              Reconnect(addr, from, last, true), r, tools)
           } else {
             stop_timer(deps, timer_ms)
-            loop(deps, timer_ms, follow, printed, 1, true, replay_done, rc)
+            let _ = render.render_end(deps, r)
+            loop(deps, timer_ms, follow, printed, 1, true, replay_done, rc, r, tools)
           }
         }
       }
     }
     ClientTick -> {
       if done {
-        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools)
       } else {
         // 原版 timedOut → 退出码 2；已打印事件保留，不清空。
         stop_timer(deps, timer_ms)
-        loop(deps, timer_ms, follow, printed, 2, true, replay_done, rc)
+        let _ = render.render_end(deps, r)
+        loop(deps, timer_ms, follow, printed, 2, true, replay_done, rc, r, tools)
       }
     }
     FetchClient(reply) -> {
       let _ = send(reply, ClientReply(WatchResult(code, list.reverse(printed))))
-      loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+      loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools)
     }
     ClientDoneProbe(reply) -> {
       let _ = send(reply, ClientDoneReply(done, code))
-      loop(deps, timer_ms, follow, printed, code, done, replay_done, rc)
+      loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools)
     }
   }
 }
 
 pub fn watch(addr, from_seq, follow, timeout, deps) {
+  watch_render(addr, from_seq, follow, timeout, deps, false, false)
+}
+
+// I-3（#596）：--pretty/--summary 在 legacy ctl 面与 ACP 面走同一渲染实现
+// （modules/ctl/render），渲染状态与 tool 名表随消息推进，收尾路径 render_end 落盘。
+pub fn watch_render(addr, from_seq, follow, timeout, deps, pretty, summary) {
   let _ = subscribe(deps, addr, from_seq, 1)
   let timer_ms = timeout_ms(timeout)
   let rc = Reconnect(addr, from_seq, from_seq - 1, false)
-  let observer = spawn(fn { loop(deps, timer_ms, follow, nil, 0, false, false, rc) })
+  let r0 = render.render_new(pretty, summary)
+  let observer = spawn(fn { loop(deps, timer_ms, follow, nil, 0, false, false, rc, r0, nil) })
   if timer_ms > 0 {
     let arm = ctl.deps_arm_timeout(deps)
     let _ = arm(timer_ms, observer)

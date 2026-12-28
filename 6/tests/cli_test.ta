@@ -816,10 +816,125 @@ fn test_send_wait_ignores_steer_cancel() {
     })
   }
 }
+// ---------- I-3（#596）：legacy ctl 面 watch --pretty ----------
+type WatchOutLine { WatchOutLine(text : String) }
+type WatchCollect { WatchCollect(reply : Pid) }
+type WatchLines { WatchLines(lines : List(String)) }
+type WatchDone { WatchDone }
+type WatchEmit { WatchEmit }
+
+fn out_collector(acc) {
+  receive {
+    WatchOutLine(l) -> out_collector(cons(l, acc))
+    WatchCollect(reply) -> {
+      let _ = send(reply, WatchLines(list.reverse(acc)))
+      out_collector(acc)
+    }
+    _ -> out_collector(acc)
+  }
+}
+
+// watch --pretty 场景的 fake agent：一个完整 turn（text → tool → 收尾）。
+fn watch_agent(reply, srv) {
+  receive {
+    AgentServerMsg(s) -> watch_agent(reply, s)
+    WatchEmit -> {
+      let _ = emit_server_event(srv, types.TurnStart)
+      let _ = emit_server_event(srv, types.TextDelta("watch-pretty-hello"))
+      let _ = emit_server_event(srv, types.ToolStart("c1", "read", "a.txt"))
+      let _ = emit_server_event(srv, types.ToolEnd("c1", true, "data"))
+      let _ = emit_server_event(srv, types.TurnEnd("done"))
+      let _ = send(reply, WatchDone)
+      watch_agent(reply, srv)
+    }
+    _ -> watch_agent(reply, srv)
+  }
+}
+
+fn watch_poll_done(pid, tries) {
+  match client.done_state(pid) {
+    client.DoneState(done, code) ->
+      if done || tries <= 0 { client.DoneState(done, code) } else {
+        let _ = time.sleep(20)
+        watch_poll_done(pid, tries - 1)
+      }
+  }
+}
+
+fn watch_client_deps(t, sid, collector) {
+  let fs = ctl.Fs(fn(_) { "" }, fn(_, _) { 0 }, fn(_) { 0 }, fn(_, _) { 0 },
+    fn(_) { nil })
+  let proc = ctl.Proc(fn(_) {
+    ctl.ProcOutcome(code: 1, stdout: "", stderr: "", timedOut: false)
+  })
+  ctl.CtlDeps("", fs, proc,
+    fn() { 0 }, fn() { 0 }, fn() { "" }, fn(_) { 0 },
+    fn() { "watch556-id" }, fn() { 0 }, fn() { 0 }, fn(_) { 0 },
+    fn(a, p) { let _ = send(a, p); 0 },
+    fn(_) { 0 },
+    fn(line) { let _ = send(collector, WatchOutLine(line)); 0 },
+    fn(_, _) { 0 }, fn(_) { 0 },
+    fn(_, _) { ctl.Socket(sid) },
+    fn(target, line) { transport.send_line(t, target, line) },
+    fn(target) { transport.close_line(t, target) },
+    ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, fn(_) { false },
+      fn(_, _) { false }, fn(_, _) { 0 }, fn(_, _) { 0 }, fn(_) { "" },
+      fn(_) { 0 }))
+}
+
+fn lines_contain(lines, needle) {
+  list.foldl(fn(found, l) { found || str.index_of(l, needle) >= 0 },
+    false, lines)
+}
+
+// #596：real_watch 的 Legacy 分支从不读 --pretty/--summary，ctl 客户端把 raw
+// update 帧原样吐出（ACP 面则正常渲染）。本测试钉住 legacy 面同样渲染：
+// 不混 raw 帧、含文本与 tool 行（对齐 watch_model.go:696-760 的 --pretty 语义）。
+fn test_legacy_watch_pretty_renders() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  let addr = paths.socket_address(port)
+  let reply = self()
+  let agent = spawn(fn { watch_agent(reply, nil) })
+  let deps = server_broadcast_deps(t, agent, reply)
+  let srv = server.start(agent, deps, nil, "watch556-session")
+  let _ = send(agent, AgentServerMsg(srv))
+  let wb = bounded_listen(t, addr, srv)
+  let base = harness.failed(wr) + harness.failed(wb)
+  if harness.value(wb) != 0 {
+    let ws = bounded_stop(t)
+    base + harness.failed(ws) + expect_int("watch556 listen", harness.value(wb), 0)
+  } else {
+    let collector = spawn(fn { out_collector(nil) })
+    let wc = bounded_connect(t, addr, "watch556-cli")
+    let sid = ctl.socket_id(harness.value(wc))
+    let cdeps = watch_client_deps(t, sid, collector)
+    let pid = client.watch_render(addr, 1, true, "0s", cdeps, true, false)
+    let _ = transport.register(t, "watch556-cli", pid)
+    // 订阅落地后再放事件（回放窗口与 live 窗口都覆盖到）。
+    let _ = time.sleep(200)
+    let _ = send(agent, WatchEmit)
+    let wemit = harness.wait_recv("cli/watch556 agent done", 4000, reply,
+      "WatchDone", false,
+      fn(msg) { match msg { WatchDone -> option.Some(true); _ -> option.None } })
+    let wd = watch_poll_done(pid, 50)
+    let _ = send(collector, WatchCollect(self()))
+    let lines = receive { WatchLines(ls) -> ls }
+    let wstop = bounded_stop(t)
+    base + harness.failed(wc) + harness.failed(wemit) + harness.failed(wstop) +
+    expect_bool("watch556 pretty no raw frames",
+      lines_contain(lines, "\"method\":\"update\""), false) +
+    expect_bool("watch556 pretty text", lines_contain(lines, "watch-pretty-hello"), true) +
+    expect_bool("watch556 pretty tool", lines_contain(lines, "tool: read start"), true) +
+    expect_bool("watch556 pretty tool done", lines_contain(lines, "tool: read done"), true)
+  }
+}
+
 fn main() {
   let failed = test_dispatch() + test_help() + test_subscription_from() + test_loopback() +
     test_write_backpressure() + test_three_subscriber_backpressure() +
     test_writer_stop_is_visible() + test_delivery_failure_visible() +
-    test_send_wait_ignores_steer_cancel()
+    test_send_wait_ignores_steer_cancel() + test_legacy_watch_pretty_renders()
   if failed != 0 { harness.finish("cli", failed) } else { print("cli: PASS") }
 }
