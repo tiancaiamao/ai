@@ -1,0 +1,185 @@
+#!/bin/sh
+# airun — start an ai6 serve and attach the run6 TUI to it.
+#
+# Component split: this script owns the serve lifecycle (start, wait for the
+# control socket, stop on exit); the TUI (ai6-tui) is a pure ACP client that
+# only knows the run id and the control socket, like watch/send.
+# Flag values are space-separated (--id foo); --id=foo is not supported.
+set -u
+
+self=$0
+case $self in
+  */*) ;;
+  *) self=$(command -v -- "$self" 2>/dev/null || true) ;;
+esac
+[ -n "$self" ] || self=$0
+bindir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+
+usage() {
+  cat <<'EOF'
+airun - interactive TUI frontend for the ai6 backend
+
+Usage:
+  airun [flags]
+
+Flags:
+  --backend <path>         ai6 backend binary (default: <dir>/ai6/current/bin/ai)
+  --tui <path>             TUI binary (default: <dir>/ai6-tui)
+  --id <run-id>            Force the ai6 run id (otherwise ai6 generates one)
+  --session <path>         Session file path (forwarded to ai6 serve)
+  --system-prompt <text>   Custom system prompt (forwarded to ai6 serve)
+  --timeout <duration>     Total execution timeout (forwarded to ai6 serve)
+  --http <addr>            HTTP debug server address (forwarded to ai6 serve)
+  --name <text>            Human-readable name for the run (forwarded to ai6 serve)
+  --role <role>            Agent role name (forwarded to ai6 serve)
+  --model <id>             Override LLM model ID (forwarded to ai6 serve)
+  --input <text>           Initial prompt to send after startup
+  --input-file <path>      Read initial prompt from file (avoids ARG_MAX limits)
+  -h, --help               Print this help
+
+The TUI is the Go bubbletea client; only the served agent is ai6. The script
+starts serve detached from the terminal's job control and stops it (TERM, then
+KILL) when the TUI exits. Install the bundle with make install, or pass
+--backend / --tui explicitly.
+EOF
+}
+
+# A killed-but-unreaped child still answers kill -0; treat zombies as dead so
+# cleanup and startup detection don't stall on them.
+alive() {
+  kill -0 "$1" 2>/dev/null || return 1
+  state=$(ps -o state= -p "$1" 2>/dev/null | tr -d '[:space:]')
+  [ -n "$state" ] || return 0
+  case $state in
+    Z*) return 1 ;;
+  esac
+  return 0
+}
+
+backend=""
+tui_bin=""
+run_id_flag=""
+input=""
+input_file=""
+session=""
+system_prompt=""
+timeout=""
+http_addr=""
+name=""
+role=""
+model=""
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --backend)    [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; backend=$2; shift 2 ;;
+    --tui)        [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; tui_bin=$2; shift 2 ;;
+    --id)         [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; run_id_flag=$2; shift 2 ;;
+    --input)      [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; input=$2; shift 2 ;;
+    --input-file) [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; input_file=$2; shift 2 ;;
+    --session)      [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; session=$2; shift 2 ;;
+    --system-prompt) [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; system_prompt=$2; shift 2 ;;
+    --timeout)    [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; timeout=$2; shift 2 ;;
+    --http)       [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; http_addr=$2; shift 2 ;;
+    --name)       [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; name=$2; shift 2 ;;
+    --role)       [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; role=$2; shift 2 ;;
+    --model)      [ $# -ge 2 ] || { echo "airun: $1 requires a value" >&2; exit 2; }; model=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "airun: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[ -n "$backend" ] || backend="$bindir/ai6/current/bin/ai"
+[ -n "$tui_bin" ] || tui_bin="$bindir/ai6-tui"
+if [ ! -x "$backend" ]; then
+  echo "airun: cannot access ai6 backend at $backend; run make install or pass --backend" >&2
+  exit 1
+fi
+if [ ! -x "$tui_bin" ]; then
+  echo "airun: cannot access TUI at $tui_bin; run make install or pass --tui" >&2
+  exit 1
+fi
+home=${HOME:-}
+[ -n "$home" ] || { echo "airun: HOME is not set" >&2; exit 1; }
+
+idfile=$(mktemp "${TMPDIR:-/tmp}/ai6-run-XXXXXX.id") || { echo "airun: cannot create id file" >&2; exit 1; }
+
+serve_pid=""
+cleanup() {
+  trap - EXIT INT TERM
+  if [ -n "$serve_pid" ]; then
+    if alive "$serve_pid"; then
+      kill -TERM "$serve_pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 50 ] && alive "$serve_pid"; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      if alive "$serve_pid"; then
+        kill -KILL "$serve_pid" 2>/dev/null || true
+      fi
+    fi
+    wait "$serve_pid" 2>/dev/null || true
+  fi
+  rm -f "$idfile"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+# Build the serve argv; values with spaces stay single arguments.
+set -- serve --id-file "$idfile"
+[ -n "$run_id_flag" ] && set -- "$@" --id "$run_id_flag"
+[ -n "$session" ] && set -- "$@" --session "$session"
+[ -n "$system_prompt" ] && set -- "$@" --system-prompt "$system_prompt"
+[ -n "$timeout" ] && set -- "$@" --timeout "$timeout"
+[ -n "$http_addr" ] && set -- "$@" --http "$http_addr"
+[ -n "$name" ] && set -- "$@" --name "$name"
+[ -n "$role" ] && set -- "$@" --role "$role"
+[ -n "$model" ] && set -- "$@" --model "$model"
+
+"$backend" "$@" &
+serve_pid=$!
+
+# Wait for serve to publish the run id (60s), catching an early death.
+# The backend wrapper tees serve stderr to ~/.ai/runs/.ai-stderr-<pid>.log
+# (moved to <run>/stderr.log once the run directory is claimed).
+run_id=""
+waited=0
+while [ "$waited" -lt 600 ]; do
+  run_id=$(head -n1 "$idfile" 2>/dev/null | tr -d '[:space:]')
+  [ -n "$run_id" ] && break
+  if ! alive "$serve_pid"; then
+    echo "error: serve process exited during startup (see ~/.ai/runs/.ai-stderr-*.log)" >&2
+    exit 1
+  fi
+  sleep 0.1
+  waited=$((waited + 1))
+done
+if [ -z "$run_id" ]; then
+  echo "error: timed out waiting for serve to start (see ~/.ai/runs/.ai-stderr-*.log)" >&2
+  exit 1
+fi
+
+# ai6 writes id-file / run.json before opening the ACP socket, so a plain
+# dial here races startup; wait for the socket file to exist first (60s).
+socket="$home/.ai/runs/$run_id/control.sock"
+waited=0
+while [ ! -e "$socket" ]; do
+  if ! alive "$serve_pid"; then
+    echo "error: serve process exited during startup (see ~/.ai/runs/.ai-stderr-*.log)" >&2
+    exit 1
+  fi
+  if [ "$waited" -ge 600 ]; then
+    echo "error: timed out waiting for ai6 ACP socket at $socket" >&2
+    exit 1
+  fi
+  sleep 0.1
+  waited=$((waited + 1))
+done
+
+set -- "$tui_bin" --id "$run_id"
+[ -n "$input" ] && set -- "$@" --input "$input"
+[ -n "$input_file" ] && set -- "$@" --input-file "$input_file"
+"$@"
+rc=$?
+exit "$rc"

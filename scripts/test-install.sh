@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise the installed entrypoint from outside the checkout.
+# Exercise the installed entrypoints from outside the checkout.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ai-install-test.XXXXXXXX")
@@ -8,8 +8,29 @@ make -C "$root" install PREFIX="$tmp" >/dev/null
 cd "$tmp"
 output=$(env -u TINYACTOR_HOME "$tmp/bin/ai" --help)
 printf '%s\n' "$output" | grep -q 'serve, watch, send, kill, ls, acp'
-run6_help=$(env -u TINYACTOR_HOME "$tmp/bin/ai" run6 --help 2>&1)
-printf '%s\n' "$run6_help" | grep -q 'interactive TUI frontend'
+airun_help=$(env -u TINYACTOR_HOME "$tmp/bin/airun" --help 2>&1)
+printf '%s\n' "$airun_help" | grep -q 'interactive TUI frontend'
+# "ai run6" stays a working alias for the airun launcher.
+alias_help=$(env -u TINYACTOR_HOME "$tmp/bin/ai" run6 --help 2>&1)
+printf '%s\n' "$alias_help" | grep -q 'interactive TUI frontend'
 test -f "$tmp/bin/ai6/"bundle.*/build/task_worker.tabc
-(cd "$root" && AI_INSTALL_TEST_BIN="$tmp/bin/ai" go test ./subcommand/run -run '^TestInstalledRun6$' -count=1)
+test -x "$tmp/bin/ai6-tui"
+# Offline startup failure: with an empty HOME the backend has no auth, so
+# serve dies during startup; airun must report it and leave the stderr log.
+home=$(mktemp -d)
+rc=0
+out=$(env -u TINYACTOR_HOME HOME="$home" "$tmp/bin/airun" --id install-offline-test 2>&1) || rc=$?
+if [ "$rc" -eq 0 ]; then
+  printf '%s\n' "$out" >&2
+  echo 'install smoke: airun should fail without backend auth' >&2
+  exit 1
+fi
+printf '%s\n' "$out" | grep -q 'serve process exited during startup'
+log=$(ls "$home"/.ai/runs/.ai-stderr-*.log 2>/dev/null | head -n1)
+if [ -z "$log" ]; then
+  printf '%s\n' "$out" >&2
+  echo 'install smoke: no backend stderr log' >&2
+  exit 1
+fi
+grep -q 'empty baseUrl' "$log"
 printf '%s\n' 'install smoke: PASS'

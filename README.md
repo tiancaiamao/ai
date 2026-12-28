@@ -1,6 +1,6 @@
 # ai — TinyActor AI coding agent
 
-`ai` is an ACP-first coding agent with its maintained agent implementation in [`6/`](6/). The Go `run6` frontend provides the interactive TUI and launches the TinyActor backend. All other installed CLI commands are forwarded to TA; the Go agent implementation is not included in `main`. The former Go implementation remains on the [`go` branch](https://github.com/tiancaiamao/ai/tree/go) for blocking fixes only.
+`ai` is an ACP-first coding agent with its maintained agent implementation in [`6/`](6/). The interactive TUI is `airun`: a launcher script that starts the TinyActor backend and attaches `ai6-tui` (a Go bubbletea client) to it over ACP as a plain control-socket peer, the same role as `watch`/`send`. The `ai` entrypoint forwards all CLI commands to TA; the Go agent implementation is not included in `main`. The former Go implementation remains on the [`go` branch](https://github.com/tiancaiamao/ai/tree/go) for blocking fixes only.
 
 ## Build and install
 
@@ -22,7 +22,7 @@ Add `~/.local/bin` (or `PREFIX/bin`) to `PATH`. Installation bundles the matchin
 
 ```sh
 ai --help
-ai run6                        # Go TUI, backed by TinyActor
+airun                          # launcher + TUI; starts the TA backend and attaches over ACP
 ai serve --id my-run --id-file /tmp/my-run.id --role coder --input-file /tmp/task.md
 ai watch --id my-run --follow --pretty
 ai send --id my-run --wait 'Continue'
