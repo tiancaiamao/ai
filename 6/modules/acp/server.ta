@@ -243,17 +243,6 @@ fn prompt_behavior(rt, params) {
   }
 }
 
-fn steer_agent(rt, agent, text) {
-  match agent {
-    option.Some(pid) -> {
-      let _ = rt_cancel(rt, pid)
-      let _ = rt_enqueue(rt, pid, text, "steer")
-      0
-    }
-    option.None -> 0
-  }
-}
-
 fn launch_prompt(rt, routing, sid, rest, id, text, owner) {
   match routing {
     Unbound -> {
@@ -302,7 +291,7 @@ fn handle_prompt(rt, conn, routing, state, env, source) {
           // State 里，与 handle_cancel 同源。
           if name == "abort" {
             match state {
-              State(_, true, _, _, _, _, option.Some(pid), _, _, owner) when owner == source -> {
+              State(_, true, _, _, _, _, option.Some(pid), _, _, _) -> {
                 let _ = rt_cancel(rt, pid)
                 write_messages(conn, protocol.slash_messages(id, sid, name,
                   protocol.CommandOk("{\n  \"status\": \"aborting\"\n}", json.JNull)))
@@ -322,20 +311,12 @@ fn handle_prompt(rt, conn, routing, state, env, source) {
               start_prompt(rt, conn, routing, state, env, text, params, source)
             } else {
             let behavior = prompt_behavior(rt, params)
-            if behavior == "steer" && owner == source {
+            if behavior == "steer" {
               write_messages(conn, protocol.prompt_echo(session, params))
-              match routing {
-                Unbound -> {
-                  let _ = steer_agent(rt, agent, text)
-                  state
-                }
-                Bound(_, _) -> {
-                  let _ = match agent { option.Some(pid) -> rt_cancel(rt, pid); option.None -> 0 }
-                  State(session, busy, cons(Pending(id, params, source), pending), current,
-                    cancelled, error, agent, tools, turn, owner)
-                }
-              }
-            } else if behavior == "followUp" || behavior == "follow_up" || behavior == "steer" {
+              let _ = match agent { option.Some(pid) -> rt_cancel(rt, pid); option.None -> 0 }
+              State(session, busy, cons(Pending(id, params, source), pending), current,
+                cancelled, error, agent, tools, turn, owner)
+            } else if behavior == "followUp" || behavior == "follow_up" {
               write_messages(conn, protocol.prompt_echo(session, params))
               State(session, busy, list.append(pending, [Pending(id, params, source)]), current,
                 cancelled, error, agent, tools, turn, owner)

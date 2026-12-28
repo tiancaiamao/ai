@@ -126,12 +126,22 @@ are sent only to opted-in peers. They never settle a `session/prompt` request.
 Synchronous slash responses do not create a turn.
 
 TinyActor correlates user turns on stdio and Unix sockets. Both transports
-share the outer agent with legacy control. A wake
-uses its admitted session ID and has no prompt response slot. On Unix, only
-the connection that owns a live prompt may cancel it, run `/abort`, or steer
-it; a peer's steer is queued without interrupting the active turn. An owner's
-steer runs the replacement under a new turn ID without taking over the
-original response slot.
+share the outer agent with legacy control. A wake uses its admitted session ID
+and has no prompt response slot. On Unix, a connected peer can redirect an
+active prompt by sending a new prompt in steer mode. The server requests
+cancellation of the active turn, retains each request's own response slot, and
+starts the replacement with a new turn ID after the active turn settles.
+Follow-up waits without cancellation. `/abort` requests cancellation without
+submitting a replacement. Cancellation is cooperative and cannot undo side
+effects; cancelling `task_wait` does not stop its background task. ACP
+`session/cancel` retains its request-owner restriction.
+
+Go accepts `streamingBehavior` values `steer` (the default), `followUp` or
+`follow_up`, and `reject`. Its waiting queue rejects requests above 64 entries
+or 4 MiB of queued prompt text and request IDs. In Go, `/follow-up` is rejected
+during a managed turn; use a prompt with `followUp` instead. If the Go event
+consumer cannot keep up, ordinary overflow events can be dropped; terminal
+`agent_end` events remain queued until delivery or shutdown.
 
 ## Session recovery
 

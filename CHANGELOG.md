@@ -10,6 +10,14 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
+## Busy prompt redirection
+
+A steer requests cancellation of the active turn and starts the new prompt
+once the active turn has settled. This lets a correction interrupt a long
+`task_wait` without stopping the underlying background task. Follow-up waits
+for the current work; `/abort` requests cancellation without a replacement.
+Cancellation is cooperative and cannot undo side effects.
+
 ## Paired `run6` installation
 
 `make install` now installs the Go frontend with a versioned TinyActor backend,

@@ -817,7 +817,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `acp/session-prompt-validate` | 原项目实测| `pkg/protocol/acp.go:445-462`；`pkg/protocol/acp_test.go:136-187`（bogus sessionId / 全空白文本→`-32602`）| `sort:fields` | `tests/acp_test.ta` | 校验失败时无`user_message_chunk` |
 | `acp/prompt-deferred` | 原项目实测| `pkg/protocol/acp.go:483-507,760-789`；`pkg/protocol/acp_test.go` stopReason 常量`:23-29`；`pkg/protocol/acp_extension_test.go:128-180`（`EventAgentEnd` 清pending 并回响应，测试15）| `sort:fields` | `tests/acp_test.ta` | 响应只在`agent_end` 发；stopReason 集合仅`end_turn`/`cancelled` |
 | `acp/cancel` | 原项目实测| `pkg/protocol/acp.go:627-638,760-789`；`pkg/protocol/acp_test.go:190-227`（notification 无响应）；`.pge/explore/acp-lifecycle.md` “Cancel sets flag + Abort()”| `sort:fields` | `tests/acp_test.ta` | cancel 本身不回消息；在途prompt 仍收到`cancelled` 响应|
-| `acp/streaming-behavior` | 原项目实测 | `pkg/app/rpc_app.go:350-432` `handlePrompt`（`reject` / `invalid streamingBehavior` 逐字错误、缺省回落 busyMode）、`pkg/protocol/acp.go:502`（ACP 恒传空）；R5 原版实测 | `sort:fields` | `tests/acp_server_test.ta` | busy 时按 `streamingBehavior` 分流：`steer` cancel+以 `source=steer` 入队，`reject`/非法值回 JSON-RPC error，空值取 `/set busy-mode` |
+| `acp/streaming-behavior` | 原项目实测 | `pkg/app/rpc_app.go:350-432` `handlePrompt`（`reject` / `invalid streamingBehavior` 逐字错误、缺省回落 busyMode）、`pkg/protocol/acp.go:502`（ACP 恒传空）；R5 原版实测 | `sort:fields` | `tests/acp_server_test.ta` | busy 时按 `streamingBehavior` 分流：`steer` cancel 并将请求放队首待收尾后启动，`reject`/非法值回 JSON-RPC error，空值取 `/set busy-mode` |
 
 | `acp/set-config-option` | 原项目实测| `pkg/protocol/acp.go:243-248` 别名；`pkg/protocol/acp_config.go:59-128` catalog 与宽松解析；`pkg/protocol/acp_test.go` 无此用例，`pkg/protocol/acp_config_test.go:114-195`（测试17）、`acp_config_internal_test.go:8-34`（测试18，基线正则未选中）| `sort:fields` | `tests/acp_test.ta` | 三个别名是非spec 的原版防御实现，ai6 照做；未知id/value →`-32602` |
 | `acp/error-codes` | 原项目实测| `pkg/protocol/acp.go:57-62,218-225,250-252,277-279`；`pkg/protocol/acp_test.go:23-29,190-227`；`.pge/explore/acp-tests.md` 测试3/4/11 与“Consolidated Behavioral Vectors”| `sort:fields` | `tests/acp_test.ta` | 解析错误归`-32600`；断言不出现`-32700` |
@@ -3592,6 +3592,20 @@ Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
 `vm` 返回 active_procs/nworkers/rq_count；`mem --top 3` 返回 peak RSS +
 arena sum + top actors；`where 7` 返回栈帧 `deps.prefix_freeze_loop`（D11
 prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace 反推的路径从此可直视）。
+
+## 跨连接 steer / abort 候选向量
+
+来源：规格推导（用户确认 cancel-and-redirect；`docs/rpc-protocol.md`）。候选：跨连接 steer 取消活动回合、收尾后优先启动且各请求响应独立；显式 follow-up FIFO 不取消；跨连接 `/abort` 仅取消；取消 `task_wait` 不终止后台任务。实现后以具体向量替换或补充引用。
+
+实际向量（规格推导：`docs/rpc-protocol.md`；无归一化）：
+
+- `tests/acp_server_test.ta#run_cross_connection_steer`：两连接分别提交活动 prompt、follow-up 和 steer；非 owner `session/cancel` 无效，steer 取消当前回合并排在 follow-up 前，三个请求 ID 各自得到响应。
+- `tests/acp_server_test.ta#run_cross_connection_abort`：另一连接发 `/abort`，断言触发 cancel 并返回该命令的响应。
+- `tests/acp_server_test.ta#run_streaming_behavior`：未绑定桥也等待当前回合终结后启动 steer，而非直接向 agent 入队。`run_cancel` 继续覆盖 owner cancel；`run_queue` 覆盖 follow-up 响应。
+- `tests/task_control_test.ta` 已覆盖取消 wait 不声称任务完成；尚无此变更下运行中后台任务继续执行的端到端向量。
+
+- 实测 `TMPDIR=/tmp TINYACTOR_HOME=/tmp/tinyactor-c3ae37 make -C 6 test-acp`：`tests/acp_smoke.sh` 两条真实 Unix socket 连接复用请求 ID，覆盖跨连接 steer 取消、followUp 排队顺序、响应归属及三个不同 turn_id；跨连接 /abort 后新 prompt 仍可完成。长 TMPDIR 超出 Unix sun_path 时必须先缩短测试 HOME 路径。
+- `tests/task_wait_interrupt_smoke.py`（`make test-acp`）：离线假 LLM 与真实后台 worker 分别验证 cancel 和 steer 打断活动 `task_wait` 后，原任务仍为 running、最终正常退出且只执行一次。
 
 | `config/provider-inheritance` | 原源码 | `pkg/config/models.go` 的 `LoadModelSpecs`、`firstNonEmpty`：模型级非空值优先，否则继承 provider，去除首尾空白。 | `sort:fields`, `trim:trailing` | `tests/vectors/config/provider-inheritance.json` | 覆盖继承、覆盖及空值回退。 |
 
