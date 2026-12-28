@@ -28,8 +28,8 @@ TINYACTOR_HOME="$root/runtime"; export TINYACTOR_HOME
 exec "$root/bin/ai6" "$@"
 WRAPPER
 chmod +x "$bundle/bin/ai" "$bundle/bin/ai6" "$bundle/runtime/tavm"
+id=${bundle##*/}
 tmp=$(mktemp "$bindir/.ai-install.XXXXXXXX")
-printf '#!/bin/sh\nexec "%s" "$@"\n' "$bundle/bin/ai" > "$tmp"
-chmod +x "$tmp"
+(cd "$root" && go build -ldflags "-X github.com/tiancaiamao/ai/subcommand/run.run6BundleID=$id" -o "$tmp" ./cmd/ai)
 mv -f "$tmp" "$bindir/ai"
 printf 'Installed %s with bundle %s\n' "$bindir/ai" "$bundle"

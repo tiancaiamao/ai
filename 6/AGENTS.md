@@ -6,7 +6,7 @@
 ## 现状与过渡
 
 - `docs/design.md` 已 APPROVED，brainstorm hard gate 已过；施工单 `docs/design/GAPS.md`（W1–W9）。
-- `main` 只维护 TA；`go` 分支保留旧实现，仅修复 blocking 问题。新功能与行为变更以 TA 为准，保持 ACP/session 等已有契约，并在 `tests/ORIGIN.md` 保留历史来源和有意偏离。
+- `main` 的 agent 后端只维护 TA，Go `run6` TUI 前端保留；`go` 分支保留旧 Go agent，仅修复 blocking 问题。新功能与行为变更以 TA 为准，保持 ACP/session 等已有契约，并在 `tests/ORIGIN.md` 保留历史来源和有意偏离。
 - 依赖 pin 在 `tinyactor.deps`/`tinyactor.lock`（第 4 列 sha），`vendor/` 生成物不入库；`bin/ai` → `build/ai6.tabc` + `tavm`（`TINYACTOR_HOME` → PATH → `vendor/tinyactor`）。
 - TinyActor 语言摩擦记到 `tiancaiamao/tinyactor` 的 `docs/ux-log.md`，不在本目录堆 workaround；通用库上移标准库。
 - 复现优先假 LLM / 离线 smoke，不用真实会话和模型做日常回归。

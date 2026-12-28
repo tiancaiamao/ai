@@ -1,10 +1,10 @@
 # ai — TinyActor AI coding agent
 
-`ai` is an ACP-first coding agent implemented in TinyActor. The maintained implementation is in [`6/`](6/). The former Go implementation is preserved on the [`go` branch](https://github.com/tiancaiamao/ai/tree/go), which receives blocking fixes only; new development happens on `main`.
+`ai` is an ACP-first coding agent with its maintained agent implementation in [`6/`](6/). The Go `run6` frontend provides the interactive TUI and launches the TinyActor backend. All other installed CLI commands are forwarded to TA; the Go agent implementation is not included in `main`. The former Go implementation remains on the [`go` branch](https://github.com/tiancaiamao/ai/tree/go) for blocking fixes only.
 
 ## Build and install
 
-Install a C toolchain and OpenSSL development libraries, then build the TinyActor toolchain at the exact revision in `6/tinyactor.lock`:
+Install Go, a C toolchain and OpenSSL development libraries, then build the TinyActor toolchain at the exact revision in `6/tinyactor.lock`:
 
 ```sh
 git clone https://github.com/tiancaiamao/tinyactor /tmp/tinyactor
@@ -22,6 +22,7 @@ Add `~/.local/bin` (or `PREFIX/bin`) to `PATH`. Installation bundles the matchin
 
 ```sh
 ai --help
+ai run6                        # Go TUI, backed by TinyActor
 ai serve --id my-run --id-file /tmp/my-run.id --role coder --input-file /tmp/task.md
 ai watch --id my-run --follow --pretty
 ai send --id my-run --wait 'Continue'
@@ -31,7 +32,7 @@ ai acp                         # ACP over stdio
 ai history help
 ```
 
-The Go-only `run`/`run6` interactive TUI, `models`, and `login-codex` commands are not part of the TinyActor CLI. Existing workflows using them must migrate or use the `go` branch. See [TA design](6/docs/design/README.md), [module contracts](6/docs/modules/README.md), and [test provenance](6/tests/ORIGIN.md) for details and compatibility limitations.
+The former Go-agent `run`, `models`, and `login-codex` commands are not part of the TinyActor CLI. Existing workflows using them must migrate or use the `go` branch. See [TA design](6/docs/design/README.md), [module contracts](6/docs/modules/README.md), and [test provenance](6/tests/ORIGIN.md) for details and compatibility limitations.
 
 ## Tests
 

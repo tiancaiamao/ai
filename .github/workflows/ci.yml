@@ -129,6 +129,15 @@ jobs:
           AI6_SMOKE_SLOW: '8'
         run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
+      - name: Set up Go for the TUI frontend
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test Go TUI frontend
+        run: go test ./...
+
       - name: Test standalone installation
         run: sh scripts/test-install.sh
         env:

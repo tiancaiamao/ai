@@ -1,6 +1,6 @@
 # Architecture
 
-The maintained implementation is the TinyActor application under `6/`. `6/src/main.ta` dispatches CLI and ACP requests and assembles runtime dependencies. The modules under `6/modules/` implement configuration, LLM access, tools, session persistence, context management, the agent loop, ACP and local control clients.
+The maintained agent implementation is the TinyActor application under `6/`. The Go `run6` frontend supplies the interactive TUI and connects to the TA backend over ACP; the former Go agent is not maintained on `main`. `6/src/main.ta` dispatches CLI and ACP requests and assembles runtime dependencies. The modules under `6/modules/` implement configuration, LLM access, tools, session persistence, context management, the agent loop, ACP and local control clients.
 
 ACP is the public control protocol over stdio or Unix sockets. A long-lived agent processes turns; session and compaction state are persisted under `~/.ai`. See [TinyActor design contracts](../6/docs/design/README.md), [module contracts](../6/docs/modules/README.md), and [upstream decisions](../6/docs/upstream/DECISIONS.md) for authoritative details.
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`ai` is an ACP-first TinyActor agent. The maintained implementation is under `6/`; read `6/AGENTS.md` before changing it. The `go` branch preserves the former Go implementation and receives blocking fixes only; new development belongs on `main`.
+`ai` is an ACP-first TinyActor agent with a Go `run6` TUI frontend. The maintained agent implementation is under `6/`; read `6/AGENTS.md` before changing it. The `go` branch preserves the former Go agent and receives blocking fixes only; new development belongs on `main`.
 
 Language: code, comments, commits, `docs/` → English; chat/reviews → 中文. In `6/`, its guide wins.
 
