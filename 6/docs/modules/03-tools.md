@@ -61,7 +61,7 @@ fn truncate(s: String, maxChars: Int) -> String
 
 ## 6. 行为规则
 
-- **R3.16（默认托管）** 角色同时允许 `bash`、`task_wait` 和 `task_kill` 时，使用当前 turn 会话 ID 和原始 WAL 调用 ID；独立 worker 认领后，先持久化前台终态或交接，再返回结果，禁止重跑。标准 `make build` 同时生成 worker 映像，`bin/ai` 使用同一个 `tavm`。前台最多等待 120 秒；省略 `timeout` 的硬截止为 14400 秒，显式正值为硬截止（上限 14400 秒），`0` 为无限，硬截止不晚于前台预算时不交接。缺控制权限时保留直接前台执行。`task_wait` 查询或等待本会话任务，`task_kill` 请求取消；空 `cursor` 等同未提供，非空仅用于 `ids=[]`、`timeout=0` 的分页快照。已交接的终态可自动投递给当前会话；ACP 客户端需协商才能收到独立唤醒终态。
+- **R3.16（默认托管）** 角色同时允许 `bash`、`task_wait` 和 `task_kill` 时，使用当前 turn 会话 ID 和原始 WAL 调用 ID；独立 worker 认领后，先持久化前台终态或交接，再返回结果，禁止重跑。标准 `make build` 同时生成 worker 映像，`bin/ai` 使用同一个 `tavm`。前台最多等待 120 秒；省略 `timeout` 的硬截止为 14400 秒，显式正值为硬截止（上限 14400 秒），`0` 为无限，硬截止不晚于前台预算时不交接。缺控制权限时保留直接前台执行。`task_wait` 查询或等待本会话任务，`task_kill` 请求取消；空 `cursor` 等同未提供，非空仅用于 `ids=[]`、`timeout=0` 的分页快照。前台硬截止终止后，结果包含已终止任务的 ID，不把它描述成交接。已交接的终态可自动投递给当前会话；ACP 客户端需协商才能收到独立唤醒终态。
 - **R3.15（托管预览）** 启动前区分省略 timeout 与显式零：前台预算最多 120 秒；省略时硬截止 14400 秒、显式零无截止，正整数上限 14400 秒。非法值拒绝启动。默认直接执行仍遵循 R3.1。
 - **R3.1** `bash`：shell 固定 `/bin/sh`，不是 bash；`timeout` 单位是秒；超时硬杀进程组并返回部分 stdout + 超时说明。
 - **R3.2** `bash` 执行完毕后做 AfterTool 守卫（与原版 `destructive_guard.go` 一致）：扫描 output 的 text 内容，命中 `rm -rf` / `rm -fr` / `rm -r` / `kill -9` / `mkfs` / `dd if=` / fork-bomb 模式时，在原文后追加 `\n\n⚠️ WARNING: Destructive command detected in output. Please verify before proceeding.`，原内容与退出码保持不变；不阻止执行。

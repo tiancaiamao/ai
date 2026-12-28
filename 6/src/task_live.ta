@@ -44,6 +44,7 @@ fn render(id, dir, decision, hard_ms) {
       let code = json.object_get(row, "exit_code")
       let suffix = if status == "exited" && json.is_int(code) && json.int_value(code) == 0 { "" }
         else if status == "exited" && json.is_int(code) { "\nCommand exited with error (exit code " <> str.from_int(json.int_value(code)) <> ")" }
+        else if status == "timed_out" { "\nTask " <> id <> " status: timed_out" }
         else { "\nTask status: " <> status }
       tail <> suffix
     }
@@ -98,8 +99,8 @@ pub fn execute(root, id, call_id, args, ctx, proc, gate, tavm, image, foreground
 // 仅真实会话的工具列表使用托管描述；直接执行的注册表保留原契约。
 pub fn bash_spec() {
   types.ToolSpec("bash",
-    "Execute a command once in the current working directory with POSIX /bin/sh. If foreground waiting ends first, use the task ID with task_wait or task_kill; do not rerun.",
-    json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Hard execution limit in seconds (default and maximum 14400; 0 for no limit), separate from the 120-second foreground wait budget.\",\"minimum\":0}},\"required\":[\"command\"]}"))
+    "Execute a command once in the current working directory with POSIX /bin/sh. If foreground waiting ends first, use the task ID with task_wait or task_kill; do not rerun. An execution timeout terminates the command.",
+    json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Optional hard execution limit in seconds (default and maximum 14400; 0 for no limit), separate from the 120-second foreground wait budget.\",\"minimum\":0}},\"required\":[\"command\"]}"))
 }
 
 // 仅允许完整控制集的角色进入托管执行。

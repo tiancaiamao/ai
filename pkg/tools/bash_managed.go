@@ -148,7 +148,7 @@ func (t *BashTool) executeManaged(ctx context.Context, source, cwd string, sudo 
 			text += "\nManaged shell: " + result.Reason
 		}
 	case tasks.TimedOut:
-		text = warning + fmt.Sprintf("Command timed out after %v and was terminated.\nPartial output (%d bytes):\n%s\n\nFor long-running tasks, use the /tmux skill for proper background management.", limit, len(result.Tail), result.Tail)
+		text = warning + fmt.Sprintf("Command timed out after %v and was terminated. Task ID: %s\nPartial output (%d bytes):\n%s", limit, id, len(result.Tail), result.Tail)
 		if strings.Contains(source, "|") {
 			text += "\n\ntip: piping to head/tail loses partial output on kill; redirect to a file instead (cmd > /tmp/out.log 2>&1)"
 		}

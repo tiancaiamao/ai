@@ -28,10 +28,14 @@ fn main() {
       let route2 = file.read(root <> "/" <> b <> "/route.json")
       let _ = time.sleep(1500)
       let later = file.read(root <> "/" <> b <> "/output.log")
-            let c = "33333333333333333333333333333333"
-      let bad = live.execute(root, c, "bad-call", "{\"command\":\"printf should-not-run\",\"timeout\":-1}", ctx, proc, concurrency.unlimited(), tavm, image, 40)
+                  let c = "33333333333333333333333333333333"
+      let timed = live.execute(root, c, "timeout-call", "{\"command\":\"exec sleep 5\",\"timeout\":1}", ctx, proc, concurrency.unlimited(), tavm, image, 0)
+      let timed_text = match timed { types.ToolResult(_, _, text) -> text; types.TaskWaitResult(_, _) -> "unexpected task wait result" }
+      let invalid_id = "44444444444444444444444444444444"
+      let bad = live.execute(root, invalid_id, "bad-call", "{\"command\":\"printf should-not-run\",\"timeout\":-1}", ctx, proc, concurrency.unlimited(), tavm, image, 40)
       let bad_text = match bad { types.ToolResult(_, _, text) -> text; types.TaskWaitResult(_, _) -> "unexpected task wait result" }
-      let checks = harness.check("invalid budget never launches", str.index_of(bad_text, "invalid timeout") >= 0 && null?(file.read(root <> "/" <> c <> "/meta.json"))) +
+            let checks = harness.check("timeout identifies terminated task", str.index_of(timed_text, c) >= 0 && str.index_of(timed_text, "timed_out") >= 0) +
+        harness.check("invalid budget never launches", str.index_of(bad_text, "invalid timeout") >= 0 && null?(file.read(root <> "/" <> invalid_id <> "/meta.json"))) +
         harness.check("foreground completed with original call ID", str.index_of(first, "inherited") >= 0 && str.index_of(meta, "original-call") >= 0 && str.index_of(route, "foreground") >= 0) +
         harness.check("handoff persisted before returning", str.index_of(second, b) >= 0 && str.index_of(second, "NOT KILLED") >= 0 && str.index_of(route2, "handed_off") >= 0 && str.index_of(later, "later") >= 0)
       harness.finish("live task", checks)

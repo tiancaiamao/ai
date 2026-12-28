@@ -325,7 +325,7 @@ fn run_thinking_system_vector(path) {
   let default_prompt = default_role_prompt(input)
   let a = harness.expect_str(str.concat(label, "default role prompt"), default_prompt,
     jstr(input, "expect_default_prompt"))
-  // W11-2：默认 prompt 与原版内嵌 pkg/prompt/prompt.md 逐字一致（字节级钉死 9029）。
+  // W11-2：默认 prompt 与原版内嵌 pkg/prompt/prompt.md 逐字一致（字节级钉死 9087）。
   let a2 = harness.expect_int(str.concat(label, "default role prompt bytes"),
     str.length(default_prompt), jint(input, "expect_default_prompt_bytes"))
   let b = harness.expect_bool(str.concat(label, "default role prompt has no Skills:"),
