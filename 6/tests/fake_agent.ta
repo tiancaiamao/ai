@@ -751,6 +751,10 @@ fn exec_ctx(names) {
 }
 
 pub fn deps(ff, input) {
+  deps_with_journal(ff, input, types.no_turn_journal)
+}
+
+pub fn deps_with_journal(ff, input, journal) {
   match ff {
         Fake(_, rec, obs) -> {
       let names = strings(json.object_get(input, "known_tools"))
@@ -834,7 +838,7 @@ pub fn deps(ff, input) {
         trace_emit_fn, now_fn, new_id_fn, model(),
         js(input, "system", ""), names, exec_ctx(names), budget,
                 tokens_fn, ctx_compact_ctx, ask_fn, events_mirror_fn,
-        llm_tool_specs(input), identity_fn, lookup_fn, types.no_turn_journal, types.no_task_inbox())
+        llm_tool_specs(input), identity_fn, lookup_fn, journal, types.no_task_inbox())
 
     }
   }

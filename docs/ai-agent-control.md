@@ -145,13 +145,13 @@ ai ls
 
 `--follow` 直接输出原始 JSONL 行，agent 用 `jq` 或代码解析即可。关键是 `agent_end` 事件——agent 用它判断 subagent 做完了。
 
-## Managed shell dogfood
+## Session-owned shell tasks
 
 A yielded `ai send --wait` or `ai watch` command is still running as a local
 client. Wait for its shell task ID or let completion wake the session; do not
 resend the prompt. `task_kill` stops the owned client command, not the remote
 agent. An autonomous wake cannot complete an unrelated prompt wait; see
-[ACP turn correlation](rpc-protocol.md#turn-correlation-go-dogfood).
+[ACP turn correlation](rpc-protocol.md#turn-correlation-go-and-tinyactor).
 
 ## 5. 验收场景
 

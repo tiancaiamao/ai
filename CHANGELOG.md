@@ -3,19 +3,19 @@
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
-## Managed shell dogfood (#558)
+## Session-owned shell tasks (#558)
 
-Empty task-wait cursors now work as omitted cursors in both previews. Go also
+Empty task-wait cursors now work as omitted cursors in both runtimes. Go also
 matches TinyActor by not marking an otherwise successful correlated turn as
 failed after the model handles a tool error.
 
-The isolated Go dogfood build can return a session task ID instead of
-terminating long-running `bash` work at the foreground budget. Session-scoped
-wait and cancel controls and durable completion receipts let the model pick
-up the result without repeating the command. ACP clients distinguish an
-internal task wake from their own prompts. The TinyActor preview now connects
-real detached worker completions to the shared agent, including durable receipts,
-retry after a failed wake, and ACP connection isolation. Both remain opt-in.
+Go and TinyActor now hand off long-running `bash` commands by default when
+both task controls are allowed. An explicit `timeout` still terminates the
+command at its execution deadline; the separate foreground wait never kills
+it. Session-scoped controls and durable receipts let the agent use results
+without repeating commands. ACP clients can negotiate correlation to distinguish
+an internal task wake from their prompts. Existing CI runs exercise the default
+paths without a separate workflow.
 
 ## Session tool-call durability (#558)
 

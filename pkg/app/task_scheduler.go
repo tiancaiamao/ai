@@ -33,9 +33,6 @@ func (app *App) finishManagedTurn(event agent.AgentEvent) {
 // lockManagedIdle guards session changes against admission of new wakes. Call
 // this before reading the current session or altering the agent context.
 func (app *App) lockManagedIdle() (func(), error) {
-	if !managedBashDogfood {
-		return func() {}, nil
-	}
 	app.managedMu.Lock()
 	if app.managedTurnID != "" {
 		app.managedMu.Unlock()

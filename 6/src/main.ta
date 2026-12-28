@@ -2002,54 +2002,6 @@ pub fn acp_load_hydrate(agent_deps, registry, sid, sink, state) -> Bool {
   }
 }
 
-// D-10（Issue 3）：ACP turn 入口对齐 /resume 的 O5。由 broker 仅在 registry 未命中
-// （= 本进程第一次为该 sid 起 turn）时调用一次：WAL 已有历史就先水合再放 prompt，
-// 没有历史则原样返回 false（走原路径，不额外起 actor）。
-// 只靠 session/load 回灌时，绕过 load 的路径（新 run 直接在旧 sid 上 prompt、load
-// 失败被客户端忽略、legacy/ctl 入口抢跑）首请求只剩 system + 新消息：run
-// a1797434635841-39423-1 的 4 条 / 4874 token 即此，7.5 分钟 64 次 tool 全用在
-// `ai history` 重建上下文。
-// I-1：参数换成窄值（store / sid_box / agent pid）——本函数被 ACP Runtime 的闭包
-// 引用，抓 `rd` 就是再拷一份 4.4MB。
-pub fn acp_turn_hydrate(store, sid_box, agent_pid, registry, sid, sink) {
-  if null?(store) {
-    result.Ok(false)
-  } else {
-    match session_actor.activate(store, sid, false) {
-      session_actor.Replay(state) -> {
-        let _ = if deps.sid_box_get(sid_box) == sid { 0 } else {
-          let _ = deps.sid_box_set(sid_box, sid)
-                    let _ = send(agent_pid, deps.AgentSessionSwitch(sid))
-          0
-        }
-        if wal_has_history(state) == false {
-          result.Ok(false)
-        } else if acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), registry, sid, sink, state) {
-          result.Ok(true)
-        } else { result.Err("cannot hydrate session context") }
-      }
-      session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
-      _ -> result.Err("unexpected session recovery reply")
-    }
-  }
-}
-
-// 水合源是否有可回灌的历史：可见消息非空，或压缩摘要还在（后者单条就是一整段
-// 上下文，只有它时也必须水合）。
-fn wal_has_history(state) {
-  if json.is_object(state) {
-    let msgs = json.object_get(state, "messages")
-    let n = if json.is_array(msgs) { list.length(json.array_items(msgs)) } else { 0 }
-    if n > 0 {
-      true
-    } else {
-      str.length(js(json.object_get(state, "lastCompaction"), "summary", "")) > 0
-    }
-  } else {
-    false
-  }
-}
-
 // W4-4：可观测的 registry 快照（reap 前后用 monitor 验证 pid 退出）。
 pub fn acp_agent_registry_pid(registry, sid) -> option.Option(Pid) {
   let _ = send(registry, AcpGetAgent(sid, self()))
@@ -2577,12 +2529,10 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let agent_pid = deps.agent_pid_of(rd)
   let sid_box = deps.sid_box_of(rd)
   let store_ref = deps.session_store_of(rd)
+  // ACP 与 legacy 控制共用 wrapper 和外层 agent，只有事件 sink 按回合隔离。
   let acp_registry = acp_agent_registry_new()
-  // 默认事件走常驻 wrapper；ACP prompt 单独携带终态后退出的桥。
-  let acp_broker = acp_reuse_broker_with_sink(acp_registry, agent_pid)
   let models = acp_models(cfg)
   let acp_cmds = acp_commands(cfg)
-  let shared = deps.managed_bash_preview()
   let new_session = fn() { deps.sid_box_get(sid_box) }
   let has_session = fn(sid) {
     // W15-fix4：idle serve（无 prompt）的 messages.jsonl 惰性落盘前不存在；本进程
@@ -2605,11 +2555,10 @@ pub fn acp_runtime_with_registry(rd, owner) {
     // 同一个 store 刚被 UI 的 history 回放（cmd_full_messages）全量升级过，直接
     // replay 拿到的是含压缩前旧历史的全量状态。
     match session_actor.activate(store_ref, load_sid, false) {
-      session_actor.Replay(state) -> {
+      session_actor.Replay(_) -> {
         let _ = deps.sid_box_set(sid_box, load_sid)
         let _ = send(agent_pid, deps.AgentSessionSwitch(load_sid))
-        if shared { true }
-        else { acp_load_hydrate(deps.agent_deps_of_pid(agent_pid), acp_registry, load_sid, agent_pid, state) }
+        true
       }
       session_actor.Error(kind, detail) -> {
         let _ = acp_io.log(str.concat("recover session tool batch: ", str.concat(kind, str.concat(": ", detail))))
@@ -2621,14 +2570,7 @@ pub fn acp_runtime_with_registry(rd, owner) {
   let cmd_deps = deps.command_deps_of(rd)
   let start_turn = fn(prompt_sid, text, sink) {
     let expanded = acp_prompt_text(cmd_deps, text)
-    if shared {
-      deps.enqueue_acp(agent_pid, agent_types.Prompt(prompt_sid, expanded, "user", acp_max_turns(), "acp"), sink)
-    } else {
-      let hydrate = fn() { acp_turn_hydrate(store_ref, sid_box, agent_pid, acp_registry,
-        prompt_sid, agent_pid) }
-      acp_reuse_start_hydrated(acp_broker, deps.agent_deps_of_pid(agent_pid),
-        prompt_sid, expanded, sink, hydrate)
-    }
+    deps.enqueue_acp(agent_pid, agent_types.Prompt(prompt_sid, expanded, "user", acp_max_turns(), "acp"), sink)
   }
   let cancel = fn(agent) { acp_real_cancel(agent) }
   let enqueue = fn(agent, text, source) {

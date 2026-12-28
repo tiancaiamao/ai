@@ -169,11 +169,11 @@ Config file: `~/.ai/config.json`
 | `change_workspace` | Change working directory |
 | `find_skill` | Search and discover available skills |
 
-An isolated [Go dogfood build](pkg/tasks/README.md) also provides session-owned
-shell tasks, explicit wait/cancel controls, and completion notifications.
-Normal builds retain direct `bash`. TinyActor has the same opt-in workflow in
-its [managed shell preview](6/docs/modules/03-tools.md#6-行为规则); neither
-preview enables production rollout.
+Go and TinyActor enable [session-owned shell tasks](pkg/tasks/README.md) by
+default. A command can outlive the 120-second foreground wait when the role
+permits `bash`, `task_wait`, and `task_kill`; an active session can receive its
+completion without a new prompt. An explicit `timeout` remains a hard
+execution limit, not a request to hand off.
 
 ## Skills System
 

@@ -12,15 +12,15 @@
 
 stdio 与 Unix socket 的生产 ACP server 在启动外部 prompt 时分配 turn ID，并把 ID 和延迟响应一起记在 server 状态里。每个 turn 的独立桥持有自己的 sink，终态后退出，只将 `user` 事件镜像到 legacy ctl。只有当前绑定的 `user` 终态才能结束 prompt；`task_wake` 只向协商过的连接发送 `_task_wake_end`，不占用 prompt 响应槽。Unix socket 由 Hub 按连接记录协商结果。
 
-ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路由。忙时 `steer` 仍取消当前回合并优先执行新输入，不为 steer 请求增加独立响应。此切片尚不接入真实 wake。
+ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路由。忙时 `steer` 仍取消当前回合并优先执行新输入，不为 steer 请求增加独立响应。真实 wake 接入见下文「空闲唤醒准入」。
 
-## #558：托管执行预览
+## #558：默认托管执行
 
-托管预览入口以 turn 的 session ID 构造会话任务库，原始 WAL call ID 写入意图；独立 worker 认领后运行。前台终态或超出预算的存活任务必须先持久化选路，再返回结果。实验入口需显式开启；已提供持久化 task 控制，尚无完成通知，不作为生产默认。
+持久会话的 `bash` 以 turn 的 session ID 构造会话任务库，原始 WAL call ID 写入意图；与主程序配套的独立 worker 认领后运行。前台终态或超出预算的存活任务必须先持久化选路，再返回结果。仅当当前角色允许 `task_wait` 和 `task_kill` 时才交接；没有控制权限仍留在前台。
 
-## #558：托管执行预算（预览切片）
+## #558：托管执行预算
 
-托管执行必须在启动前区分省略与显式零：省略的硬截止为 14400 秒，零为无截止；前台预算均不超过 120 秒。非法参数在启动前拒绝；现有默认直接执行路径不变。
+启动前区分省略与显式零：省略的硬截止为 14400 秒，零为无截止。显式正数仍是从启动算起的执行硬截止（上限 14400 秒）；仅在 120 秒前台预算先耗尽时才可交接。非法参数在启动前拒绝。
 
 ## #558：工具调用批次的 WAL 确认
 
@@ -28,11 +28,11 @@ ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路�
 
 ## #558：任务启动许可与名额
 
-采用 [会话契约 S15](../design/session-and-resume.md#1-不变量) 的 Go 兼容标记。TA 的 registry 恢复和 worker 通过同目录 rename 竞争，不用进程 PID 或进程内状态猜测是否启动。终态与撤销标记都保留，扫描失败不得以部分名额继续。结果读取按 worker 实际写出的字段名和时间格式验证，不承诺接受 Go JSON 解码器宽容处理的手写变体。worker 持有 `owner.lock` 时读取意图、认领及执行，终态在 `route.lock` 下提交；失败不补发许可。TA 默认执行路径不变；启用托管执行前须更新到包含目录扫描错误传播和独立启动的 TinyActor pin。
+采用 [会话契约 S15](../design/session-and-resume.md#1-不变量) 的 Go 兼容标记。TA 的 registry 恢复和 worker 通过同目录 rename 竞争，不用进程 PID 或进程内状态猜测是否启动。终态与撤销标记都保留，扫描失败不得以部分名额继续。结果读取按 worker 实际写出的字段名和时间格式验证，不承诺接受 Go JSON 解码器宽容处理的手写变体。worker 持有 `owner.lock` 时读取意图、认领及执行，终态在 `route.lock` 下提交；失败不补发许可。
 
 ## #558：托管命令的进程组收尾
 
-按 [会话契约 S16](../design/session-and-resume.md#1-不变量)，TA 独立 worker 持有命令组长的 `Proc`，用 `process.exited` 观察退出但不回收，先 TERM 后 KILL，再用 `process.wait_group` 确认组消失。Go 的 guardian 与 TA 直接保留组长共用磁盘终态，不共用进程能力。stdout 与 stderr 合为一条最多保留 64 KiB 的日志，不以 EOF 判断完成；无法确认收尾则不写终态。用同一安装根的 `tavm` 启动私有预编译 worker 映像；不在启动时编译，不新增公开命令，不接默认 `bash`。
+按 [会话契约 S16](../design/session-and-resume.md#1-不变量)，TA 独立 worker 持有命令组长的 `Proc`，用 `process.exited` 观察退出但不回收，先 TERM 后 KILL，再用 `process.wait_group` 确认组消失。Go 的 guardian 与 TA 直接保留组长共用磁盘终态，不共用进程能力。stdout 与 stderr 合为一条最多保留 64 KiB 的日志，不以 EOF 判断完成；无法确认收尾则不写终态。用同一安装根的 `tavm` 启动私有预编译 worker 映像；不在启动时编译，不新增公开命令。
 
 ## #558：托管命令的 stdin
 
@@ -40,7 +40,7 @@ ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路�
 
 ## #558：取消请求
 
-按 [会话契约 S17](../design/session-and-resume.md#1-不变量)，请求方只提交 Go 兼容的 `cancel` 标记。和终态提交共用 `route.lock`，锁内重读，已有终态或已撤销时不写；重复请求只读已有标记。不会从磁盘 PID 发信号，也不会把请求写成终态。Go dogfood 在加锁前也检查终态，TA 以锁内检查防止晚到请求落盘。
+按 [会话契约 S17](../design/session-and-resume.md#1-不变量)，请求方只提交 Go 兼容的 `cancel` 标记。和终态提交共用 `route.lock`，锁内重读，已有终态或已撤销时不写；重复请求只读已有标记。不会从磁盘 PID 发信号，也不会把请求写成终态。Go 在加锁前也检查终态，TA 以锁内检查防止晚到请求落盘。
 
 ## #558：任务观察和原子交接
 
@@ -64,7 +64,7 @@ ACP prompt 入队时携带自己的 sink；外层不能修改在途回合的路�
 
 ## #558：空闲唤醒准入
 
-按 S24，预览模式的 legacy、stdio 与 Unix 请求共用一个外层 actor。周期信号只是目录提示：仅在当前会话的 turn 锁内验证配对和回执，忙时不启动模型。失败按会话暂停空闲唤醒，直到有效用户请求获准。终态携带原始 sid，经两种 ACP 入口投到已协商的观察者，不使用 legacy prompt 镜像。
+按 S24，legacy、stdio 与 Unix 请求共用一个外层 actor。周期信号只是目录提示：仅在当前会话的 turn 锁内验证配对和回执，忙时不启动模型。失败按会话暂停空闲唤醒，直到有效用户请求获准。终态携带原始 sid，经两种 ACP 入口投到已协商的观察者，不使用 legacy prompt 镜像。
 
 ## #558：等待参数与外层终态
 

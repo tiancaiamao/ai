@@ -1,18 +1,18 @@
 # Session-owned tasks and asynchronous completion
 
-**Status:** Both runtimes persist complete tool batches before dispatch. Managed execution and completion delivery are available in Go dogfood and in the opt-in TinyActor preview. Normal builds still use direct `bash`; these previews do not enable production rollout. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
+**Status:** Both runtimes persist complete tool batches before dispatch. Managed execution and completion delivery are enabled by default for persistent sessions that allow `bash` and both task controls. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
 
 ## Delivery phases
 
 1. **Tool-batch durability (Go and TA).** Persist the whole batch before dispatch, repair interrupted batches without replay, and serialize recovery and compaction with active turns. No changes to `bash` deadlines or tool schemas.
-2. **Managed shell execution (Go first, then TA).** Verify the wrapper, durable results, wait and cancel in Go first. The [Go dogfood build](../pkg/tasks/README.md) runs managed `bash` in isolated sessions; normal builds still use the direct path. Cross-platform verification and matching controls are required before production rollout.
+2. **Managed shell execution (Go and TA).** Run `bash` once with an independent worker and durable results. Expose wait and cancel through the existing role allowlist. See the [task guide](../pkg/tasks/README.md).
 3. **Completion delivery (Go and TA).** Add receipts, safe idle wakeups and ACP turn correlation; migrate bundled skills before enabling automatic handoff.
 
 A foreground wait limit must not destroy work. A normal `bash` call runs once. If the command outlives the foreground budget, the tool returns a handle to the running command. A session can finish its current turn, perform unrelated work, or wait explicitly. Completion is delivered to that session even if no user prompt arrives.
 
 ## 1. Scope and invariants
 
-The current harness ties command lifetime to a tool call. Go's `BashTool.Execute` uses a deadline, deferred cancellation and in-memory pipe readers. TA's `raw_run_timed` kills the process tree at its deadline; a `Proc` also has an actor owner. Both executors collect a batch of tool results before continuing. Replacing only the timeout message would leave the original cancellation and output ownership in place.
+Before managed execution, the harness tied command lifetime to a tool call. Go's `BashTool.Execute` uses a deadline, deferred cancellation and in-memory pipe readers. TA's `raw_run_timed` kills the process tree at its deadline; a `Proc` also has an actor owner. Both executors collect a batch of tool results before continuing. Replacing only the timeout message would leave the original cancellation and output ownership in place.
 
 The observed workarounds include repeated log polling, chained sleeps and per-skill completion files. The session registry tracks shell invocations. Skills use the same wait and notification mechanisms regardless of which command they run.
 
@@ -65,7 +65,7 @@ All durations below are seconds from launch. The foreground budget controls when
 | `bash` input | Foreground wait | Execution deadline |
 |---|---:|---:|
 | `timeout` omitted | 120 | 14,400 |
-| `timeout=30` | 30 | 30 |
+| `timeout=60` | 60 | 60 |
 | `timeout=120` | 120 | 120 |
 | `timeout=600` | 120 | 600 |
 | `timeout=0` | 120 | None |
@@ -178,7 +178,7 @@ The following are release conditions for both implementations, not claims about 
 | Area | Observable behavior |
 |---|---|
 | Shell compatibility | Compare direct and wrapped execution for every expression in §2.1, quoting, cwd, environment, stdin, sudo handling and missing executables. A long pipeline writes its unique side effect once. An unjoined child cannot hold the collector open indefinitely. |
-| Yield and model actions | Omitted, explicit 30/120/600, zero and capped timeouts follow §3. Test a silent command, a huge single line and multibyte output. The final model request still contains the ID, `NOT KILLED`, no-rerun rule, wait/keep/kill choices and deadline. A true hard timeout never claims the task is running in the background. |
+| Yield and model actions | Omitted, explicit 60/120/600, zero and capped timeouts follow §3. Test a silent command, a huge single line and multibyte output. The final model request still contains the ID, `NOT KILLED`, no-rerun rule, wait/keep/kill choices and deadline. A true hard timeout never claims the task is running in the background. |
 | Wait, cancellation and limits | Wait for A/B, receive B first, query it again without a second wake, cancel waiting without killing A, then kill A twice safely. Saturate the active limit; verify refusal before launch, offline expiry, bounded storage and slot recovery. Confirm no leaked workers, descriptors, timers or owned process groups. |
 | Scheduling | Complete tasks while streaming, while collecting parallel tools, during compaction, at the idle transition and concurrently with user input. No lost wake, concurrent model loops, interruption or duplicate tool result. Explicit stop does not immediately restart the agent. |
 | Recovery | Crash after persisting a multi-call batch but before dispatching all workers; recover one paired result per ID without replay. Revoke ten unused launch permits and verify all slots return and late wrappers cannot execute. Race yield against exit and verify a foreground result never wakes the model. Stop the harness before yield, after yield and between result publication and receipt. Exercise every load path, cross-load Go and TA, and observe running, exit 0, nonzero and unknown without re-execution. Simulate stale PID, storage failure and failed model response. No stale session receives a notification. |

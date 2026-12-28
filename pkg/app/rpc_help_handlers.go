@@ -70,21 +70,13 @@ func (app *App) handleFollowUpSlash(args string) (any, error) {
 func (app *App) handleAbortSlash(args string) (any, error) {
 	_ = args
 	slog.Info("Received abort command")
-	if managedBashDogfood {
-		app.managedMu.Lock()
-		defer app.managedMu.Unlock()
-		app.wakesPaused = true
-		if app.managedTurnID == "" {
-			return nil, fmt.Errorf("agent is not streaming")
-		}
-		app.ag.Abort()
-		return map[string]any{"status": "aborting"}, nil
-	}
+	app.managedMu.Lock()
+	defer app.managedMu.Unlock()
+	app.wakesPaused = true
 	app.stateMu.Lock()
 	streaming := app.isStreaming
 	app.stateMu.Unlock()
-
-	if !streaming {
+	if app.managedTurnID == "" && !streaming {
 		return nil, fmt.Errorf("agent is not streaming")
 	}
 

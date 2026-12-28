@@ -1194,7 +1194,10 @@ JSON
   echo "STEP 8/8: W7 secret 注入 E2E（sudo_env_smoke.sh）"
   "$ROOT/tests/sudo_env_smoke.sh"
 
-  echo "smoke: PASS (8/8)"
+          # #558：默认 ACP 入口 + 配套 worker，覆盖前台交接、硬截止和独立唤醒。
+  python3 "$ROOT/tests/task_wake_smoke.py" "$AI"
+
+  echo "smoke: PASS (8/8 + task wake)"
 }
 
 main "$@"

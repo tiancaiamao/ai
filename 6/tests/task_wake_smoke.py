@@ -54,7 +54,7 @@ def wake(frame):
     return update(frame).get("sessionUpdate") == "_task_wake_end"
 
 
-def run(work, ai, image, tavm, fail_wake=False):
+def run(work, ai, fail_wake=False):
     calls = []
     release_response = threading.Event()
     wake_started = threading.Event()
@@ -62,6 +62,7 @@ def run(work, ai, image, tavm, fail_wake=False):
     release_follow = threading.Event()
     pending = "launch detached task"
     follow = "prompt during wake"
+    deadline = "run with a hard deadline"
     marker = work / "invocations"
     release = work / "release"
 
@@ -77,10 +78,14 @@ def run(work, ai, image, tavm, fail_wake=False):
             if last["role"] == "user" and text == pending:
                 source = f"printf x >> {shlex.quote(str(marker))}; while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.05; done; printf resolved"
                 delta = dict(tool_calls=[dict(index=0, id="shell-1", type="function", function=dict(
-                    name="bash", arguments=json.dumps(dict(command=source, timeout=20))))])
+                    name="bash", arguments=json.dumps(dict(command=source, timeout=600))))])
+                finish = "tool_calls"
+            elif last["role"] == "user" and text == deadline:
+                delta = dict(tool_calls=[dict(index=0, id="deadline-1", type="function", function=dict(
+                    name="bash", arguments=json.dumps(dict(command="printf before-deadline; exec sleep 20", timeout=2))))])
                 finish = "tool_calls"
             elif last["role"] == "tool":
-                delta, finish = dict(content="handoff accepted"), "stop"
+                delta, finish = dict(content="tool result accepted"), "stop"
             elif last["role"] == "user" and any(m.get("content") == follow for m in body["messages"]):
                 follow_started.set()
                 release_follow.wait(10)
@@ -108,22 +113,21 @@ def run(work, ai, image, tavm, fail_wake=False):
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as model:
         threading.Thread(target=model.serve_forever, daemon=True).start()
         try:
-            exercise(work, ai, image, tavm, model.server_port, calls, release_response,
-                     wake_started, follow_started, release_follow, pending, follow, marker, release,
+            exercise(work, ai, model.server_port, calls, release_response,
+                     wake_started, follow_started, release_follow, pending, follow, deadline, marker, release,
                      fail_wake)
         finally:
             release_response.set()
             model.shutdown()
 
 
-def exercise(work, ai, image, tavm, port, calls, release_response, wake_started, follow_started, release_follow, pending, follow, marker, release, fail_wake):
+def exercise(work, ai, port, calls, release_response, wake_started, follow_started, release_follow, pending, follow, deadline, marker, release, fail_wake):
     home = work / "home"
     config = home / ".ai" / "config.json"
     config.parent.mkdir(parents=True)
     config.write_text(json.dumps(dict(model=dict(id="m", provider="fake", baseUrl=f"http://127.0.0.1:{port}/v1",
                                                 api="openai-completions", contextWindow=8000, maxTokens=100))))
-    env = dict(os.environ, HOME=str(home), AI_CONFIG_PATH=str(config), AI6_MANAGED_BASH_PREVIEW="1",
-               AI6_TASK_TAVM=tavm, AI6_TASK_WORKER_IMAGE=image, AI6_TASK_PREVIEW_FOREGROUND_MS="100")
+    env = dict(os.environ, HOME=str(home), AI_CONFIG_PATH=str(config), AI6_TASK_TEST_FOREGROUND_MS="100")
     env.pop("AI_API_KEY", None)
     negotiated = {"_meta": {"turn_correlation": True}}
     with (work / "stderr").open("w+b") as err, subprocess.Popen(
@@ -152,6 +156,9 @@ def exercise(work, ai, image, tavm, port, calls, release_response, wake_started,
                 stdio.prompt(3, sid, pending)
                 assert stdio.result(3)["stopReason"] == "end_turn"
                 assert "NOT KILLED" in json.dumps(stdio.frames), stdio.frames[-12:]
+                bash = next(spec["function"] for spec in calls[0]["tools"] if spec["function"]["name"] == "bash")
+                schema = bash["parameters"]["properties"]["timeout"]["description"]
+                assert "default and maximum 14400" in schema, schema
                 assert marker.read_text() == "x"
                 task, = (home / ".ai" / "sessions").glob(f"*/{sid}/tasks/*/route.json")
                 unix.call(8, "session/load", dict(sessionId=sid, cwd=str(work)))
@@ -197,6 +204,15 @@ def exercise(work, ai, image, tavm, port, calls, release_response, wake_started,
                 assert json.loads(receipt.read_text())["event_id"] == task.parent.name + ":terminal"
                 print("task wake smoke:", "failed wake retried by user prompt" if fail_wake else
                       "stdio/Unix shared owner and legacy filtering", "— one execution and one receipt")
+                if not fail_wake:
+                    unix.prompt(3, sid, deadline)
+                    assert unix.result(3)["stopReason"] == "end_turn"
+                    tool_result = str(calls[-1]["messages"][-1]["content"])
+                    assert "timed_out" in tool_result and "NOT KILLED" not in tool_result, tool_result
+                    expired, = (p for p in task.parent.parent.iterdir() if p.is_dir() and p != task.parent)
+                    assert json.loads((expired / "route.json").read_text())["route"] == "foreground"
+                    assert json.loads((expired / "result.json").read_text())["status"] == "timed_out"
+                    print("task wake smoke: explicit short deadline ended in the foreground")
         except BaseException:
             err.seek(0)
             print(err.read().decode(errors="replace"), file=sys.stderr)

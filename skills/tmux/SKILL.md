@@ -7,7 +7,7 @@ description: Use tmux for interactive terminals, TUI testing, debugging layouts,
 
 ## When to use tmux
 
-Use tmux when you need a terminal you can attach to, interact with, or explicitly keep alive. Do not launch a command with bare `&`. Managed `bash` is available in opt-in Go and TinyActor previews, not normal builds. If `bash` returns a running task ID, the original command is still running: use `task_wait`, wait for completion notification, or use `task_kill`. Do not relaunch it in tmux. Legacy direct execution has hard timeouts instead of this handoff; tmux remains suitable for explicitly owned long-running jobs.
+Use tmux when you need a terminal you can attach to, interact with, or explicitly keep alive. Do not launch a command with bare `&`. Go and TinyActor can hand off long-running `bash` calls by default when the role allows both task controls. If `bash` returns a running task ID, the original command is still running: use `task_wait`, wait for completion notification, or use `task_kill`. Do not relaunch it in tmux. An explicit `bash` timeout is still a hard execution limit. Use tmux for explicitly owned long-running jobs that need a terminal.
 
 | ❌ 应用内实现 | ✅ 用 tmux |
 |-------------|----------|

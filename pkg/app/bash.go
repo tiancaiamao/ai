@@ -1,5 +1,3 @@
-//go:build managed_bash_dogfood
-
 package app
 
 import (
@@ -10,9 +8,7 @@ import (
 	"github.com/tiancaiamao/ai/pkg/tools"
 )
 
-const managedBashDogfood = true
-
-// HandlePromptTurn is available only when correlated managed turns are enabled.
+// HandlePromptTurn submits a user prompt with its ACP turn identity.
 func (app *App) HandlePromptTurn(message string, raw bool, _ string, id string) (any, error) {
 	return app.handleManagedPrompt(message, raw, id)
 }

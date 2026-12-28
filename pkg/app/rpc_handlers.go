@@ -56,7 +56,7 @@ func (app *App) SetupAgent() *agent.Agent {
 	loopCfg.GetStartupPath = app.ws.GetInitialCWD
 	loopCfg.RunID = app.runID
 	loopCfg.Role = app.role
-	loopCfg.TaskCompletions = managedBashDogfood
+	loopCfg.TaskCompletions = true
 	loopCfg.AgentContextPrefix = app.agentContextPrefix
 	loopCfg.GetSessionDir = func() string {
 		if app.sess != nil {

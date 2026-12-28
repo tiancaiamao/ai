@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/tiancaiamao/ai/pkg/tasks"
 	"github.com/tiancaiamao/ai/subcommand/acp"
 	"github.com/tiancaiamao/ai/subcommand/history"
 	"github.com/tiancaiamao/ai/subcommand/kill"
@@ -14,6 +15,10 @@ import (
 )
 
 func main() {
+	if handled, code := tasks.RunWorker(os.Args[1:]); handled {
+		os.Exit(code)
+	}
+
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(1)

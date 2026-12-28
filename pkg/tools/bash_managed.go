@@ -39,7 +39,7 @@ func managedDeadlines(args map[string]any, budget time.Duration) (limit, yieldAt
 }
 
 // NewManagedBashTool uses the one-shot task worker with a foreground-only
-// waiter. It is for isolated dogfood builds until both runtimes are ready.
+// waiter unless a positive handoff budget is set.
 func NewManagedBashTool(ws *Workspace, env *EnvInjector, executable string) *BashTool {
 	t := NewBashToolWithEnv(ws, env)
 	t.managedExecutable = executable
@@ -47,7 +47,7 @@ func NewManagedBashTool(ws *Workspace, env *EnvInjector, executable string) *Bas
 }
 
 // SetForegroundBudget enables handoff when both task controls are permitted.
-// A zero budget retains the foreground-only dogfood behavior.
+// A zero budget leaves the call foreground-only.
 func (t *BashTool) SetForegroundBudget(budget time.Duration) { t.foregroundBudget = budget }
 
 func taskControlsAllowed(ctx context.Context) bool {

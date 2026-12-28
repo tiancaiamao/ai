@@ -18,7 +18,11 @@
 
 `acp/production-turn-correlation`（规格推导，设计 §6）：`make test-acp` 验证真实 stdio prompt 终态含非空 ID、follow-up 与取消时两个延迟响应各自收口、steer 的替代回合使用新 ID；真实 Unix socket 验证协商及响应只回原连接。`tests/acp_bound_prompt_test.ta` 验证两个独立桥保持各自 ID 且在终态退出；无归一化。
 
-## #558：托管执行预算（候选）
+`acp/task-wake-live`（规格推导，设计 §3.1、§5–6）：既有 `make smoke` 从正常安装入口运行 `tests/task_wake_smoke.py`；使用同包的独立 worker 和离线 fake LLM。验证默认工具注册、交接只执行一次、stdio/Unix 的独立唤醒与 legacy 隔离、失败后由用户 prompt 重试且只确认一次。作为交接测试的归一化，缩短前台预算；显式短硬截止覆盖真实命令终止并写 `foreground` 路由，不改执行截止。
+
+`acp-wiring/turn-hydrate-old-session`（规格推导，S14）：真实共享 wrapper 的第一轮从持锁恢复的旧会话水合；fixture 用与生产相同的 journal 装配来验证换会话、压缩口径及拒绝忙会话。Go 与 TA 共用 WAL 口径，不要求 TA 的 actor 拓扑与 Go 一致。
+
+## #558：托管执行预算
 
 | 向量 ID | 来源 | 依据 | 归一化 | 文件 |
 |---|---|---|---|---|

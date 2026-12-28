@@ -1,5 +1,3 @@
-//go:build managed_bash_dogfood
-
 package app
 
 import (

@@ -50,13 +50,13 @@ fn render(id, dir, decision, hard_ms) {
   } }
 }
 
-fn await_route(root, id, deadline, hard_ms) {
-  let due = time.monotonic_ms() >= deadline
+fn await_route(root, id, yield_at, hard_ms) {
+  let due = yield_at > 0 && time.monotonic_ms() >= yield_at
   match tasks.select_route(root, id, due) {
     result.Err(e) -> "Task " <> id <> " state unknown: " <> e <> ". Do not rerun."
     result.Ok(tasks.RouteDecision("", _)) -> {
       let _ = time.sleep(25)
-      await_route(root, id, deadline, hard_ms)
+      await_route(root, id, yield_at, hard_ms)
     }
     result.Ok(decision) -> render(id, path.join(root, id), decision, hard_ms)
   }
@@ -69,16 +69,24 @@ pub fn run(root, id, call_id, source, input, cwd, hard_ms, foreground_ms, tavm, 
   }) {
     tasks.StartRejected(saved, reason) -> "Task launch rejected " <> saved <> ": " <> reason
     tasks.StartUnknown(saved, reason) -> "Task " <> saved <> " launch state unknown: " <> reason <> ". Do not rerun."
-    tasks.Started(saved) -> await_route(root, saved, started_at + foreground_ms, hard_ms)
+    tasks.Started(saved) -> {
+      let yield_at = if foreground_ms == 0 { 0 } else { started_at + foreground_ms }
+      await_route(root, saved, yield_at, hard_ms)
+    }
   }
-}// 同一工具执行入口在启动前解析预算，保留原有校验和 sudo 处理。
+}
+
+// 同一工具执行入口在启动前解析预算，保留原有校验和 sudo 处理。
 pub fn execute(root, id, call_id, args, ctx, proc, gate, tavm, image, foreground_override) {
   exec.execute_managed_bash(args, ctx, proc, gate, fn(parsed, call) {
     match budget.parse(parsed) {
       result.Err(e) -> types.ProcOutcome(1, "", e, false)
       result.Ok(budget.Budget(foreground, hard)) -> match call {
         types.ProcCall(["/bin/sh", "-c", source], input, cwd, _, _) -> {
-          let ms = if foreground_override > 0 { foreground_override } else { foreground * 1000 }
+          // 短硬截止（含恰好 120 秒）只等终态，不交接；测试缩短等待也不改变这一点。
+          let ms = if hard > 0 && foreground >= hard { 0 }
+            else if foreground_override > 0 && foreground_override < foreground * 1000 { foreground_override }
+            else { foreground * 1000 }
           let output = run(root, id, call_id, source, input, cwd, hard * 1000, ms, tavm, image)
           types.ProcOutcome(0, output, "", false)
         }
@@ -87,6 +95,13 @@ pub fn execute(root, id, call_id, args, ctx, proc, gate, tavm, image, foreground
     }
   })
 }
+// 仅真实会话的工具列表使用托管描述；直接执行的注册表保留原契约。
+pub fn bash_spec() {
+  types.ToolSpec("bash",
+    "Execute a command once in the current working directory with POSIX /bin/sh. If foreground waiting ends first, use the task ID with task_wait or task_kill; do not rerun.",
+    json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Bash command to execute\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Hard execution limit in seconds (default and maximum 14400; 0 for no limit), separate from the 120-second foreground wait budget.\",\"minimum\":0}},\"required\":[\"command\"]}"))
+}
+
 // 仅允许完整控制集的角色进入托管执行。
 pub fn controls_allowed(ctx) {
   match ctx { types.ExecCtx(_, _, _, roles, _, _, _, _, _, _) ->

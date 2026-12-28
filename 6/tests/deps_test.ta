@@ -1710,14 +1710,14 @@ fn f3b_prompt_vector(spec) {
   let p = agent_types.Prompt("s1", "follow up", "user", 0, "user")
   let _ = send(wrapper, agent_types.EnqueueAgent(p))
   let cancelled = f3b_wait_prefix("F3b prompt cancel", rec, "cancel|")
-  let released = f3b_wait_prefix("F3b prompt release", rec, "release|")
+  let released = f3b_wait_prefix("F3b prompt request", rec, "request|")
   let _ = send(wrapper, deps.IdleTimerFire(1))
   let fired = f3b_wait_prefix("F3b prompt stale fire", rec, "note|idle.stale")
 
   harness.expect_int("F3b prompt arms once", list.length(armed), 1) +
   harness.check("F3b prompt cancels timer", list.member("cancel|now", cancelled)) +
   harness.check("F3b prompt enqueued", list.length(list.filter(fn(s) {
-    common.starts_with(s, "release|")
+    common.starts_with(s, "request|")
   }, released)) == 1) +
   harness.check("F3b prompt epoch invalidates timer",
     list.member("note|idle.stale@1", fired)) +
@@ -1744,7 +1744,7 @@ fn f3b_gate_loop(released, waiters) {
   }
 }
 
-// run() 阻塞期间新 prompt 留在 wrapper 邮箱；finish 之后才经 release 回调入队。
+// run() 阻塞期间新 prompt 留在 wrapper 邮箱；finish 后才向模型发请求。
 fn f3b_queued_vector(spec) {
   let rec = f3b_recorder()
   let gate = spawn(fn { f3b_gate_loop(false, nil) })
@@ -1772,14 +1772,15 @@ fn f3b_queued_vector(spec) {
   let blocked = f3b_calls(rec)
   let _ = send(gate, F3bRelease)
   let ended = f3b_wait_prefix("F3b queued run ends", rec, "run|end")
-  let released = f3b_wait_prefix("F3b queued prompt release", rec, "release|")
+  let released = f3b_wait_prefix("F3b queued prompt request", rec, "request|")
 
   harness.check("F3b blocking fire started", list.member("run|start", started)) +
   harness.check("F3b queued prompt waits for finish",
-    list.length(list.filter(fn(s) { common.starts_with(s, "release|") }, blocked)) == 0) +
+    list.length(list.filter(fn(s) { common.starts_with(s, "request|") }, blocked)) == 0) +
   harness.check("F3b queued prompt enqueued after finish",
     list.member("run|end", ended) &&
-    list.length(list.filter(fn(s) { common.starts_with(s, "release|") }, released)) == 1)
+    w81_first_index(released, "request|", 0) > w81_first_index(released, "run|end", 0) &&
+    list.length(list.filter(fn(s) { common.starts_with(s, "request|") }, released)) == 1)
 }
 
 fn f3b_real_config(rec, msgs) {
@@ -1801,8 +1802,7 @@ fn f3b_real_config(rec, msgs) {
           result.Ok(0)
         },
         fn(_) { 0 })
-    },
-    fn(text) { f3b_note(rec, "release", text) })
+    })
 }
 
 // fire 门禁通过后复用 recompute 的 ask/summary/shape 跑真压缩；事件 source=idle，落 WAL。
@@ -3775,8 +3775,7 @@ fn f3b_config_with(rec, kind, tokens, run) {
     fn() { f3b_note(rec, "cancel", "now") },
     fn(text) { f3b_note(rec, "note", text) },
     fn(_) { tokens },
-    run,
-    fn(text) { f3b_note(rec, "release", text) })
+    run)
 }
 
 fn f3b_config(rec, kind, tokens) {
@@ -3800,7 +3799,11 @@ fn f3b_wrapper(rec, provider, kind, tokens, spec) {
 }
 
 fn f3b_wrapper_cfg(rec, provider, model, spec, cfg) {
-  let base = f3a_base_deps(model, "SYS", f3a_budget(1000), f3a_stream(nil))
+  let stream = fn(req, target) {
+    let _ = f3b_note(rec, "request", "prompt")
+    f3a_stream([f3a_done()])(req, target)
+  }
+  let base = f3a_base_deps(model, "SYS", f3a_budget(1000), stream)
   let d = deps.recompute_deps(base, model, spec)
   deps.wrapper_start_idle(d, deps.api_key_holder_new(""),
     fn(cur, next) { deps.recompute_deps(cur, next, spec) }, cfg)
@@ -4276,24 +4279,6 @@ fn w81_wrapper_spec(rec, stream, sid_fn) {
     deps.ask_ctx_new(), stream, fn() { time.now_ms() })
 }
 
-// 生产同形 release：idle 把 prompt 交回 wrapper（build_common 同样发 IdlePromptRelease）。
-// f3b_config 的 release 只记录日志，无法驱动水合后的真实 agent。
-fn w81_wrapper_cfg(rec, wrapperBox) {
-  deps.IdleConfig(
-    fn(epoch, ms) {
-      f3b_note(rec, "arm", str.concat(str.from_int(epoch), str.concat("|", str.from_int(ms))))
-    },
-    fn() { f3b_note(rec, "cancel", "now") },
-    fn(text) { f3b_note(rec, "note", text) },
-    fn(_) { 9999 },
-    fn(_) { compact.CompactResult("idle-summary", 10, 1, 3, 2, "noop", nil) },
-    fn(text) {
-      let _ = f3b_note(rec, "release", text)
-      let _ = send(deps.idle_agent_box_get(wrapperBox), deps.IdlePromptRelease(text))
-      0
-    })
-}
-
 fn w81_first_index(xs, prefix, i) {
   match xs {
     nil -> -1
@@ -4319,18 +4304,19 @@ fn w81_wait_reqs_loop(probe, left) {
 fn w81_wrapper_hydrate_full_chain_vector() {
   let rec = f3b_recorder()
   let probe = f3a_probe_new(cons(llm.TextDelta("confirm"), cons(f3a_done(), nil)))
-  let stream = f3a_probe_stream(probe)
+  let stream = fn(req, target) {
+    let _ = f3b_note(rec, "request", "prompt")
+    f3a_probe_stream(probe)(req, target)
+  }
   let box = deps.sid_box_new("w81-old")
   let spec = w81_wrapper_spec(rec, stream, fn() { deps.sid_box_get_safe(box) })
   let base = f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), stream)
   let agentBox = deps.idle_agent_box_new()
-  let wrapperBox = deps.idle_agent_box_new()
   let wrapper = deps.wrapper_start_idle_with_box(base, deps.api_key_holder_new(""),
     fn(cur, next) {
       let _ = f3b_note(rec, "recompute", "resume")
       deps.recompute_deps(cur, next, spec)
-    }, w81_wrapper_cfg(rec, wrapperBox), agentBox)
-  let _ = deps.idle_agent_box_set(wrapperBox, wrapper)
+    }, f3b_config(rec, "noop", 9999), agentBox)
   let sink = spawn(fn { receive { _ -> 0 } })
   let _ = send(wrapper, deps.SetEventHolder(sink))
   // S5 ②→③④：先切 sid，再用新 store 状态解码历史（cmd_resume 同序）。
@@ -4351,9 +4337,8 @@ fn w81_wrapper_hydrate_full_chain_vector() {
   let reqs = w81_wait_reqs_loop(probe, 80)
   let text = w6g_request_text(reqs)
   let calls = f3b_wait_prefix("W8-1 wrapper prefix rebuilt", rec, "prefix|w81-next|/w")
-  let calls2 = f3b_wait_prefix("W8-1 wrapper prompt released", rec, "release|")
-  let hydrate_at = w81_first_index(calls2, "recompute|resume", 0)
-  let release_at = w81_first_index(calls2, "release|", 0)
+  let hydrate_at = w81_first_index(calls, "recompute|resume", 0)
+  let request_at = w81_first_index(calls, "request|", 0)
   harness.expect_bool("W8-1/wrapper: active swapped to hydrated actor",
     null?(active), false) +
   harness.expect_int("W8-1/wrapper: hydrate seq = lastSeq+1", seq, 2) +
@@ -4366,8 +4351,8 @@ fn w81_wrapper_hydrate_full_chain_vector() {
   harness.expect_bool("W8-1/wrapper: prefix rebuilt with new sid+cwd",
     list.length(list.filter(fn(s) { common.starts_with(s, "prefix|w81-next|/w") },
       calls)) > 0, true) +
-  harness.expect_bool("W8-1/wrapper: queued prompt released after hydration/recompute",
-    hydrate_at >= 0 && release_at > hydrate_at, true)
+  harness.expect_bool("W8-1/wrapper: model request follows hydration/recompute",
+    hydrate_at >= 0 && request_at > hydrate_at, true)
 }
 
 // AC2 压缩子句：曾压缩的 session（canonical replay 状态形状来源
@@ -4499,11 +4484,9 @@ fn w81_wrapper_compacted_vector() {
   let spec = w81_wrapper_spec(rec, stream, fn() { "w81-next" })
   let base = f3a_base_deps(f3b_model("anthropic"), "SYS", f3a_budget(1000), stream)
   let agentBox = deps.idle_agent_box_new()
-  let wrapperBox = deps.idle_agent_box_new()
   let wrapper = deps.wrapper_start_idle_with_box(base, deps.api_key_holder_new(""),
     fn(cur, next) { deps.recompute_deps(cur, next, spec) },
-    w81_wrapper_cfg(rec, wrapperBox), agentBox)
-  let _ = deps.idle_agent_box_set(wrapperBox, wrapper)
+    f3b_config(rec, "noop", 9999), agentBox)
   let sink = spawn(fn { receive { _ -> 0 } })
   let _ = send(wrapper, deps.SetEventHolder(sink))
   let state = w81_compacted_state()

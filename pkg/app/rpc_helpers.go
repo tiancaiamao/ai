@@ -12,9 +12,6 @@ import (
 )
 
 func (app *App) shellPrompt(base string) string {
-	if !managedBashDogfood {
-		return base
-	}
 	if app.agentConfig != nil {
 		enabled := app.agentConfig.GetEnabledTools()
 		if enabled != nil && !slices.Contains(enabled, "bash") {

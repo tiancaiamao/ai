@@ -346,6 +346,29 @@ pub fn commands_set_model(cd, model) {
 pub fn model_of(adeps) {
   match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m }
 }
+pub fn session_turn_journal(store, sid_box) {
+  fn(sid, action) {
+    match action {
+      agent_types.EndTurn -> {
+        let _ = session_actor.end_turn(store)
+        result.Ok(json.JNull)
+      }
+      _ -> {
+        let reply = if action == agent_types.BeginWake { session_actor.begin_current_turn(store, sid) }
+          else { session_actor.activate(store, sid, true) }
+        match reply {
+          session_actor.Replay(state) -> {
+            let _ = if action == agent_types.BeginPrompt { sid_box_set(sid_box, sid) } else { 0 }
+            result.Ok(state)
+          }
+          session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
+          _ -> result.Err("unexpected session turn reply")
+        }
+      }
+    }
+  }
+}
+
 pub fn with_model(adeps, model) {
   match adeps {
     agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
@@ -449,8 +472,6 @@ fn getenv(name, default) {
     option.None -> default
   }
 }
-
-pub fn managed_bash_preview() { getenv("AI6_MANAGED_BASH_PREVIEW", "") == "1" }
 
 fn file_read(path) { file.read(path) }
 fn file_read_range(path, offset, length) {
@@ -1295,12 +1316,8 @@ pub type AgentResumeHydrated {
   AgentResumeHydrated(hydrated : List(hydrate.Hydrated), seq : Int)
 }
 
-// W6-F3b：IdleDeps 的五个窄回调由装配层提供；note 走日志，run 走真压缩。
-// arm/cancel 由生产装配接到 timers actor，tokens/run 从当前 deps 取；
-// release 把排队的 prompt 交回 wrapper（生产发 IdlePromptRelease，测试直接记录）。
-pub type IdleConfig { IdleConfig(arm, cancel, note, tokens, run, release) }
-// W8-1：pub 供测试注入生产同形的 release 回调（build_common 走同一消息）。
-pub type IdlePromptRelease { IdlePromptRelease(text : String) }
+// W6-F3b：arm/cancel 接 timers actor，note 走日志，tokens/run 使用当前 deps。
+pub type IdleConfig { IdleConfig(arm, cancel, note, tokens, run) }
 // W8-1：pub 供装配层/测试给 wrapper 注入事件 sink（生产 build_common 已发送）。
 pub type SetEventHolder { SetEventHolder(pid : Pid) }
 // #544：装配层（main.ta serve/ai acp）登记 ACP server pid；holder 收到后把后续
@@ -1394,28 +1411,6 @@ pub fn with_manual_compact_flag(d, flag) {
     }
   }
 }
-
-// idle.ta 只处理 String prompt；这里把完整 Prompt 编解码为 opaque 字符串，
-// 让排队中的 prompt 在 compaction finish 后仍能按原 sid/source/maxTurns 入队。
-fn idle_prompt_encode(p, mode) {
-  match p {
-    agent_types.Prompt(sid, text, role, maxTurns, source) ->
-      json.write(json.JArr(cons(json.JStr(mode), cons(json.JStr(sid),
-        cons(json.JStr(text), cons(json.JStr(role),
-          cons(json.JInt(maxTurns), cons(json.JStr(source), nil))))))))
-  }
-}
-
-fn idle_prompt_decode(text) {
-  match json.array_items(json.parse(text)) {
-    [mode, sid, prompt, role, maxTurns, source] ->
-      IdlePrompt(json.string_value(mode), agent_types.Prompt(json.string_value(sid), json.string_value(prompt),
-        json.string_value(role), json.int_value(maxTurns), json.string_value(source)))
-    _ -> IdlePrompt("enqueue", agent_types.Prompt("", text, "user", 0, "user"))
-  }
-}
-
-type IdlePrompt { IdlePrompt(mode : String, prompt : agent_types.Prompt) }
 
 // W6-FINAL/F5：idle/manual 与 agent loop 共用 shard_archived，归档数组不再绕过
 // 128 条 / 256KiB 上限；truncated 时把同一份 archivedShard 元数据写进 WAL。
@@ -1708,39 +1703,8 @@ fn idle_model_json(m) {
 
 fn idle_deps_of(d, cfg) {
   match cfg {
-    IdleConfig(arm, cancel, note, _, run, release) ->
-      idle.IdleDeps(arm, cancel, note,
-        fn(text) { let _ = release(text); 0 },
-        fn() { run(d) })
-  }
-}
-
-fn wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
-  recompute, idleState, cfg, agentBox) {
-  match idle_prompt_decode(text) {
-    IdlePrompt(mode, p) -> if mode == "steer" {
-      if null?(active) {
-        let pid = agent_loop.run_turn(p, deps, holder)
-        let _ = idle_agent_box_set(agentBox, pid)
-        wrapper_loop(deps, holder, pid, key_holder, true, false, recompute,
-          idleState, cfg, agentBox)
-      } else {
-        let _ = agent_loop.steer(active, p)
-        wrapper_loop(deps, holder, active, key_holder, true, false, recompute,
-          idleState, cfg, agentBox)
-      }
-    } else {
-      if null?(active) {
-        let pid = agent_loop.run_turn(p, deps, holder)
-        let _ = idle_agent_box_set(agentBox, pid)
-        wrapper_loop(deps, holder, pid, key_holder, true, false, recompute,
-          idleState, cfg, agentBox)
-      } else {
-        let _ = agent_loop.enqueue(active, p)
-        wrapper_loop(deps, holder, active, key_holder, true, pendingFollow, recompute,
-          idleState, cfg, agentBox)
-      }
-    }
+    IdleConfig(arm, cancel, note, _, run) ->
+      idle.IdleDeps(arm, cancel, note, fn(_) { 0 }, fn() { run(d) })
   }
 }
 
@@ -1805,15 +1769,11 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
         idleState, cfg, agentBox)
     }
     agent_types.EnqueueAgent(p) -> {
-      let text = idle_prompt_encode(p, "enqueue")
-      if managed_bash_preview() {
-        wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
-          recompute, idle.invalidate(idleState, idleDeps), cfg, agentBox)
-      } else {
-        let next = idle.prompt(idleState, text, idleDeps)
-        wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
-          next, cfg, agentBox)
-      }
+      let next = idle.invalidate(idleState, idleDeps)
+      let pid = wrapper_ensure_agent(active, deps, holder, agentBox)
+      let _ = agent_loop.enqueue(pid, p)
+      wrapper_loop(deps, holder, pid, key_holder, true, pendingFollow,
+        recompute, next, cfg, agentBox)
     }
     agent_types.CancelAgent -> {
       if null?(active) { 0 } else { agent_loop.cancel(active) }
@@ -1821,17 +1781,13 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
         idleState, cfg, agentBox)
     }
     agent_types.SteerAgent(p) -> {
-      let text = idle_prompt_encode(p, "steer")
-      if managed_bash_preview() {
-        wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
-          recompute, idle.invalidate(idleState, idleDeps), cfg, agentBox)
-      } else {
-        let next = idle.prompt(idleState, text, idleDeps)
-        wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
-          next, cfg, agentBox)
-      }
+      let next = idle.invalidate(idleState, idleDeps)
+      let pid = wrapper_ensure_agent(active, deps, holder, agentBox)
+      let _ = agent_loop.steer(pid, p)
+      wrapper_loop(deps, holder, pid, key_holder, true, false,
+        recompute, next, cfg, agentBox)
     }
-    // prompt 在压缩进行中由 idle.ta 排队，finish 后才回到这里真正入队。
+    // 压缩同步执行；其间到达的 prompt 留在 wrapper 邮箱，完成后再准入。
     // #544：装配层问询 holder pid（wire_acp_event_fanout）；只回不改状态。
     EventHolderAsk(reply) -> {
       let _ = send(reply, EventHolderReply(holder))
@@ -1848,9 +1804,6 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
       wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
         idleState, cfg, agentBox)
     }
-    IdlePromptRelease(text) ->
-      wrapper_release(text, deps, holder, active, key_holder, busy, pendingFollow,
-        recompute, idleState, cfg, agentBox)
     ctl.AgentConfigMsg(key, value) -> {
       let next = if key == "auto_compaction" {
         idle.set_config(idleState, value, idleDeps)
@@ -1865,7 +1818,7 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
         next, cfg, agentBox)
     }
     IdleTimerFire(epoch) -> {
-      let tokens = match cfg { IdleConfig(_, _, _, tokenFn, _, _) -> tokenFn(deps) }
+      let tokens = match cfg { IdleConfig(_, _, _, tokenFn, _) -> tokenFn(deps) }
       let occupied = busy || (!null?(active) && agent_loop.busy(active))
       let next = idle.fire(idleState, epoch, tokens, occupied, deps_compact_ctx(deps), idleDeps)
       wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
@@ -1893,7 +1846,7 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
 
 fn no_idle_config() {
   IdleConfig(fn(_, _) { 0 }, fn() { 0 }, fn(_) { 0 }, fn(_) { 0 },
-    fn(_) { compact.CompactResult("", 0, 0, 0, 0, "noop", nil) }, fn(_) { 0 })
+    fn(_) { compact.CompactResult("", 0, 0, 0, 0, "noop", nil) })
 }
 
 pub fn wrapper_start_idle_with_box(deps, key_holder, recompute, cfg, agentBox) {
@@ -4093,21 +4046,29 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               find_skill_runner(stats_path, stats_io, fn() { time.now_ms() / 1000 }))
             _ -> registry0
           }
-          let managed_preview = managed_bash_preview()
-          let foreground_override = str.to_int(getenv("AI6_TASK_PREVIEW_FOREGROUND_MS", "0"))
+          let worker_vm = getenv("AI6_WORKER_TAVM", "")
+          let worker_image = getenv("AI6_WORKER_IMAGE", "")
+          let foreground_override = str.to_int(getenv("AI6_TASK_TEST_FOREGROUND_MS", "0"))
           let task_root = fn(sid) { path.join(session_actor.session_dir(home, session_repo_root, sid), "tasks") }
-          let registry = if managed_preview {
+          let registry = {
             let unused = fn(_, _, _) { tools.ToolResult("", false, "task control requires session") }
             let wait_spec = tools.ToolSpec("task_wait", "Wait for session tasks; timeout does not stop tasks.", json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":20},\"timeout\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":600},\"cursor\":{\"type\":\"string\"}},\"required\":[\"ids\"]}"))
             let kill_spec = tools.ToolSpec("task_kill", "Request cancellation of a session task; this does not confirm it stopped.", json.parse_or_fail("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}"))
             tools_registry.register(tools_registry.register(registry, "task_wait", wait_spec, unused), "task_kill", kill_spec, unused)
-          } else { registry }
-          let tool_specs = tools_registry.specs(registry, exec_ctx)
+          }
+          let tool_specs = list.map(fn(spec) {
+            match spec {
+              tools.ToolSpec("bash", _, _) -> if task_live.controls_allowed(exec_ctx) {
+                task_live.bash_spec()
+              } else { spec }
+              _ -> spec
+            }
+          }, tools_registry.specs(registry, exec_ctx))
           match conc {
             config.Concurrency(max_tools, queue_timeout) -> {
               let gate = concurrency.new(max_tools, queue_timeout, nil)
               let tool_exec = fn(sid, call_id, name, args, ctx) {
-                let called = if managed_preview && (name == "task_wait" || name == "task_kill") {
+                let called = if name == "task_wait" || name == "task_kill" {
                   if !tools_registry.role_allows(ctx, name) { tools.ToolResult("", false, "tool not allowed: " <> name) }
                   else {
                     let root = if sid == "" { "" } else { task_root(sid) }
@@ -4115,9 +4076,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                       match recv_after(0) { agent_types.CancelSignal -> true; _ -> false }
                     })
                   }
-                } else if managed_preview && name == "bash" && !tools_registry.role_allows(ctx, "bash") {
-                  tools.ToolResult("", false, "tool not allowed: bash")
-                } else if name == "bash" && managed_preview && task_live.controls_allowed(ctx) && sid != "" && call_id != "" {
+                } else if name == "bash" && task_live.controls_allowed(ctx) && sid != "" && call_id != "" {
                   let root = task_root(sid)
                   let random = raw_run(["/usr/bin/od", "-An", "-N16", "-tx1", "/dev/urandom"], "")
                   match random { ctl.ProcOutcome(code, out, _, _) -> {
@@ -4126,7 +4085,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                       tools.ToolResult("", false, "cannot generate task ID")
                     } else {
                       task_live.execute(root, id, call_id, args, ctx, proc, gate,
-                        getenv("AI6_TASK_TAVM", ""), getenv("AI6_TASK_WORKER_IMAGE", ""), foreground_override)
+                        worker_vm, worker_image, foreground_override)
                     }
                   } }
                 } else { tools_exec.execute(registry, name, args, ctx, proc, gate) }
@@ -4168,26 +4127,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
 
               let manual_compact_flag = compact_flag_new()
               let wal_pressure_latch = wal_pressure_latch_new()
-              let turn_journal = fn(sid, action) {
-                match action {
-                  agent_types.EndTurn -> {
-                    let _ = session_actor.end_turn(store)
-                    result.Ok(json.JNull)
-                  }
-                  _ -> {
-                    let reply = if action == agent_types.BeginWake { session_actor.begin_current_turn(store, sid) }
-                      else { session_actor.activate(store, sid, true) }
-                    match reply {
-                      session_actor.Replay(state) -> {
-                        let _ = if action == agent_types.BeginPrompt { sid_box_set(sid_box, sid) } else { 0 }
-                        result.Ok(state)
-                      }
-                      session_actor.Error(kind, detail) -> result.Err(str.concat(kind, str.concat(": ", detail)))
-                      _ -> result.Err("unexpected session turn reply")
-                    }
-                  }
-                }
-              }
+              let turn_journal = session_turn_journal(store, sid_box)
               let wal_append = fn(semantic) {
                 let compaction = semantic_str(semantic, "op", "") == "compaction"
                 let reply = if compaction {
@@ -4258,8 +4198,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               fn() { agent_types.RuntimeIdentity(run_id, role,
                 meta_cwd_get(meta_cwd), session_repo_root) },
               fn() { runtime_state_lookup(store) }, turn_journal,
-              if managed_preview { task_delivery.inbox(store, task_root,
-                fn() { sid_box_get_safe(sid_box) }) } else { agent_types.no_task_inbox() })
+              task_delivery.inbox(store, task_root, fn() { sid_box_get_safe(sid_box) }))
               let agent_deps = recompute_deps(initial_deps, resolved, recompute_spec)
               // W6-F3c: queued manual compaction is consumed by ctx_decide at the next tool boundary.
               // WAL pressure reuses the same flag to create one anchor at that boundary.
@@ -4268,7 +4207,6 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               // W6-F3b：生产 idle 装配。epoch 由 wrapper 独占；arm/cancel 复用 timer actor；
               // note 走日志；run 复用 recompute 出的 ask/summary/shape + wal_append + trace。
               let idle_agent_box = idle_agent_box_new()
-              let idle_wrapper_box = idle_agent_box_new()
               let wake_sinks = task_delivery.wake_sinks()
               let hydrate_compacted = fn(output) {
                 let pid = idle_agent_box_get(idle_agent_box)
@@ -4320,15 +4258,6 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                     result.Ok(outcome) -> outcome
                     result.Err(err) -> compact.CompactResult("", 0, 0, 0, 0, err, nil)
                   }
-                },
-                fn(text) {
-                  let wrapper = idle_agent_box_get(idle_wrapper_box)
-                  if null?(wrapper) {
-                    0
-                  } else {
-                    let _ = send(wrapper, IdlePromptRelease(text))
-                    0
-                  }
                 })
 
               let settings = spawn(fn { cmd_state_loop(settings_seed(model, thinking, compactor)) })
@@ -4340,20 +4269,16 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
                     manual_compact_flag)
                 },
                 idle_cfg, idle_agent_box)
-              let _ = if managed_preview {
-                let _ = spawn(fn {
-                  task_delivery.watch(fn() { sid_box_get_safe(sid_box) }, task_root, fn(sid) {
-                    let _ = send(wrapper, TaskWakeHint(sid, fn(active_sid, id) {
-                      task_delivery.wake_bridge(wake_sinks, active_sid, id)
-                    }, new_id(ids)))
-                    0
-                  })
+              let _ = spawn(fn {
+                task_delivery.watch(fn() { sid_box_get_safe(sid_box) }, task_root, fn(sid) {
+                  let _ = send(wrapper, TaskWakeHint(sid, fn(active_sid, id) {
+                    task_delivery.wake_bridge(wake_sinks, active_sid, id)
+                  }, new_id(ids)))
+                  0
                 })
-                0
-              } else { 0 }
+              })
               let _ = send(holder, SetWakeFanout(wake_sinks))
               let _ = send(wrapper, SetEventHolder(holder))
-              let _ = idle_agent_box_set(idle_wrapper_box, wrapper)
               let _ = trace_spawn(trace_emit_prod, wrapper, "agent")
               let _ = trace_spawn(trace_emit_prod, settings, "settings")
 

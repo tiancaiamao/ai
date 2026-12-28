@@ -218,17 +218,13 @@ func (app *App) initEventEmitter(emit func(agent.AgentEvent)) (chan struct{}, ch
 		defer close(eventEmitterDone)
 		defer metadataWrites.Wait()
 		defer app.cancelIdleCompaction()
-		var reconcile <-chan time.Time
-		if managedBashDogfood {
-			ticker := time.NewTicker(250 * time.Millisecond)
-			defer ticker.Stop()
-			reconcile = ticker.C
-		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
 		for {
 			select {
 			case event := <-app.ag.Events():
 				processEvent(event)
-			case <-reconcile:
+			case <-ticker.C:
 				app.reconcileTasks()
 			case <-shutdownEmitter:
 				// Drain remaining events before cancelling the idle timer.
