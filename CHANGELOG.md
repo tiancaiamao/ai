@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Discover session worktree roots without spawning Git, and initialize `watch` as a lightweight control client without loading agent configuration.
+- Emit the contract-mandated `user_message_chunk` echo before the `/compact` handler (O10; the server slash branch skipped it, leaving clients with zero feedback during synchronous compaction), and keep failed slash command text single-prefixed (`/<name> failed: ...`) instead of stacking a second `compact failed: ...` layer from `manual_compact_reply`.
 
 ### TinyActor-only main
 
