@@ -46,7 +46,7 @@ Every finding must include:
 
 ## Context Management Review
 
-When analyzing context management behavior, evaluate across these dimensions:
+Use these dimensions only where the target session provides supporting evidence. Policies, thresholds, and event names vary across runtimes and versions; missing trace events or state are not evidence that a behavior did not happen. See SKILL.md for Go/TA data selection.
 
 ### Trigger Analysis
 - **Frequency**: Too frequent (wasting turns) or too rare (running out of context)?

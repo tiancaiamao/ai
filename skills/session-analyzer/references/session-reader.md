@@ -2,7 +2,7 @@
 
 ## Journal 文件：messages.jsonl
 
-Append-only journal，每行一个 JSON entry。共 3 种 entry type：
+Append-only journal，每行一个 JSON entry。主要 entry type 如下；另有 `compaction` 和 `branch_summary`。
 
 ### 1. `session` — 头部标记
 
@@ -79,92 +79,11 @@ Append-only journal，每行一个 JSON entry。共 3 种 entry type：
 - `toolResult` 消息的 content 通常是 `[{"type": "text", "text": "..."}]`
 - `agent_visible` / `user_visible` 控制可见性
 
-**注意**：截断和压缩事件不再作为独立 entry type 出现，而是通过 trace events 追踪：
-- `context_mgmt_messages_truncated` — 消息截断（含 count、id 列表）
-- `context_mgmt_llm_context_updated` — LLM context 更新
-- `tool_output_truncated` — 工具输出截断
-- `compaction` — 压缩操作
+### 压缩与可选数据
 
-## 辅助文件
+`compaction` 是 WAL entry，其 `snapshotRef` 指向对应快照；归档文件通常是 `compactions/archived_NNNNN.jsonl`，快照名不保证同序号。`branch_summary` 在 TA 中只读兼容。截断不能靠查找 WAL 的 `truncate` entry 判断。trace 事件随运行时、版本及过滤配置变化，未出现不代表没有发生。
 
-### meta.json
-
-```json
-{
-  "id": "0f04fb49-a956-4bee-8cd6-595896fcd225",
-  "name": "default",
-  "title": "Default Session",
-  "createdAt": "2026-04-03T11:23:18.058479+08:00",
-  "updatedAt": "2026-04-03T11:24:29.467318+08:00",
-  "messageCount": 0
-}
-```
-
-注意：`messageCount` 可能不准确，实际消息数应从 messages.jsonl 统计。
-
-### checkpoint_index.json
-
-```json
-{
-  "latest_checkpoint_turn": 8,
-  "latest_checkpoint_path": "checkpoints/checkpoint_00003",
-  "checkpoints": [
-    {
-      "turn": 0,
-      "message_index": 0,
-      "path": "checkpoints/checkpoint_00000",
-      "created_at": "2026-04-03T11:23:18+08:00"
-    },
-    {
-      "turn": 4,
-      "message_index": 84,
-      "path": "checkpoints/checkpoint_00001",
-      "created_at": "2026-04-03T11:29:06+08:00",
-      "llm_context_chars": 2756,
-      "recent_messages_count": 61
-    }
-  ]
-}
-```
-
-### agent_state.json（在每个 checkpoint 内）
-
-```json
-{
-  "WorkspaceRoot": "/Users/genius/project/ai",
-  "CurrentWorkingDir": "/Users/genius/project/ai",
-  "TotalTurns": 19,
-  "TokensUsed": 48391,
-  "TokensLimit": 200000,
-  "LastLLMContextUpdate": 175,
-  "LastCheckpoint": 0,
-  "LastTriggerTurn": 175,
-  "TurnsSinceLastTrigger": 0,
-  "ToolCallsSinceLastTrigger": 0,
-  "TotalTruncations": 4,
-  "TotalCompactions": 1,
-  "LastCompactTurn": 114,
-  "ActiveToolCalls": [],
-  "RuntimeMetaTurns": 5,
-  "RuntimeMetaSnapshot": "<agent:runtime_state .../>",
-  "RuntimeMetaBand": "20-40",
-  "SessionID": "",
-  "CreatedAt": "2026-04-03T11:23:18+08:00",
-  "UpdatedAt": "2026-04-03T11:35:59+08:00"
-}
-```
-
-**触发追踪字段**：
-- `LastTriggerTurn`：上次触发 context management 的 turn
-- `TurnsSinceLastTrigger`：距上次触发的 turn 数
-- `ToolCallsSinceLastTrigger`：距上次触发的工具调用数
-- `TotalTruncations`：总截断次数
-- `TotalCompactions`：总压缩次数
-- `RuntimeMetaBand`：当前 token 使用区间（如 "20-40" 表示 20%-40%）
-
-### llm_context.txt（在每个 checkpoint 内）
-
-Markdown 格式，是 agent 在该 checkpoint 时刻的记忆快照。内容包括任务状态、关键决策、已知信息等。可用于评估 agent 的信息保留质量。
+`meta.json`、`agent_state.json`、旧 checkpoint 和 trace 都是可选证据。缺失时标记未知，不推断为零；参见 SKILL.md 的目标识别与 Go/TA trace 分支。history 适合窗口定位和分页，但工具调用名及参数仍须按需读取原始 `message.content` blocks。
 
 ## 常用读取命令
 
