@@ -1,0 +1,45 @@
+{
+  "id": "llm/transport/codex-path",
+  "module": "llm",
+  "source": "\u539f\u6e90\u7801 pkg/llm/codex_request.go:responsesEndpoint",
+  "normalize": [
+    "trim:trailing"
+  ],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {
+      "id": "test-model",
+      "provider": "openai",
+      "baseUrl": "http://127.0.0.1:<PORT>/backend-api",
+      "api": "openai-codex-responses",
+      "contextWindow": 8192,
+      "maxTokens": 128,
+      "reasoning": false,
+      "input": []
+    },
+    "system": "",
+    "messages": [
+      {
+        "role": "user",
+        "content": "hi"
+      }
+    ],
+    "tools": [],
+    "thinking": "off",
+    "sessionId": "s-ignored",
+    "script_file": "tests/vectors/llm/responses/success.sse",
+    "mode": "json"
+  },
+  "expect": {
+    "connect": "http|127.0.0.1|<PORT>",
+    "path": "/backend-api/codex/responses",
+    "session": "",
+    "events": [
+      "start",
+      "text_delta:h",
+      "text_delta:e",
+      "text_delta:l",
+      "done"
+    ]
+  }
+}

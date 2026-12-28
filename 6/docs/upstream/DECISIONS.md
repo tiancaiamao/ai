@@ -660,3 +660,8 @@ D-17 留在事件里的 `messages`（首 8+尾 8 窗口，每条 `{index,role,by
 是「新增了哪些消息」（`delta`）与「前缀共享了多少条」（`prefix_shared`），要看全文仍走读侧；
 ② 老 trace（v1 事件）里那四种字段照旧存在，读侧不在乎形态差别（只认 `json`/`json_blob`）；
 ③ 不做消息级 blob 去重（D-18e 仍挂着）。
+
+
+## Codex 运行时兼容修订
+
+用户要求 TA 实际使用现有 Codex 配置，故 Q12 中运行时代理不做的决定被本节取代：实现 provider proxy 与 Codex Responses；OAuth refresh 仍为独立偏离。

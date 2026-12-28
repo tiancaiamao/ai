@@ -284,7 +284,8 @@ fn main() {
     "tests/vectors/config/override-path.json",
     "tests/vectors/config/default-path.json",
     "tests/vectors/config/defaults.json",
-    "tests/vectors/config/model-lookup.json",
+        "tests/vectors/config/model-lookup.json",
+    "tests/vectors/config/provider-inheritance.json",
         "tests/vectors/config/skill-frontmatter.json",
     "tests/vectors/config/skill-discovery-nested.json",
     "tests/vectors/config/skill-discovery-sources.json",
@@ -298,10 +299,10 @@ fn main() {
     "tests/vectors/config/model-display-name.json",
     "tests/vectors/config/role-model-thinking.json"
   ]
-    let failures = index_fails +
+    let failures = harness.expect_str("provider proxy", config.provider_proxy("{\"providers\":{\"openai-codex\":{\"proxy\":\" socks5h://127.0.0.1:1180 \"}}}", "openai-codex"), "socks5h://127.0.0.1:1180") + index_fails +
     list.foldl(fn(n, p) { n + run_vector(p) }, 0, paths)
     if failures == 0 {
-    print("PASS (16 config vectors)")
+        print("PASS (17 config vectors)")
   } else {
     print(str.concat("FAILURES: ", str.from_int(failures)))
     harness.finish("config", failures)

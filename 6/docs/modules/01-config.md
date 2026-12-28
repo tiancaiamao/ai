@@ -60,7 +60,7 @@ fn visible_tools(cfg: Config) -> List(String)    // role.tools 中为 true 的�
 - **R1.3** `config.json` 的 `model.id/provider`、`thinkingLevel` 原样保留。
 - **R1.4** `compactor` 对象保留原字段名（`MaxTokens` 等首字母大写形式），缺省时用内置默认。
 - **R1.5** `concurrency.maxConcurrentTools` 默认 5、`queueTimeout` 默认 60；`toolOutput.maxChars` 默认 10000。
-- **R1.6** `models.json` 形状为 `providers.<name>.models[]`；按 `id` 查找时跨 provider 全局唯一；找到后暴露 `baseUrl/api/contextWindow/maxTokens/reasoning/input`。
+- **R1.6** `models.json` 形状为 `providers.<name>.models[]`；模型的 `baseUrl` 和 `api` 非空时优先，否则继承 provider 同名字段，去除首尾空白（与 Go `pkg/config/models.go` 一致）。按 `id` 查找时跨 provider 全局唯一；找到后暴露 `baseUrl/api/contextWindow/maxTokens/reasoning/input`。
 - **R1.7** 扫描 `$HOME/.ai/skills/*/SKILL.md`，解析 YAML frontmatter 的 `name` 与 `description`；扩展索引字段 `aliases/keywords/use_when/categories` 存在则记录。
 - **R1.8** 某个 SKILL.md frontmatter 损坏 → 跳过该 skill，输出一条 `WARN skill <dir>: bad frontmatter, skipped`，继续加载其余。
 - **R1.9** `$HOME/.ai/roles/<role>/agent.yaml` 中 `system_prompt` 是相对路径，按 role 目录解析；`tools` 白名单只保留 `enabled:true`；`middlewares` 同规则。

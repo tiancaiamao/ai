@@ -1,7 +1,7 @@
 {
   "id": "llm/request/codex-responses",
   "module": "llm",
-  "source": "原源码 /Users/genius/project/ai/pkg/llm/client.go:103-155（OpenAI 兼容请求体）；/Users/genius/project/ai/pkg/llm/anthropic.go:366-525（Anthropic 请求体）；/Users/genius/project/ai/pkg/llm/thinking.go:16-70（reasoning/thinking 注入）；docs/modules/02-llm.md §5 R2.1-R2.2、§7；别名映射见 docs/modules/02-llm.md §5 R2.1（与原版 Responses API 体不同，见 ORIGIN）",
+  "source": "原源码 pkg/llm/codex_request.go:codexRequestBody,codexInput,codexTools",
   "normalize": [
     "sort:fields",
     "drop:sessionId",
@@ -67,63 +67,73 @@
   "expect": {
     "body": {
       "model": "gpt-4o-mini",
-      "messages": [
-        {
-          "role": "system",
-          "content": "be concise"
-        },
+      "stream": true,
+      "store": false,
+      "instructions": "be concise",
+      "input": [
         {
           "role": "user",
-          "content": "hello"
-        },
-        {
-          "role": "assistant",
-          "content": "working",
-          "reasoning_content": "plan",
-          "tool_calls": [
+          "content": [
             {
-              "id": "call1",
-              "type": "function",
-              "function": {
-                "name": "read",
-                "arguments": "{\"path\":\"a.txt\"}"
-              }
+              "type": "input_text",
+              "text": "hello"
             }
           ]
         },
         {
-          "role": "tool",
-          "tool_call_id": "call1",
-          "content": "file body"
-        }
-      ],
-      "stream": true,
-      "stream_options": {
-        "include_usage": true
-      },
-      "max_tokens": 4096,
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "read",
-            "description": "read file",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "path": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path"
-              ]
+          "type": "message",
+          "role": "assistant",
+          "status": "completed",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "working"
             }
-          }
+          ]
+        },
+        {
+          "type": "function_call",
+          "call_id": "call1",
+          "name": "read",
+          "arguments": "{\"path\":\"a.txt\"}"
+        },
+        {
+          "type": "function_call_output",
+          "call_id": "call1",
+          "output": "file body"
         }
       ],
       "tool_choice": "auto",
-      "reasoning_effort": "medium"
+      "parallel_tool_calls": true,
+      "text": {
+        "verbosity": "low"
+      },
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto",
+        "context": "all_turns"
+      },
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "name": "read",
+          "description": "read file",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ]
     },
     "warnings": []
   }

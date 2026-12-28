@@ -1,0 +1,22 @@
+{
+  "id": "llm/sse/codex-responses",
+  "module": "llm",
+  "source": "\u539f\u6e90\u7801 pkg/llm/openai_responses.go:responsesParser.handle",
+  "normalize": [
+    "drop:ts",
+    "trim:trailing"
+  ],
+  "input": {
+    "api": "openai-codex-responses",
+    "sse": "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call1\",\"name\":\"read\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{}\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n"
+  },
+  "expect": {
+    "events": [
+      "start",
+      "text_delta:hello",
+      "tool_call_delta:call1|read|",
+      "tool_call_delta:||{}",
+      "done"
+    ]
+  }
+}

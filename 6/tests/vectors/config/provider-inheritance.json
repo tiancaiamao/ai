@@ -1,0 +1,55 @@
+{
+  "id": "config/provider-inheritance",
+  "module": "config",
+  "source": "\u539f\u6e90\u7801 pkg/config/models.go LoadModelSpecs \u548c firstNonEmpty",
+  "normalize": [
+    "sort:fields",
+    "trim:trailing"
+  ],
+  "input": {
+    "cases": [
+      {
+        "name": "inherited",
+        "env": {
+          "HOME": "/home/ai6"
+        },
+        "files": {
+          "/home/ai6/.ai/models.json": "{\"providers\": {\"codex\": {\"baseUrl\": \" https://provider.test/v1 \", \"api\": \" openai-codex-responses \", \"models\": [{\"id\": \"inherited\"}, {\"id\": \"override\", \"baseUrl\": \" https://model.test/v1 \", \"api\": \" anthropic-messages \"}, {\"id\": \"blank\", \"baseUrl\": \"  \", \"api\": \"\"}]}}}"
+        },
+        "expect": {
+          "found.id": "inherited",
+          "found.baseUrl": "https://provider.test/v1",
+          "found.api": "openai-codex-responses"
+        }
+      },
+      {
+        "name": "override",
+        "env": {
+          "HOME": "/home/ai6"
+        },
+        "files": {
+          "/home/ai6/.ai/models.json": "{\"providers\": {\"codex\": {\"baseUrl\": \" https://provider.test/v1 \", \"api\": \" openai-codex-responses \", \"models\": [{\"id\": \"inherited\"}, {\"id\": \"override\", \"baseUrl\": \" https://model.test/v1 \", \"api\": \" anthropic-messages \"}, {\"id\": \"blank\", \"baseUrl\": \"  \", \"api\": \"\"}]}}}"
+        },
+        "expect": {
+          "found.id": "override",
+          "found.baseUrl": "https://model.test/v1",
+          "found.api": "anthropic-messages"
+        }
+      },
+      {
+        "name": "blank",
+        "env": {
+          "HOME": "/home/ai6"
+        },
+        "files": {
+          "/home/ai6/.ai/models.json": "{\"providers\": {\"codex\": {\"baseUrl\": \" https://provider.test/v1 \", \"api\": \" openai-codex-responses \", \"models\": [{\"id\": \"inherited\"}, {\"id\": \"override\", \"baseUrl\": \" https://model.test/v1 \", \"api\": \" anthropic-messages \"}, {\"id\": \"blank\", \"baseUrl\": \"  \", \"api\": \"\"}]}}}"
+        },
+        "expect": {
+          "found.id": "blank",
+          "found.baseUrl": "https://provider.test/v1",
+          "found.api": "openai-codex-responses"
+        }
+      }
+    ]
+  }
+}
