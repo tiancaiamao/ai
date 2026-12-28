@@ -47,7 +47,8 @@
       {
         "id": 1,
         "result": {
-          "queued": true
+          "queued": true,
+          "steered": true
         }
       },
       {

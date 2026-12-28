@@ -235,6 +235,7 @@ Q2 已拍板：ctl JSONL 私有协议删除，`ls/send/watch/kill` 收敛到 ACP
 | A5 | 不新增「并发第二个 prompt → busy 错误」 | 原版协议层只有一个 pending 槽位但不拒绝第二个 prompt；避免自造语义 |
 | A6 | 不实现全量 JSON Schema validator，结构化断言以原版 emit 为准 | 原版无 validator；schema 声明但未 emit 的变体不得当契约 |
 | A7 | ai6 live `_turn_end._meta` 新增 `reason`（`cancelled`/`error`/`end_turn`），回放仍为 `done`/`error` | 让 `send --wait` 区分取消与完成；Go 不带 `reason`，退出码语义不等价，见 `docs/rpc-protocol.md` |
+| A8 | busy steer 生效时 ctl prompt 回执 result 带 `steered: true`；`send --wait` 收到 `TurnEnd(cancelled)` 不当完成信号，继续等 steered turn 收尾（`--timeout` 兜底） | steer 打断旧 turn 的收尾事件先于本次完成到达；此前被误当成功、发送方看不到任何反馈（#556） |
 
 ---
 

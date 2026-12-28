@@ -454,6 +454,7 @@ fn test_writer_stop_is_visible() {
 }
 type FillSlowDone { FillSlowDone(ok : Bool) }
 type AgentFill { AgentFill(reply : Pid, left : Int) }
+type SteerSeqDone { SteerSeqDone }
 
 // 通过真实 server 广播连写 1MiB×16：旧同步写会把 server 广播栈卡在 POLLOUT。
 fn fill_broadcast(reply, srv, left, acc) {
@@ -494,6 +495,24 @@ fn event_agent(reply, srv) {
       event_agent(reply, srv)
     }
     _ -> event_agent(reply, srv)
+  }
+}
+// #556：busy steer 场景的 fake agent——prompt 到达后先发被取消旧 turn 的收尾，
+// 再发 steered turn 的完整生命周期（服务端 steer 语义的真实事件序列）。
+fn steer_agent(reply, srv) {
+  receive {
+    AgentServerMsg(s) -> steer_agent(reply, s)
+    types.Prompt(_, _, _, _, _) -> {
+      let _ = emit_server_event(srv, types.TurnStart)
+      let _ = emit_server_event(srv, types.TextDelta("old"))
+      let _ = emit_server_event(srv, types.TurnEnd("cancelled"))
+      let _ = emit_server_event(srv, types.TurnStart)
+      let _ = emit_server_event(srv, types.TextDelta("pong"))
+      let _ = emit_server_event(srv, types.TurnEnd("done"))
+      let _ = send(reply, SteerSeqDone)
+      steer_agent(reply, srv)
+    }
+    _ -> steer_agent(reply, srv)
   }
 }
 fn obj(fields) { json.JObj(dict.str_from_list(fields)) }
@@ -744,9 +763,63 @@ fn test_delivery_failure_visible() {
     expect_bool("delivery-failure no second warn", harness.failed(wwarn2) == 1, true)
   }
 }
+// 轮询 SendResult 直到 done 或试探次数用尽（steer 场景广播异步到达，单次快照有竞态）。
+fn steer_poll_result(pid, tries) {
+  let _ = send(pid, sendctl.SendProbe(self()))
+  receive {
+    sendctl.SendReply(r) ->
+      match r {
+        sendctl.SendResult(_, done, _, _) ->
+          if done || tries <= 0 { r } else {
+            let _ = time.sleep(20)
+            steer_poll_result(pid, tries - 1)
+          }
+      }
+  }
+}
+// B4（#556）：busy steer 取消在跑旧 turn 会先产生 TurnEnd(cancelled)，
+// 它不是本次 prompt 的收尾；send --wait 必须等 steered turn 的 TurnEnd(done)。
+fn test_send_wait_ignores_steer_cancel() {
+  let t = transport.new()
+  let wr = bounded_reserve(t)
+  let port = harness.value(wr)
+  let addr = paths.socket_address(port)
+  let reply = self()
+  let agent = spawn(fn { steer_agent(reply, nil) })
+  let deps = server_broadcast_deps(t, agent, reply)
+  let srv = server.start(agent, deps, nil, "steer556-session")
+  let _ = send(agent, AgentServerMsg(srv))
+  let wb = bounded_listen(t, addr, srv)
+  let base = harness.failed(wr) + harness.failed(wb)
+  if harness.value(wb) != 0 {
+    let ws = bounded_stop(t)
+    base + harness.failed(ws) + expect_int("steer556 listen", harness.value(wb), 0)
+  } else {
+    let wc = bounded_connect(t, addr, "steer556-send")
+    let sid = ctl.socket_id(harness.value(wc))
+    let send_pid = sendctl.start(sid, "ping", true, false, "steer556-run", 10, 0, deps)
+    let _ = transport.register(t, "steer556-send", send_pid)
+    let wseq = harness.wait_recv("cli/steer556 agent events", 4000, agent,
+      "SteerSeqDone pending", false, fn(msg) {
+        match msg { SteerSeqDone -> option.Some(true); _ -> option.None }
+      })
+    let seq_ok = harness.value(wseq)
+    let r = steer_poll_result(send_pid, 50)
+    let wstop = bounded_stop(t)
+    base + harness.failed(wc) + harness.failed(wseq) + harness.failed(wstop) +
+    expect_bool("steer556 events emitted", seq_ok, true) +
+    (match r {
+      sendctl.SendResult(code, done, reason, _) ->
+        expect_int("steer556 send exit", code, 0) +
+        expect_bool("steer556 send done", done, true) +
+        expect_str("steer556 send reason", reason, "done")
+    })
+  }
+}
 fn main() {
   let failed = test_dispatch() + test_help() + test_subscription_from() + test_loopback() +
     test_write_backpressure() + test_three_subscriber_backpressure() +
-    test_writer_stop_is_visible() + test_delivery_failure_visible()
+    test_writer_stop_is_visible() + test_delivery_failure_visible() +
+    test_send_wait_ignores_steer_cancel()
   if failed != 0 { harness.finish("cli", failed) } else { print("cli: PASS") }
 }

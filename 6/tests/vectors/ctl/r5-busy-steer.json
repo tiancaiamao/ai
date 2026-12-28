@@ -55,13 +55,15 @@
       {
         "id": 2,
         "result": {
-          "queued": true
+          "queued": true,
+          "steered": true
         }
       },
       {
         "id": 3,
         "result": {
-          "queued": true
+          "queued": true,
+          "steered": true
         }
       }
     ],

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `send --wait` no longer mistakes a busy-steer cancellation for its own completion: the `TurnEnd(cancelled)` emitted by the interrupted in-flight turn is ignored (text deltas from the dead turn are discarded), and the client keeps waiting for the steered turn's `TurnEnd`, bounded by `--timeout`. The busy-steer prompt ack now carries `steered: true`, and non-wait `ai send` prints `message sent to run <id> (steered: interrupted the in-flight turn)`. (#556)
 - Discover session worktree roots without spawning Git, and initialize `watch` as a lightweight control client without loading agent configuration.
 
 ### TinyActor-only main
