@@ -3604,3 +3604,14 @@ prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace �
 
 - 实测 `TMPDIR=/tmp TINYACTOR_HOME=/tmp/tinyactor-c3ae37 make -C 6 test-acp`：`tests/acp_smoke.sh` 两条真实 Unix socket 连接复用请求 ID，覆盖跨连接 steer 取消、followUp 排队顺序、响应归属及三个不同 turn_id；跨连接 /abort 后新 prompt 仍可完成。长 TMPDIR 超出 Unix sun_path 时必须先缩短测试 HOME 路径。
 - `tests/task_wait_interrupt_smoke.py`（`make test-acp`）：离线假 LLM 与真实后台 worker 分别验证 cancel 和 steer 打断活动 `task_wait` 后，原任务仍为 running、最终正常退出且只执行一次。
+
+| `config/provider-inheritance` | 原源码 | `pkg/config/models.go` 的 `LoadModelSpecs`、`firstNonEmpty`：模型级非空值优先，否则继承 provider，去除首尾空白。 | `sort:fields`, `trim:trailing` | `tests/vectors/config/provider-inheritance.json` | 覆盖继承、覆盖及空值回退。 |
+
+
+## Codex 运行时兼容候选
+
+用户要求 Codex 实际可用；对照 `pkg/config/models.go:LoadModelSpecs`、`pkg/auth/netutil.go:NewHTTPClient`、`pkg/llm/codex_request.go` 和 `pkg/llm/openai_responses.go`，待分别补充代理、请求及 SSE 离线向量并验证。OAuth 自动刷新仍未实现。
+
+| `llm/sse/codex-responses` | 原源码 | `pkg/llm/openai_responses.go:responsesParser.handle` | `drop:ts` | `tests/vectors/llm/sse/codex-responses.json` | Responses 文本、工具调用和终止事件。 |
+
+| `llm/transport/codex-path` | 原源码 | `pkg/llm/codex_request.go:responsesEndpoint` | `trim:trailing` | `tests/vectors/llm/transport/codex-path.json` | Codex Responses 端点。 |

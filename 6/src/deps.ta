@@ -54,6 +54,7 @@ import "tinyactor:lib/json" as json
 import "tinyactor:lib/fs" as fs_lib
 import "tinyactor:lib/list" as list
 import "tinyactor:lib/option" as option
+import "tinyactor:lib/url" as url
 import "tinyactor:lib/os" as os
 import "tinyactor:lib/path" as path
 
@@ -182,6 +183,78 @@ fn connect_reason(kind, host, port, ms, e) {
       str.concat(kind, str.concat(" connect failed (errno ",
         str.concat(errno_text(n), str.concat("): ", target))))
     _ -> str.concat(kind, str.concat(" connect failed: ", target))
+  }
+}
+
+// SOCKS5 无认证 CONNECT；域名由代理解析，参照 Go x/net/proxy。
+pub fn socks_request(host, port) {
+  str.concat(str.chr(5), str.concat(str.chr(1), str.concat(str.chr(0),
+    str.concat(str.chr(3), str.concat(str.chr(str.length(host)), str.concat(host,
+      str.concat(str.chr(port / 256), str.chr(port % 256))))))))
+}
+
+fn socks_read_exact(c, n, ms, acc) {
+  if str.length(acc) >= n { result.Ok(acc) } else {
+    match tcp.read_timeout(c, n - str.length(acc), ms) {
+      result.Ok(option.Some(data)) -> socks_read_exact(c, n, ms, str.concat(acc, data))
+      _ -> result.Err("SOCKS5 proxy read failed")
+    }
+  }
+}
+
+fn socks_handshake(c, host, port, ms) {
+  match tcp.write_timeout(c, str.concat(str.chr(5), str.concat(str.chr(1), str.chr(0))), ms) {
+    result.Err(_) -> result.Err("SOCKS5 proxy greeting write failed")
+    result.Ok(_) -> match socks_read_exact(c, 2, ms, "") {
+      result.Err(e) -> result.Err(e)
+      result.Ok(reply) -> if str.char_at(reply, 0) != 5 || str.char_at(reply, 1) != 0 {
+        result.Err("SOCKS5 proxy rejected no-auth method")
+      } else if str.length(host) > 255 { result.Err("SOCKS5 host too long") } else {
+        match tcp.write_timeout(c, socks_request(host, port), ms) {
+          result.Err(_) -> result.Err("SOCKS5 proxy CONNECT write failed")
+          result.Ok(_) -> match socks_read_exact(c, 4, ms, "") {
+            result.Err(e) -> result.Err(e)
+            result.Ok(head) -> if str.char_at(head, 0) != 5 || str.char_at(head, 1) != 0 {
+              result.Err("SOCKS5 proxy CONNECT rejected")
+            } else {
+              let atyp = str.char_at(head, 3)
+              if atyp == 1 { socks_read_exact(c, 6, ms, "") }
+              else if atyp == 4 { socks_read_exact(c, 18, ms, "") }
+              else if atyp == 3 {
+                match socks_read_exact(c, 1, ms, "") {
+                  result.Err(e) -> result.Err(e)
+                  result.Ok(size) -> socks_read_exact(c, str.char_at(size, 0) + 2, ms, "")
+                }
+              } else { result.Err("SOCKS5 proxy invalid address type") }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn llm_connect_proxy(proxy, scheme, host, port, ms) {
+  match url.parse(proxy) {
+    result.Err(_) -> result.Err("invalid proxy URL")
+    result.Ok(url.MkUrl(pscheme, _, phost, pport, _, _, _)) -> {
+      if pscheme != "socks5" && pscheme != "socks5h" {
+        result.Err("unsupported proxy scheme (expected socks5 or socks5h)")
+      } else if phost == "" || pport == "" { result.Err("invalid SOCKS5 proxy host or port") } else {
+        match tcp.connect(phost, str.to_int(pport), ms) {
+          result.Err(e) -> result.Err(connect_reason("proxy", phost, str.to_int(pport), ms, e))
+          result.Ok(c) -> match socks_handshake(c, host, port, ms) {
+            result.Err(e) -> { let _ = tcp.close(c); result.Err(e) }
+            result.Ok(_) -> if scheme == "https" {
+              match tls.wrap(c, host) {
+                result.Ok(t) -> result.Ok(llm.Secure(t))
+                result.Err(e) -> { let _ = tcp.close(c); result.Err(connect_reason("tls", host, port, ms, e)) }
+              }
+            } else { result.Ok(llm.Plain(c)) }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -4158,8 +4231,18 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               // （pkg/agent/llm_retry.go:21）。传 0 时 transport/timeout 的唯一
               // 一次整流重试是立即重发，退避等于不存在（issue #514）。
               let llm_stream = fn(req, target) {
+                let provider = match req { llm.LLMRequest(model, _, _, _, _, _) ->
+                  match model { config.Model(_, p, _, _, _, _, _, _, _) -> p } }
+                let proxy = match file.read(path.join(path.join(home, ".ai"), "models.json")) {
+                  nil -> ""
+                  text -> config.provider_proxy(text, provider)
+                }
+                let connect_fn = fn(scheme, host, port, ms) {
+                  if proxy == "" { llm_connect(scheme, host, port, ms) }
+                  else { llm_connect_proxy(proxy, scheme, host, port, ms) }
+                }
                 llm_client.stream(req, target, llm.LLMDeps(
-                  llm_connect, llm_read, llm_write, llm_close,
+                  connect_fn, llm_read, llm_write, llm_close,
                                                       fn(ms) { time.sleep(ms) }, fn() { time.uptime_ms() },
                   api_key_get(key_holder), 1000, 120000, 600000))
               }

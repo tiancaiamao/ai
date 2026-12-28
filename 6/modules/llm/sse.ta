@@ -75,8 +75,13 @@ fn classify(st, rawst, fails, usage, data) {
     Step(cons(types.DoneFrame(usage), nil), types.SseState(rawst, 0, true, usage))
   } else {
     match json.try_parse(data) {
-      result.Ok(j) -> Step(cons(types.Data(data), nil),
-        types.SseState(rawst, 0, false, merge_usage(usage, j)))
+      result.Ok(j) -> {
+        let kind = common.json_str(j, "type", "")
+        let u = merge_usage(usage, j)
+        if kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" {
+          Step(cons(types.DoneFrame(u), nil), types.SseState(rawst, 0, true, u))
+        } else { Step(cons(types.Data(data), nil), types.SseState(rawst, 0, false, u)) }
+      }
       result.Err(_) -> bump_bad(rawst, fails, usage)
     }
   }
@@ -227,6 +232,23 @@ pub fn frame_to_events(frame : types.LlmFrame) -> List(types.LLMEvent) {
         let api_type = common.json_str(j, "type", "")
         if api_type == "content_block_delta" { anthropic_delta(j) }
         else if api_type == "content_block_start" { anthropic_start(j) }
+        else if api_type == "response.output_text.delta" || api_type == "response.refusal.delta" {
+          delta_event(j, "delta", false)
+        }
+        else if api_type == "response.reasoning_summary_text.delta" || api_type == "response.reasoning_text.delta" {
+          delta_event(j, "delta", true)
+        }
+        else if api_type == "response.output_item.added" {
+          let item = obj_get(j, "item")
+          if common.json_str(item, "type", "") == "function_call" {
+            [types.ToolCallDelta(common.json_int(j, "output_index", -1),
+              common.json_str(item, "call_id", ""), common.json_str(item, "name", ""), "")]
+          } else { nil }
+        }
+        else if api_type == "response.function_call_arguments.delta" {
+          [types.ToolCallDelta(common.json_int(j, "output_index", -1), "", "",
+            common.json_str(j, "delta", ""))]
+        }
         else { openai_events(j) }
       }
     }

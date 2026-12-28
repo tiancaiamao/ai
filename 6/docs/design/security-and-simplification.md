@@ -252,3 +252,7 @@ Codex 生产路径 `resolveCodexAPIKey(proxyURL)` 调 `LoadCodexCredentialsWithP
 
 > 缺口只记事实。实现 `/env` 前必须先修 S4 的公共回复路径，否则 secret 会落入历史；
 > 这是 DECISIONS §Q10 的硬要求，不是可选优化。
+
+## Codex 运行时兼容（本次修复）
+
+用户要求现有 Codex 配置实际可用：LLM 请求按 Go 的 provider proxy 与 Codex Responses 协议发送；OAuth refresh 尚未纳入本次契约，过期仍明确报错。代理须支持 provider 配置的 SOCKS5h，其他代理能力按实现和测试记录。

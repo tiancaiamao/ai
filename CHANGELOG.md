@@ -11,6 +11,13 @@ once the active turn has settled. This lets a correction interrupt a long
 for the current work; `/abort` requests cancellation without a replacement.
 Cancellation is cooperative and cannot undo side effects.
 
+## Paired `run6` installation
+
+`make install` now installs the Go frontend with a versioned TinyActor backend,
+VM, native modules and worker image. The frontend selects its own bundle instead
+of a hardcoded checkout; `--backend` remains available for development. A plain
+`go install` frontend requires an explicit backend for `run6`.
+
 ## Session-owned shell tasks (#558)
 
 Foreground execution timeouts now identify the terminated task in both runtimes;

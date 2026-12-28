@@ -172,15 +172,20 @@ fn config_from(root, config_path, path_source, log_file) {
 
 // ---------- models.json ----------
 
-fn model_from(v, provider) {
+fn model_field(v, provider_config, key) {
+  let value = str.trim(common.json_str(v, key, ""))
+  if value == "" { str.trim(common.json_str(provider_config, key, "")) } else { value }
+}
+
+fn model_from(v, provider, provider_config) {
   let id = common.json_str(v, "id", "")
   if str.length(id) == 0 {
     option.None
   } else {
     option.Some(Model(id: id,
       provider: provider,
-      baseUrl: common.json_str(v, "baseUrl", ""),
-      api: common.json_str(v, "api", ""),
+      baseUrl: model_field(v, provider_config, "baseUrl"),
+      api: model_field(v, provider_config, "api"),
       contextWindow: common.json_int(v, "contextWindow", 0),
       maxTokens: common.json_int(v, "maxTokens", 0),
       reasoning: common.json_bool(v, "reasoning", false),
@@ -188,12 +193,12 @@ fn model_from(v, provider) {
   }
 }
 
-fn collect_models(items, provider, warnings, acc) {
+fn collect_models(items, provider, provider_config, warnings, acc) {
   match items {
     nil -> ModelsResult(list.reverse(acc), warnings)
-    cons(v, rest) -> match model_from(v, provider) {
-      option.Some(m) -> collect_models(rest, provider, warnings, cons(m, acc))
-      option.None -> collect_models(rest, provider,
+    cons(v, rest) -> match model_from(v, provider, provider_config) {
+      option.Some(m) -> collect_models(rest, provider, provider_config, warnings, cons(m, acc))
+      option.None -> collect_models(rest, provider, provider_config,
         cons(str.concat("WARN model ", str.concat(provider, ": bad entry, skipped")), warnings), acc)
     }
   }
@@ -208,8 +213,9 @@ fn load_models(fs, p) {
     nil -> ModelsResult(nil, json_warning(loaded))
     fields -> list.foldl(fn(acc, f) {
       let provider = json.string_value(json.field_key(f))
-      let arr = json.object_get(json.field_value(f), "models")
-      let next = collect_models(json.array_items(arr), provider,
+      let provider_config = json.field_value(f)
+      let arr = json.object_get(provider_config, "models")
+      let next = collect_models(json.array_items(arr), provider, provider_config,
         models_warnings(acc), nil)
       ModelsResult(list.append(models_of(acc), models_of(next)), models_warnings(next))
     }, ModelsResult(nil, json_warning(loaded)), fields)
@@ -719,5 +725,16 @@ pub fn visible_tools(cfg) {
           option.None -> false
         }
       }, order)
+  }
+}
+// 原版 models.go 的 proxy 归 provider，切换模型时按 provider 查找。
+pub fn provider_proxy(models_text, provider) {
+  match json.try_parse(models_text) {
+    result.Err(_) -> ""
+    result.Ok(root) -> {
+      let ps = json.object_get(root, "providers")
+      let p = if json.is_object(ps) { json.object_get(ps, provider) } else { nil }
+      if json.is_object(p) { str.trim(common.json_str(p, "proxy", "")) } else { "" }
+    }
   }
 }
