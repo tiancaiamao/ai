@@ -48,11 +48,17 @@ description: 像 senior engineer review 代码一样，分析 AI agent 的运行
 3. trace **按目标文件格式**选择，不需要先确定生产者：Go Perfetto JSON 直接按 JSON 读；TA run 目录下 `trace-*.bin` 用 TA 的 `trace_decode --perfetto` 解码。分别处理所有相关文件；文件格式或归属不清时标记 unknown。不得根据 WAL 格式、当前二进制或 trace 缺失推断运行时。
 4. 报告目标 run/session、使用的文件、格式判定证据、缺失和不确定性。trace、状态文件、历史或 diff 不可用时，相关维度标记 `insufficient_evidence`，不是 0 或失败。
 
+### 定位步骤（先小范围、只读）
+
+- **指定 run ID**：读取 `~/.ai/runs/<run-id>/run.json`，例如其中 `"session": "<session-id>"`、`"cwd": "<工作目录>"`。用 `ai history windows --id <run-id>` 和 `ai history list --id <run-id> --oldest-first` 验证目标；需要具体条目时用 `ai history read --id <run-id> --entry <entry-id>`。按 session-history 技能的定位方法解析 session 目录，确认其中 `messages.jsonl` 的 session header；不要假设 `cwd` 直接就是 session 根。字段缺失、ID 歧义或定位失败时请求目标路径。
+- **指定 session 目录**：确认 `<session-dir>/messages.jsonl` 存在，使用 `ai history windows --session <session-dir>` / `ai history list --session <session-dir> --oldest-first`。history 用于定位、分页；工具参数仍以原始 message blocks 为准。
+- **近期会话**：根据用户给定的项目/工作目录，参照 session-history 的 Cross-Session Archaeology 确定该项目的 session 根，再按 session 目录或 `messages.jsonl` 的修改时间筛选候选；修改时间不等于创建时间，resume 也会更新时间。逐个核对 header、时间和任务，范围不清时先询问，不跨项目盲扫。
+
 **只读且本地**：不修改源 session/trace；临时解码输出仅留在本机，不上传。trace 可能含敏感内容；默认不展开 blob。`agent_state.json`、checkpoint 等仅在实际存在且适用时参考，不是必要输入。
 
 ## 工作流程
 
-**评价标准**：对每个 session 按四份 rubric 打分（efficiency / procedure-compliance / code-quality / verbosity），判定标准和分值见 `references/scoring-rubrics.md`。只有 raw 分 < 0.5 的失败会话能作为改进建议的证据；`insufficient_evidence`（如无代码 diff）不算失败，排除出对应维度。
+**评价标准**：`full` 模式按四份 rubric 分别打分；单模式只评有直接证据的相关维度。按维度判定 raw 分 < 0.5 为失败，只有对应失败维度可支持改进建议；不计算含糊的会话总分。未评估或 `insufficient_evidence`（如无代码 diff）不算失败，排除出该维度统计。详见 `references/scoring-rubrics.md`。
 
 ### 步骤 0：快速会话概览
 
@@ -115,7 +121,7 @@ with open('<path>/messages.jsonl') as f:
         if msg['role'] != 'assistant': continue
         for block in msg.get('content', []):
             if block.get('type') == 'toolCall':
-                print(f'Turn: {msg.get(\"timestamp\",\"?\")} Tool: {block[\"name\"]} Args: {json.dumps(block.get(\"arguments\",{}), ensure_ascii=False)[:100]}')
+                print(f'Timestamp: {msg.get(\"timestamp\",\"?\")} Tool: {block[\"name\"]} Args: {json.dumps(block.get(\"arguments\",{}), ensure_ascii=False)[:100]}')
 "
 ```
 
@@ -128,7 +134,7 @@ with open('<path>/messages.jsonl') as f:
 #### 模式 B: 流程设计分析 (`flow`)
 
 ```bash
-# 读取对话流
+# 只看尾部窗口；完整分析还需回看任务开头及相关历史窗口
 tail -200 "<path>/messages.jsonl"
 ```
 
@@ -179,8 +185,8 @@ with open("<path>/messages.jsonl", encoding="utf-8") as f:
 
 #### 模式 F: Trace 分析（可选）
 
-- Go 的 `~/.ai/traces/` 中 Perfetto JSON 可直接读取，注意关联目标 session 和所有 part。
-- TA 的 run 目录可能包含 `trace-*.bin`；使用本地已构建的 `6/vendor/tinyactor/tools/trace_decode --perfetto <trace-file> > <local-temp.json>`，逐个解码相关分片。decoder 不存在或解码失败时报告不可用，不修改原始文件。`6/tools/perfetto_view.py --run <run-dir> <local-temp.json> <local-view.json>` 会展开可能包含完整请求的 blob，仅在确有必要时本地使用。
+- Go 的 `~/.ai/traces/` 中 `pid<pid>-sess<session-id>.<N>.perfetto.json` 及同一 basename 的 `-part-<n>.perfetto.json` 是候选；以 session ID 匹配并核对 PID、时间等证据。resume 可能涉及多个 PID；只有 session ID 并不足以确定某次 run，归属不明则标记未知。对候选文件确认内容是带 `traceEvents` 的 JSON，再读取相关事件；命名不是内容格式的充分证明。
+- TA 的 `~/.ai/runs/<run-id>/trace-*.bin` 是该 run 的候选。`<repo-root>` 指包含 `6/` 的 ai 仓库根，不是会话工作目录；先确认已构建的 `<repo-root>/6/vendor/tinyactor/tools/trace_decode` 存在。优先使用与生成 trace 的 TA checkout / pinned TinyActor 对应的 decoder；若无法确认版本兼容，注明不确定，解码失败或格式不符时停止并报告不可用。对每个分片执行 `"<repo-root>/6/vendor/tinyactor/tools/trace_decode" --perfetto "<trace-file>" > "<local-temp.json>"`，不改源文件。`<repo-root>/6/tools/perfetto_view.py --run <run-dir> <local-temp.json> <local-view.json>` 会展开可能包含完整请求的 blob，仅在确有必要时本地使用。
 - 事件名依实际版本和 trace 内容判断，不将 Go 的 `tool_output_truncated` 等事件名套用于 TA；TA 可观察到的事件包括 `compaction` 和 `compact_llm_decide_check`。trace 可能经过过滤、环形覆盖或缺少 blob；没有事件不等于行为未发生。
 
 ---
@@ -227,7 +233,7 @@ with open("<path>/messages.jsonl", encoding="utf-8") as f:
 
 ### Issue 1: <具体问题>
 
-**位置**：messages.jsonl:23（第 23 轮对话）
+**位置**：messages.jsonl:23（JSONL 第 23 行；不一定是第 23 轮对话）
 
 **问题描述**：
 agent 选择了 bash cat 而不是 read 工具读取文件
@@ -309,7 +315,7 @@ Agent: 调用 bash 工具，执行 `cat pkg/agent/loop.go`
 - **⚠️ 批处理策略**：周期性分析可选择 5-10 个 session，然后生成汇总报告
   - 单 session 可以分析；不据此声称跨 session 共性
   - 不要一次分析太多（避免超时和 rate limit）
-  - 逐个分析，中间等待 10-30 秒避免 rate limit
+  - 逐个分析；仅远程模型遇到限流时按实际情况等待，本地读取无需等待
 - **必须包含证据**：每个问题都要引用具体对话内容
 - **可操作建议**：改进建议要具体到代码/配置修改
 - **Code Review 范式**：像 senior engineer review PR 一样思考
