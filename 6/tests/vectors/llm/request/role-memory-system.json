@@ -65,7 +65,7 @@
           "/home/ai6/.ai/roles/coder/agent.yaml": "version: 1\nsystem_prompt: ./system_prompt.md\n"
         },
         "expect_system_prefix": "You are a pragmatic AI coding assistant.",
-        "expect_system_bytes": 9029,
+        "expect_system_bytes": 9087,
         "expect_warnings": [
           "WARN role coder: system_prompt missing, using default"
         ]

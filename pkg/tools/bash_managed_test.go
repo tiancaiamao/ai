@@ -129,6 +129,12 @@ func TestManagedBashTimeoutAndAbort(t *testing.T) {
 				t.Fatalf("output = %v, %v", out, err)
 			}
 			result, err := tasks.NewRegistry(dir, bin).Snapshot(onlyManagedTask(t, dir))
+			if !abort {
+				text := out[0].(agentctx.TextContent).Text
+				if !strings.Contains(text, onlyManagedTask(t, dir)) || strings.Contains(text, "/tmux skill") {
+					t.Fatalf("timeout output must identify the task without stale tmux advice: %s", text)
+				}
+			}
 			if err != nil || result.Status != want {
 				t.Fatalf("record = %+v, %v; want %s", result, err, want)
 			}

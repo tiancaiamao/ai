@@ -74,7 +74,7 @@ Preserve the distinction between omission and an explicit value across schema de
 
 ### 3.2 Result seen by the model
 
-Short calls retain the existing output and exit-code rendering. A yield is a successful **tool handoff**, neither command success nor execution failure. The following is the required information and ordering in the tool result, independent of ACP presentation:
+Short calls retain the existing output and exit-code rendering. A foreground execution timeout identifies the terminated task by ID; it does not recommend tmux as a retry strategy. A yield is a successful **tool handoff**, neither command success nor execution failure. The following is the required information and ordering in the tool result, independent of ACP presentation:
 
 ```text
 RUNNING IN BACKGROUND — NOT KILLED. Foreground wait ended after 120s.

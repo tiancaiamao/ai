@@ -73,7 +73,7 @@ func (t *BashTool) Description() string {
 	if t.foregroundBudget > 0 {
 		return `Execute a command once in the current working directory with POSIX /bin/sh, not Bash extensions.
 
-A command that outlives the foreground wait budget continues with a task ID. Do not rerun it. Use task_wait for its result, leave it running to receive a completion notification, or cancel it with task_kill. The execution timeout is separate: it defaults to 14400 seconds, is capped at 14400 seconds, and 0 means no execution limit. A true execution timeout stops the command.
+The foreground wait budget is normally 120 seconds. A command that outlives it continues with a task ID. Do not rerun it. Use task_wait for its result, leave it running to receive a completion notification, or cancel it with task_kill. The optional execution timeout is separate: omission defaults to 14400 seconds, it is capped at 14400 seconds, and 0 means no execution limit. A true execution timeout stops the command.
 
 Use change_workspace for a persistent directory change. Use tmux for interactive and explicitly owned terminal sessions, not to relaunch a yielded command.`
 	}
@@ -114,7 +114,7 @@ Workspace:
 func (t *BashTool) Parameters() map[string]any {
 	timeoutDescription := "Timeout in SECONDS (not milliseconds; default: 120, 0 for no timeout, max 14400). On timeout, command is killed."
 	if t.foregroundBudget > 0 {
-		timeoutDescription = "Hard execution limit in seconds (default and maximum 14400; 0 for no limit), separate from the foreground wait budget."
+		timeoutDescription = "Optional hard execution limit in seconds (omitted: 14400, maximum: 14400, 0: no limit), separate from the foreground wait budget."
 	}
 	return map[string]any{
 		"type": "object",

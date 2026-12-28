@@ -5,6 +5,12 @@ Not a git log mirror — focus on what changed at the design level, not just wha
 
 ## Session-owned shell tasks (#558)
 
+Foreground execution timeouts now identify the terminated task in both runtimes;
+managed shell guidance distinguishes execution deadlines from handoff and avoids
+suggesting tmux for a terminated command. TinyActor's embedded prompt follows
+the active tool contract instead of assuming the direct-mode timeout.
+
+
 Empty task-wait cursors now work as omitted cursors in both runtimes. Go also
 matches TinyActor by not marking an otherwise successful correlated turn as
 failed after the model handles a tool error.
