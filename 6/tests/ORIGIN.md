@@ -3590,3 +3590,14 @@ Go 树不受影响。依赖契约：vendor pin 由 `main@49ca8c6` 升至
 `vm` 返回 active_procs/nworkers/rq_count；`mem --top 3` 返回 peak RSS +
 arena sum + top actors；`where 7` 返回栈帧 `deps.prefix_freeze_loop`（D11
 prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace 反推的路径从此可直视）。
+
+| `config/provider-inheritance` | 原源码 | `pkg/config/models.go` 的 `LoadModelSpecs`、`firstNonEmpty`：模型级非空值优先，否则继承 provider，去除首尾空白。 | `sort:fields`, `trim:trailing` | `tests/vectors/config/provider-inheritance.json` | 覆盖继承、覆盖及空值回退。 |
+
+
+## Codex 运行时兼容候选
+
+用户要求 Codex 实际可用；对照 `pkg/config/models.go:LoadModelSpecs`、`pkg/auth/netutil.go:NewHTTPClient`、`pkg/llm/codex_request.go` 和 `pkg/llm/openai_responses.go`，待分别补充代理、请求及 SSE 离线向量并验证。OAuth 自动刷新仍未实现。
+
+| `llm/sse/codex-responses` | 原源码 | `pkg/llm/openai_responses.go:responsesParser.handle` | `drop:ts` | `tests/vectors/llm/sse/codex-responses.json` | Responses 文本、工具调用和终止事件。 |
+
+| `llm/transport/codex-path` | 原源码 | `pkg/llm/codex_request.go:responsesEndpoint` | `trim:trailing` | `tests/vectors/llm/transport/codex-path.json` | Codex Responses 端点。 |

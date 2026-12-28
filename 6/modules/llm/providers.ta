@@ -265,9 +265,63 @@ fn encode_anthropic(req) {
   }
 }
 
+// Codex Responses 输入和工具形状对齐 pkg/llm/codex_request.go。
+fn codex_call(tc) {
+  match tc {
+    types.ToolCall(id, name, args) -> obj(put(put(put(put(dict.str_new(),
+      "type", text("function_call")), "call_id", text(id)), "name", text(name)), "arguments", text(args)))
+  }
+}
+
+fn codex_message(m) {
+  match m {
+    types.Message(role, content, tid, calls, _) -> {
+      if role == "user" {
+        [obj(put(put(dict.str_new(), "role", text("user")), "content",
+          json.JArr([obj(put(put(dict.str_new(), "type", text("input_text")), "text", text(content)))])))]
+      } else if role == "assistant" {
+        let prefix = if content == "" { nil } else {
+          [obj(put(put(put(put(dict.str_new(), "type", text("message")), "role", text("assistant")),
+            "status", text("completed")), "content",
+            json.JArr([obj(put(put(dict.str_new(), "type", text("output_text")), "text", text(content)))])))]
+        }
+        list.append(prefix, list.map(codex_call, calls))
+      } else if role == "tool" || role == "toolResult" {
+        [obj(put(put(put(dict.str_new(), "type", text("function_call_output")),
+          "call_id", text(tid)), "output", text(content)))]
+      } else { nil }
+    }
+  }
+}
+
+fn codex_tool(t) {
+  match t {
+    types.ToolSpec(name, description, schema) -> obj(put(put(put(put(dict.str_new(),
+      "type", text("function")), "name", text(name)), "description", text(description)), "parameters", schema))
+  }
+}
+
+fn encode_codex(req) {
+  match req {
+    types.LLMRequest(model, system, messages, tools, _, _) -> match model {
+      config.Model(id, _, _, _, _, _, _, _, _) -> {
+        let d = put(put(put(put(dict.str_new(), "model", text(id)), "stream", json.JBool(true)),
+          "store", json.JBool(false)), "instructions", text(system))
+        let d = put(put(put(d, "input", json.JArr(list.flat_map(codex_message, messages))),
+          "tool_choice", text("auto")), "parallel_tool_calls", json.JBool(true))
+        let d = put(put(put(d, "text", obj(put(dict.str_new(), "verbosity", text("low")))),
+          "reasoning", obj(put(put(put(dict.str_new(), "effort", text("high")),
+            "summary", text("auto")), "context", text("all_turns")))),
+          "include", json.JArr([text("reasoning.encrypted_content")]))
+        json.write(obj(if null?(tools) { d } else { put(d, "tools", json.JArr(list.map(codex_tool, tools))) }))
+      }
+    }
+  }
+}
+
 // R2.1 的公开入口：encode_request 保持契约返回 JSON 文本，warnings 由数据返回。
 pub fn encode_request_with_warnings(api : String, req : types.LLMRequest) -> types.EncodedRequest {
-  let body = if is_anthropic(api) { encode_anthropic(req) } else { encode_openai(req) }
+  let body = if api == "openai-codex-responses" { encode_codex(req) } else if is_anthropic(api) { encode_anthropic(req) } else { encode_openai(req) }
   types.EncodedRequest(body, request_warnings(api))
 }
 

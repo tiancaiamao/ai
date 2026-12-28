@@ -1563,6 +1563,7 @@ fn main() {
 
   let sse_paths = [
     "tests/vectors/llm/sse/simple-delta.json",
+    "tests/vectors/llm/sse/codex-responses.json",
     "tests/vectors/llm/sse/multi-line-data.json",
     "tests/vectors/llm/sse/comment-and-blank.json",
     "tests/vectors/llm/sse/tool-delta.json",
@@ -1597,6 +1598,7 @@ fn main() {
   let f5 = f4 + run_cancel("tests/vectors/llm/cancel.json")
   let transport_paths = [
     "tests/vectors/llm/transport/path.json",
+    "tests/vectors/llm/transport/codex-path.json",
     "tests/vectors/llm/transport/opencode-session.json",
     "tests/vectors/llm/transport/chunked.json"
   ]
@@ -1615,7 +1617,13 @@ fn main() {
   let f18 = f17 + run_transport_retry_vector("tests/vectors/llm/transport/mid-stream-reset-retry.json")
   let f19 = f18 + run_retry_info_fields()
   let f20 = f19 + run_terminal_error_context()
-  let f21 = f20 + run_stack_capture()
+    let f21 = f20 + run_stack_capture() +
+    harness.expect_str("codex account headers", client.codex_headers("x.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.x"),
+      "OpenAI-Beta: responses=experimental\r\nAccept: text/event-stream\r\nopenai-account-id: acct-test\r\nchatgpt-account-id: acct-test\r\n") +
+    harness.expect_str("socks5 domain connect frame", deps.socks_request("chatgpt.com", 443),
+      str.concat(str.chr(5), str.concat(str.chr(1), str.concat(str.chr(0),
+        str.concat(str.chr(3), str.concat(str.chr(11), str.concat("chatgpt.com",
+          str.concat(str.chr(1), str.chr(187)))))))))
   if f21 == 0 {
     print("PASS (38 llm vectors + 1 retry event field case + 1 terminal error context + 1 stack capture)")
   } else {
