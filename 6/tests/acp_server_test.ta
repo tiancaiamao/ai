@@ -565,6 +565,30 @@ fn run_load() {
     harness.expect_int(lab(id, "missing sessionId"), f5, -32602) + f6 + f7 + f8
 }
 
+fn run_busy_watch_replay() {
+  let id = "acp/busy-watch-replay"
+  let fx = fixture()
+  new_session(fx, 0)
+  feed(fx, prompt_line(2, "sess-1", "do work"))
+  let _ = msgs(fx, 3)
+  let before = calls_now(fx)
+  feed(fx, request(3, "session/load", json.JObj(dict.str_from_list([
+    dict.Entry("sessionId", json.JStr("sess-1"))
+  ]))))
+  let frames = msgs(fx, 4)
+  let calls = calls_now(fx)
+  let agent = option.unwrap(agent_now(fx))
+  let _ = send(agent, Emit([types.TurnEnd("done")]))
+  let ended = msgs(fx, 6)
+  harness.expect_bool(lab(id, "current session replay succeeds"),
+    is_response(list.nth(frames, list.length(frames) - 1)), true) +
+  harness.expect_bool(lab(id, "no hydrate during turn"),
+    list.length(list.filter(fn(c) { c == "hydrate:sess-1" }, calls)) ==
+    list.length(list.filter(fn(c) { c == "hydrate:sess-1" }, before)), true) +
+  harness.expect_bool(lab(id, "turn still completes"),
+    variant(list.nth(ended, list.length(ended) - 2)) == "_turn_end" && is_response(list.nth(ended, list.length(ended) - 1)), true)
+}
+
 fn run_new_busy() {
   let id = "acp/new-busy"
   let fx = fixture()
@@ -859,7 +883,7 @@ fn run_wake_negotiation() {
 }
 
 pub fn run_all() {
-  run_cross_connection_steer() + run_cross_connection_abort() + run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_new_busy() +
+  run_cross_connection_steer() + run_cross_connection_abort() + run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_busy_watch_replay() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_context_usage_update()
 }

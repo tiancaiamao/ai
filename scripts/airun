@@ -101,7 +101,7 @@ fi
 home=${HOME:-}
 [ -n "$home" ] || { echo "airun: HOME is not set" >&2; exit 1; }
 
-idfile=$(mktemp "${TMPDIR:-/tmp}/ai6-run-XXXXXX.id") || { echo "airun: cannot create id file" >&2; exit 1; }
+idfile=$(mktemp "${TMPDIR:-/tmp}/ai6-run-XXXXXX") || { echo "airun: cannot create id file" >&2; exit 1; }
 
 serve_pid=""
 cleanup() {

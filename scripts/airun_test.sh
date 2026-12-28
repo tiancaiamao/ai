@@ -45,6 +45,12 @@ exit 3
 EOF
 chmod +x "$tmp/backend" "$tmp/tui" "$tmp/tui-fail"
 
+# --- existing literal template must not block startup on BSD mktemp ---
+printf 'preserve' > "$tmp/ai6-run-XXXXXX.id"
+TMPDIR="$tmp" HOME="$tmp/home" "$root/scripts/airun" \
+  --backend "$tmp/backend" --tui "$tmp/tui"
+[ "$(cat "$tmp/ai6-run-XXXXXX.id")" = preserve ] || { echo 'airun: clobbered existing file' >&2; exit 1; }
+
 # --- happy path: flags forwarded, TUI gets the run id, serve is stopped ---
 HOME="$tmp/home" "$root/scripts/airun" \
   --backend "$tmp/backend" --tui "$tmp/tui" \

@@ -378,6 +378,10 @@ with open(stderr_path, 'wb') as err:
                 call(peer, 10, 'session/prompt', {'sessionId': sid, 'prompt': [
                     {'type': 'text', 'text': 'cross original'}]})
                 check('UDS cross steer original started', wait_llm(os.path.join(EV, 'llm-m2.jsonl'), 8) == 8)
+                call(observer, 13, 'session/load', {'sessionId': sid})
+                replay, history = response(obs, 13)
+                check('UDS busy current session replays without switching',
+                      'result' in replay and 'cross original' in json.dumps(history), (replay, history))
                 call(observer, 10, 'session/prompt', {'sessionId': sid, 'streamingBehavior': 'followUp',
                      'prompt': [{'type': 'text', 'text': 'cross follow'}]})
                 # 通过同连接的同步请求确保 follow-up 已入队。

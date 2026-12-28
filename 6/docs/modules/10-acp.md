@@ -52,7 +52,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 ## 4. 状态归属与并发
 
 - stdio 与 Unix socket 各有 ACP server actor；每个 actor 独占当前 `sessionId`、活动 prompt 的 request ID 与延迟 follow-up 队列。Unix Hub 按连接路由响应。
-- 生产入口在启动 prompt 的同一状态转换内绑定 turn ID 与响应槽。排队 prompt 保留独立 sink；只有匹配 ID 的用户终态可结束该槽。忙时 `session/load` 仍拒绝；`steer` 取消活动回合并优先启动替代回合，不占原请求的响应槽。
+- 生产入口在启动 prompt 的同一状态转换内绑定 turn ID 与响应槽。排队 prompt 保留独立 sink；只有匹配 ID 的用户终态可结束该槽。忙时 `session/load` 仅允许只读回放当前 session，不水合；其他 session 仍拒绝；`steer` 取消活动回合并优先启动替代回合，不占原请求的响应槽。
 - stdio、Unix socket 与 legacy 控制共用长寿命 wrapper 和外层 agent；ACP prompt 按回合携带独立 sink。`session/load` 先激活目标会话并回放；下一轮由共享 agent 在 turn 锁内读取压缩后的可见历史并水合。
 - `initialize.params._meta.turn_correlation: true` 仅为该连接启用 `_task_wake_end`。唤醒终态使用准入时的 sid，不结束用户 prompt，也不广播给未协商连接。
 - Unix Hub 提供可信连接编号，排队 prompt 保留原编号。连接的普通 steer 和 `/abort` 可请求取消活动回合；ACP `session/cancel` 仍限活动请求的连接。steer 入队并等待取消收尾后优先启动；follow-up 不取消。取消 `task_wait` 只停止等待，不停止后台任务。
@@ -123,7 +123,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 | R10.4 | dispatch 恰好 6 个方法：`initialize` / `session/new` / `session/load` / `session/prompt` / `session/cancel` / `session/set_config_option`；其余 `-32601` | `acp/dispatch-six` |
 | R10.5 | `initialize` 忽略客户端版本，固定回整数 `protocolVersion:1` + `loadSession:true` + `promptCapabilities.embeddedContext:true` | `acp/initialize` |
 | R10.6 | `session/new` 回非空 `sessionId` + model catalog 三拼写（`configOptions` / `config_options` / `_meta.config_options`），随后推 `available_commands_update`；prompt 在途时 request 幂等回当前 sid + 同一 catalog/commands（不重入 history/hydrate/new_session），notification 静默 | `acp/session-new`, `acp/new-busy` |
-| R10.7 | `session/load` 校验非空 `sessionId`（`-32602`）并在 prompt 在途时拒绝（`-32600`） | `acp/session-load-validate` |
+| R10.7 | `session/load` 校验非空 `sessionId`（`-32602`）并在 prompt 在途时只允许回放当前 session（不水合），其他 session 拒绝（`-32600`） | `acp/session-load-validate` |
 | R10.8 | `session/load` 回放历史为固定顺序 update，末尾推 `available_commands_update`，响应 `stopReason:"end_turn"` | `acp/session-load-replay` |
 | R10.9 | `session/prompt` 校验 `sessionId` 与非空文本（`-32602`），正常路径先回显 `user_message_chunk` | `acp/session-prompt-validate` |
 | R10.10 | `session/prompt` 响应延迟到 `agent_end`，`stopReason` 仅 `end_turn` / `cancelled` | `acp/prompt-deferred` |
@@ -142,7 +142,7 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 ## 6. 错误与边界
 
 - 格式错误行 / `jsonrpc != "2.0"` → `-32600`（无 `id`）；未知方法 → `-32601`；参数不合法 → `-32602`。不使用 `-32700`。
-- `session/load` 在途 prompt → `-32600`；原版对并发第二个 prompt 没有协议层保护，不新增「busy」错误。
+- `session/load` 在途 prompt 时当前 session 只读回放，其他 session → `-32600`；原版对并发第二个 prompt 没有协议层保护，不新增「busy」错误。
 - `session/load` 只加载 ai6 自有 WAL；旧 `~/.ai/sessions/**` 格式不在范围内（设计文档 P0 Feature 6）。
 - `_` 扩展有意不符合官方 v1 schema，结构化断言必须显式豁免；不能因为「schema 通过」就把未 emit 的变体当成已实现。
 - 原版 `session/load` 响应里的 `stopReason` 与 catalog 三拼写都是本地约定，ai6 逐项保留并在 ORIGIN 标注。
@@ -257,7 +257,7 @@ UI 不能展示一份「已加载」却没进 agent 的历史（D7）。
   互不复用：水合把 compaction summary 放在最前，ACP replay 跳过它。
 - **目标 actor（D5）**：`acp_load_hydrate` 用 `acp_agent_registry_pid(reg, sid)`；命中
   即向**同一个 pid** 发 `HydrateFullAgent`（可覆盖旧水合），未命中才 `spawn_idle`
-  并登记。绝不跨 sid 借用。忙时由 `handle_load` 的 `-32600` 先挡住，actor 侧
+  并登记。绝不跨 sid 借用。忙时由 `handle_load` 跳过水合，并拒绝切换 session，actor 侧
   `running=true` / 队列非空也忽略该消息，保持不变量。
 - **重复 load = 覆盖**：第二次 `session/load` 用新的 `replay(store)` 结果覆盖
   `OuterState.meta/messages`，后续首个 LLM 请求带新摘要、不再带旧 sentinel；pid
@@ -278,7 +278,7 @@ UI 不能展示一份「已加载」却没进 agent 的历史（D7）。
   `tests/acp_server_test.ta#fixture_with` 记录 `hydrate:` 调用；
   `tests/acp_wiring_test.ta` 的 `fixture` / `fixture_reuse_with` 用恒 `true` 的哑回调，
   `fixture_hydrate_with` 接真实 `main.acp_load_hydrate`。旧断言（含
-  `acp/session-load-replay` 的 6 帧顺序、未知 sid、忙时拒绝）一字未改。
+  `acp/session-load-replay` 的 6 帧顺序、未知 sid、忙时切换拒绝）仍保留。
 - **向量**：`acp/session-load-hydrate`（首个请求角色序列含摘要/toolCall、同 pid、
   重复 load 覆盖、UI replay 3 帧 + result）；`agent/hydrate-metadata`（元数据进入 actor）。
 
