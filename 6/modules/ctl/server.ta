@@ -190,7 +190,11 @@ fn apply_prompt(agent, deps, entries, subscribers, busy, pending, pendingSteer,
         types.Prompt(sid, text, role, ts, _) -> types.Prompt(sid, text, role, ts, "steer")
       }
       let _ = enqueue_prompt(agent, deps, steer_prompt)
-      reply_line(deps, socket, protocol.result_json(id, obj([dict.Entry("queued", json.JBool(true))])))
+      // #556：steer 生效（打断在跑 turn + 插队）时在回执标注，发送方可感知副作用。
+      reply_line(deps, socket, protocol.result_json(id, obj([
+        dict.Entry("queued", json.JBool(true)),
+        dict.Entry("steered", json.JBool(true))
+      ])))
       ServerState(entries, subscribers, true, nil, true, session_id, write_failures)
     }
 

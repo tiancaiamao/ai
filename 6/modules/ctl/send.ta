@@ -81,6 +81,20 @@ fn is_prompt_result(line, id) {
   }
 }
 
+// prompt 回执是否带 steered 标注（busy steer 打断了在跑 turn，#556）。
+fn result_steered(line) {
+  match json.try_parse(line) {
+    result.Err(_) -> false
+    result.Ok(v) -> {
+      let r = json.object_get(v, "result")
+      if null?(r) { false } else {
+        let s = json.object_get(r, "steered")
+        json.is_bool(s) && json.bool_value(s)
+      }
+    }
+  }
+}
+
 fn send_line(deps, addr, line) {
   let send = ctl.deps_send_line(deps)
   send(addr, line)
@@ -110,7 +124,10 @@ fn loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
                 loop(deps, addr, 1, true, armed, subscribe_id,
           error_message(line, subscribe_id - 1), summary, text, run_id, notified)
       } else if is_prompt_result(line, subscribe_id - 1) && notified == false {
-        let _ = emit(deps, str.concat("message sent to run ", run_id))
+        let mark = if result_steered(line) {
+          " (steered: interrupted the in-flight turn)"
+        } else { "" }
+        let _ = emit(deps, str.concat("message sent to run ", str.concat(run_id, mark)))
         loop(deps, addr, code, true, armed, subscribe_id, reason, summary, text,
           run_id, true)
       } else if done {
@@ -125,12 +142,21 @@ fn loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
             match event {
               types.TurnEnd(r) -> {
                 if armed {
-                  let _ = if summary {
-                    if str.length(str.trim(text)) > 0 { emit(deps, str.trim(text)) } else { 0 }
-                  } else { 0 }
-                  let exit_code = if str.index_of(r, "error:") == 0 { 1 } else { EXIT_OK }
-                  loop(deps, addr, exit_code, true, armed, subscribe_id, r, summary, text,
-                    run_id, notified)
+                  if r == "cancelled" {
+                    // #556：busy-mode=steer 会取消在跑的旧 turn，其
+                    // TurnEnd(cancelled) 不是本次 prompt 的收尾；steered
+                    // turn 紧随其后启动。丢弃旧 turn 尾部混入的 delta，
+                    // 继续等本次 steered turn 的 TurnEnd（--timeout 兜底）。
+                    loop(deps, addr, code, done, armed, subscribe_id, r, summary,
+                      "", run_id, notified)
+                  } else {
+                    let _ = if summary {
+                      if str.length(str.trim(text)) > 0 { emit(deps, str.trim(text)) } else { 0 }
+                    } else { 0 }
+                    let exit_code = if str.index_of(r, "error:") == 0 { 1 } else { EXIT_OK }
+                    loop(deps, addr, exit_code, true, armed, subscribe_id, r, summary, text,
+                      run_id, notified)
+                  }
                 } else {
                   loop(deps, addr, code, done, armed, subscribe_id, reason, summary, text,
                     run_id, notified)
