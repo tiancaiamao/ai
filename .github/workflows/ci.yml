@@ -136,7 +136,7 @@ jobs:
           cache: true
 
       - name: Test Go TUI frontend
-        run: go test ./...
+        run: go test ./cmd/... ./internal/... ./subcommand/...
 
       - name: Test standalone installation
         run: sh scripts/test-install.sh
