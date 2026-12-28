@@ -1,29 +1,16 @@
 # Documentation
 
-> **Before committing**: scan the [Live Docs](#live-docs) table below.
-> If your change touches a listed code area, verify the corresponding doc is still accurate.
 
-## Live Docs
+## Current documentation
 
-These documents describe the **current** codebase and must stay in sync.
+- [Project and installation](../README.md)
+- [Architecture](architecture.md)
+- [TinyActor design contracts](../6/docs/design/README.md)
+- [TinyActor module contracts](../6/docs/modules/README.md)
+- [Test provenance and deviations](../6/tests/ORIGIN.md)
+- [Simplification notes](simplification-notes.md) (append-only)
 
-| Document | Covers | When to Update |
-|----------|--------|----------------|
-| [`../README.md`](../README.md) | Project overview, CLI usage, config, tools, env vars | CLI commands changed; tools added/removed; config structure changed |
-| [`architecture.md`](architecture.md) | Package structure, component diagram, system overview | Package added/removed/renamed; component relationships change |
-| [`rpc-protocol.md`](rpc-protocol.md) | ACP methods, session updates, and stdio/Unix-socket transports | ACP method or update format changed |
-| [`session-format.md`](session-format.md) | JSONL entry types, session layout, lazy loading | Entry type added/removed; session storage format changed |
-| [`design-history-cli.md`](design-history-cli.md) | `ai history` subcommand: read-only session history query layer and output contract | History CLI actions, flags, or output format changed |
-| [`context-management.md`](context-management.md) | Compaction, LLMDecide, token estimation | Compaction strategy changed; context management refactored |
-| [`test-strategy.md`](test-strategy.md) | Test pyramid, test files, regression tests | Test structure changed; new test layer added |
-| [`skill-progressive-disclosure.md`](skill-progressive-disclosure.md) | Skill ranking, topN selection, find_skill discovery | Skill formatting/usage tracking changed |
-| [`simplification-notes.md`](simplification-notes.md) | Rejected/deferred simplification candidates (append-only log) | Entropy-reclamation audit produced rejected or deferred candidates |
-| [`ai-agent-control.md`](ai-agent-control.md) | Agent-controlling-agent via CLI (steer/watch/send) | RPC slash commands or watch modes changed |
-| [`agent-harness-evolution.md`](agent-harness-evolution.md) | Kernel/shell separation, hook system design | Hook system or harness config changed |
-| [`evolve-directions.md`](evolve-directions.md) | Auto-evolution methodology and stages | Evolve loop or pipeline changed |
-| [`evolve-output-spec.md`](evolve-output-spec.md) | Evolve artifact file formats | Evolve output file structure changed |
-| [`planner-system-prompt.md`](planner-system-prompt.md) | System prompt for evolve planner agent | Evolve planner prompt changed |
-| [`../pkg/*/README.md`](../pkg/) | Package-level API, types, key files | Package API changed; files added/removed/renamed |
+Other root documents predate the TinyActor-only cutover and may describe Go behavior. They are historical references, not current implementation specifications. The Go source they cite is available at [commit 2868ba8](https://github.com/tiancaiamao/ai/tree/2868ba89ac56a6b334c1285406a5d20c914c814c).
 
 ## Design Notes
 

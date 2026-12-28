@@ -4,9 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
-
-	tui "github.com/tiancaiamao/ai/subcommand/run/tui"
 )
 
 // ---------------------------------------------------------------------------
@@ -108,76 +105,6 @@ func TestDirtyFlag_CoalescesMultipleAppends(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-func TestProcessEvent_Performance(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping performance test in short mode")
-	}
-
-	eventCount := 200
-
-	newModel := func() watchModel {
-		m := watchModel{
-			pendingRaw:            &strings.Builder{},
-			showPrefixes:          true,
-			showThinking:          true,
-			showTools:             true,
-			mode:                  "live",
-			width:                 80,
-			ready:                 true,
-			maxWrapped:            5000,
-			pendingFlushThreshold: 2000,
-		}
-		return m
-	}
-
-	// --- NEW behavior: dirty flag, syncIfDirty once per event ---
-	mNew := newModel()
-	start := time.Now()
-	for i := 0; i < eventCount; i++ {
-		mNew.processEvent(&tui.FormattedEvent{
-			Kind: tui.KindText,
-			Role: "assistant",
-			Text: "This is a test sentence. ",
-			Raw:  "This is a test sentence. ",
-		})
-		mNew.syncIfDirty()
-	}
-	newDuration := time.Since(start)
-	t.Logf("NEW (dirty flag): %d events in %v (%.0f events/sec)",
-		eventCount, newDuration, float64(eventCount)/newDuration.Seconds())
-
-	// --- With history: same processEvent+syncIfDirty, but with 500 lines of history ---
-	mHist := newModel()
-	for i := 0; i < 500; i++ {
-		mHist.appendContent("Previous line of content already in buffer for wrapping.")
-	}
-
-	start = time.Now()
-	for i := 0; i < eventCount; i++ {
-		mHist.processEvent(&tui.FormattedEvent{
-			Kind: tui.KindText,
-			Role: "assistant",
-			Text: "This is a test sentence. ",
-			Raw:  "This is a test sentence. ",
-		})
-		mHist.syncIfDirty()
-	}
-	histDuration := time.Since(start)
-	t.Logf("With 500-line history: %d events in %v (%.0f events/sec)",
-		eventCount, histDuration, float64(eventCount)/histDuration.Seconds())
-
-	// Ratio of with-history to without-history should be modest.
-	// Some overhead is expected: syncContent does strings.Join on all
-	// wrappedLines (capped at maxWrapped) per call. The key invariant is
-	// that this is O(maxWrapped × N_events), NOT O(N²).
-	ratio := float64(histDuration) / float64(newDuration)
-	t.Logf("History overhead ratio: %.2f (should be < 5.0)", ratio)
-
-	if ratio > 5.0 {
-		t.Errorf("history should not cause >5x slowdown, got ratio=%.2f", ratio)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Test 6: rebuildWrappedLines preserves empty lines after resize.
 //

@@ -1,39 +1,29 @@
 # AGENTS.md
 
-`ai`: Go agent (`go1.24`, module `github.com/tiancaiamao/ai`); ACP over stdio/Unix socket, ZAI OpenAI-compatible API.
-
-`6/` is the in-repo TinyActor (TA) rewrite; `6/AGENTS.md` governs that subtree (Chinese docs/comments). Read it before touching `6/`.
+`ai` is an ACP-first TinyActor agent with a Go `run6` TUI frontend. The maintained agent implementation is under `6/`; read `6/AGENTS.md` before changing it. The `go` branch preserves the former Go agent and receives blocking fixes only; new development belongs on `main`.
 
 Language: code, comments, commits, `docs/` → English; chat/reviews → 中文. In `6/`, its guide wins.
 
 ## Hard rules
 
-- ⛔ Never commit to `main`. Branch from `origin/main` in a worktree (`<feat|fix|docs|test|analysis>/<slug>`), push, open PR.
-- Reuse `pkg/protocol` structs; keep `pkg/session` format compatible.
-- Go is current production but unmaintained after TA parity: no Go-only features. Until then implement + test changes in **both** trees; sync shared contracts (ACP/session/prompt/compaction) in `docs/` + `6/docs/`; record deviations in `6/tests/ORIGIN.md`; PR must say which trees are covered.
-- Verify every path/type/name in docs against code. `docs/archive/` historical, `docs/adr/` immutable.
+- Never commit to `main`. Branch from `origin/main` in a worktree (`<feat|fix|docs|test|analysis>/<slug>`), push, open a PR.
+- Preserve ACP and session compatibility; consult `6/docs/` and `6/tests/ORIGIN.md` before changing contracts. Historical Go source citations refer to commit `2868ba89ac56a6b334c1285406a5d20c914c814c` on the `go` branch.
+- Verify paths and names in current docs against code. `docs/archive/` is historical; `docs/adr/` is immutable.
+- Architecture changes require `README.md`, relevant docs, and `CHANGELOG.md` updates.
 
-## Tests (iterate partially)
+## Tests
 
-```bash
-go test ./pkg/<pkg>/... -count=1                          # package tree
-go test ./pkg/<pkg> -run '<Pattern>' -v -count=1           # test/group; -run regexp, -count=1 skips cache
-make -C 6 test-module M=<name>                             # matching TA partial gate
+```sh
+make -C 6 test-module M=<name>
+make -C 6 build test test-scenarios smoke origin-check
+sh scripts/test-install.sh
 ```
 
-`make test` (full `./pkg/...` + coverage) is slow; `make coverage-check` needs its full `coverage.out`. `make e2e` needs a model: opt-in only. `make test-ci` is the CI subset.
-
-Before PR: `make fmt` / `make fmt-check`, `go build ./...`, focused tests, `git diff` + `git diff --cached`. Check copy-paste errors, unused imports/functions in tests, unchecked `err`. Other: `go install ./cmd/ai`.
-
-## Docs
-
-Package details: `pkg/*/README.md`. Architecture changes → `README.md`, `docs/*.md` (`docs/README.md` index), `CHANGELOG.md` (what + why, grouped by topic); package add/remove/rename → also `docs/architecture.md`.
+Real-model tests are opt-in. CI runs sharded TA tests, scenarios, offline smoke and installation verification. Run focused tests during iteration; report failures and skipped gates accurately.
 
 ## Maintenance
 
-- Deps: `go mod tidy` + `make deps`; commit `go.mod`/`go.sum` together. TA pins: `6/tinyactor.deps`/`6/tinyactor.lock`.
-- CI: build/vet/fmt-check/test/coverage-check + `ta-tests`; all must pass.
-- No tag/version-bump process; `pkg/version` derives `GitCommit` from VCS build info.
-- Debug: `make build` → `ai acp` (stdio NDJSON) or `ai serve --id <id> --id-file <path>`; `ai watch --id <id>`, `ai send --id <id> --wait "..."`, `ai kill <id>`. Config `~/.ai/config.json`, `~/.ai/models.json`; avoid real sessions.
-- Periodic audit: `reclaim-entropy` skill; append deferred candidates to `docs/simplification-notes.md` (append-only, mark `done` with PR). Clean only runs you created.
-- Paths: sessions `~/.ai/sessions/--<cwd>--/`, skills `~/.ai/skills/` + `.agents/skills/`, traces `~/.ai/traces/`.
+- TinyActor dependencies are pinned in `6/tinyactor.deps` and `6/tinyactor.lock`; vendor output is not committed.
+- Debug using this worktree's `6/bin/ai`; avoid real sessions for tests.
+- Periodic audit: `reclaim-entropy` skill; append deferred candidates to `docs/simplification-notes.md`. Clean only runs you created.
+- Sessions: `~/.ai/sessions/--<cwd>--/`; skills: `~/.ai/skills/` and `.agents/skills/`; traces: `~/.ai/traces/`.

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tiancaiamao/ai/pkg/protocol"
-	truncpkg "github.com/tiancaiamao/ai/pkg/truncate"
+	"github.com/tiancaiamao/ai/internal/frontend/protocol"
+	truncpkg "github.com/tiancaiamao/ai/internal/frontend/truncate"
 )
 
 // IsAgentEnd reports whether a JSONL event is an agent_end event.

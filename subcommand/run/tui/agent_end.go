@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tiancaiamao/ai/pkg/truncate"
+	"github.com/tiancaiamao/ai/internal/frontend/truncate"
 )
 
 // AgentEndInfo holds summary information extracted from an agent_end event.

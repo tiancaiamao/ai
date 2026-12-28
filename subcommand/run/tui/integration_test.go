@@ -281,13 +281,21 @@ func TestSubcommandHelp(t *testing.T) {
 	}
 
 	// Build the binary.
-	bin := filepath.Join(t.TempDir(), "ai-test")
-	cmd := exec.Command("go", "build", "-o", bin, "github.com/tiancaiamao/ai/cmd/ai")
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "ai-test")
+	backend := filepath.Join(dir, "ai6", "test-bundle", "bin", "ai")
+	if err := os.MkdirAll(filepath.Dir(backend), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backend, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "build", "-ldflags", "-X github.com/tiancaiamao/ai/subcommand/run.run6BundleID=test-bundle", "-o", bin, "github.com/tiancaiamao/ai/cmd/ai")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 
-	subcommands := []string{"acp", "run", "serve", "ls", "watch", "send", "kill"}
+	subcommands := []string{"run6", "acp", "run", "serve", "ls", "watch", "send", "kill"}
 	for _, sub := range subcommands {
 		t.Run(sub, func(t *testing.T) {
 			cmd := exec.Command(bin, sub, "--help")

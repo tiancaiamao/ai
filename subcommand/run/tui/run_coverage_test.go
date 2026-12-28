@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	truncpkg "github.com/tiancaiamao/ai/pkg/truncate"
+	truncpkg "github.com/tiancaiamao/ai/internal/frontend/truncate"
 )
 
 // --- agent_end.go ---

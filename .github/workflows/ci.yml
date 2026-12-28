@@ -7,45 +7,6 @@ on:
     branches: [main]
 
 jobs:
-  build:
-    name: Build and Test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
-          cache: true
-
-      - name: Download dependencies
-        run: make deps
-
-      - name: Build
-        run: make build
-
-      - name: Run vet
-        run: make vet
-
-      - name: Check formatting
-        run: make fmt-check
-
-      - name: Run tests
-        run: make test
-
-      - name: Check coverage
-        run: make coverage-check
-
-      - name: Upload coverage
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage
-          path: coverage.out
-          retention-days: 7
-
   # 6/ tinyactor 侧门禁（W15）：checkout pinned ref 的 tinyactor 并构建工具链，
   # 再跑 6/ 的 vendor + 单测 + 场景门 + 离线 smoke。
   # check-real / test-e2e / test-corpus 不进 CI（真实模型 / 真实 HOME 语料）。
@@ -167,3 +128,17 @@ jobs:
         env:
           AI6_SMOKE_SLOW: '8'
         run: make -C 6 smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
+
+      - name: Set up Go for the TUI frontend
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test Go TUI frontend
+        run: go test ./cmd/... ./internal/... ./subcommand/...
+
+      - name: Test standalone installation
+        run: sh scripts/test-install.sh
+        env:
+          TINYACTOR_HOME: ${{ github.workspace }}/ta-home

@@ -3,7 +3,7 @@ package tui
 import (
 	"encoding/json"
 
-	"github.com/tiancaiamao/ai/pkg/app"
+	"github.com/tiancaiamao/ai/internal/frontend/render"
 )
 
 // parseResponseEvent handles RPC response events from slash commands so that

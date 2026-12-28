@@ -250,3 +250,8 @@ func waitForRun6Socket(path string, sp *serveProcess, timeout time.Duration) err
 	}
 	return fmt.Errorf("timed out waiting for ai6 ACP socket at %s", path)
 }
+
+// ResolveBackend locates the installed TinyActor backend next to the frontend.
+func ResolveBackend(executable string) (string, error) {
+	return resolveRun6Backend("", executable)
+}

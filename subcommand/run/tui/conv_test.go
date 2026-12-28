@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tiancaiamao/ai/pkg/protocol"
+	"github.com/tiancaiamao/ai/internal/frontend/protocol"
 )
 
 func TestParseEvent_Empty(t *testing.T) {
