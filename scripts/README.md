@@ -8,7 +8,7 @@
 | `clean-sessions.sh` | 清理 `.ai/sessions` 下的空/短 session（用法见 `README-clean-sessions.md`） |
 | `evolve_loop.sh` | 自动进化循环 |
 | `planner_acp_filter.py` | planner ACP output filter |
-| `test.sh` / `test-common.sh` | 测试辅助 |
+| `test-install.sh` | TinyActor 独立安装 smoke 测试 |
 
 ---
 

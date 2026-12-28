@@ -1,5 +1,7 @@
 # tests/ORIGIN.md —golden 向量来源与归一化
 
+> 历史 Go 源码与测试路径可在 [`go` 分支切换基点 2868ba8](https://github.com/tiancaiamao/ai/tree/2868ba89ac56a6b334c1285406a5d20c914c814c) 查阅；`main` 不再包含 Go 实现。现有向量与偏离记录保持不变。
+
 本文件先于模块实现建立。` tests/vectors/**/*.json ` 的` id ` 必须与下表「向量ID 」一一对应；
 ` make origin-check ` 会检查每个向量文件都有条目，缺失则非零退出。
 

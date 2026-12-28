@@ -1,12 +1,12 @@
 # AGENTS.md — `6/`（TinyActor / `ta`）
 
 适用于 `6/` 子树所有 agent；与根 `AGENTS.md` 冲突时以本文件为准。本子树文档/注释用中文，术语保留英文。
-代码：当前 checkout 的 `6/`（相对路径）；Go 参考实现：本仓库根 `../`，只读锚点。历史独立检出路径（如 `~/project/ai6`）已过时。
+代码：当前 checkout 的 `6/`（相对路径）；Go 历史参考实现：`go` 分支的 commit `2868ba89ac56a6b334c1285406a5d20c914c814c`。
 
 ## 现状与过渡
 
 - `docs/design.md` 已 APPROVED，brainstorm hard gate 已过；施工单 `docs/design/GAPS.md`（W1–W9）。
-- Go 版仍生产，TA parity 后停维护；新功能/改行为两边都做、各自跑部分测试，共享契约（ACP/session/prompt/压缩）同步 `docs/` + `6/docs/`，偏离记 `tests/ORIGIN.md`；PR 写明覆盖哪几棵树。
+- `main` 只维护 TA；`go` 分支保留旧实现，仅修复 blocking 问题。新功能与行为变更以 TA 为准，保持 ACP/session 等已有契约，并在 `tests/ORIGIN.md` 保留历史来源和有意偏离。
 - 依赖 pin 在 `tinyactor.deps`/`tinyactor.lock`（第 4 列 sha），`vendor/` 生成物不入库；`bin/ai` → `build/ai6.tabc` + `tavm`（`TINYACTOR_HOME` → PATH → `vendor/tinyactor`）。
 - TinyActor 语言摩擦记到 `tiancaiamao/tinyactor` 的 `docs/ux-log.md`，不在本目录堆 workaround；通用库上移标准库。
 - 复现优先假 LLM / 离线 smoke，不用真实会话和模型做日常回归。
@@ -26,7 +26,7 @@
 - 依赖单向：`common ← config/llm/tools/trace ← context ← agent ← acp/ctl ← CLI`，无环；副作用注入窄接口，actor 只持 `Pid`。
 - agent loop 双层：内层工具回合（LLM 流→聚合 tool_call→并发执行→回喂→再 LLM，不发 `TurnEnd`）；外层完整 turn（prompt 队列 + cancel，恰好一个 `TurnEnd`，写最终 WAL，唤醒 `send --wait`）。`--max-turns` 已移除。
 - 改契约顺序：契约 → `DECISIONS` → `ORIGIN` 候选 → 实现；不得只改代码。
-- 默认以 Go 版既有行为为准；任何偏离写 `tests/ORIGIN.md`（来源+理由），不得称「等价」。
+- Go 版行为是历史参考，不再作为新功能的默认规范；既有契约及其有意偏离见 `tests/ORIGIN.md`。
 
 ## 命令（在 `6/` 下）
 

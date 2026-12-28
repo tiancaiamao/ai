@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### TinyActor-only main
+
+- Preserve the Go implementation on the `go` branch for blocking fixes only and remove it from `main`; future development targets TinyActor.
+- Install the TinyActor CLI and its pinned runtime directly, and retain TA CI gates. The Go-only interactive TUI, `models`, and `login-codex` commands are no longer available on `main`.
+
 Architecture decisions, major feature evolution, and the "why" behind changes.
 Not a git log mirror — focus on what changed at the design level, not just what the commit did.
 
