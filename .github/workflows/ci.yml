@@ -138,6 +138,9 @@ jobs:
       - name: Test Go TUI frontend
         run: go test ./cmd/... ./internal/... ./subcommand/...
 
+      - name: Test airun launcher
+        run: sh scripts/airun_test.sh
+
       - name: Test standalone installation
         run: sh scripts/test-install.sh
         env:

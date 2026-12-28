@@ -4,6 +4,7 @@
 
 ### TinyActor-only main
 
+- Split the `run6` frontend into independent components: `airun` (shell launcher) owns the serve lifecycle and attaches `ai6-tui`, a pure ACP client TUI on the run's control socket. `ai run6` stays a working alias for `airun`; the bundled-backend ldflags hack is gone — the installer now publishes `ai6/current` and a thin `ai` wrapper.
 - Preserve the Go implementation on the `go` branch for blocking fixes only and remove it from `main`; future development targets TinyActor.
 - Install the TinyActor CLI and its pinned runtime with the retained Go `run6` TUI frontend. Other former Go-agent commands such as `run`, `models`, and `login-codex` are unavailable on `main`.
 

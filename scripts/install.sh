@@ -28,8 +28,33 @@ TINYACTOR_HOME="$root/runtime"; export TINYACTOR_HOME
 exec "$root/bin/ai6" "$@"
 WRAPPER
 chmod +x "$bundle/bin/ai" "$bundle/bin/ai6" "$bundle/runtime/tavm"
-id=${bundle##*/}
-tmp=$(mktemp "$bindir/.ai-install.XXXXXXXX")
-(cd "$root" && go build -ldflags "-X github.com/tiancaiamao/ai/subcommand/run.run6BundleID=$id" -o "$tmp" ./cmd/ai)
+# Point "current" at the fresh bundle; older bundles stay for running processes.
+ln -sfn "$bundle" "$bindir/ai6/current"
+
+# ai entrypoint: forward to the current bundle's wrapper, which resolves the
+# bundled runtime. Resolve through PATH when invoked by bare name.
+tmp=$(mktemp "$bindir/.ai-entry.XXXXXXXX")
+cat > "$tmp" <<'WRAPPER'
+#!/bin/sh
+self=$0
+case $self in
+  */*) ;;
+  *) self=$(command -v -- "$self" 2>/dev/null || true) ;;
+esac
+[ -n "$self" ] || self=$0
+bindir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+if [ "${1:-}" = "run6" ]; then shift; exec "$bindir/airun" "$@"; fi
+exec "$bindir/ai6/current/bin/ai" "$@"
+WRAPPER
+chmod +x "$tmp"
 mv -f "$tmp" "$bindir/ai"
+
+# TUI frontend (pure ACP client) and the airun launcher script.
+tmp=$(mktemp "$bindir/.ai6-tui.XXXXXXXX")
+(cd "$root" && go build -o "$tmp" ./cmd/ai6-tui)
+mv -f "$tmp" "$bindir/ai6-tui"
+tmp=$(mktemp "$bindir/.airun.XXXXXXXX")
+cp "$root/scripts/airun" "$tmp"
+chmod +x "$tmp"
+mv -f "$tmp" "$bindir/airun"
 printf 'Installed %s with bundle %s\n' "$bindir/ai" "$bundle"

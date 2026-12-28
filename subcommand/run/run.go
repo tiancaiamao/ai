@@ -2,84 +2,16 @@ package run
 
 import (
 	"fmt"
+	"os"
+	"strings"
+	"time"
+
 	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/tiancaiamao/ai/internal/frontend/protocol"
 	"github.com/tiancaiamao/ai/internal/frontend/transport"
 	tui "github.com/tiancaiamao/ai/subcommand/run/tui"
-	"os"
-	"os/exec"
-	"strings"
-	"syscall"
-	"time"
 )
-
-// ServeConfig holds the shared configuration for `ai serve`, `ai run` and
-// `ai acp`.
-type ServeConfig struct {
-	Session      string
-	SystemPrompt string
-	Timeout      time.Duration
-	HTTP         string
-	Name         string
-	Role         string
-	Model        string
-	AgentConfig  string // path to agent.yaml; takes precedence over Role
-	IDFile       string // write run ID here once the ACP server is live
-}
-
-// ServeSubcommand starts the agent in this process. The ACP server runs over
-// a transport.Hub served on a unix socket, so local clients (`ai watch`,
-// `ai send`, the `ai run` TUI) attach via ACP while the control client keeps
-// one long-lived connection for the initial prompt and the events.jsonl
-func waitForRunMeta(hint string, idFile string, sp *serveProcess, timeout time.Duration) (*tui.RunMeta, error) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		select {
-		case <-sp.exited:
-			return nil, fmt.Errorf("serve process exited during startup (see %s)", hint)
-		default:
-		}
-		data, err := os.ReadFile(idFile)
-		if err == nil {
-			id := strings.TrimSpace(string(data))
-			if id != "" {
-				meta, err := tui.LoadRunMeta(tui.RunMetaPath("", id))
-				if err == nil {
-					return meta, nil
-				}
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return nil, fmt.Errorf("timed out waiting for serve process to start (see %s)", hint)
-}
-
-type serveProcess struct {
-	cmd        *exec.Cmd
-	meta       *tui.RunMeta
-	exited     chan struct{}
-	stderrFile *os.File
-}
-
-// stop signals the serve process to shut down (SIGTERM, then SIGKILL) and
-// waits for it to exit.
-func (sp *serveProcess) stop() {
-	if sp.cmd.Process == nil {
-		return
-	}
-	_ = sp.cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-sp.exited:
-	case <-time.After(5 * time.Second):
-		_ = sp.cmd.Process.Signal(syscall.SIGKILL)
-	}
-	<-sp.exited
-}
-
-// wait reaps the serve subprocess.
-func (sp *serveProcess) wait() {
-	<-sp.exited
-}
 
 // --- runModel: watchModel + user input ---
 
@@ -88,17 +20,15 @@ func (sp *serveProcess) wait() {
 // for sending messages to the agent via ACP.
 type runModel struct {
 	watchModel
-	meta      *tui.RunMeta
 	client    *protocol.ACPClient
 	sessionID string
 	inputMode bool // true when user is typing a message
 	inputBuf  *strings.Builder
 }
 
-func newRunModel(meta *tui.RunMeta, client *protocol.ACPClient, sessionID string) runModel {
+func newRunModel(runID string, client *protocol.ACPClient, sessionID string) runModel {
 	return runModel{
-		watchModel: newWatchModelForACP("ai run", meta.ID),
-		meta:       meta,
+		watchModel: newWatchModelForACP("ai run", runID),
 		client:     client,
 		sessionID:  sessionID,
 		inputBuf:   &strings.Builder{},
@@ -191,6 +121,33 @@ func (m runModel) View() string {
 	}
 
 	return m.viewport.View() + "\n" + status
+}
+
+// AttachTUI connects to a running ai6 serve over ACP and runs the interactive
+// TUI. The serve lifecycle is owned by the airun launcher script; this is the
+// whole client side. It returns the exit code: 1 when the run finished in a
+// failed state (run.json status), 0 otherwise.
+func AttachTUI(runID, socketPath, inputText string) int {
+	client, sid, err := connectACP(socketPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: cannot attach to ai6 agent: %v\n", err)
+		return 1
+	}
+	if inputText != "" {
+		if err := client.PromptAsync(sid, inputText); err != nil {
+			fmt.Fprintf(os.Stderr, "warn: failed to send initial input: %v\n", err)
+		}
+	}
+	model := newRunModel(runID, client, sid)
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	go model.consumeACP(client.Updates(), p)
+	if _, err := p.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	}
+	if m, err := tui.LoadRunMeta(tui.RunMetaPath("", runID)); err == nil && m.Status == tui.StatusFailed {
+		return 1
+	}
+	return 0
 }
 
 func connectACP(path string) (*protocol.ACPClient, string, error) {

@@ -273,46 +273,34 @@ func TestPrefixMatch(t *testing.T) {
 	}
 }
 
-// TestSubcommandHelp verifies that each subcommand at least parses help flags
-// without crashing.
-func TestSubcommandHelp(t *testing.T) {
+// TestTUIHelp verifies the ai6-tui entry parses its flags without crashing:
+// --help exits 0, a missing --id exits 2 with usage.
+func TestTUIHelp(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("skipping on non-unix")
 	}
 
 	// Build the binary.
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "ai-test")
-	backend := filepath.Join(dir, "ai6", "test-bundle", "bin", "ai")
-	if err := os.MkdirAll(filepath.Dir(backend), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(backend, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("go", "build", "-ldflags", "-X github.com/tiancaiamao/ai/subcommand/run.run6BundleID=test-bundle", "-o", bin, "github.com/tiancaiamao/ai/cmd/ai")
+	bin := filepath.Join(dir, "ai6-tui-test")
+	cmd := exec.Command("go", "build", "-o", bin, "github.com/tiancaiamao/ai/cmd/ai6-tui")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 
-	subcommands := []string{"run6", "acp", "run", "serve", "ls", "watch", "send", "kill"}
-	for _, sub := range subcommands {
-		t.Run(sub, func(t *testing.T) {
-			cmd := exec.Command(bin, sub, "--help")
-			out, err := cmd.CombinedOutput()
-			// flag.Parse with --help exits with 0 or 2 depending on flag set behavior.
-			// We just want to verify it doesn't crash unexpectedly.
-			if err != nil {
-				if exitErr, ok := err.(*exec.ExitError); ok {
-					// Exit code 0 or 2 is fine for --help.
-					if exitErr.ExitCode() != 0 && exitErr.ExitCode() != 2 {
-						t.Errorf("exit code %d: %s", exitErr.ExitCode(), string(out))
-					}
-				} else {
-					t.Errorf("unexpected error: %v", err)
-				}
-			}
-		})
+	out, err := exec.Command(bin, "--help").CombinedOutput()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 0 {
+			t.Errorf("--help: unexpected error: %v: %s", err, out)
+		}
+	}
+	out, err = exec.Command(bin).CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 2 {
+		t.Errorf("no args: want exit 2, got %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "--id is required") {
+		t.Errorf("no args: missing usage message: %s", out)
 	}
 }
 
