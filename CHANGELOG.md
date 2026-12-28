@@ -4,6 +4,7 @@
 
 - Discover session worktree roots without spawning Git, and initialize `watch` as a lightweight control client without loading agent configuration.
 - Emit the contract-mandated `user_message_chunk` echo before the `/compact` handler (O10; the server slash branch skipped it, leaving clients with zero feedback during synchronous compaction), and keep failed slash command text single-prefixed (`/<name> failed: ...`) instead of stacking a second `compact failed: ...` layer from `manual_compact_reply`.
+- Make non-`--wait` `ai send` write the slash `session/prompt` exactly once: the P1-1 short reply window re-armed the read pump but re-sent frames `send_start` had already written, so the server ran the command twice and every attached TUI/watch client rendered two copies of slash replies such as `/session` and `/model`.
 
 ### TinyActor-only main
 

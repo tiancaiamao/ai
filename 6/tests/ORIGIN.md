@@ -3071,6 +3071,8 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 
 - 短窗是 hit 后的 2s 固定窗（不重试、不轮询）；server 真要 >2s 才回 slash 帧（当前不会）时，行为退回 fire-and-forget 并打印 ack，即回到修改前的可观测面。
 
+增补（2026-12-29，双显回归）：P1-1 把 `AcpStart` 分支条件从 `if wait` 改成 `if wait || is_slash_text(text)`，意图是给非 `--wait` slash 挂读泵读回执，但该分支同时执行 `prompt_write_error`，把 `send_start` 同步路径已写出的 `session/new` + `session/prompt` 又写一遍 → server 把命令跑两次，hub 对每个 attach 的连接各广播一份 `agent_message_chunk` → TUI/watch 双显 `/session`、`/model`（run `a1798474981573-64327-1` 复现链实测：ACP 面 2 份、send 自身 1 份、ctl ring 0 份）。修法：`AcpStart` 分支只在 `wait==true` 写帧；非 `--wait` slash 只补挂读泵（`modules/transport/unix.ta reader_loop` 的 `queued` 缓冲保证晚挂读泵不丢早到帧）。向量 `acp/send-slash-reply` 新增 `prompt_frames:1` 断言钉死「非 `--wait` slash 恰写一次 `session/prompt`」。
+
 ## C 批（`fix/ta-acp-current-sid-steal`）—— ACP steer 取 sid 不再吞邮箱里排队的消息
 
 实测锚点：run `a1797425511300-23178-1`（`ai run6`，opencode `deepseek-v4.1-flash`）。`~/project/tinyactor/tools/trace_decode ~/.ai/runs/a1797425511300-23178-1/trace-000001.bin` 解码（522 行）：第 1–3 个 `prompt` 事件的 `traceId = session-a1797425511300-23178-1-1797425511374`，第 4 个（`~/.ai/runs/...` 那条）`traceId = ""`，其 `llm_response_json` 即 `MissingSessionID`（"Request is missing x-opencode-session and cannot be routed efficiently"）。时间线：第 3 个 prompt 的 turn 在流式输出中被 `turn_end reason=cancelled`（`ts=1797425992`），同一秒第 4 个 prompt 进来 → ACP `busy → steer` 分支（`modules/acp/server.ta handle_prompt`，默认 `streamingBehavior=steer` → `steer_agent → rt_cancel + rt_enqueue`）。
