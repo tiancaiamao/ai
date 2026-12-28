@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Discover session worktree roots without spawning Git, and initialize `watch` as a lightweight control client without loading agent configuration.
+
 ### TinyActor-only main
 
 - Split the `run6` frontend into independent components: `airun` (shell launcher) owns the serve lifecycle and attaches `ai6-tui`, a pure ACP client TUI on the run's control socket. `ai run6` stays a working alias for `airun`; the bundled-backend ldflags hack is gone — the installer now publishes `ai6/current` and a thin `ai` wrapper.

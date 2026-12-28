@@ -3619,14 +3619,24 @@ fn trace_blob_prune_vector() {
 }
 
 
+fn repo_root_vector() {
+  let base = str.concat("/tmp/ai6-repo-root-", str.from_int(time.monotonic_ms()))
+  let repo = path.join(base, "repo")
+  let nested = path.join(repo, "sub/dir")
+  let wt = path.join(base, "worktree")
+  let outside = path.join(base, "outside")
+  let _ = fs_lib.mkdir_p(path.join(repo, ".git"))
+  let _ = fs_lib.mkdir_p(nested)
+  let _ = fs_lib.mkdir_p(path.join(wt, "sub"))
+  let _ = file.write(path.join(wt, ".git"), "gitdir: ../repo/.git/worktrees/wt\n")
+  let _ = fs_lib.mkdir_p(outside)
+  harness.check("repository ancestor", deps.git_root_of(nested) == repo) +
+    harness.check("worktree marker", deps.git_root_of(path.join(wt, "sub")) == wt) +
+    harness.check("outside fallback", deps.git_root_of(outside) == outside)
+}
+
 pub fn main() {
-
-
-
-
-
-
-  let n = messages_output_vector() +
+  let n = repo_root_vector() + messages_output_vector() +
     holder_fanout_vector() +
     w16_tagged_recv_vector() +
     session_ai_cwd_vector("tests/vectors/deps/session-ai-cwd.json") +

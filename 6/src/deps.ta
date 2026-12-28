@@ -3553,17 +3553,16 @@ fn cwd_or_empty() {
   }
 }
 
-fn git_root(cwd) {
-  let argv = cons("/usr/bin/env", cons("git", cons("-C", cons(cwd,
-    cons("rev-parse", cons("--show-toplevel", nil))))))
-  match raw_run(argv, "") {
-    ctl.ProcOutcome(code, out, _, _) ->
-      if code != 0 { cwd } else {
-        let root = str.trim(out)
-        if str.length(root) == 0 { cwd } else { root }
-      }
+fn find_repo_root(dir, fallback) {
+  if file.exists(path.join(dir, ".git")) == 1 { dir } else {
+    let parent = path.dirname(dir)
+    if parent == dir || dir == "." || str.length(dir) == 0 { fallback } else {
+      find_repo_root(parent, fallback)
+    }
   }
 }
+
+fn git_root(cwd) { find_repo_root(cwd, cwd) }
 
 // CLI 侧读 WAL / 列表时用同一解析口径，保证与 actor 写入的目录一致。
 pub fn current_git_root() { git_root(cwd_or_empty()) }
@@ -3939,6 +3938,23 @@ pub fn build_ls() {
     fn() { "" }, fn() { 0 }, fn() { 0 }, fn(_) { 0 },
     fn(_, _) { 0 }, fn(_) { 0 }, print, fn(_, _) { 0 }, fn(_) { 0 },
     fn(_, _) { ctl.Socket("") }, fn(_, _) { 0 }, fn(_) { 0 }, ops)
+}
+
+pub fn build_watch(t) {
+  let home = getenv("HOME", "")
+  let timers = spawn(fn { timer_loop(nil) })
+  let fs = ctl.Fs(file_read, file_write, file_mkdir, file_rename, file_list_dir)
+  let ops = ctl.CtlOps(fn(_, _, _) { 0 }, fn(_, _) { 0 }, alive, wait_exit_loop,
+    kill_pid, fn(_) { commands.Fail("unused") }, fn(_) { "" }, fn(text) { warn(str.concat("ctl: ", text)) })
+  ctl.CtlDeps(home, fs, ctl.Proc(ctl_proc_run),
+    fn() { str.from_int(time.now_ms()) }, fn() { time.now_ms() / 1000 },
+    cwd_or_empty, ctl_pid_start_time, fn() { "" }, fn() { 0 }, fn() { 0 },
+    fn(_) { 0 }, fn(_, _) { 0 }, fn(_) { 0 }, print,
+    fn(ms, pid) { send(timers, TimerAdd(ms, pid)); 0 },
+    fn(pid) { send(timers, TimerCancel(pid)); 0 },
+    fn(addr, tag) { transport.connect(t, addr, tag) },
+    fn(id, line) { transport.send_line(t, id, line) },
+    fn(id) { transport.close_line(t, id) }, ops)
 }
 
 fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id, prompt_override) {

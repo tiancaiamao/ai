@@ -18,6 +18,8 @@ make install                 # ~/.local/bin/ai
 
 Add `~/.local/bin` (or `PREFIX/bin`) to `PATH`. Installation bundles the matching runtime and both application images; older bundles are retained for running processes. `6/bin/ai` can also run directly after building.
 
+Session roots are discovered in-process by looking for the nearest `.git` directory or worktree file, without running Git. Outside a worktree the current directory is used. Git environment overrides and unusual repository layouts are not supported for this discovery.
+
 ## Usage
 
 ```sh
