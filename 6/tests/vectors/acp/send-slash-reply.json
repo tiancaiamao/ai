@@ -37,6 +37,7 @@
     "fail_exit_code": 1,
     "expired_exit_code": 0,
     "pending_before_reply": true,
-    "ack_count": 1
+    "ack_count": 1,
+    "prompt_frames": 1
   }
 }

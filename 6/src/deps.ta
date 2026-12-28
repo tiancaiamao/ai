@@ -1694,7 +1694,10 @@ pub fn manual_compact_reply(res) {
         result.Ok(str.concat("compaction done: ",
           str.concat(str.from_int(before), str.concat(" -> ",
             str.concat(str.from_int(after), " tokens")))))
-      } else { result.Err(str.concat("compact failed: ", kind)) }
+      } else {
+        // 错误文案不带 "compact failed: " 前缀：run_effect 统一包
+        // `/compact failed: …`，这里再包会叠成两层（I-4 单行人类可读）。
+        result.Err(kind) }
   }
 }
 

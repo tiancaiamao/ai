@@ -286,6 +286,14 @@ fn handle_prompt(rt, conn, routing, state, env, source) {
       let commands = rt_commands(rt)
             match protocol.match_slash(text, command_names(commands)) {
         protocol.SlashMatch(name, args) -> {
+          // O10（env-and-slash.md §3.4，pkg/protocol/acp.go:470-478）：/compact
+          // 唯一在 handler 之前回显命令文本 user_message_chunk，其余命令不回显。
+          // 压缩 handler 在本 actor 同步跑完（含摘要 LLM 往返），没有回显时客户端
+          // 全程零反馈，观感是「结束才回显」。
+          // S4/I8：echo 只写请求方 conn，不进 replay/WAL。
+          if name == "compact" {
+            write_messages(conn, protocol.prompt_echo(sid, params))
+          }
           // /abort 特判（对齐原版 handleAbortSlash）：ACP turn 跑在 reuse broker
           // 的常驻 agent actor 上，不经 wrapper，commands.run 的 busy 守卫
           // （wrapper AgentBusyAsk）永远 miss，导致 streaming 中 /abort 误报

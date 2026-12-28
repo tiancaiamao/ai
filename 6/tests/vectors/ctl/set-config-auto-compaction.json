@@ -121,7 +121,7 @@
         ],
         "failure_trace": "trace|compaction|E|manual_command|compact-llm-failed:llm-error: boom",
         "wal_compaction": "wal|compaction",
-        "error_reply": "compact failed: failed"
+        "error_reply": "failed"
       }
     }
   }

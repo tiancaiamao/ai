@@ -868,8 +868,11 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
     AcpStart(start_sid) -> {
       // 非 --wait 的帧在 send_start 里同步写完（原版 requestAsync 写完即返回），
       // 这里只给 --wait 写帧并续读；非等待模式立即 done，不消费 prompt result。
-      // P1-1 例外：非 --wait 的 slash 文本开短窗读回 result/error，读完即收口。
-      if wait || is_slash_text(text) {
+      // P1-1 例外：非 --wait 的 slash 文本开短窗读回 result/error，读完即收口——
+      // 帧已由 send_start 写出，此处只补挂读泵；再写一遍会把命令跑两次，
+      // server 对每个 attach 的客户端各广播一份 agent_message_chunk（TUI/watch
+      // 双显 /session /model，run 实测 a1798474981573-64327-1 复现链）。
+      if wait {
         let write = fn(frame) { conn.write_line(c, frame) }
         let reason = prompt_write_error(write, start_sid, text)
         if str.length(reason) > 0 {
@@ -880,9 +883,14 @@ fn send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
         } else {
           let read = conn.read_line(c)
           let _ = read(self())
-          send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text, summary,
-            sid, run_id, wait)
+          send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text,
+            summary, sid, run_id, wait)
         }
+      } else if is_slash_text(text) {
+        let read = conn.read_line(c)
+        let _ = read(self())
+        send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text,
+          summary, sid, run_id, wait)
       } else { send_loop(deps, c, timer_ms, seq, code, done, reason, printed, text,
         summary, sid, run_id, wait) }
     }

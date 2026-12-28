@@ -256,7 +256,7 @@ fn fixture_routed(busy_mode, bound) {
     "sess-1"
   }
   let models = fn() { [acp.ModelSpec("m1", "Model 1", ""), acp.ModelSpec("m2", "Model 2", "")] }
-  let commands = fn() { if bound { [acp.Command("help", "Show help"), acp.Command("set", "Set option"), acp.Command("abort", "Abort")] } else { [acp.Command("help", "Show help"), acp.Command("set", "Set option")] } }
+  let commands = fn() { if bound { [acp.Command("help", "Show help"), acp.Command("set", "Set option"), acp.Command("abort", "Abort")] } else { [acp.Command("help", "Show help"), acp.Command("set", "Set option"), acp.Command("compact", "Compact context")] } }
   let has_session = fn(sid) { sid == "sess-1" || sid == "sess-old" }
   let hydrate = fn(sid, _sink) {
     let _ = send(rec, RecordCall("hydrate", sid))
@@ -793,6 +793,41 @@ fn run_error_visible() {
   f1 + f2 + f3 + f4
 }
 
+// O10（env-and-slash.md §3.4）：/compact 是唯一在 handler 之前回显命令文本
+// user_message_chunk 的命令，其余命令不回显。此前 server slash 分支漏发该回显，
+// /compact 同步跑压缩（含摘要 LLM 往返）时客户端全程零反馈，观感是「结束才回显」。
+fn run_slash_echo() {
+  let id = "acp/slash-command-echo"
+  let fx = fixture()
+  new_session(fx, 0)
+  // stub 无 compact 命令 → CommandFail：echo + 失败 chunk + JSON-RPC error。
+  feed(fx, prompt_line(2, "sess-1", "/compact"))
+  // msgs 返回全 buffer 前缀：前 2 帧是 session/new 的 result + 菜单。
+  let compact = drop_n(2, msgs(fx, 5))
+  let f1 = harness.expect_list_str(lab(id, "compact echo precedes handler reply"),
+    variants(compact), ["user_message_chunk", "agent_message_chunk"])
+  let f2 = harness.expect_str(lab(id, "echo carries typed command"),
+    js(jobj(update(list.nth(compact, 0)), "content"), "text", ""), "/compact")
+  let f3 = harness.expect_int(lab(id, "failure carries JSON-RPC error"),
+    err_code(list.nth(compact, 2)), acp.ERR_INVALID_PARAMS)
+  // 前缀唯一归属展示层：run_effect 等上游已带 `/compact failed: ` 时不再叠层
+  // （修复前实测叠加成 `/compact failed: /compact failed: compact failed: noop`）。
+  let shown = "/compact failed: unknown command: compact"
+  let f4 = harness.expect_str(lab(id, "chunk text single prefix"),
+    js(jobj(update(list.nth(compact, 1)), "content"), "text", ""), shown)
+  let f5 = harness.expect_str(lab(id, "error message single prefix"),
+    js(error(list.nth(compact, 2)), "message", ""), shown)
+  // 其余命令不回显：/help 直接 agent chunk + result。
+  feed(fx, prompt_line(3, "sess-1", "/help"))
+  let help = drop_n(5, msgs(fx, 7))
+  let f6 = harness.expect_list_str(lab(id, "non-compact commands do not echo"),
+    variants(help), ["agent_message_chunk"])
+  let f7 = harness.expect_bool(lab(id, "help answered"),
+    is_response(list.nth(help, 1)) &&
+    js(result(list.nth(help, 1)), "stopReason", "") == acp.STOP_END_TURN, true)
+  f1 + f2 + f3 + f4 + f5 + f6 + f7
+}
+
 // D19：ContextUsage 的 ACP 映射必须产出原版 usage_update 的字节形状。
 fn run_context_usage_update() {
   let id = "acp/context-usage-update"
@@ -885,7 +920,7 @@ fn run_wake_negotiation() {
 pub fn run_all() {
   run_cross_connection_steer() + run_cross_connection_abort() + run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_busy_watch_replay() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
-    run_context_usage_update()
+    run_slash_echo() + run_context_usage_update()
 }
 
 fn main() {
