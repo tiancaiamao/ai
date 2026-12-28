@@ -199,19 +199,21 @@ fn handle_load(rt, conn, state, env) {
   let params = protocol.envelope_params(env)
   match state {
     State(session_id, busy, pending, current_id, cancelled, error, agent, tools, turn, owner) -> {
-      match protocol.validate_load(params, busy) {
+      let sid = js(params, "sessionId", "")
+      // 忙时仅允许观察当前会话；不水合或切换正在运行的 agent。
+      let observe_current = busy && sid != "" && sid == session_id
+      match protocol.validate_load(params, busy && observe_current == false) {
         protocol.Invalid(err) -> {
           if protocol.is_notification(env) == false { write_error(conn, id, err) }
           state
         }
         protocol.Valid -> {
-          let sid = js(params, "sessionId", "")
           if rt_has_session(rt, sid) == false {
             write_error(conn, id, protocol.load_failure_error())
             state
                     } else {
-            // D8：水合（agent 面）先于 replay（UI 面）；水合失败则不回 replay/result。
-            if rt_hydrate(rt, sid, self()) == false {
+            // 空闲时先水合再回放；忙时只能读取当前 session，不能重置 agent。
+            if observe_current == false && rt_hydrate(rt, sid, self()) == false {
               write_error(conn, id, protocol.load_failure_error())
               state
             } else {
