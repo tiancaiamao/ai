@@ -46,17 +46,17 @@ Every finding must include:
 
 ## Context Management Review
 
-When analyzing context management behavior, evaluate across these dimensions:
+Use these dimensions only where the target session provides supporting evidence. Policies, thresholds, and event names vary across runtimes and versions; missing trace events or state are not evidence that a behavior did not happen. See SKILL.md for Go/TA data selection.
 
 ### Trigger Analysis
 - **Frequency**: Too frequent (wasting turns) or too rare (running out of context)?
-- **Urgency**: Are urgent triggers (70% token usage) happening? That's a red flag.
+- **Urgency**: Are urgent triggers occurring under the target version’s documented thresholds? Assess their impact, not the percentage alone.
 - **Cause**: Token pressure vs stale output vs periodic check — which dominates?
 
 ### Truncation Quality
 - **Target selection**: Are the right tool outputs being truncated? Low-value content?
 - **Effectiveness**: Does truncation actually reduce token pressure?
-- **Protected region**: Is the 30-message protection zone respected?
+- **Protected region**: If the target version specifies a protected region, is that version-specific policy respected?
 
 ### Compaction Quality
 - **Summary accuracy**: Does the compact summary capture key information?
