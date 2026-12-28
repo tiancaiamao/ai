@@ -2033,10 +2033,8 @@ type AcpReuseStart {
 type AcpReuseStarted { AcpReuseStarted(pid : Pid) }
 type AcpHydrateDone { AcpHydrateDone(outcome : result.Result(Bool, String)) }
 
-// 水合只能在一只**邮箱干净的一次性 actor** 里跑：它内部有裸 recv（session_actor.
-// switch_session 的 'ready、deps.agent_deps_current 的 AgentDepsAsk 回复、deps.
-// session_id 之外的 once 路径），在 broker 邮箱里跑会把排队的 AcpReuseStart 当头
-// 弹掉（#529 同类），对应的调用方永远等不到 AcpReuseStarted。
+// 水合跑在一次性 actor 中，隔离内部依赖的裸 recv，避免误消费 broker
+// 邮箱里排队的 AcpReuseStart（#529 同类）。
 fn acp_hydrate_isolated(hydrate) {
   let parent = self()
   let _ = spawn(fn {

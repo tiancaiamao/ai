@@ -482,8 +482,7 @@ fn run_serve_model_flag_sync() {
     result.Err(msg) -> e_str(id, "apply error", msg, "")
   }
   // wrapper 侧：活跃 deps 的 model 已切换
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let current = receive { m -> m }
+  let current = deps.agent_deps_of_pid(wrapper)
   let f2 = e_str(id, "wrapper model id", match deps.model_of(current) {
     config.Model(mid, _, _, _, _, _, _, _, _) -> mid
   }, "m2")

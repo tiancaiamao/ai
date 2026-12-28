@@ -1079,6 +1079,8 @@ type F3aSetAnswer { F3aSetAnswer(events : List(llm.LLMEvent)) }
 type F3aGetAnswer { F3aGetAnswer(reply : Pid) }
 type F3aPushReq { F3aPushReq(req : llm.LLMRequest) }
 type F3aGetReqs { F3aGetReqs(reply : Pid) }
+type F3aAnswer { F3aAnswer(events : List(llm.LLMEvent)) }
+type F3aRequests { F3aRequests(reqs : List(llm.LLMRequest)) }
 
 fn f3a_done() { llm.Done(llm.Usage(1, 1, -1)) }
 
@@ -1089,7 +1091,7 @@ fn f3a_probe_loop(rec) {
     }
     F3aGetAnswer(reply) -> match rec {
       F3aRec(evs, _) -> {
-        let _ = send(reply, evs)
+        let _ = send(reply, F3aAnswer(evs))
         f3a_probe_loop(rec)
       }
     }
@@ -1098,7 +1100,7 @@ fn f3a_probe_loop(rec) {
     }
     F3aGetReqs(reply) -> match rec {
       F3aRec(_, reqs) -> {
-        let _ = send(reply, list.reverse(reqs))
+        let _ = send(reply, F3aRequests(list.reverse(reqs)))
         f3a_probe_loop(rec)
       }
     }
@@ -1118,7 +1120,7 @@ fn f3a_probe_stream(probe) {
   fn(req, target) {
     let _ = send(probe, F3aPushReq(req))
     let _ = send(probe, F3aGetAnswer(self()))
-    let events = match recv() { evs -> evs }
+    let events = receive { F3aAnswer(evs) -> evs }
     spawn(fn {
       f3a_emit(target, events)
     })
@@ -1134,7 +1136,7 @@ fn f3a_emit(target, events) {
 
 fn f3a_probe_reqs(probe) {
   let _ = send(probe, F3aGetReqs(self()))
-  match recv() { reqs -> reqs }
+  receive { F3aRequests(reqs) -> reqs }
 }
 
 fn f3a_stream(events) {
@@ -1620,13 +1622,11 @@ fn f3a_recompute_vector() {
   let holder = deps.api_key_holder_new("k1")
   let wrapper = deps.wrapper_start(d1, holder, fn(d, m) { deps.recompute_deps(d, m, spec) })
   let _ = send(wrapper, deps.SetAgentModel(m2, "k2"))
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let d2 = match recv() { d -> d }
+  let d2 = deps.agent_deps_of_pid(wrapper)
   let shape2 = compact.deps_shape(deps.deps_compact_ctx(d2))
   let _ = deps.sid_box_set(sid_box, "s2")
   let _ = send(wrapper, deps.AgentSessionSwitch("s2"))
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let d3 = match recv() { d -> d }
+  let d3 = deps.agent_deps_of_pid(wrapper)
   let shape3 = compact.deps_shape(deps.deps_compact_ctx(d3))
   harness.check("F3a recompute: reasoning model drops thinking instruction",
     deps.deps_system(d2) == "BASE") +
@@ -1904,22 +1904,17 @@ fn f3c_flag_vector(exp) {
 fn f3c_compact_refuses_live_turn() {
   let sid = "compact-busy"
   let home = "/home/compact-busy"
-  let hfs = fake_session.new_fs(dict.str_new(), nil)
-  let sd = session_actor.Deps(home, fn() { "2026-11-21T00:00:00Z" },
-    fn() { sid }, fn() { "e1" }, fake_session.fs(hfs), fn() { home },
-    fn() { json.JNull }, fn(_) { 0 }, fn(ts) { ts })
-  let store = session_actor.new(sd)
-  let rival = session_actor.new(sd)
-  let _ = session_actor.activate(rival, sid, true)
+  let lock_path = str.concat(session_actor.messages_path(home, home, sid), ".turn.lock")
+  let hfs = fake_session.new_fs_locked(dict.str_new(), nil, lock_path)
+  let store = rr_store(hfs, home, sid, fn() { "e1" })
   let model = f3a_model("m", 10000, false)
   let d = f3a_base_deps(model, "BASE", f3a_budget(10000), f3a_stream(nil))
   let events = f3b_recorder()
   let reply = deps.cmd_compact_manual(d, store, fn() { false }, deps.compact_flag_new(),
     fn(_) { f3b_note(events, "compact", "hydrate"); 0 },
     fn(_) { f3b_note(events, "compact", "event"); 0 })
-  let _ = session_actor.end_turn(rival)
-  harness.expect_bool("F3c active WAL owner rejects manual compaction",
-    str.index_of(f3c_reply_text(reply), "busy") >= 0, true) +
+  harness.expect_str("F3c active WAL owner rejects manual compaction", f3c_reply_text(reply),
+    str.concat("busy: ", lock_path)) +
     harness.expect_int("F3c rejected compaction emits no events", list.length(f3b_calls(events)), 0)
 }
 
@@ -1982,12 +1977,19 @@ fn f3c_auto_off_vector(exp) {
     f3b_config(rec, "success", 9999),
     deps.idle_agent_box_new())
   let _ = send(wrapper, ctl.AgentConfigMsg("auto_compaction", false))
-  let _ = send(wrapper, deps.AgentDepsAsk(self()))
-  let d = match recv() { v -> v }
+  let query = harness.wait_call("wrapper deps preserves mailbox", 500, "wrapper", "", nil, fn() {
+    let _ = send(self(), 'unrelated_deps_message)
+    let current = deps.agent_deps_of_pid(wrapper)
+    match recv_after(0) { 'unrelated_deps_message -> current; _ -> nil }
+  })
+  let d = harness.value(query)
   let _ = deps.compact_flag_set(flag)
   // 手工 flag 投 ForceManual（trigger/auto 与自动路径区分，issue #518）。
+  harness.check("F3c wrapper deps leaves unrelated messages queued", !null?(d)) +
   harness.expect_str("F3c manual ignores auto_compaction=false",
-    f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d))), "force-manual") +
+    if null?(d) { "missing deps" } else {
+      f3c_decide_name(deps.deps_ctx_decide(d)(0, 0, deps.deps_budget(d)))
+    }, "force-manual") +
   harness.check("F3c auto-off has no idle compaction",
     list.length(list.filter(fn(s) { common.starts_with(s, "run|") }, f3b_calls(rec))) == 0)
 }
@@ -2076,6 +2078,8 @@ type W6gTraceMsg { W6gTraceMsg(event : trace_types.TraceEvent) }
 type W6gGetTrace { W6gGetTrace(reply : Pid) }
 type W6gSemanticMsg { W6gSemanticMsg(payload : json.Json) }
 type W6gGetSemantics { W6gGetSemantics(reply : Pid) }
+type W6gTraceReply { W6gTraceReply(events : List(trace_types.TraceEvent)) }
+type W6gSemanticReply { W6gSemanticReply(items : List(json.Json)) }
 
 const W6G_PAYLOAD =
   "W6G-OLD-CONVERSATION-0123456789012345678901234567890123456789012345678901234567890123456789"
@@ -2084,7 +2088,7 @@ fn w6g_trace_loop(events) {
   receive {
     W6gTraceMsg(e) -> w6g_trace_loop(cons(e, events))
     W6gGetTrace(reply) -> {
-      let _ = send(reply, list.reverse(events))
+      let _ = send(reply, W6gTraceReply(list.reverse(events)))
       w6g_trace_loop(events)
     }
   }
@@ -2094,7 +2098,7 @@ fn w6g_trace_new() { spawn(fn { w6g_trace_loop(nil) }) }
 
 fn w6g_trace_events(actor) {
   let _ = send(actor, W6gGetTrace(self()))
-  match recv() { es -> es }
+  receive { W6gTraceReply(es) -> es }
 }
 
 fn w6g_trace_json(events) {
@@ -2105,7 +2109,7 @@ fn w6g_semantic_loop(items) {
   receive {
     W6gSemanticMsg(v) -> w6g_semantic_loop(cons(v, items))
     W6gGetSemantics(reply) -> {
-      let _ = send(reply, list.reverse(items))
+      let _ = send(reply, W6gSemanticReply(list.reverse(items)))
       w6g_semantic_loop(items)
     }
   }
@@ -2115,7 +2119,7 @@ fn w6g_semantic_new() { spawn(fn { w6g_semantic_loop(nil) }) }
 
 fn w6g_semantics(actor) {
   let _ = send(actor, W6gGetSemantics(self()))
-  match recv() { vs -> vs }
+  receive { W6gSemanticReply(vs) -> vs }
 }
 
 // 与 f3a_base_deps 同形，只把 trace sink 换成可观察的 collector。
@@ -2576,7 +2580,7 @@ fn w6g_production_loop_vector() {
   harness.check("W6G A1 production loop writes compaction WAL",
     js(wal, "op", "") == "compaction") +
   harness.expect_int("W6G A1 production loop tokensBefore equals converted size",
-    json.int_value(json.object_get(wal, "tokensBefore")), expectedBefore) +
+    common.json_int(wal, "tokensBefore", -1), expectedBefore) +
     harness.check("W6G A1 production loop archived non-empty",
     json.array_size(json.object_get(wal, "archived")) > 0) +
   // W6-FINAL/F6：一次压缩只有 loop 的一组 span，不存在 deps 的第二组。
@@ -3864,6 +3868,7 @@ fn f3b_prod_idle_vector() {
 
 type W81AgentSt { W81AgentSt(switches, hydrates, seqs) }
 type W81AgentGet { W81AgentGet(reply : Pid) }
+type W81AgentReply { W81AgentReply(state : W81AgentSt) }
 
 fn w81_agent_loop(st) {
   match st {
@@ -3874,8 +3879,8 @@ fn w81_agent_loop(st) {
         deps.AgentResumeHydrated(hs, seq) ->
           w81_agent_loop(W81AgentSt(switches, cons(hs, hydrates), cons(seq, seqs)))
         W81AgentGet(reply) -> {
-          let _ = send(reply, W81AgentSt(list.reverse(switches),
-            list.reverse(hydrates), list.reverse(seqs)))
+          let _ = send(reply, W81AgentReply(W81AgentSt(list.reverse(switches),
+            list.reverse(hydrates), list.reverse(seqs))))
           w81_agent_loop(st)
         }
       }
@@ -3887,11 +3892,12 @@ fn w81_agent_new() { spawn(fn { w81_agent_loop(W81AgentSt(nil, nil, nil)) }) }
 
 fn w81_agent_snap(a) {
   let _ = send(a, W81AgentGet(self()))
-  match recv() { s -> s }
+  receive { W81AgentReply(s) -> s }
 }
 
 type W81SrvSt { W81SrvSt(ids) }
 type W81SrvGet { W81SrvGet(reply : Pid) }
+type W81SrvReply { W81SrvReply(ids : List(String)) }
 
 fn w81_server_loop(st) {
   match st {
@@ -3899,7 +3905,7 @@ fn w81_server_loop(st) {
       receive {
         ctl_server.ServerSession(sid) -> w81_server_loop(W81SrvSt(cons(sid, ids)))
         W81SrvGet(reply) -> {
-          let _ = send(reply, list.reverse(ids))
+          let _ = send(reply, W81SrvReply(list.reverse(ids)))
           w81_server_loop(st)
         }
       }
@@ -3911,7 +3917,7 @@ fn w81_server_new() { spawn(fn { w81_server_loop(W81SrvSt(nil)) }) }
 
 fn w81_server_ids(s) {
   let _ = send(s, W81SrvGet(self()))
-  match recv() { ids -> ids }
+  receive { W81SrvReply(ids) -> ids }
 }
 
 fn w81_hydrate_texts(hs) {

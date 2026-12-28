@@ -63,8 +63,7 @@ type AgentControl {
   // 每次请求后把当前指纹交还外层；内层只持有副本，外层是唯一状态所有者。
   FingerprintUpdate(fp : prefix_cache.Fingerprint)
 }
-type MetaReply { MetaReply(snapshot : String) }
-type MessagesReply { MessagesReply(snapshot : String) }
+type SnapshotReply { SnapshotReply(snapshot : String) }
 
 // 旧协议回复：无 token，仅保留给异型消息负对照（陈旧消息不得被当接受）。
 pub type PromptAccepted { PromptAccepted(ok : Bool) }
@@ -2657,7 +2656,7 @@ fn outer_loop(st: OuterState) {
       if allowed { outer_loop(os_set_recovered(st, true)) } else { outer_loop(st) }
     }
     MetaAsk(reply) -> {
-      let _ = send(reply, MetaReply(metas_snapshot(os_meta(st))))
+      let _ = send(reply, SnapshotReply(metas_snapshot(os_meta(st))))
       outer_loop(st)
     }
     MessagesAsk(reply) -> {
@@ -2667,7 +2666,7 @@ fn outer_loop(st: OuterState) {
                         if role_is_hidden(role) && str.length(id) > 0 { cons(id, acc) } else { acc }
         }
       }, nil, os_messages(st))
-      let _ = send(reply, MessagesReply(str.join(hidden, ",")))
+      let _ = send(reply, SnapshotReply(str.join(hidden, ",")))
       outer_loop(st)
     }
     InnerDone(result) -> {
@@ -2879,25 +2878,26 @@ pub fn hydrate_full(agent, hydrated, seq) {
 
 // W4-5：观测点（仅测试/L2 使用）：读取 actor 内最近一次水合的元数据快照。
 pub fn hydrate_meta_snapshot(agent) -> String {
-  let _ = send(agent, MetaAsk(self()))
-  match recv_after(1000) {
-    MetaReply(snapshot) -> snapshot
-    _ -> "ERR"
-  }
+  snapshot(agent, fn(reply) { MetaAsk(reply) })
 }
 
 // W6-FINAL/F1：生产自动压缩后读外层内存里的隐藏 toolResult id（仅测试观测）。
-// agent 可能还在处理上一 turn 的收尾消息，单次 recv 会拿到非 MessagesReply；重试若干次。
 pub fn messages_snapshot(agent) -> String {
-  messages_snapshot_attempt(agent, 3)
+  snapshot(agent, fn(reply) { MessagesAsk(reply) })
 }
 
-fn messages_snapshot_attempt(agent, tries) -> String {
-  let _ = send(agent, MessagesAsk(self()))
-  match recv_after(1000) {
-    MessagesReply(snapshot) -> snapshot
-    _ -> if tries > 1 { messages_snapshot_attempt(agent, tries - 1) } else { "ERR" }
-  }
+fn snapshot(agent, ask) -> String {
+  // 限时读取只发生在专用邮箱，不消费调用方等待处理的事件。
+  let caller = self()
+  let _ = spawn(fn {
+    let _ = send(agent, ask(self()))
+    let value = match recv_after(1000) {
+      SnapshotReply(text) -> text
+      _ -> "ERR"
+    }
+    send(caller, SnapshotReply(value))
+  })
+  receive { SnapshotReply(value) -> value }
 }
 
 

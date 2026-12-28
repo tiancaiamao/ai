@@ -310,7 +310,7 @@ pub fn session_switch(sid_box, store, agent, sid) {
 // agent_deps_current 的窄版。
 pub fn agent_deps_of_pid(agent) {
   let _ = send(agent, AgentDepsAsk(self()))
-  match recv() { d -> d }
+  receive { AgentDepsReply(d) -> d }
 }
 // serve 的 trace/registry run id；非 serve 装配为空字符串。
 pub fn run_id_of(rd) {
@@ -1302,10 +1302,12 @@ fn acp_cancel_loop(wrapper, sink, ref) {
 }
 
 type AgentBusyAsk { AgentBusyAsk(reply : Pid) }
+type AgentBusyReply { AgentBusyReply(busy : Bool) }
 type AgentFollowAsk { AgentFollowAsk(reply : Pid) }
-// W3-1b：--model 只发 SetAgentModel 给 wrapper；ACP start_turn 必须取 wrapper
-// 当前 deps（含已应用的模型），否则 ACP 路径永远用 build 时的 config 默认模型。
-pub type AgentDepsAsk { AgentDepsAsk(reply : Pid) }
+type AgentFollowReply { AgentFollowReply(pending : Bool) }
+// wrapper 持有运行时模型和会话派生的 deps；问询不消费其他邮箱消息。
+type AgentDepsAsk { AgentDepsAsk(reply : Pid) }
+type AgentDepsReply { AgentDepsReply(deps : agent_types.Deps) }
 type AgentFollowMark { AgentFollowMark }
 
 pub type AgentSessionSwitch { AgentSessionSwitch(sid : String) }
@@ -1825,17 +1827,17 @@ fn wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute
         next, cfg, agentBox)
     }
     AgentBusyAsk(reply) -> {
-      let _ = send(reply, busy || (!null?(active) && agent_loop.busy(active)))
+      let _ = send(reply, AgentBusyReply(busy || (!null?(active) && agent_loop.busy(active))))
       wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
         idleState, cfg, agentBox)
     }
     AgentDepsAsk(reply) -> {
-      let _ = send(reply, deps)
+      let _ = send(reply, AgentDepsReply(deps))
       wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
         idleState, cfg, agentBox)
     }
     AgentFollowAsk(reply) -> {
-      let _ = send(reply, pendingFollow)
+      let _ = send(reply, AgentFollowReply(pendingFollow))
       wrapper_loop(deps, holder, active, key_holder, busy, pendingFollow, recompute,
         idleState, cfg, agentBox)
     }
@@ -3420,7 +3422,7 @@ fn status_json(status) {
 
 fn follow_pending(agent) {
   let _ = send(agent, AgentFollowAsk(self()))
-  match recv() { pending -> pending }
+  receive { AgentFollowReply(pending) -> pending }
 }
 
 fn follow_mark(agent) {
@@ -3776,8 +3778,7 @@ pub fn command_deps(home, cfg, model_box, store, sid_box, agent, sref, settings,
         // wrapper 持有当前 deps；持锁后从 WAL 刷新压缩输入。
         // 压缩事件以 TurnEventValue 回投当前命令 actor（acp server → _compaction
         // 帧；ctl server → ring + broadcast），对齐原版 compactNow 的事件流。
-        let _ = send(agent, AgentDepsAsk(self()))
-        let current = match recv() { d -> d }
+        let current = agent_deps_of_pid(agent)
         cmd_compact_manual(current, store, busy, manual_flag, manual_hydrate,
           fn(ev) { let _ = send(self(), agent_types.TurnEventValue(ev)); 0 })
       },
@@ -4285,7 +4286,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
               let cmd_deps = command_deps(home, cfg, model_box, store, sid_box,
                 wrapper, sref, settings, fn() { new_id(ids) }, system, tool_defs, fn() {
                   let _ = send(wrapper, AgentBusyAsk(self()))
-                  match recv() { state -> state }
+                  receive { AgentBusyReply(state) -> state }
                 }, manual_compact_flag,
                 hydrate_compacted,
                 // W8-1：/resume 恢复 meta.currentWorkdir 的写入缝（S5 ②）；

@@ -261,7 +261,7 @@ pub fn fs_calls(ff) {
   match ff {
     FakeFs(_, pid) -> {
       let _ = send(pid, FetchFsCalls(self()))
-      match recv() {
+      receive {
         FsCallsReply(calls) -> calls
       }
     }
@@ -272,7 +272,7 @@ pub fn fs_content(ff, path) {
   match ff {
     FakeFs(_, pid) -> {
       let _ = send(pid, FetchFsContent(path, self()))
-      match recv() {
+      receive {
         FsTextReply(text) -> text
       }
     }
@@ -284,7 +284,7 @@ pub fn fs_bytes(ff) {
   match ff {
     FakeFs(_, pid) -> {
       let _ = send(pid, FetchBytesMsg(self()))
-      match recv() {
+      receive {
         FsIntReply(n) -> n
       }
     }
@@ -296,7 +296,7 @@ pub fn fs_io(ff) {
   match ff {
     FakeFs(_, pid) -> {
       let _ = send(pid, FetchFsIOMsg(self()))
-      match recv() {
+      receive {
         FsIOReply(values) -> values
       }
     }
@@ -309,7 +309,7 @@ pub fn fs_range_lengths(ff) {
   match ff {
     FakeFs(_, pid) -> {
       let _ = send(pid, FetchRangeLengthsMsg(self()))
-      match recv() {
+      receive {
         FsIntListReply(values) -> values
       }
     }

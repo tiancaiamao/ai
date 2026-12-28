@@ -62,6 +62,8 @@ pub type Reply {
 }
 
 type InitMsg { Init(reply : Pid) }
+type SessionReady { SessionReady }
+type SessionReply { SessionReply(reply : Reply) }
 type SwitchMsg { SwitchMsg(sid : String, reply : Pid) }
 type SwitchReply { SwitchReply(ok : Bool) }
 type AppendMsg { AppendMsg(payload : json.Json, reply : Pid) }
@@ -1073,7 +1075,7 @@ fn write_meta(deps, id, created, updated, count) {
 }
 
 fn error(reply, kind, detail) {
-  let _ = send(reply, Error(kind, detail))
+  let _ = send_reply(reply, Error(kind, detail))
   0
 }
 
@@ -1203,7 +1205,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
       let loaded = load_lazy(deps, new_id, wal)
       match loaded {
         Loaded(state, h, log) -> {
-          let _ = send(reply, 'ready)
+          let _ = send(reply, SessionReady)
           owner(deps, new_id, sid, wal, state, h, log, deps_now(deps), turn_lock)
         }
       }
@@ -1230,7 +1232,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
     AppendMsg(payload, reply) -> {
       match commit_message(deps, id, dir, wal_path, s, header, log_text, created, payload) {
         MessageCommitted(next, log, entry) -> {
-          let _ = send(reply, Appended(state_seq(next), entry))
+          let _ = send_reply(reply, Appended(state_seq(next), entry))
           owner(deps, id, dir, wal_path, next, header, log, created, turn_lock)
         }
         MessageCommitFailed(kind, detail) -> {
@@ -1295,7 +1297,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
                 }
                 let _ = write_meta(deps, id, created, deps_now(deps),
                   list.length(state_messages(next)))
-                let _ = send(reply, Appended(seq, parse_entry(line)))
+                let _ = send_reply(reply, Appended(seq, parse_entry(line)))
                 owner(deps, id, dir, wal_path, next, header, next_log, created, turn_lock)
               }
             }
@@ -1326,12 +1328,12 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
           result.Ok(x) -> x
           result.Err(_) -> s
         }
-        let _ = send(reply, Appended(seq, parse_entry(line)))
+        let _ = send_reply(reply, Appended(seq, parse_entry(line)))
         owner(deps, id, dir, wal_path, next, header, next_log, created, turn_lock)
       }
     }
     QueryMsg(reply) -> {
-      let _ = send(reply, Replay(s))
+      let _ = send_reply(reply, Replay(s))
       owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
     }
     CountMsg(reply) -> {
@@ -1345,13 +1347,13 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
     }
     EnsureMsg(reply) -> {
       if jb(s, "fullyLoaded", false) {
-        let _ = send(reply, Replay(s))
+        let _ = send_reply(reply, Replay(s))
         owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
       } else {
         match load_state(deps, id, text_or_empty_nil(fs_read(deps_fs(deps), wal_path))) {
           Loaded(state, h, log) -> {
             let full = loaded_with_flag(state, true)
-            let _ = send(reply, Replay(full))
+            let _ = send_reply(reply, Replay(full))
             owner(deps, id, dir, wal_path, full, h, log, created, turn_lock)
           }
         }
@@ -1390,7 +1392,7 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
           match recover_locked(deps, next_id, next_dir, wal, base, header, base_log, stamp) {
             Recovered(view, next, next_header, log) -> {
               let kept = if hold { lock } else { let _ = fs_unlock(fs, fd); option.None }
-              let _ = send(reply, Replay(view))
+              let _ = send_reply(reply, Replay(view))
               owner(deps, next_id, next_dir, wal, next, next_header, log, stamp, kept)
             }
             RepairFailed(kind, detail) -> {
@@ -1423,13 +1425,13 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
         option.None -> 0
         option.Some(fd) -> fs_unlock(deps_fs(deps), fd)
       }
-      let _ = send(reply, Appended(0, json.JNull))
+      let _ = send_reply(reply, Appended(0, json.JNull))
       owner(deps, id, dir, wal_path, s, header, log_text, created, option.None)
     }
     ContextMsg(reply) -> {
       match load_lazy(deps, id, wal_path) {
         Loaded(view, _, _) -> {
-          let _ = send(reply, Replay(view))
+          let _ = send_reply(reply, Replay(view))
           owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)
         }
       }
@@ -1527,15 +1529,13 @@ fn wal_append(deps, wal_path, header, text) {
 pub fn new(deps) {
   let pid = spawn(fn { owner(deps, "", "", "", empty_state("", "", ""), "", "", "", option.None) })
   let _ = send(pid, Init(self()))
-  match recv() { 'ready -> Store(pid) }
+  receive { SessionReady -> Store(pid) }
 }
 
+fn send_reply(to, reply) { send(to, SessionReply(reply)) }
+
 fn await_reply() {
-  receive {
-    Appended(seq, e) -> Appended(seq, e)
-    Replay(s) -> Replay(s)
-    Error(kind, detail) -> Error(kind, detail)
-  }
+  receive { SessionReply(reply) -> reply }
 }
 
 // 语义追加：payload 只含业务字段；磁盘行由 owner + format 编码。

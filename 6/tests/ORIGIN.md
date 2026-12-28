@@ -40,7 +40,9 @@
 
 `agent/tool-concurrent` 补充观察点：工具入口看到 WAL 内完整、有序的调用 ID；并发入口接收当前 turn 的会话 ID、对应原始调用 ID 和原始工具参数。确认与工具启动的先后不做归一化；入口记录按内容排序以排除调度顺序。
 
-S14（规格推导；组合预览的 `src/main.ta` 编译验证不透明 `FileLock` 接入，同一套向量验证锁行为不变）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 验证手工压缩拒绝活跃会话且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。
+S14（规格推导；依据 `docs/design/session-and-resume.md`）：`session/wal/interrupted-tool-batch` 覆盖锁占用时不修复、不换目标，释放后可以修复；`acp-wiring/turn-hydrate-old-session` 验证 ACP 入口拒绝忙会话、无模型调用；`tests/deps_test.ta` 的 `f3c_compact_refuses_live_turn` 用预占的 WAL 锁验证完整 `busy` 回包且不发压缩事件，`f3c_compaction_append_failure` 验证手工和 idle 压缩传播 WAL 错误，`new_session_refuses_active_turn` 验证 `/new` 被拒绝后保留旧 ID。`f3c_auto_off_vector` 同时验证 wrapper 的 deps 问询不消费预先排队的无关消息。
+
+`tests/deps_test.ta` 的 W6G/W6-FINAL 与 W8-1 保留压缩 WAL、隐藏结果及 `/resume` 水合断言；夹具用带标签的回复或独立限时探针区分查询结果和异步消息。无 WAL 或 ACP 格式偏离。
 
 ## #558：任务启动许可
 
