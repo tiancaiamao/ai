@@ -78,7 +78,11 @@ fn classify(st, rawst, fails, usage, data) {
       result.Ok(j) -> {
         let kind = common.json_str(j, "type", "")
         let u = merge_usage(usage, j)
-        if kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" {
+        if kind == "error" || kind == "response.failed" {
+          let err = if kind == "response.failed" { obj_get(obj_get(j, "response"), "error") } else { obj_get(j, "error") }
+          let message = common.json_str(err, "message", "provider stream error")
+          Step(cons(types.ErrorFrame("api", message), nil), types.SseState(rawst, 0, true, u))
+        } else if kind == "response.completed" || kind == "response.done" || kind == "response.incomplete" {
           Step(cons(types.DoneFrame(u), nil), types.SseState(rawst, 0, true, u))
         } else { Step(cons(types.Data(data), nil), types.SseState(rawst, 0, false, u)) }
       }

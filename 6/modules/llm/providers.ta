@@ -1,11 +1,13 @@
 // modules/llm/providers.ta — P2-T2：请求体编码、错误分类与重试策略（纯函数层）。
 // R2.1/R2.2/R2.7/R2.8；不访问网络/文件/时间，凭据只由后续 stream actor 注入 HTTP 头。
 
+import "ai6:modules/common" as common
 import "ai6:modules/config" as config
 import "ai6:modules/llm/types" as types
 import "tinyactor:lib/dict" as dict
 import "tinyactor:lib/json" as json
 import "tinyactor:lib/list" as list
+import "tinyactor:lib/option" as option
 import "tinyactor:lib/result" as result
 import "tinyactor:lib/str" as str
 
@@ -294,6 +296,50 @@ fn codex_message(m) {
   }
 }
 
+// Codex 要求工具调用与结果按顺序配对。旧快照缺一侧时，保留内容为
+// 明确标注的普通 user 文本，不伪造工具调用，也不改写持久化历史。
+fn codex_pairs(items, index, pending, paired) {
+  match items {
+    nil -> paired
+    cons(item, rest) -> {
+      let kind = common.json_str(item, "type", "")
+      let id = common.json_str(item, "call_id", "")
+      if kind == "function_call" && id != "" {
+        codex_pairs(rest, index + 1, dict.insert(pending, id, index), paired)
+      } else if kind == "function_call_output" {
+        match dict.get(pending, id) {
+          option.Some(call) -> codex_pairs(rest, index + 1, dict.remove(pending, id),
+            dict.insert(dict.insert(paired, call, true), index, true))
+          option.None -> codex_pairs(rest, index + 1, pending, paired)
+        }
+      } else { codex_pairs(rest, index + 1, pending, paired) }
+    }
+  }
+}
+
+fn codex_paired_items(items, index, paired, acc) {
+  match items {
+    nil -> list.reverse(acc)
+    cons(item, rest) -> {
+      let kind = common.json_str(item, "type", "")
+      let keep = (kind != "function_call" && kind != "function_call_output") || dict.has_key(paired, index)
+      let replacement = if keep { item } else {
+        let label = if kind == "function_call" { "Unpaired historical tool call (execution status unknown): " } else { "Unpaired historical tool result: " }
+        let content = str.concat(label, json.write(item))
+        obj(put(put(dict.str_new(), "role", text("user")), "content",
+          json.JArr([obj(put(put(dict.str_new(), "type", text("input_text")), "text", text(content)))])))
+      }
+      codex_paired_items(rest, index + 1, paired, cons(replacement, acc))
+    }
+  }
+}
+
+fn codex_input(messages) {
+  let items = list.flat_map(codex_message, messages)
+  let paired = codex_pairs(items, 0, dict.str_new(), dict.int_new())
+  codex_paired_items(items, 0, paired, nil)
+}
+
 fn codex_tool(t) {
   match t {
     types.ToolSpec(name, description, schema) -> obj(put(put(put(put(dict.str_new(),
@@ -307,7 +353,7 @@ fn encode_codex(req) {
       config.Model(id, _, _, _, _, _, _, _, _) -> {
         let d = put(put(put(put(dict.str_new(), "model", text(id)), "stream", json.JBool(true)),
           "store", json.JBool(false)), "instructions", text(system))
-        let d = put(put(put(d, "input", json.JArr(list.flat_map(codex_message, messages))),
+        let d = put(put(put(d, "input", json.JArr(codex_input(messages))),
           "tool_choice", text("auto")), "parallel_tool_calls", json.JBool(true))
         let d = put(put(put(d, "text", obj(put(dict.str_new(), "verbosity", text("low")))),
           "reasoning", obj(put(put(put(dict.str_new(), "effort", text("high")),
