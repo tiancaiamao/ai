@@ -677,3 +677,7 @@ D-17 留在事件里的 `messages`（首 8+尾 8 窗口，每条 `{index,role,by
 ## Codex 运行时兼容修订
 
 用户要求 TA 实际使用现有 Codex 配置，故 Q12 中运行时代理不做的决定被本节取代：实现 provider proxy 与 Codex Responses；OAuth refresh 仍为独立偏离。
+
+### Trace 工具事件默认值（观测降噪）
+
+选择默认关闭 `tool_execution_start` / `tool_execution_end` 两个 event 镜像，保留显式启用；`tool_execution` span 与 `tool_start` / `tool_end` 仍默认启用。依据：`modules/agent/loop.ta#emit_event_mirror` 中镜像只携带调用 ID 和工具名，工具 trace 已记录同一执行；目标 run 的 35 次调用产生 70 条此类镜像。此项有意偏离原默认事件集，不改变 ACP 事件。

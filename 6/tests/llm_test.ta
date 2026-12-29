@@ -1597,6 +1597,19 @@ fn run_stack_capture() {
   }
 }
 
+fn run_tool_args_lossless() {
+  let args = "{\"x\":1.23456789012345,\"x\":2}"
+  let msg = types.Message("assistant", "", "", [types.ToolCall("id", "tool", args)], "")
+  let model = config.Model("m", "p", "", "openai-codex-responses", 1000, 100, false, nil, "m")
+  let result_msg = types.Message("tool", "ok", "id", nil, "")
+  let req = types.LLMRequest(model, "system", [msg, result_msg], nil, "", "session")
+  let expected = "\\\"x\\\":1.23456789012345,\\\"x\\\":2"
+  harness.check("openai tool args retain exact numeric and duplicate key bytes",
+    str.index_of(providers.encode_messages("openai-completions", [msg]), expected) >= 0) +
+  harness.check("codex tool args retain exact numeric and duplicate key bytes",
+    str.index_of(providers.encode_request("openai-codex-responses", req), expected) >= 0)
+}
+
 fn main() {
 
 
@@ -1656,7 +1669,7 @@ fn main() {
   let f18 = f17 + run_transport_retry_vector("tests/vectors/llm/transport/mid-stream-reset-retry.json")
   let f19 = f18 + run_retry_info_fields() + run_transport_retry_vector("tests/vectors/llm/transport/response-failed.json")
   let f20 = f19 + run_terminal_error_context()
-    let f21 = f20 + run_stack_capture() +
+  let f21 = f20 + run_stack_capture() + run_tool_args_lossless() +
     harness.expect_str("codex account headers", client.codex_headers("x.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.x"),
       "OpenAI-Beta: responses=experimental\r\nAccept: text/event-stream\r\nopenai-account-id: acct-test\r\nchatgpt-account-id: acct-test\r\n") +
     harness.expect_str("socks5 domain connect frame", deps.socks_request("chatgpt.com", 443),
