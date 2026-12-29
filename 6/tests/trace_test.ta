@@ -622,6 +622,20 @@ fn run_decide_catalog() {
         trace_config.is_enabled(reenabled, "compact_llm_decide_ask"), true)
 }
 
+fn run_noise_defaults() {
+  let d = trace_config.default_state()
+  let enabled = match trace_config.apply(d, "enable event") {
+    trace_config.Applied(next, _) -> next
+    trace_config.Bad(_) -> d
+  }
+  harness.check("mirror start default off", !trace_config.is_enabled(d, "tool_execution_start")) +
+    harness.check("mirror end default off", !trace_config.is_enabled(d, "tool_execution_end")) +
+    harness.check("mirror opt-in via event group",
+      trace_config.is_enabled(enabled, "tool_execution_start") && trace_config.is_enabled(enabled, "tool_execution_end")) +
+    harness.check("tool spans and detail remain enabled",
+      trace_config.is_enabled(d, "tool_execution") && trace_config.is_enabled(d, "tool_start") && trace_config.is_enabled(d, "tool_end"))
+}
+
 fn main() {
   let failures =
     run_vector("tests/vectors/trace/round-trip.json", run_events) +
@@ -647,7 +661,7 @@ fn main() {
     run_vector("tests/vectors/trace/log-bridge.json", run_log) +
     run_vector("tests/vectors/trace/perfetto-fields.json", run_events) +
     run_delta_fields() +
-    run_decide_catalog()
+    run_decide_catalog() + run_noise_defaults()
   if failures == 0 {
     print("trace: PASS (22 vectors)")
     0

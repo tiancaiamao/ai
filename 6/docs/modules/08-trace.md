@@ -208,8 +208,9 @@ pub fn flush() -> Int                                         // 仅测试/关�
   skip、compact 错误/ask、manual no-op）用 `I`。
 - **R8.16** ai6 业务目录 32 名（含 `actor_spawn`），组 `llm/tool/event/log`
   按生产实际 emit 裁剪；**出厂默认集 = 目录去掉 `text_delta`/`thinking_delta`/
-  `tool_call_delta` 与 `llm_response_json`**（对齐原版 `defaultEnabledEvents`：
-  三 delta 注释掉、`llm_request_json` 开、`llm_response_json` 不在默认集），
+  `tool_call_delta`、`llm_response_json`、`tool_execution_start` 与
+  `tool_execution_end`**。前四项沿用原版默认值；后两项是 ai6 有意降噪：
+  工具执行仍由 `tool_execution` span 和 `tool_start`/`tool_end` 事件记录。
   其余（含 `llm_request_json`、`log:info/warn/error`）默认开；runtime 组
   `sched/gc` 单独登记，**不并入目录**，故 `all/default/on` 不会把 runtime
   打开，只有显式点名才开。被默认集排除的事件仍在目录里，`enable` 可开。

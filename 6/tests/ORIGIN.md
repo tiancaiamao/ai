@@ -3629,3 +3629,7 @@ prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace �
 | `llm/sse/codex-responses` | 原源码 | `pkg/llm/openai_responses.go:responsesParser.handle` | `drop:ts` | `tests/vectors/llm/sse/codex-responses.json` | Responses 文本、工具调用和终止事件。 |
 
 | `llm/transport/codex-path` | 原源码 | `pkg/llm/codex_request.go:responsesEndpoint` | `trim:trailing` | `tests/vectors/llm/transport/codex-path.json` | Codex Responses 端点。 |
+
+### Trace 工具镜像默认降噪
+
+来源：规格推导 `docs/modules/08-trace.md` R8.16–R8.18；实测 `modules/agent/loop.ta#emit_event_mirror`。`tests/trace_test.ta#run_noise_defaults` 断言两个镜像默认关闭、event 组可显式开启，工具 span 和诊断事件仍开启；`trace/events-toggle` 与 `deps/trace-events-settings` 覆盖 default 重置和配置入口。有意偏离旧默认集。`tests/llm_test.ta#run_tool_args_lossless` 按 OpenAI 和 Codex wire 协议断言原始参数中的高精度数值和重复键字节不变，不假设 provider 缓存实现。

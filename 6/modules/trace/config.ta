@@ -81,7 +81,7 @@ pub fn default_state() {
 
 fn is_default_off(n) {
   n == "text_delta" || n == "thinking_delta" || n == "tool_call_delta" ||
-    n == "llm_response_json"
+    n == "llm_response_json" || n == "tool_execution_start" || n == "tool_execution_end"
 }
 
 pub fn empty_state() { dict.str_new() }
