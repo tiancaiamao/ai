@@ -232,7 +232,9 @@ fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools) 
       }
     }
     ClientDisconnect -> {
-      match rc {
+      if done {
+        loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools)
+      } else { match rc {
         Reconnect(addr, from, last, retried) -> {
           if follow && last > 0 && retried == false {
             // 只重连一次；fromSeq 取最后一条 update 的 seq+1，避免全量重放。
@@ -245,7 +247,7 @@ fn loop(deps, timer_ms, follow, printed, code, done, replay_done, rc, r, tools) 
             loop(deps, timer_ms, follow, printed, 1, true, replay_done, rc, r, tools)
           }
         }
-      }
+      } }
     }
     ClientTick -> {
       if done {

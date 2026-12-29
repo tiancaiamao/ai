@@ -931,8 +931,32 @@ fn test_legacy_watch_pretty_renders() {
   }
 }
 
+// turn 完成后立刻输出一次 summary；迟到的断连不应再次输出或改变退出码。
+fn test_legacy_watch_summary_done_disconnect() {
+  let t = transport.new()
+  let collector = spawn(fn { out_collector(nil) })
+  let deps = watch_client_deps(t, "summary-test", collector)
+  let pid = client.watch_render("unused", 1, true, "0s", deps, false, true)
+  let _ = send(pid, client.ClientLine("{\"method\":\"update\",\"params\":{\"seq\":1,\"event\":{\"type\":\"TextDelta\",\"text\":\"summary-once\"}}}"))
+  let _ = send(pid, client.ClientLine("{\"method\":\"update\",\"params\":{\"seq\":2,\"event\":{\"type\":\"TurnEnd\",\"reason\":\"done\"}}}"))
+  let before = watch_poll_done(pid, 50)
+  let _ = send(pid, client.ClientDisconnect)
+  let _ = send(pid, client.ClientDisconnect)
+  let after = watch_poll_done(pid, 50)
+  let _ = send(collector, WatchCollect(self()))
+  let lines = receive { WatchLines(ls) -> ls }
+  let wstop = bounded_stop(t)
+  let before_ok = match before { client.DoneState(done, code) -> done && code == 0 }
+  let after_ok = match after { client.DoneState(done, code) -> done && code == 0 }
+  harness.failed(wstop) +
+    expect_bool("summary done at turn end", before_ok, true) +
+    expect_bool("summary done survives disconnect", after_ok, true) +
+    expect_int("summary printed exactly once", list.length(lines), 1) +
+    expect_bool("summary contains final text", lines_contain(lines, "summary-once"), true)
+}
+
 fn main() {
-  let failed = test_dispatch() + test_help() + test_subscription_from() + test_loopback() +
+  let failed = test_legacy_watch_summary_done_disconnect() + test_dispatch() + test_help() + test_subscription_from() + test_loopback() +
     test_write_backpressure() + test_three_subscriber_backpressure() +
     test_writer_stop_is_visible() + test_delivery_failure_visible() +
     test_send_wait_ignores_steer_cancel() + test_legacy_watch_pretty_renders()
