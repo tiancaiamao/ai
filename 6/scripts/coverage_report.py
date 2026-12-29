@@ -45,6 +45,8 @@ def collect(root, raw, selected=None):
             if not rel.startswith(("modules/", "src/")):
                 continue
             name = re.sub(r"~[0-9]+(?=\.)", "", name)
+            if rel == "src/main.ta":
+                name = re.sub(r"^main(?:~[0-9]+)?[.$]", "", name)
             key = (rel, line_no, name)
             rows[key] = rows.get(key, 0) + counts[ident]
     files = {p.relative_to(root).as_posix() for directory in ("modules", "src")

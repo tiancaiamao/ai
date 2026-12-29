@@ -29,6 +29,21 @@ class CoverageReportTest(unittest.TestCase):
             self.assertNotIn(("vendor/lib.ta", 1, "ignored"), result["rows"])
             self.assertEqual(report.collect(root, root / "raw", {"one"})["rows"][("modules/a.ta", 1, "a")], 0)
 
+    def test_main_entry_and_import_names_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'src').mkdir()
+            (root / 'src/main.ta').write_text('fn helper() {}\n')
+            for tag, name, count in [('import', 'main~12345$helper', 2), ('entry', 'helper', 3), ('public', 'main~12345.helper', 4)]:
+                maps = root / 'raw/maps' / tag
+                dumps = root / 'raw/dumps' / tag
+                maps.mkdir(parents=True)
+                dumps.mkdir(parents=True)
+                (maps / 'map.covmap').write_text(f'0 {root}/src/main.ta:0 {name}\n')
+                (dumps / 'run.cov').write_text(f'0 {count}\n')
+            rows = report.collect(root, root / 'raw')['rows']
+            self.assertEqual(rows, {('src/main.ta', 0, 'helper'): 9})
+
     def test_missing_dump_is_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
