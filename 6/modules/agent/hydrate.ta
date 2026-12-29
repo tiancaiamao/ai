@@ -170,19 +170,17 @@ fn top_level_calls_go(items, decoded_blocks, acc) {
         has_block_id(list.map(synth_block, acc), id) {
         top_level_calls_go(rest, decoded_blocks, acc)
       } else {
-        match json.try_parse(args_json) {
-          result.Err(_) -> bad("toolCall argumentsJson must be an object")
-          result.Ok(args) -> if !(json.is_object(args)) {
-            bad("toolCall argumentsJson must be an object")
-          } else {
-            let block = json.JObj(dict.str_from_list([
-              dict.Entry("arguments", args), dict.Entry("id", jstr(id)),
-              dict.Entry("name", jstr(name)), dict.Entry("type", jstr("toolCall"))
-            ]))
-            let call = llm.ToolCall(id, name, args_json)
-            top_level_calls_go(rest, decoded_blocks, cons(SynthCall(block, call), acc))
-          }
+        // 与 WAL 写入一致：无效或非对象参数保留调用 ID，参数规范化为空对象。
+        let args = match json.try_parse(args_json) {
+          result.Ok(v) -> if json.is_object(v) { v } else { json.JObj(dict.str_new()) }
+          result.Err(_) -> json.JObj(dict.str_new())
         }
+        let block = json.JObj(dict.str_from_list([
+          dict.Entry("arguments", args), dict.Entry("id", jstr(id)),
+          dict.Entry("name", jstr(name)), dict.Entry("type", jstr("toolCall"))
+        ]))
+        let call = llm.ToolCall(id, name, json.write(args))
+        top_level_calls_go(rest, decoded_blocks, cons(SynthCall(block, call), acc))
       }
     }
   }

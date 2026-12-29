@@ -375,6 +375,9 @@ pub fn decode_message(m) {
 
 fn finish_message(fields, m) {
   let metadata = json.object_get(m, "metadata")
+  // 旧自动压缩快照使用语义 payload 的 meta 字段；显式 metadata 优先。
+  let legacy = json.object_get(m, "meta")
+  let metadata = if absent(metadata) && json.is_object(legacy) { legacy } else { metadata }
   if absent(metadata) {
     result.Ok(obj(fields))
   } else if json.is_object(metadata) {
