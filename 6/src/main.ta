@@ -1689,8 +1689,11 @@ fn real_watch(args) {
                 if str.length(addr) == 0 {
                   fail_with(1, str.concat("bad id file: ", fpath))
                 } else {
-                  let pid = client.watch(addr, from, flags.bool(f, "follow"),
-                    timeout_text, cdep)
+                  // #596：legacy ctl 面同样消费 --pretty/--summary（渲染器共用，
+                  // 见 modules/ctl/render）。
+                  let pid = client.watch_render(addr, from, flags.bool(f, "follow"),
+                    timeout_text, cdep,
+                    flags.bool(f, "pretty"), flags.bool(f, "summary"))
                   let _ = transport.register(t, addr, pid)
                   finish_watch(pid, deadline, timeout_text, cdep, t, "", -1)
                 }

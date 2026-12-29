@@ -2,6 +2,7 @@
 //  waits 全部经 harness.wait_*；fake peer / fake deps 不碰真实网络（只有超时向量用真实 UDS）。
 
 import "ai6:modules/acp/client" as acpclient
+import "ai6:modules/ctl/render" as render
 import "ai6:modules/acp/protocol" as acp
 import "ai6:modules/agent/types" as types
 import "ai6:modules/ctl/client" as ctlclient
@@ -977,16 +978,16 @@ fn case_render_pretty(path) {
   let out = spawn(fn { out_rec(nil) })
   let d = fake_deps(out)
   let line_of = fn(update) { acp.frame(acp.update_notification("sid", update)) }
-  let r0 = acpclient.render_new(true, false)
-  let r1 = acpclient.render_step(d, r0, line_of(acp.user_chunk("hi")))
-  let r2 = acpclient.render_step(d, r1, line_of(acp.agent_chunk("hello")))
-  let r3 = acpclient.render_step(d, r2, line_of(acp.agent_chunk(" world")))
-  let r4 = acpclient.render_step(d, r3, line_of(acp.tool_call("c1", "read", "read",
+  let r0 = render.render_new(true, false)
+  let r1 = render.render_step(d, r0, line_of(acp.user_chunk("hi")))
+  let r2 = render.render_step(d, r1, line_of(acp.agent_chunk("hello")))
+  let r3 = render.render_step(d, r2, line_of(acp.agent_chunk(" world")))
+  let r4 = render.render_step(d, r3, line_of(acp.tool_call("c1", "read", "read",
     obj([dict.Entry("path", json.JStr("a.ta"))]))))
-  let r5 = acpclient.render_step(d, r4,
+  let r5 = render.render_step(d, r4,
     line_of(acp.tool_call_update("c1", "read", "completed", "done")))
-  let r6 = acpclient.render_step(d, r5, line_of(acp.turn_end_update(true, "")))
-  let _ = acpclient.render_end(d, r6)
+  let r6 = render.render_step(d, r5, line_of(acp.turn_end_update(true, "")))
+  let _ = render.render_end(d, r6)
   let lines = fetch_out(out)
   harness.expect_list_str("pretty 渲染行", lines,
     ["user: hi", "hello world", "", "  tool: read start (path=a.ta)",
@@ -1000,23 +1001,23 @@ fn case_render_summary(path) {
   let out = spawn(fn { out_rec(nil) })
   let d = fake_deps(out)
   let line_of = fn(update) { acp.frame(acp.update_notification("sid", update)) }
-  let r0 = acpclient.render_new(false, true)
-  let r1 = acpclient.render_step(d, r0, line_of(acp.agent_chunk("replay")))
-  let r2 = acpclient.render_commit(r1)
-  let r3 = acpclient.render_step(d, r2, line_of(acp.agent_chunk("live")))
-  let r4 = acpclient.render_step(d, r3, line_of(acp.turn_end_update(true, "")))
-  let _ = acpclient.render_end(d, r4)
+  let r0 = render.render_new(false, true)
+  let r1 = render.render_step(d, r0, line_of(acp.agent_chunk("replay")))
+  let r2 = render.render_commit(r1)
+  let r3 = render.render_step(d, r2, line_of(acp.agent_chunk("live")))
+  let r4 = render.render_step(d, r3, line_of(acp.turn_end_update(true, "")))
+  let _ = render.render_end(d, r4)
     let lines = fetch_out(out)
   harness.expect_list_str("summary 只吐最终文本", lines, ["live"])
   // 未 ended（--timeout 到期）：打本轮正在收的文本（原版 current），不得打上一轮
   // 已 committed 的陈旧文本（原版 last）。旧实现 last-first，此断言会红。
   let out2 = spawn(fn { out_rec(nil) })
   let d2 = fake_deps(out2)
-  let s0 = acpclient.render_new(false, true)
-  let s1 = acpclient.render_step(d2, s0, line_of(acp.agent_chunk("stale")))
-  let s2 = acpclient.render_commit(s1)
-  let s3 = acpclient.render_step(d2, s2, line_of(acp.agent_chunk("fresh")))
-  let _ = acpclient.render_end(d2, s3)
+  let s0 = render.render_new(false, true)
+  let s1 = render.render_step(d2, s0, line_of(acp.agent_chunk("stale")))
+  let s2 = render.render_commit(s1)
+  let s3 = render.render_step(d2, s2, line_of(acp.agent_chunk("fresh")))
+  let _ = render.render_end(d2, s3)
   harness.expect_list_str("summary 超时收尾取本轮文本", fetch_out(out2), ["fresh"])
 }
 
@@ -1027,11 +1028,11 @@ fn case_render_turn_error(path) {
   let out = spawn(fn { out_rec(nil) })
   let d = fake_deps(out)
   let line_of = fn(update) { acp.frame(acp.update_notification("sid", update)) }
-  let r0 = acpclient.render_new(true, false)
-  let r1 = acpclient.render_step(d, r0, line_of(acp.thought_chunk("thinking...")))
-  let r2 = acpclient.render_step(d, r1, line_of(acp.agent_chunk("answer")))
-  let r3 = acpclient.render_step(d, r2, line_of(acp.turn_end_update(false, "boom")))
-  let _ = acpclient.render_end(d, r3)
+  let r0 = render.render_new(true, false)
+  let r1 = render.render_step(d, r0, line_of(acp.thought_chunk("thinking...")))
+  let r2 = render.render_step(d, r1, line_of(acp.agent_chunk("answer")))
+  let r3 = render.render_step(d, r2, line_of(acp.turn_end_update(false, "boom")))
+  let _ = render.render_end(d, r3)
   let lines = fetch_out(out)
   harness.expect_list_str("失败 turn 渲染", lines,
     ["thinking...", "", "answer", "ai: turn ended with error: boom"])
