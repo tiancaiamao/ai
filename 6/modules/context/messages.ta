@@ -83,23 +83,29 @@ pub fn hint_message(text) {
     str.concat(text, "</agent:hint>"))), nil), true)
 }
 
-// canary_value: 从消息正文读回期望值（唯一真源是消息，不是内存）。
+// TA 内存消息不带 metadata。只识别种植时的完整 user 文本，不能把
+// 包含例子的工具结果（或普通对话）当成内部消息移除。
 pub fn canary_value(m) {
-  let text = message_text(m)
-  let start = str.index_of(text, CANARY_HEAD)
-  if start < 0 {
-    ""
-  } else {
-    let from = start + str.length(CANARY_HEAD)
-    let tail = str.substr(text, from, str.length(text) - from)
-    let end = str.index_of(tail, "\"/>")
-    if end < 0 { "" } else { str.substr(tail, 0, end) }
+  match m {
+    types.Message("user", [types.Text(text)], true) -> {
+      let value = after_prefix(CANARY_HEAD, text)
+      if str.length(value) == 15 && str.substr(value, 12, 3) == "\"/>" {
+        let hex = str.substr(value, 0, 12)
+        if is_lower_hex(hex, 0) { hex } else { "" }
+      } else { "" }
+    }
+    _ -> ""
   }
+}
+
+fn is_lower_hex(s, i) {
+  i == str.length(s) ||
+    (str.index_of("0123456789abcdef", str.substr(s, i, 1)) >= 0 && is_lower_hex(s, i + 1))
 }
 
 pub fn kind(m) {
   let text = message_text(m)
-  if str.index_of(text, CANARY_HEAD) >= 0 {
+  if is_canary(m) {
     "canary"
   } else if str.index_of(text, HINT_HEAD) >= 0 {
     "compaction_hint"
@@ -116,7 +122,7 @@ pub fn agent_only(m) {
   k == "canary" || k == "compaction_hint"
 }
 
-pub fn is_canary(m) { kind(m) == "canary" }
+pub fn is_canary(m) { canary_value(m) != "" }
 pub fn is_hint(m) { kind(m) == "compaction_hint" }
 
 pub fn without_canaries(messages) {

@@ -644,11 +644,26 @@ fn w6_full_flow() {
   let fc = fake.new(nil, cons(result.Ok("SUMMARY-SHAPED"), nil))
   let deps = compact.with_shape(fake.deps(fc, w6_big_cfg(), "SYS-SHAPE", nil, 10000), w6_shape())
   let old = compact.make_canary("old-seed")
-  let msgs = list.append(w6_messages(60, "ABCD"), cons(compact.canary_message(old), nil))
+  let marker = compact.canary_message(old)
+  let example = message_text(marker)
+  let toolCall = types.Message("assistant:read-1", [types.ToolCall("read", "{}")], true)
+  let toolResult = types.Message("toolResult:read-1", [types.Text(str.concat("file example: ", example))], true)
+  let quoted = types.Message("user", [types.Text(str.concat(example, " is an example"))], true)
+  let malformed = types.Message("user", [types.Text("<agent:canary value=\"invalid\"/>")], true)
+  let msgs = list.append(w6_messages(60, "ABCD"), [marker, toolCall, toolResult, quoted, malformed])
   let r = compact.compact(msgs, deps)
   let out = w6_result_messages(r)
   let noteText = str.join(list.map(message_text, summary_messages(out)), "\n")
   w6_str("full kind", w6_kind(r), "success") +
+    w6_int("canary keeps visible call", list.length(list.filter(fn(m) {
+      ctx_messages.visible(m) && ctx_messages.tool_call_id(m) == "read-1"
+    }, out)), 1) +
+    w6_str("canary keeps paired tool output verbatim", str.join(list.map(message_text, list.filter(fn(m) {
+      ctx_messages.visible(m) && ctx_messages.tool_result_id(m) == "read-1"
+    }, out)), ""), message_text(toolResult)) +
+    w6_bool("canary keeps quoted user text", list.member(message_text(quoted), list.map(message_text, out)), true) +
+    w6_bool("canary keeps malformed user marker", list.member(message_text(malformed), list.map(message_text, out)), true) +
+    w6_str("canary lookup ignores examples", compact.find_canary(msgs), compact.canary_value(old)) +
     w6_int("old canary removed", list.length(list.filter(ctx_messages.is_canary, out)), 1) +
     w6_str("canary replanted", compact.find_canary(out),
       compact.canary_value(compact.make_canary("seed-1"))) +

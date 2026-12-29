@@ -3633,3 +3633,8 @@ prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace �
 | `llm/sse/codex-responses` | 原源码 | `pkg/llm/openai_responses.go:responsesParser.handle` | `drop:ts` | `tests/vectors/llm/sse/codex-responses.json` | Responses 文本、工具调用和终止事件。 |
 
 | `llm/transport/codex-path` | 原源码 | `pkg/llm/codex_request.go:responsesEndpoint` | `trim:trailing` | `tests/vectors/llm/transport/codex-path.json` | Codex Responses 端点。 |
+
+- `llm/transport/response-failed` — 规格推导：Responses `response.failed` 是终态错误，保留服务端消息，不因 EOF 重试。
+- `context/W6-F1` — 规格推导：压缩 canary 清理只能移除内部标记，不得删除引用标记的普通消息。
+- `llm/codex-damaged-history` — 实测 run `a1798524782273-58147-1`：Codex 拒绝无对应调用的工具结果；无配对项以标注文本保留。
+- `llm/sse-remote-error` — 实测 run `a1798524782273-58147-1` 的重发响应及 Responses `response.failed`：错误帧为终态并传递消息。

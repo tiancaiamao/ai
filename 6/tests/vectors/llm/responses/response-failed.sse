@@ -1,0 +1,2 @@
+data: {"type":"response.failed","response":{"status":"failed","error":{"code":"invalid_request_error","message":"No tool call found for output"}}}
+
