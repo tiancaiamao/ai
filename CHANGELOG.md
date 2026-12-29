@@ -3,8 +3,11 @@
 ## Unreleased
 
 - `watch --pretty/--summary` now renders on the legacy ctl face too (issue #596): the renderer moved from `modules/acp/client.ta` to a shared `modules/ctl/render.ta`, and the ctl watch client reshapes ctl update events into ACP session/update frames (tracking tool id → name for `tool: <name> done` lines). On hosts where the ACP socket is unavailable, `ai watch --follow --pretty` no longer dumps raw ctl frames.
+- Fix a lost-prompt deadlock: `session_actor.visible_messages` used a bare `recv()` (any-message pop + `_ -> nil`), so a prompt enqueued concurrently with a turn-boundary store lookup — the exact window a steer/cancel creates, when the server launches the next prompt while the agent drains the steered turn — could be silently consumed and never processed, leaving the ACP server's busy flag stuck true so every later prompt hung. It now uses the W16-tagged selective receive; regression test drives the race deterministically.
 - `send --wait` no longer mistakes a busy-steer cancellation for its own completion: the `TurnEnd(cancelled)` emitted by the interrupted in-flight turn is ignored (text deltas from the dead turn are discarded), and the client keeps waiting for the steered turn's `TurnEnd`, bounded by `--timeout`. The busy-steer prompt ack now carries `steered: true`, and non-wait `ai send` prints `message sent to run <id> (steered: interrupted the in-flight turn)`. (#556)
 - Discover session worktree roots without spawning Git, and initialize `watch` as a lightweight control client without loading agent configuration.
+- Emit the contract-mandated `user_message_chunk` echo before the `/compact` handler (O10; the server slash branch skipped it, leaving clients with zero feedback during synchronous compaction), and keep failed slash command text single-prefixed (`/<name> failed: ...`) instead of stacking a second `compact failed: ...` layer from `manual_compact_reply`.
+- Make non-`--wait` `ai send` write the slash `session/prompt` exactly once: the P1-1 short reply window re-armed the read pump but re-sent frames `send_start` had already written, so the server ran the command twice and every attached TUI/watch client rendered two copies of slash replies such as `/session` and `/model`.
 
 ### TinyActor-only main
 

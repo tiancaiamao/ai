@@ -811,12 +811,13 @@ fn auth_files(home) {
 // ACP 模型切换时 llm_stream 从 holder 读当前 provider 的 key。
 type ApiKeyGet { ApiKeyGet(reply : Pid) }
 type ApiKeySet { ApiKeySet(value : String) }
+type ApiKeyValue { ApiKeyValue(key : String) }
 pub type SetAgentModel { SetAgentModel(model : config.Model, key : String) }
 
 fn api_key_loop(key) {
   receive {
     ApiKeyGet(reply) -> {
-      let _ = send(reply, key)
+      let _ = send(reply, ApiKeyValue(key))
       api_key_loop(key)
     }
     ApiKeySet(value) -> api_key_loop(value)
@@ -826,9 +827,11 @@ fn api_key_loop(key) {
 pub fn api_key_holder_new(key) { spawn(fn { api_key_loop(key) }) }
 
 
+// W16 同款：裸 recv() 会把调用方邮箱里已排队的外来消息当头弹掉，回应必须
+// 带标签 + 选择性 receive。
 fn api_key_get(holder) {
   let _ = send(holder, ApiKeyGet(self()))
-  match recv() { key -> key }
+  receive { ApiKeyValue(key) -> key }
 }
 
 fn api_key_set(holder, key) {
@@ -1259,12 +1262,13 @@ fn timer_loop(records) {
 
 type MapGet { MapGet(key : String, reply : Pid) }
 type MapPut { MapPut(key : String, value : String) }
+type SocketId { SocketId(sid : String) }
 fn sockmap_loop(m) {
   receive {
     MapGet(key, reply) -> {
       match dict.get(m, key) {
-        option.Some(v) -> send(reply, v)
-        option.None -> send(reply, "")
+        option.Some(v) -> send(reply, SocketId(v))
+        option.None -> send(reply, SocketId(""))
       }
       sockmap_loop(m)
     }
@@ -1273,7 +1277,7 @@ fn sockmap_loop(m) {
 }
 fn socket_for(actor, key) {
   let _ = send(actor, MapGet(key, self()))
-  match recv() { sid -> sid }
+  receive { SocketId(sid) -> sid }
 }
 
 pub type SetServer { SetServer(pid : Pid) }
@@ -1694,7 +1698,10 @@ pub fn manual_compact_reply(res) {
         result.Ok(str.concat("compaction done: ",
           str.concat(str.from_int(before), str.concat(" -> ",
             str.concat(str.from_int(after), " tokens")))))
-      } else { result.Err(str.concat("compact failed: ", kind)) }
+      } else {
+        // 错误文案不带 "compact failed: " 前缀：run_effect 统一包
+        // `/compact failed: …`，这里再包会叠成两层（I-4 单行人类可读）。
+        result.Err(kind) }
   }
 }
 
@@ -3071,14 +3078,16 @@ fn cmd_not_impl(_) { result.Err("command not implemented") }
 type CmdStateGet { CmdStateGet(reply : Pid) }
 type CmdStateSet { CmdStateSet(key : String, value : String) }
 type CmdStateReplace { CmdStateReplace(d : dict.Dict) }
+type CmdStateValue { CmdStateValue(d : dict.Dict) }
 type CmdModelGet { CmdModelGet(reply : Pid) }
 type CmdModelSet { CmdModelSet(model : config.Model) }
+type ModelValue { ModelValue(model : config.Model) }
 type CmdSidSet { CmdSidSet(value : String) }
 
 fn cmd_state_loop(d) {
   receive {
     CmdStateGet(reply) -> {
-      let _ = send(reply, d)
+      let _ = send(reply, CmdStateValue(d))
       cmd_state_loop(d)
     }
     CmdStateSet(key, value) -> cmd_state_loop(dict.insert(d, key, json.JStr(value)))
@@ -3086,10 +3095,12 @@ fn cmd_state_loop(d) {
   }
 }
 
+// W16 同款：/context 的 read_stats 在回合中跑，裸 recv() 在忙着的调用方
+// 邮箱里会弹到外来消息，回应带标签 + 选择性 receive。
 fn cmd_state_get(actor, key, default) {
   let _ = send(actor, CmdStateGet(self()))
-  match recv() {
-    d -> match dict.get(d, key) {
+  receive { CmdStateValue(d) ->
+    match dict.get(d, key) {
       option.Some(v) -> if json.is_string(v) { json.string_value(v) } else { default }
       option.None -> default
     }
@@ -3098,7 +3109,7 @@ fn cmd_state_get(actor, key, default) {
 
 fn cmd_state_snapshot(actor) {
   let _ = send(actor, CmdStateGet(self()))
-  match recv() { d -> d }
+  receive { CmdStateValue(d) -> d }
 }
 
 fn cmd_state_replace(actor, d) {
@@ -3173,7 +3184,7 @@ fn trace_spawn(emit, pid, role) {
 fn cmd_model_loop(model) {
   receive {
     CmdModelGet(reply) -> {
-      let _ = send(reply, model)
+      let _ = send(reply, ModelValue(model))
       cmd_model_loop(model)
     }
     CmdModelSet(next) -> cmd_model_loop(next)
@@ -3183,9 +3194,12 @@ fn cmd_model_loop(model) {
 // 测试/装配入口：构造持有当前模型的 model actor，供 command_deps 向量直接驱动。
 pub fn model_box_new(model) { spawn(fn { cmd_model_loop(model) }) }
 
+// W16 同款：裸 recv() 弹到邮箱头的旧消息时，单臂 match 不中会静默得 nil——
+// /context 的 window 就这样变 nil，render_context 里 X/nil=inf、inf%10 直接
+// crash:arithtype。回应带标签 + 选择性 receive，跳过不相关消息。
 fn cmd_model_get(actor) {
   let _ = send(actor, CmdModelGet(self()))
-  match recv() { m -> m }
+  receive { ModelValue(m) -> m }
 }
 
 fn cmd_model_set(actor, model) {

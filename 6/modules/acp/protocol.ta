@@ -702,7 +702,11 @@ pub fn slash_messages(id, session_id, name, outcome) {
         [update_notification(session_id, agent_chunk(text))]
       }, [result_message(id, command_ok_result(result))])
     CommandFail(reason) -> {
-      let shown = str.concat("/", str.concat(name, str.concat(" failed: ", reason)))
+      // 前缀唯一归属本层；run_effect（commands.run 效应分支）等上游可能已带
+      // `/<name> failed: `，重复包裹会叠成 `/compact failed: /compact failed: …`。
+      let prefix = str.concat("/", str.concat(name, " failed: "))
+      let shown = if starts_with(reason, prefix) { reason }
+        else { str.concat(prefix, reason) }
       [update_notification(session_id, agent_chunk(shown)),
        error_message(id, ErrorObj(ERR_INVALID_PARAMS, shown))]
     }

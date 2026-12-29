@@ -1316,6 +1316,38 @@ fn jso(fields) { json.JObj(dict.str_from_list(fields)) }
 
 fn test_ts() { "2026-11-21T00:00:00Z" }
 
+// ForeignPrompt: a mailbox marker standing in for any unrelated message that
+// may be queued in the caller's mailbox while it asks the store for the
+// visible view. In the real race this slot is an agent_loop EnqueueTo from a
+// concurrent prompt launch (non-pub type, so the test models it locally).
+type ForeignPrompt { ForeignPrompt(text : String) }
+
+// Regression (W16 同款 hazard in session actor): visible_messages must use a
+// selective receive. The old bare recv() popped whatever sat at the mailbox
+// head — when a concurrently-enqueued prompt (EnqueueTo) preceded the store's
+// VisibleReply, the prompt was silently dropped by `_ -> nil` and never
+// processed; the ACP server's busy flag then stayed true forever, hanging
+// every later prompt (reported as "cancel then new prompt hangs").
+fn run_visible_messages_mailbox_integrity() {
+  let sid = "s-visible-recv"
+  let home = "/home/visible-recv"
+  let root = "/repo/main"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let id_pid = spawn(fn { id_loop("vr-", 1) })
+  let store = actor.new(make_deps(home, root, sid, test_ts(), ff, id_pid))
+  let _ = actor.append_message(store, msg_input("visible-1"))
+  // Queue the foreign message BEFORE the store round trip, so it sits ahead
+  // of VisibleReply — exactly the wedge ordering.
+  let _ = send(self(), ForeignPrompt("racing prompt"))
+  let msgs = actor.visible_messages(store)
+  receive {
+    ForeignPrompt(text) -> {
+      inline_int("visible-recv", "visible messages returned", list.length(msgs), 1) +
+        inline_str("visible-recv", "foreign message preserved", text, "racing prompt")
+    }
+  }
+}
+
 fn test_header(id) {
   match format.encode_header(jso([
     dict.Entry("cwd", json.JStr("/repo/main")),
@@ -2080,6 +2112,7 @@ fn run_task_delivery_adapter() {
 
 fn main() {
   let failures =
+    run_visible_messages_mailbox_integrity() +
     run_task_delivery_adapter() +
     run_task_delivery_proof() +
     run_vector("tests/vectors/session/wal/interrupted-tool-batch.json", run_interrupted_batch) +

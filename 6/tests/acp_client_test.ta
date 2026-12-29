@@ -740,6 +740,14 @@ fn case_send_slash_reply(path) {
     let done = harness.wait_call(str.concat(name, " done"), 3000, "pid", "<none>",
       false, fn() { wait_send_actor(pid, time.monotonic_ms() + 2000) })
     let r = ctlsend.result(pid)
+    // 双发回归（#595）：非 --wait slash 的帧只由 send_start 同步写一次，
+    // send_loop 的 AcpStart 分支不得重写（重写会让服务端把命令跑两次，
+    // 每个 attach 的 TUI/watch 各广播两份 agent_message_chunk）。
+    let _ = send(peer, SilentFetch(self()))
+    let frames = receive { SilentWrites(ws) -> ws }
+    let prompt_writes = list.foldl(fn(n, f) {
+      if str.index_of(f, "session/prompt") >= 0 { n + 1 } else { n }
+    }, 0, frames)
     let lines = harness.value(harness.wait_call(str.concat(name, " output"), 1000,
       "out", "<none>", nil, fn() { fetch_out(out) }))
     let want = if reply == "ok" {
@@ -760,6 +768,8 @@ fn case_send_slash_reply(path) {
     harness.expect_str(str.concat(name, " reason"), ctlsend.result_reason(r),
       want_reason) +
     harness.expect_list_str(str.concat(name, " stdout"), lines, want) +
+    harness.expect_int(str.concat(name, " prompt frames written"), prompt_writes,
+      ji(expect, "prompt_frames", 1)) +
     harness.expect_int(str.concat(name, " ack count"), count_line(lines, ack_line),
       if reply == "error" { 0 } else { ji(expect, "ack_count", 1) })
   }, 0, arr_of(input, "cases"))

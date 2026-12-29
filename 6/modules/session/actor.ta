@@ -910,10 +910,12 @@ pub fn visible_messages(store) {
   match store {
     Store(pid) -> {
       let _ = send(pid, VisibleMsg(self()))
-      match recv() {
-        VisibleReply(msgs) -> msgs
-        _ -> nil
-      }
+      // W16 同款：选择性 receive。裸 recv() 会把调用方邮箱里已排队的外来消息
+      // 当头弹掉——agent_loop.outer_start_locked 在每个 turn 边界经
+      // runtime_state_lookup 走到这里，并发 enqueue 的 EnqueueTo 一旦排在
+      // store 回执之前就被 `_ -> nil` 静默吞掉，prompt 从此无人处理
+      // （busy 永久 true，表现为 cancel/steer 后新 prompt 挂起）。
+      receive { VisibleReply(msgs) -> msgs }
     }
   }
 }
