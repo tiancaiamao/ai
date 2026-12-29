@@ -7,6 +7,10 @@ import "ai6:modules/session/catalog" as catalog
 import "ai6:modules/session/format" as format
 import "ai6:src/task_delivery" as delivery
 import "ai6:modules/agent/types" as agent_types
+import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/llm/providers" as providers
+import "ai6:modules/llm/types" as llm_types
+import "ai6:modules/config" as config
 
 import "ai6:tests/fake_session" as fake_session
 import "ai6:tests/harness" as harness
@@ -650,6 +654,41 @@ fn check_compact_snapshot_kept() {
       str.join(resTexts, "\n"), str.join(want, "\n")) +
     inline_bool("compact-kept", "old history does not resurrect",
       str.index_of(str.join(resTexts, "\n"), "old-1") < 0, true)
+}
+
+// 压缩快照的旧语义形状含顶层 toolCalls，重新水合后必须配对 Responses 输出。
+fn check_compact_snapshot_toolcalls() {
+  let home = "/home/compact-calls"
+  let root = "/repo/main"
+  let sid = "s-compact-calls"
+  let ff = fake_session.new_fs(dict.str_new(), nil)
+  let store = lazy_store(home, root, sid, ff, "calls-")
+  let kept = [
+    msg_obj("user", "[Previous conversation summary]\n\nS"),
+    json.parse("{\"role\":\"assistant\",\"content\":[],\"toolCalls\":[{\"id\":\"call-1\",\"name\":\"read\",\"argumentsJson\":\"{\\\"path\\\":\\\"demo\\\"}\"}]}"),
+    json.parse("{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"result\"}],\"toolCallId\":\"call-1\"}")
+  ]
+  let _ = actor.append_compaction(store, "S", json.JArr(kept), json.JArr(nil), 100)
+  let resumed = lazy_store(home, root, sid, ff, "calls-res-")
+  let state = actor.context_state(resumed)
+  match hydrate.decode_history(state) {
+    result.Err(_) -> inline_bool("compact-calls", "hydrate", false, true)
+    result.Ok(hs) -> {
+      let model = config.Model(id: "test", provider: "test", baseUrl: "", api: "openai-codex-responses",
+        contextWindow: 1000, maxTokens: 100, reasoning: false, input: nil, name: "test")
+      let req = llm_types.LLMRequest(model: model, system: "", messages: hydrate.llm_messages(hs),
+        tools: nil, thinking: "off", sessionId: sid)
+      let body = json.parse(providers.encode_request("openai-codex-responses", req))
+      let items = arr_of(body, "input")
+      let calls = list.filter(fn(x) { js(x, "type", "") == "function_call" }, items)
+      let outputs = list.filter(fn(x) { js(x, "type", "") == "function_call_output" }, items)
+      inline_int("compact-calls", "call count", list.length(calls), 1) +
+        inline_int("compact-calls", "output count", list.length(outputs), 1) +
+        inline_str("compact-calls", "call id", str.join(list.map(fn(x) { js(x, "call_id", "") }, calls), ","), "call-1") +
+        inline_str("compact-calls", "output id", str.join(list.map(fn(x) { js(x, "call_id", "") }, outputs), ","), "call-1") +
+        inline_str("compact-calls", "arguments", str.join(list.map(fn(x) { js(x, "arguments", "") }, calls), ","), "{\"path\":\"demo\"}")
+    }
+  }
 }
 
 // 旧版 ta（#530 之前）的压缩快照写的是「压缩前的可见消息」，首条不是摘要。
@@ -2137,7 +2176,7 @@ fn main() {
     run_vector("tests/vectors/session/wal/bad-timestamp-warn.json", run_unknown_block) +
     run_vector("tests/vectors/session/runtime-state-kind.json", run_append_order) +
     check_write_failure() + check_too_large() +
-                                check_compact() + check_compact_snapshot_kept() +
+                                check_compact() + check_compact_snapshot_kept() + check_compact_snapshot_toolcalls() +
     check_legacy_snapshot() +
     check_archive_paging() +
     check_archive_f2_shape() + check_archive_f2_cap() + check_meta() +
