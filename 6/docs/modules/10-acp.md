@@ -49,6 +49,8 @@ fn handle_line(conn: AcpConn, rt: AcpRuntime, line: String) -> Unit
 
 不变量：每个带 `id` 的 request 至多一个响应；notification（无 `id`）永不产生响应；所有写出必须经 `write_line`，不拼接裸 stdout。
 
+模型 catalog 的选项和当前值均使用 `provider/id`，包含实际活动模型；旧客户端裸 ID 仅在唯一匹配时接受，歧义时拒绝。切换响应返回规范全名，三种 catalog 拼写一致。见 `acp/model-qualified-catalog`。
+
 ## 4. 状态归属与并发
 
 - stdio 与 Unix socket 各有 ACP server actor；每个 actor 独占当前 `sessionId`、活动 prompt 的 request ID 与延迟 follow-up 队列。Unix Hub 按连接路由响应。

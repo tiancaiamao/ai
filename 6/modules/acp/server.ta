@@ -360,6 +360,23 @@ fn handle_cancel(rt, state, source, params) {
   }
 }
 
+fn model_selection(specs, value) {
+  let exact = list.filter(fn(spec) { match spec { protocol.ModelSpec(v, _, _) -> v == value } }, specs)
+  if list.length(exact) == 1 { option.Some(value) } else {
+    let matches = list.filter(fn(spec) {
+      match spec {
+        protocol.ModelSpec(v, _, _) -> {
+          let slash = str.index_of(v, "/")
+          slash >= 0 && str.substr(v, slash + 1, str.length(v) - slash - 1) == value
+        }
+      }
+    }, specs)
+    if list.length(matches) == 1 {
+      match list.nth(matches, 0) { protocol.ModelSpec(v, _, _) -> option.Some(v) }
+    } else { option.None }
+  }
+}
+
 fn handle_config(rt, conn, state, env) {
   let id = protocol.envelope_id(env)
   let params = protocol.envelope_params(env)
@@ -372,20 +389,15 @@ fn handle_config(rt, conn, state, env) {
     option.Some(sel) -> match sel {
       protocol.ConfigSelection(option_id, value) -> {
         let specs = rt_models(rt)
-        let allowed = list.foldl(fn(ok, spec) {
-          match spec {
-            protocol.ModelSpec(model, _, _) -> ok || option_id == "model" && model == value
+        let selected = if option_id == "model" { model_selection(specs, value) } else { option.None }
+        match selected {
+          option.None -> write_error(conn, id, protocol.unknown_config_error(option_id))
+          option.Some(qualified) -> {
+            let current = rt_set_model(rt, option_id, qualified)
+            write_result(conn, id, protocol.set_config_result(protocol.catalog(current, specs)))
           }
-        }, false, specs)
-        if allowed == false {
-          write_error(conn, id, protocol.unknown_config_error(option_id))
-          state
-        } else {
-          let current = rt_set_model(rt, option_id, value)
-          write_result(conn, id, protocol.set_config_result(
-            protocol.catalog(current, specs)))
-          state
         }
+        state
       }
     }
   }

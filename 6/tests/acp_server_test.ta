@@ -246,7 +246,9 @@ fn fixture() { fixture_with("steer") }
 
 fn fixture_with(busy_mode) { fixture_routed(busy_mode, false) }
 
-fn fixture_routed(busy_mode, bound) {
+fn fixture_routed(busy_mode, bound) { fixture_models(busy_mode, bound, false) }
+
+fn fixture_models(busy_mode, bound, qualified) {
   let rec = spawn(fn { recorder(nil, nil, option.None) })
   let conn = spawn(fn { conn_loop(option.None, nil, false) })
   let read = fn(target) { let _ = send(conn, ReadReq(target)); 0 }
@@ -255,7 +257,9 @@ fn fixture_routed(busy_mode, bound) {
     let _ = send(rec, RecordCall("new_session", ""))
     "sess-1"
   }
-  let models = fn() { [acp.ModelSpec("m1", "Model 1", ""), acp.ModelSpec("m2", "Model 2", "")] }
+  let models = fn() { if qualified {
+    [acp.ModelSpec("p1/shared", "shared", "p1"), acp.ModelSpec("p2/shared", "shared", "p2"), acp.ModelSpec("p1/unique", "unique", "p1")]
+  } else { [acp.ModelSpec("m1", "Model 1", ""), acp.ModelSpec("m2", "Model 2", "")] } }
   let commands = fn() { if bound { [acp.Command("help", "Show help"), acp.Command("set", "Set option"), acp.Command("abort", "Abort")] } else { [acp.Command("help", "Show help"), acp.Command("set", "Set option"), acp.Command("compact", "Compact context")] } }
   let has_session = fn(sid) { sid == "sess-1" || sid == "sess-old" }
   let hydrate = fn(sid, _sink) {
@@ -394,6 +398,27 @@ fn lab(id, what) { str.concat(id, str.concat(" (tests/acp_server_test.ta): ", wh
 fn resp_ids(msgs) {
   list.map(fn(m) { jint(m, "id", -1) },
     list.filter(fn(m) { is_response(m) }, msgs))
+}
+
+fn run_qualified_models() {
+  let id = "acp/model-qualified-catalog"
+  let fx = fixture_models("steer", false, true)
+  new_session(fx, 0)
+  let select = fn(n, value) { feed(fx, request(n, "session/set_config_option", json.JObj(dict.str_from_list([
+    dict.Entry("configId", json.JStr("model")), dict.Entry("value", json.JStr(value))
+  ])))) }
+  let _ = select(2, "p2/shared")
+  let a = msgs(fx, 3)
+  let f1 = harness.expect_bool(lab(id, "qualified selects second provider"),
+    current_model(list.nth(a, 2)) == "p2/shared" && list.member("set_model:model=p2/shared", calls_now(fx)), true)
+  let _ = select(3, "shared")
+  let b = msgs(fx, 4)
+  let f2 = harness.expect_int(lab(id, "ambiguous id rejected"), err_code(list.nth(b, 3)), -32602)
+  let _ = select(4, "unique")
+  let c = msgs(fx, 5)
+  let f3 = harness.expect_bool(lab(id, "unique legacy id normalized"),
+    current_model(list.nth(c, 4)) == "p1/unique" && list.member("set_model:model=p1/unique", calls_now(fx)), true)
+  f1 + f2 + f3
 }
 
 fn run_methods() {
@@ -918,7 +943,7 @@ fn run_wake_negotiation() {
 }
 
 pub fn run_all() {
-  run_cross_connection_steer() + run_cross_connection_abort() + run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_busy_watch_replay() + run_new_busy() +
+  run_qualified_models() + run_cross_connection_steer() + run_cross_connection_abort() + run_wake_negotiation() + run_wake_isolation() + run_methods() + run_deferred() + run_cancel() + run_abort_turn_end() + run_load() + run_busy_watch_replay() + run_new_busy() +
     run_queue() + run_streaming_behavior() + run_eof() + run_error_visible() +
     run_slash_echo() + run_context_usage_update()
 }

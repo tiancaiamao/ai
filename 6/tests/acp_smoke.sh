@@ -209,13 +209,17 @@ with open(stderr_path, 'wb') as err:
         sid = r.get('result', {}).get('sessionId', '')
         check('session/new returns sessionId', bool(sid), r)
         cat = (r.get('result', {}).get('configOptions') or [{}])[0]
-        check('session/new model catalog', [o.get('value') for o in cat.get('options', [])] == ['m1', 'm2'], cat)
+        check('session/new model catalog', [o.get('value') for o in cat.get('options', [])] == ['fake-a/m1', 'fake-b/m2'] and cat.get('currentValue') == 'fake-a/m1', cat)
 
         send({'jsonrpc': '2.0', 'id': 3, 'method': 'session/set_config_option',
-              'params': {'optionId': 'model', 'value': 'm2'}})
+              'params': {'optionId': 'model', 'value': 'fake-b/m2'}})
         r = wait_response(3)
         cat = (r.get('result', {}).get('configOptions') or [{}])[0]
-        check('set_config_option updates catalog', cat.get('currentValue') == 'm2', cat)
+        check('set_config_option updates catalog', cat.get('currentValue') == 'fake-b/m2', cat)
+        send({'jsonrpc': '2.0', 'id': 30, 'method': 'session/new', 'params': {}})
+        r = wait_response(30)
+        cat = (r.get('result', {}).get('configOptions') or [{}])[0]
+        check('session/new retains active model', cat.get('currentValue') == 'fake-b/m2', cat)
 
         mark = len(frames)
         send({'jsonrpc': '2.0', 'id': 4, 'method': 'session/prompt',
@@ -236,7 +240,7 @@ with open(stderr_path, 'wb') as err:
               'params': {'id': 'model', 'model_id': 'm1'}})
         r = wait_response(5)
         cat = (r.get('result', {}).get('configOptions') or [{}])[0]
-        check('alias config/set_option switches back', cat.get('currentValue') == 'm1', cat)
+        check('alias config/set_option switches back', cat.get('currentValue') == 'fake-a/m1', cat)
 
         mark = len(frames)
         send({'jsonrpc': '2.0', 'id': 6, 'method': 'session/prompt',

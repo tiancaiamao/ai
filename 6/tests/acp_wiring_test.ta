@@ -1220,6 +1220,32 @@ fn cfg_with_models() {
 // W13-M 次生：set_config_option 切模型时 with_model 基座必须是 wrapper 活跃 deps
 // （agent_deps_current）。静态基座（装配期 agent_deps_of）使 recompute 派生字段
 // （system/tool_specs/budget）停在 build 默认模型 → 本向量红（system 停在静态值）。
+fn run_qualified_catalog() {
+  let id = "acp/model-qualified-catalog"
+  let cfg = config.Config(
+    config.Model("shared", "p1", "url1", "api", 100, 10, false, nil, ""),
+    "low", config.Compactor(0, 0, 0, 0, "", 0, false),
+    config.Concurrency(5, 60), config.ToolOutput(1000), config.Log("", ""), [
+      config.Model("shared", "p1", "url1", "api", 100, 10, false, nil, ""),
+      config.Model("shared", "p2", "url2", "api", 200, 20, false, nil, "")
+    ], nil, config.Role("", "", "", dict.str_new(), nil, nil, ""), "", "", nil)
+  let ff = fake_agent.new(json.JObj(dict.str_new()))
+  let adeps = fake_agent.deps(ff, json.JObj(dict.str_new()))
+  let wrapper = start_wrapper(adeps)
+  let rd = deps.RealDeps(nil, nil, wrapper, nil, nil, "", adeps, cfg, nil, "", nil, nil)
+  let rt = main.acp_runtime(rd, self())
+  let models = match rt { acp_server.Runtime(_, m, _, _, _, _, _, _, _, _, _, _, _) -> m }
+  let _ = send(wrapper, deps.SetAgentModel(config.Model("shared", "p1", "url1", "api", 100, 10, false, nil, ""), ""))
+  let ms = models()
+  let first = match list.nth(ms, 0) { acp.ModelSpec(v, _, _) -> v }
+  let second = match list.nth(ms, 1) { acp.ModelSpec(v, _, _) -> v }
+  let _ = send(wrapper, deps.SetAgentModel(config.Model("shared", "p2", "url2", "api", 200, 20, false, nil, ""), ""))
+  let switched = match list.nth(models(), 0) { acp.ModelSpec(v, _, _) -> v }
+  e_str(id, "first provider catalog", first, "p1/shared") +
+    e_str(id, "second provider catalog", second, "p2/shared") +
+    e_str(id, "active model after switch", switched, "p2/shared")
+}
+
 fn run_model_switch_derived() {
   let path = "tests/vectors/acp/model-switch-derived-deps.json"
   let v = harness.load_vector(path)
@@ -1583,7 +1609,7 @@ fn main() {
     run_sid_actor_reuse() + run_sid_actor_isolation() + run_try_prompt_busy() +
         run_queued_actor_continuity() + run_queued_prompt_sinks() + run_cancel_same_actor() +
     run_steer_sid_isolation() + run_actor_reap() + run_crash_reap() + run_probe_outcomes() +
-        run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
+        run_qualified_catalog() + run_session_load_hydrate() + run_model_switch_reuse() + run_model_switch_derived() +
     run_model_slash_switch_live_deps() + run_sid_cell_steal_guard() +
     run_turn_hydrates_old_session() + run_turn_hydrates_compacted() +
     run_registry_watch() + run_session_watch()

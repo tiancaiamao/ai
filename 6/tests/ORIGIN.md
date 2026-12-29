@@ -1,5 +1,9 @@
 # tests/ORIGIN.md —golden 向量来源与归一化
 
+## ACP 模型身份
+
+`acp/model-qualified-catalog`（规格推导，`docs/design/rpc-protocol.md` §3.4）：同名模型以 provider/id 区分；唯一裸 ID 兼容、歧义拒绝；切换后重新获取 catalog 显示实际活动模型。`tests/acp_server_test.ta` 与 `tests/acp_wiring_test.ta`，无归一化。
+
 ## 压缩快照工具调用
 
 `compact-calls`（规格推导，`docs/design/session-and-resume.md` S5、S12–S13）：`tests/session_test.ta` 使用独立 fake FS 写入包含顶层 `toolCalls` 的压缩快照，重开会话后经水合及 Codex Responses 编码验证调用 ID、参数与工具结果 ID 配对；无归一化。

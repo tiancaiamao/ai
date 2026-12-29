@@ -97,6 +97,7 @@ catalog 是**一个 select 类型的 config option**，不是裸字符串列表�
 ```
 
 - `value` 形如 `provider/id`；当前模型不在 registry 中时追加一条 `description:"active model"` 的 option，保证 host 的选择器里始终有当前值（`pkg/protocol/acp_config.go:36-54`）。
+- 兼容旧客户端的裸模型 ID：仅在 catalog 中恰有一个对应模型时接受，成功响应使用完整 `provider/id`；多个 provider 同名时拒绝，不得按顺序选取。catalog 在新建、加载和切换后均报告实际活动模型。
 - `set_config_option` 的 value 接受扁平与嵌套两种形状；扁平键依次尝试 `value` / `model_id` / `new_value` / `newValue` / `modelId` / `model`（`pkg/protocol/acp_config.go:90-105`）。
 - option id 只认 `model`（大小写不敏感、trim 空白）；其他 id → `-32602`；解析或切换模型失败也回 `-32602`，**不**发任何 update（`pkg/protocol/acp_config.go:68-88`）。
 - 切换成功的 result 是空对象 + catalog 三拼写；**没有** `config_option_update` 通知（P5）。
