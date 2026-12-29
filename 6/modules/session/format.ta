@@ -344,7 +344,7 @@ pub fn decode_message(m) {
                 entry("content", json.JArr(blocks)), entry("role", jstr(role)),
                 entry("timestamp", json.JInt(ts))
               ]
-              let optional = ["api", "provider", "model", "stopReason", "toolCallId",
+              let optional = ["api", "provider", "model", "stopReason", "toolCallId", "toolCalls",
                 "toolName", "isError", "truncated", "truncated_at", "original_size", "entryId"]
               let f1 = pick_into(fields, m, optional)
               let usage = json.object_get(m, "usage")
