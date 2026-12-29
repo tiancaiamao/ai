@@ -12,6 +12,10 @@
 
 会话目录保留常规工作树及 linked worktree 各自的根目录语义，运行期向上查找 `.git`，不启动 Git；特殊 Git 环境变量和非标准布局不保证兼容。控制客户端不为加载 agent 而探测工作区。
 
+## 当前契约：ACP 模型身份
+
+模型 catalog 的 value 与 currentValue 使用 `provider/id`；同名模型不得混淆。兼容唯一匹配的裸 ID，歧义时拒绝；新建和加载时读取实际活动模型。详见 `docs/design/rpc-protocol.md` §3.4。
+
 ## 当前契约：跨连接 steer 与 abort
 
 同一 run 的连接可用 steer 请求取消活动 turn，待其收尾后优先启动新输入；`/abort` 只请求取消，不提交新输入。follow-up 不取消。每个 prompt 保留独立响应槽；ACP `session/cancel` 仍受活动请求的连接归属限制。取消是协作式的，不能回滚副作用，取消 `task_wait` 不会停止其后台任务。

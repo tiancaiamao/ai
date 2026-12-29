@@ -1,5 +1,9 @@
 # tests/ORIGIN.md —golden 向量来源与归一化
 
+## ACP 模型身份
+
+`acp/model-qualified-catalog`（规格推导，`docs/design/rpc-protocol.md` §3.4）：同名模型以 provider/id 区分；唯一裸 ID 兼容、歧义拒绝；切换后重新获取 catalog 显示实际活动模型。`tests/acp_server_test.ta` 与 `tests/acp_wiring_test.ta`，无归一化。
+
 ## 运行期仓库发现与轻量 watch
 
 - 来源：规格推导（`docs/design/session-and-resume.md` S3，用户要求运行期不调用 Git）。`deps_test.ta` 覆盖普通仓库、worktree 标记及非仓库回退；`scripts/test-install.sh` 在隔离安装中以 Git shim 验证 watch 不调用 Git、不加载 agent 配置。

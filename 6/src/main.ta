@@ -2168,10 +2168,20 @@ fn acp_models(cfg) {
     config.Config(_, _, _, _, _, _, models, _, _, _, _, _) ->
       list.map(fn(m) {
         match m {
-          config.Model(id, provider, _, _, _, _, _, _, _) -> acp.ModelSpec(id, id, provider)
+          config.Model(id, provider, _, _, _, _, _, _, _) -> acp.ModelSpec(str.concat(provider, str.concat("/", id)), id, provider)
         }
       }, models)
   }
+}
+
+fn acp_active_models(models, agent_pid) {
+  let model = deps.model_of(deps.agent_deps_of_pid(agent_pid))
+  let current = match model {
+    config.Model(id, provider, _, _, _, _, _, _, _) -> str.concat(provider, str.concat("/", id))
+  }
+  let found = list.filter(fn(spec) { match spec { acp.ModelSpec(v, _, _) -> v == current } }, models)
+  let active = if null?(found) { acp.ModelSpec(current, current, "active model") } else { list.nth(found, 0) }
+  cons(active, list.filter(fn(spec) { match spec { acp.ModelSpec(v, _, _) -> v != current } }, models))
 }
 
 fn acp_commands(cfg) {
@@ -2605,7 +2615,7 @@ pub fn acp_runtime_with_registry(rd, owner) {
       }
     }
   }
-  let rt = acp_server.Runtime(new_session, fn() { models }, fn() { acp_cmds },
+  let rt = acp_server.Runtime(new_session, fn() { acp_active_models(models, agent_pid) }, fn() { acp_cmds },
     has_session, history, hydrate_session, start_turn, cancel, enqueue, set_model,
     run_command, shutdown, get_config)
   AcpRuntimeBundle(rt, acp_registry)
