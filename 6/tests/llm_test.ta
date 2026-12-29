@@ -1601,7 +1601,8 @@ fn run_tool_args_lossless() {
   let args = "{\"x\":1.23456789012345,\"x\":2}"
   let msg = types.Message("assistant", "", "", [types.ToolCall("id", "tool", args)], "")
   let model = config.Model("m", "p", "", "openai-codex-responses", 1000, 100, false, nil, "m")
-  let req = types.LLMRequest(model, "system", [msg], nil, "", "session")
+  let result_msg = types.Message("tool", "ok", "id", nil, "")
+  let req = types.LLMRequest(model, "system", [msg, result_msg], nil, "", "session")
   let expected = "\\\"x\\\":1.23456789012345,\\\"x\\\":2"
   harness.check("openai tool args retain exact numeric and duplicate key bytes",
     str.index_of(providers.encode_messages("openai-completions", [msg]), expected) >= 0) +
