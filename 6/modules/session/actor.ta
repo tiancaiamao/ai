@@ -1259,7 +1259,17 @@ fn owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock) {
       } else {
         json.JArr(state_messages(s))
       }
-      match format.snapshot_text(json.array_items(snap_source)) {
+      // 自动压缩可能传入语义 payload；统一用 WAL 的编码器写规范快照。
+      // 已是规范消息的手动/idle 快照原样保留。
+      let normalized = list.map(fn(m) {
+        if json.is_object(m) && json.is_array(json.object_get(m, "toolCalls")) {
+          match message_object(m, "") {
+            result.Ok(canonical) -> canonical
+            result.Err(_) -> m
+          }
+        } else { m }
+      }, json.array_items(snap_source))
+      match format.snapshot_text(normalized) {
         result.Err(err) -> {
           let _ = error(reply, "snapshot-write", format.error_kind(err))
           owner(deps, id, dir, wal_path, s, header, log_text, created, turn_lock)

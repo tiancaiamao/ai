@@ -6,6 +6,8 @@
 
 ## 压缩快照工具调用
 
+`compact-compat`（规格推导，`docs/design/session-and-resume.md` S5、S12–S13 及 `context-management.md` I9）：`tests/session_test.ta` 分别使用旧语义 payload 快照与新写快照，验证非法及非对象调用参数按 WAL 规则回退空对象、调用和结果 ID 配对、隐藏结果不重新暴露，且新快照使用规范块和 metadata；无归一化。
+
 `compact-calls`（规格推导，`docs/design/session-and-resume.md` S5、S12–S13）：`tests/session_test.ta` 使用独立 fake FS 写入包含顶层 `toolCalls` 的压缩快照，重开会话后经水合及 Codex Responses 编码验证调用 ID、参数与工具结果 ID 配对；无归一化。
 
 ## 运行期仓库发现与轻量 watch

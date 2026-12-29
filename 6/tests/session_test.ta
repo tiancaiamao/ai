@@ -8,6 +8,7 @@ import "ai6:modules/session/format" as format
 import "ai6:src/task_delivery" as delivery
 import "ai6:modules/agent/types" as agent_types
 import "ai6:modules/agent/hydrate" as hydrate
+import "ai6:modules/agent/loop" as agent_loop
 import "ai6:modules/llm/providers" as providers
 import "ai6:modules/llm/types" as llm_types
 import "ai6:modules/config" as config
@@ -688,6 +689,68 @@ fn check_compact_snapshot_toolcalls() {
         inline_str("compact-calls", "output id", str.join(list.map(fn(x) { js(x, "call_id", "") }, outputs), ","), "call-1") +
         inline_str("compact-calls", "arguments", str.join(list.map(fn(x) { js(x, "arguments", "") }, calls), ","), "{\"path\":\"demo\"}")
     }
+  }
+}
+
+// 回归：自动快照曾直接写语义 payload，重开后非法参数阻断水合、隐藏结果复活。
+fn check_compact_snapshot_compat() {
+  let home = "/home/compact-compat"
+  let root = "/repo/main"
+  let sid = "s-compact-compat"
+  let ref = "compactions/compaction_c1.jsonl"
+  let kept = agent_loop.kept_payloads([
+    llm_types.Message("user", "[Previous conversation summary]\n\nS", "", nil, ""),
+    llm_types.Message("hidden:toolResult", "archived result", "archived", nil, ""),
+    llm_types.Message("assistant", "", "", [llm_types.ToolCall("a", "read", "{"),
+      llm_types.ToolCall("b", "read", "[]"), llm_types.ToolCall("c", "read", "")], ""),
+    llm_types.Message("toolResult", "invalid tool args", "a", nil, ""),
+    llm_types.Message("toolResult", "invalid tool args", "b", nil, ""),
+    llm_types.Message("toolResult", "invalid tool args", "c", nil, "")
+  ])
+  let wal = str.concat(test_header(sid), compaction_line("c1", "", 1, ref, "S"))
+  // 手写旧快照，避免写侧修复掩盖读侧回归。
+  let raw = str.join(list.map(json.write, kept), "\n")
+  let oldFs = fake_session.new_fs(dict.str_from_list([
+    dict.Entry(actor.messages_path(home, root, sid), wal),
+    dict.Entry(actor.snapshot_path_ref(home, root, sid, ref), raw)
+  ]), nil)
+  let old = lazy_store(home, root, sid, oldFs, "legacy-compat-")
+  let newFs = fake_session.new_fs(dict.str_new(), nil)
+  let store = lazy_store(home, root, sid, newFs, "compat-")
+  let wrote = match actor.append_compaction(store, "S", json.JArr(kept), json.JArr(nil), 100) {
+    actor.Appended(_, e) -> text_or_empty(fake_session.fs_content(newFs,
+      actor.snapshot_path_ref(home, root, sid, js(e, "snapshotRef", ""))))
+    _ -> ""
+  }
+  let resumed = lazy_store(home, root, sid, newFs, "compat-res-")
+  check_compact_compat_request(old, "legacy") +
+    check_compact_compat_request(resumed, "written") +
+    inline_bool("compact-compat", "writes canonical call blocks", str.index_of(wrote, "\"type\":\"toolCall\"") >= 0, true) +
+    inline_bool("compact-compat", "writes canonical metadata", str.index_of(wrote, "\"metadata\":{\"agentVisible\":false}") >= 0, true) +
+    inline_bool("compact-compat", "does not write legacy top-level calls", str.index_of(wrote, "\"toolCalls\"") >= 0, false)
+}
+
+fn check_compact_compat_request(store, label) {
+  match actor.recover_context(store) {
+    actor.Replay(state) -> match hydrate.decode_history(state) {
+      result.Err(_) -> inline_bool(label, "hydrate compacted history", false, true)
+      result.Ok(hs) -> {
+        let messages = agent_loop.visible_llm_messages(hydrate.llm_messages(hs))
+        let model = config.Model(id: "test", provider: "test", baseUrl: "", api: "openai-codex-responses",
+          contextWindow: 1000, maxTokens: 100, reasoning: false, input: nil, name: "test")
+        let req = llm_types.LLMRequest(model: model, system: "", messages: messages,
+          tools: nil, thinking: "off", sessionId: "test")
+        let items = arr_of(json.parse(providers.encode_request("openai-codex-responses", req)), "input")
+        let calls = list.filter(fn(x) { js(x, "type", "") == "function_call" }, items)
+        let outputs = list.filter(fn(x) { js(x, "type", "") == "function_call_output" }, items)
+        inline_str(label, "calls preserved", str.join(list.map(fn(x) { js(x, "call_id", "") }, calls), ","), "a,b,c") +
+          inline_str(label, "outputs preserved, hidden output stays hidden",
+            str.join(list.map(fn(x) { js(x, "call_id", "") }, outputs), ","), "a,b,c") +
+          inline_str(label, "invalid arguments use WAL fallback",
+            str.join(list.map(fn(x) { js(x, "arguments", "") }, calls), ","), "{},{},{}")
+      }
+    }
+    _ -> inline_bool(label, "activate compacted history", false, true)
   }
 }
 
@@ -2177,7 +2240,7 @@ fn main() {
     run_vector("tests/vectors/session/runtime-state-kind.json", run_append_order) +
     check_write_failure() + check_too_large() +
                                 check_compact() + check_compact_snapshot_kept() + check_compact_snapshot_toolcalls() +
-    check_legacy_snapshot() +
+    check_compact_snapshot_compat() + check_legacy_snapshot() +
     check_archive_paging() +
     check_archive_f2_shape() + check_archive_f2_cap() + check_meta() +
     check_switch_session() + check_append_io() + check_lazy_append() + check_append_crash_prefix() +
