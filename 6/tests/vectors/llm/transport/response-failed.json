@@ -1,0 +1,21 @@
+{
+  "id": "llm/transport/response-failed",
+  "module": "llm",
+  "source": "规格推导：Responses response.failed 为终态错误，应保留服务端消息而非重试为 EOF。",
+  "normalize": ["trim:trailing"],
+  "input": {
+    "apiKey": "sk-transport-test",
+    "model": {"id":"test-model","provider":"openai","baseUrl":"http://127.0.0.1:<PORT>/v1","api":"openai-codex-responses","contextWindow":8192,"maxTokens":128,"reasoning":false,"input":[]},
+    "script_file": "tests/vectors/llm/responses/response-failed.sse",
+    "modes": ["sse", "sse"]
+  },
+  "expect": {
+    "requests": 1,
+    "connects": 1,
+    "connect": "http|127.0.0.1|<PORT>",
+    "events": ["start", "error:api"],
+    "starts": 1,
+    "terminals": 1,
+    "has_done": false
+  }
+}

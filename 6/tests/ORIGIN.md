@@ -1,5 +1,9 @@
 # tests/ORIGIN.md —golden 向量来源与归一化
 
+## ACP 模型身份
+
+`acp/model-qualified-catalog`（规格推导，`docs/design/rpc-protocol.md` §3.4）：同名模型以 provider/id 区分；唯一裸 ID 兼容、歧义拒绝；切换后重新获取 catalog 显示实际活动模型。`tests/acp_server_test.ta` 与 `tests/acp_wiring_test.ta`，无归一化。
+
 ## 压缩快照工具调用
 
 `compact-calls`（规格推导，`docs/design/session-and-resume.md` S5、S12–S13）：`tests/session_test.ta` 使用独立 fake FS 写入包含顶层 `toolCalls` 的压缩快照，重开会话后经水合及 Codex Responses 编码验证调用 ID、参数与工具结果 ID 配对；无归一化。
@@ -3633,3 +3637,8 @@ prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace �
 ### Trace 工具镜像默认降噪
 
 来源：规格推导 `docs/modules/08-trace.md` R8.16–R8.18；实测 `modules/agent/loop.ta#emit_event_mirror`。`tests/trace_test.ta#run_noise_defaults` 断言两个镜像默认关闭、event 组可显式开启，工具 span 和诊断事件仍开启；`trace/events-toggle` 与 `deps/trace-events-settings` 覆盖 default 重置和配置入口。有意偏离旧默认集。`tests/llm_test.ta#run_tool_args_lossless` 按 OpenAI 和 Codex wire 协议断言原始参数中的高精度数值和重复键字节不变，不假设 provider 缓存实现。
+
+- `llm/transport/response-failed` — 规格推导：Responses `response.failed` 是终态错误，保留服务端消息，不因 EOF 重试。
+- `context/W6-F1` — 规格推导：压缩 canary 清理只能移除内部标记，不得删除引用标记的普通消息。
+- `llm/codex-damaged-history` — 实测 run `a1798524782273-58147-1`：Codex 拒绝无对应调用的工具结果；无配对项以标注文本保留。
+- `llm/sse-remote-error` — 实测 run `a1798524782273-58147-1` 的重发响应及 Responses `response.failed`：错误帧为终态并传递消息。

@@ -71,7 +71,8 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 
 - **R2.1** 根据 `model.api` 选择序列化器：`openai-completions`（含多数网关）与 `anthropic`；兼容现有 `models.json` 的别名：`anthropic-messages` → `anthropic`，`openai-responses` / `openai-codex-responses` → `openai-completions`（序列化差异记入 `ORIGIN.md`）。未知 api 按 `openai-completions` 处理并输出一次 `WARN` 到调用方事件流之前（不写文件）。
 - **R2.2** 请求体包含 `model`、`messages`、`tools`、`stream:true`；`thinking` 非 off 时按 provider 要求放到正确字段（OpenAI 兼容：`thinking` 相关字段；Anthropic：`thinking` 对象）。
-- **R2.3** SSE 解码：按 `\n\n` 分帧；忽略以 `:` 开头的注释行；`data:` 行去掉前缀并拼接（多行 data 用 `\n` 连接，与 WHATWG 一致）；无 `data:` 的帧丢弃。
+- **R2.3** SSE 解码：按 `\n\n` 分帧；忽略以 `:` 开头的注释行；`data:` 行去掉前缀并拼接（多行 data 用 `\n` 连接，与 WHATWG 一致）；无 `data:` 的帧丢弃。Responses `error` / `response.failed` 是终态错误，保留服务端消息，不当作 EOF 重试。
+- Codex Responses 编码时，损坏历史中没有按顺序配对的工具调用或结果转成带明确标签的普通 user 文本，保留原始内容；已配对项按原序保留，持久化历史不变。
 - **R2.4** `data: [DONE]` → 发 `Done(usage)`（usage 若此前已收到则带上）并结束；不再读后续字节。
 - **R2.5** 一个 SSE frame 的 JSON 解析失败：不发 `Error`，跳过该帧并继续（原版对畸形帧容错）；连续 3 帧解析失败则发 `Error("transport","malformed sse")` 并结束。
 - **R2.6** 事件映射：OpenAI 兼容流 `choices[0].delta.content` → `TextDelta`；`reasoning_content` → `ThinkingDelta`；`tool_calls[].function.{name,arguments}` 片段 → `ToolCallDelta`；Anthropic 流对应 `content_block_delta` 的 `text_delta`/`thinking_delta`/`input_json_delta`。

@@ -65,7 +65,7 @@ fn compact(messages: List(Message), deps: ContextDeps) -> result.Result(CompactR
   - soft ≤ tokens < hard → 按 tier 选 interval；`toolCallsSinceCheck >= interval` → `Ask`，否则 `None`
 - **R5.4** `Ask` 时向注入 LLM 发一个廉价 yes/no 请求（cache-friendly 的固定 prompt）；回答 yes → 压缩；no → 重置计数器；请求失败 → 按原版策略**直接压缩**（fallback）。canary 首行校验失败按契约 I4（W6-D1）视为确认压缩（`confirmed=true`），强制压缩一次，不重试 ask、不二次压缩。
 - **R5.5** 压缩选取消息：保留最近 `keepRecent`（默认 5）条不参与；更早的消息按 token 预算切分，摘要交给 LLM。
-- **R5.6** 压缩产出的 summary 作为一条 `user` 角色消息放回可见列表（与原版 `compactionSummaryMessage` 语义一致）。
+- **R5.6** 压缩产出的 summary 作为一条 `user` 角色消息放回可见列表（与原版 `compactionSummaryMessage` 语义一致）。清理旧 canary 时仅匹配完整的内部 user 标记（12 位小写十六进制值），普通消息中的示例及工具结果必须保留。
 - **R5.7** 配对修复：如果切分点落在 tool_call 与 tool_result 之间，把两者一起保留或一起摘要；工具结果过大时只保留前 N 字符 + 截断说明。
 - **R5.8** 压缩产生一条 session compact entry（含 summary、snapshot 引用、tokensBefore/After），并触发 `CompactionStart`/`CompactionEnd` 事件（与 06-agent.md 同名）。
 - **R5.9** 压缩失败（LLM 摘要调用失败且无 fallback 结果）→ 发 `Error("compact-llm-failed")`；内存上下文 no-op：原消息完整保留、下一次请求仍是压缩前全文，turn 继续；不发 `CompactionEnd`、不写 compact entry、不置前缀 reset（对齐契约 I5/A9 与 W6-D2）。

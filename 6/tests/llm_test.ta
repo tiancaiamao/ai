@@ -451,6 +451,45 @@ fn run_request(path) {
   }
 }
 
+// 重开旧快照：中间一批调用缺了一个结果，后续 user turn 也不能带着孤儿重发。
+fn run_sse_remote_error() {
+  let raw = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"No tool call found\"}}\n\ndata: [DONE]\n\n"
+  let failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"generation failed\"}}}\n\ndata: [DONE]\n\n"
+  harness.expect_list_str("sse error event terminal", list.map(event_text, events_for(frames_for(raw, 7))),
+    ["start", "error:api|No tool call found"]) +
+  harness.expect_list_str("sse response failed terminal", list.map(event_text, events_for(frames_for(failed, 11))),
+    ["start", "error:api|generation failed"])
+}
+
+fn run_codex_unpaired_history() {
+  let model = config.Model(id: "test", provider: "openai-codex", baseUrl: "",
+    api: "openai-codex-responses", contextWindow: 1000, maxTokens: 100,
+    reasoning: false, input: nil, name: "test")
+  let req = types.LLMRequest(model: model, system: "", messages: [
+    types.Message("toolResult", "orphaned old output", "no-call", nil, ""),
+    types.Message("assistant", "checking files", "", [types.ToolCall("lost", "bash", "{}"),
+      types.ToolCall("b", "read", "{}"), types.ToolCall("c", "read", "{}")], ""),
+    types.Message("toolResult", "body c", "c", nil, ""),
+    types.Message("toolResult", "body b", "b", nil, ""),
+    types.Message("user", "hello again", "", nil, "")
+  ], tools: nil, thinking: "off", sessionId: "test")
+  let body = providers.encode_request("openai-codex-responses", req)
+  let input = arr_of(json.parse(body), "input")
+  let calls = list.filter(fn(m) { jstr(m, "type") == "function_call" }, input)
+  let outputs = list.filter(fn(m) { jstr(m, "type") == "function_call_output" }, input)
+  harness.expect_list_str("codex damaged history: ordered paired calls",
+    list.map(fn(m) { jstr(m, "call_id") }, calls), ["b", "c"]) +
+  harness.expect_list_str("codex damaged history: ordered paired outputs",
+    list.map(fn(m) { jstr(m, "call_id") }, outputs), ["c", "b"]) +
+  harness.expect_list_str("codex damaged history: paired output text",
+    list.map(fn(m) { jstr(m, "output") }, outputs), ["body c", "body b"]) +
+  harness.expect_bool("codex damaged history: keeps ordinary messages",
+    str.index_of(body, "checking files") >= 0 && str.index_of(body, "hello again") >= 0, true) +
+  harness.expect_bool("codex damaged history: keeps orphan content as labeled text",
+    str.index_of(body, "orphaned old output") >= 0 && str.index_of(body, "Unpaired historical tool result:") >= 0 &&
+    str.index_of(body, "Unpaired historical tool call") >= 0, true)
+}
+
 // RetryRun：只记录纯函数决定的请求/重试序列，不调用 sleep/network。
 type RetryRun {
   RetryRun(events : List(String), delays : List(Int), retries : Int, requests : Int)
@@ -1598,7 +1637,7 @@ fn main() {
     "tests/vectors/llm/error/reasoning-required.json"
   ]
   let failures = list.foldl(fn(n, p) { n + run_vector(p) }, 0, sse_paths)
-  let f2 = list.foldl(fn(n, p) { n + run_request(p) }, failures, request_paths)
+  let f2 = list.foldl(fn(n, p) { n + run_request(p) }, failures + run_codex_unpaired_history() + run_sse_remote_error(), request_paths)
     let f3 = list.foldl(fn(n, p) { n + run_error(p) }, f2, error_paths)
   let integration_paths = [
     "tests/vectors/llm/error/rate-limit.json",
@@ -1627,7 +1666,7 @@ fn main() {
   let f16 = f15 + run_transport_retry_vector("tests/vectors/llm/transport/body-eof-retry-exhausted.json")
   let f17 = f16 + run_timeout_vector("tests/vectors/llm/transport/body-silent-timeout-retry.json")
   let f18 = f17 + run_transport_retry_vector("tests/vectors/llm/transport/mid-stream-reset-retry.json")
-  let f19 = f18 + run_retry_info_fields()
+  let f19 = f18 + run_retry_info_fields() + run_transport_retry_vector("tests/vectors/llm/transport/response-failed.json")
   let f20 = f19 + run_terminal_error_context()
   let f21 = f20 + run_stack_capture() + run_tool_args_lossless() +
     harness.expect_str("codex account headers", client.codex_headers("x.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.x"),
