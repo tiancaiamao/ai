@@ -43,7 +43,8 @@ make test                       # TA unit tests and contract gates
 make test-scenarios
 make smoke                      # offline fake LLM
 make -C 6 test-module M=agent   # focused test
+make -C 6 coverage-ta          # TA tests and scenario coverage
 sh scripts/test-install.sh      # standalone install smoke
 ```
 
-Tests require GNU `timeout` or `gtimeout`. Real-model tests are opt-in; see `6/Makefile`. CI runs TA test shards, scenario and offline smoke gates. Historical Go-derived source citations refer to commit [`2868ba8`](https://github.com/tiancaiamao/ai/tree/2868ba89ac56a6b334c1285406a5d20c914c814c).
+Tests require GNU `timeout` or `gtimeout`. See [TA coverage](6/docs/coverage.md) for the report's scope and limitations. Real-model tests are opt-in; see `6/Makefile`. CI runs TA test shards, scenario and offline smoke gates. Historical Go-derived source citations refer to commit [`2868ba8`](https://github.com/tiancaiamao/ai/tree/2868ba89ac56a6b334c1285406a5d20c914c814c).
