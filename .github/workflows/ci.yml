@@ -129,6 +129,11 @@ jobs:
           AI6_SMOKE_SLOW: '8'
         run: make smoke TINYACTOR_HOME=$GITHUB_WORKSPACE/ta-home
 
+      - name: Unit-test e2e driver helpers
+        # tests/e2e/test_runner.py pins run_cases.py helper behavior
+        # (session-root naming, terminal status, snapshot); offline, no model.
+        run: python3 tests/e2e/test_runner.py
+
       - name: Set up Go for the TUI frontend
         uses: actions/setup-go@v5
         with:
