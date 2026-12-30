@@ -206,7 +206,7 @@ pub fn flush() -> Int                                         // 仅测试/关�
   9996 字符（`msg[054] tool`）。
 - **R8.14** phase 只允许大写 `B/E/X/I/C`；compaction 第三路即时事件（idle
   skip、compact 错误/ask、manual no-op）用 `I`。
-- **R8.16** ai6 业务目录 32 名（含 `actor_spawn`），组 `llm/tool/event/log`
+- **R8.16** ai6 业务目录 33 名（含 `actor_spawn`、`tool_loop_guard_triggered` #617），组 `llm/tool/event/log`
   按生产实际 emit 裁剪；**出厂默认集 = 目录去掉 `text_delta`/`thinking_delta`/
   `tool_call_delta`、`llm_response_json`、`tool_execution_start` 与
   `tool_execution_end`**。前四项沿用原版默认值；后两项是 ai6 有意降噪：

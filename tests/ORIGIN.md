@@ -2973,8 +2973,8 @@ text/thinking/toolCalls，下一轮请求原样回灌）。规格：`docs/module
 | 签名哈希 | `tool_guard.go:145` `name + ":" + hashAny(args)`，`hashAny` 先 `json.Marshal` 重排键序 | `tool_guard.ta#sig` 对模型给出的 raw `argumentsJson` 求 sha256 | 同参数字节不同（如键序不同的等价 JSON）在原版算同一签名，TA 算两个。TA 侧没有「反序列化再规范序列化」这一层（`Call` 直接持 raw args），要比对就得引入 JSON 归一化器；只影响哪一次算「重复」，不改变拦截策略与反馈文案 |
 | 输出哈希 | `pkg/context/message.go:172-191` FNV-1a **32** hex | `prefix_cache.hash_text`（FNV-1a **64**） | 只用于相等比较，不进任何载荷/trace/线协议 |
 | 阈值可配 | `LoopConfig.MaxConsecutiveToolCalls` / `MaxLoopGuardFeedback` 可调（`loop.go:19`、`tool_guard.go:66` 默认 6 / 2） | 常量 `MAX_CONSECUTIVE_DEFAULT=6` / `MAX_FEEDBACK_DEFAULT=2` | TA 的 `types.Prompt` 无 `LoopConfig` 载体，加字段会波及 `modules/acp/server.ta` 等并行批次的文件；只用原版默认值，行为等价于 Go 默认配置 |
-| trace 登记 | `tool_loop_guard_triggered` 在 `pkg/traceevent/config.go` 登记，生产 emit | TA 直接 `emit_trace`，**未**登记进 `modules/trace/config.ta#known_events()` | 该文件属并行批次（P0-3/P0-4）范围，本次禁改；生产 `prod_emit` 会把它过滤掉，fake sink 不过滤，向量可断言。后续需在 `trace/config.ta` 补登记才能在生产 trace 里看到 |
-| ACP 桥接 | 原版前端从 `TurnEvent` 得到守卫提示 | TA 只发 trace，不发 `types.TurnEvent` | 新增变体会破坏 `modules/acp/server.ta adapt_event` 的穷尽 match（并行批次文件，禁改）；ACP `_loop_guard` 桥接登记为后续工作（[#617](https://github.com/tiancaiamao/ai/issues/617)） |
+| trace registration | `tool_loop_guard_triggered` emitted in production at `pkg/agent/loop_state.go:256`, but anchor `2868ba89`'s `pkg/traceevent/config.go` **never registered it** (`IsEventEnabled` is always false for unknown names) → Go production filtered it too | TA emits via `emit_trace`; P0-2 left it **unregistered** in `modules/trace/config.ta#known_events()`; **#617 registers it** (default-on, disable by exact name), see the "issue #617" section below | During P0-2 this file belonged to the parallel batches (P0-3/P0-4) and was frozen; the fake sink does not filter, so vectors could assert. The old row wrongly claimed Go's config.go had registered it — the anchor shows both production paths filtered it; #617 makes TA deviate deliberately (visible by default) |
+| ACP bridge | the original frontend gets guard hints from `TurnEvent` | TA only emits trace, not `types.TurnEvent` | a new variant would break the exhaustive match in `modules/acp/server.ta adapt_event` (parallel-batch file, frozen); ACP `_loop_guard` bridging logged as follow-up work ([#617](https://github.com/tiancaiamao/ai/issues/617); #617 ruled it stays reserved and unemitted — that is what the RPC design says; see the "issue #617" section below) |
 | 硬中断的 WAL 落盘时机 | 先 `appendMessage(assistant+toolCalls)` 再按 `StopReason` 走 `sanitizeMessageForToolLoopGuard` 改写并回写 | TA 在 R4.12 那条 assistant WAL 记录**写入之前**判定，直接落「修正版」单条 assistant（无 toolCalls、`stopReason=aborted`） | 最终持久态与 Go 一致（Go 也把改写后的消息回写进 session），TA 少一次「写后改」，WAL 里不出现带 toolCalls 又被撤销的中间态 |
 | 收尾轮的触发条件 | `hasMore == loopContinue`（`loop_state.go:236-244`） | 硬中断时若本 turn 尚未用过收尾轮就再请求一次 LLM，否则直接 `done` | 对齐 `loop.go:294-298` 的 `guardAbortRecovery` 一次性语义；两者在单次 turn 内结果相同 |
 | `abortRecovery` 载体 | `loop.go` 内层局部 `bool` | 放进 `Guard` 的末位字段 | TinyActor 无 record update，给 `St` 加第 17 字段要重刷 26 处位置式 pattern；语义相同（随守卫状态透传） |
@@ -3643,3 +3643,42 @@ prompt-prefix 冻结 actor 的活体栈——外窥时代只能靠 lsof/trace �
 - `context/W6-F1` — 规格推导：压缩 canary 清理只能移除内部标记，不得删除引用标记的普通消息。
 - `llm/codex-damaged-history` — 实测 run `a1798524782273-58147-1`：Codex 拒绝无对应调用的工具结果；无配对项以标注文本保留。
 - `llm/sse-remote-error` — 实测 run `a1798524782273-58147-1` 的重发响应及 Responses `response.failed`：错误帧为终态并传递消息。
+
+## issue #617 — register `tool_loop_guard_triggered` in the production trace catalog (default-on, suppressible by name)
+
+Source: [#617](https://github.com/tiancaiamao/ai/issues/617); follows the P0-2 deviation row "trace registration".
+Spec derivation + anchor check: `git show 2868ba89:pkg/traceevent/config.go` has no
+`tool_loop_guard_triggered` (`IsEventEnabled` is always false for unregistered names), so the Go
+original emits at `loop_state.go:256` but its production path filtered it as well; TA registering
+it is a **deliberate deviation** (diagnostics visible by default). ACP `_loop_guard` stays reserved
+and unemitted — that is what the RPC design says.
+
+**Change**: `modules/trace/config.ta#known_events()` registers the event after
+`tool_call_unresolved`. Per `modules/trace/config.ta#expand` it is in no selector group
+(`group_members` untouched) and not in the default-off list → on by default, covered by
+`all`/`default`, and toggled individually only by its exact name (`enable`/`disable
+tool_loop_guard_triggered`). Expected CSVs updated in
+`tests/vectors/deps/trace-events-settings.json` and `tests/vectors/trace/events-toggle.json`
+(group rows correctly still exclude it); `docs/modules/08-trace.md` R8.16 catalog count 32→33;
+`docs/modules/06-agent.md` R6.25 tail rewritten to registered.
+
+**Test vectors**:
+
+- `tests/deps_test.ta#w12_guard_prod_filter_vector`: the production filter observation point
+  (`deps.prod_emit_step`, the same function the serve assembly closure calls) asserts default-on
+  plus disable/enable by exact name flipping exactly this event (3 assertions).
+- `tests/daily_smoke.sh` STEP 4a (L3, real `serve` + fake provider): nine consecutive identical
+  reads trigger the guard; `check-trace` uses the repo-pinned `trace_decode` to read the real ring
+  and asserts exactly 3 `tool_loop_guard_triggered` with reason=7/8/9 consecutive, call_count=1,
+  hard_abort=F/F/T, feedback_attempt=1/2/0. A compact ask during the guard turn consumes one
+  response slot (answered `reject`, no compaction); when `EXTRA_TURNS>0` forces a ring wrap, early
+  events may be evicted, so the guard assertion runs only on the unwrapped-ring condition and
+  prints a skip otherwise.
+
+**Red/green evidence** (`TINYACTOR_HOME=…/ta-root/vendor/tinyactor`, no `TA_LOOSE`): removing only
+the config.ta registration line → `make test-module M=deps` exit=2 (`FAIL - #617 guard event on by
+default`, disable-by-name unknown), `make smoke` exit=2 (`SMOKE-FAIL: loop guard events (#617):
+got=[]`); after restoring → `make test-module M=deps|M=trace|M=agent` exit=0 (8/22/34 vectors
+PASS), `make smoke` exit=0 (`GUARD-OK events=3
+fields=reason/call_count/hard_abort/feedback_attempt`), `make origin-check` exit=0,
+`git diff --check` exit=0.

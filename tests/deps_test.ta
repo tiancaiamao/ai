@@ -2509,6 +2509,55 @@ fn w11_prod_filter_vector() {
   oDelta + o1 + o2 + o3
 }
 
+// ---------- #617: tool_loop_guard_triggered joins the production catalog ----------
+// Same observation point as W11T3B (prod_emit_step is the very function the serve assembly
+// closure calls): once registered in known_events() the event passes by default, and
+// disable/enable by exact name flips only this event.
+// Baseline (unregistered) red: on-by-default fails (is_enabled false), disable reports
+// unknown, and restore-after-enable fails; the filtered-after-disable assertion still passes
+// trivially because unregistered names are never enabled.
+// Real guard drive + real ring readback is asserted at L3 by tests/daily_smoke.sh.
+fn w12_guard_prod_filter_vector() {
+  let filter = deps.trace_filter_box_new()
+  let eGuard = trace_types.event("g1", "tool_loop_guard_triggered", "I", "t1", "sp-1", "",
+    "event",
+    dict.str_from_list([
+      dict.Entry("reason", json.JStr("detected 7 consecutive identical tool calls (read)")),
+      dict.Entry("call_count", json.JInt(1)),
+      dict.Entry("hard_abort", json.JBool(false)),
+      dict.Entry("feedback_attempt", json.JInt(1))]))
+  let oOn = match deps.prod_emit_step(filter, eGuard) {
+    deps.ProdEmitOutcome(allowed, emitted) ->
+      harness.check("#617 guard event on by default", allowed == true && emitted == true)
+  }
+  let stOff = match trace_config.apply(trace_config.default_state(),
+    "disable tool_loop_guard_triggered") {
+    trace_config.Applied(next, _) -> next
+    trace_config.Bad(msg) ->
+      { harness.check(str.concat("#617 disable by name: ", msg), false); nil }
+  }
+  let _ = if null?(stOff) { 0 } else { deps.trace_filter_box_set(filter, stOff) }
+  let oOff = match deps.prod_emit_step(filter, eGuard) {
+    deps.ProdEmitOutcome(allowed, emitted) ->
+      harness.check("#617 guard event filtered after disable by name",
+        allowed == false && emitted == false)
+  }
+  let stOn = if null?(stOff) { nil } else {
+    match trace_config.apply(stOff, "enable tool_loop_guard_triggered") {
+      trace_config.Applied(next, _) -> next
+      trace_config.Bad(msg) ->
+        { harness.check(str.concat("#617 enable by name: ", msg), false); nil }
+    }
+  }
+  let _ = if null?(stOn) { 0 } else { deps.trace_filter_box_set(filter, stOn) }
+  let oRe = match deps.prod_emit_step(filter, eGuard) {
+    deps.ProdEmitOutcome(allowed, emitted) ->
+      harness.check("#617 guard event restored after enable by name",
+        allowed == true && emitted == true)
+  }
+  oOn + oOff + oRe
+}
+
 // 失败/no-op 后 sinceCheck 必须按原版 lastAskCount=当前计数语义归零：
 // 下一工具步的 decide 只看到该步新增的 1 次工具调用，而不是 2 次。
 fn w6g_fail_compact_kind(d) {
@@ -3688,6 +3737,7 @@ pub fn main() {
         w6g_failure_trace_vector() +
     w11_compaction_phase_vector() +
     w11_prod_filter_vector() +
+    w12_guard_prod_filter_vector() +
     w6g_production_loop_vector() +
     w6g_archived_kept_assistant_vector() +
     w6g_reset_vector() +
