@@ -10,7 +10,8 @@ has been made and finalized. They will not be updated.
 | Document | Why Archived |
 |----------|-------------|
 | `cache-friendly-message-architecture.md` | Design proposed CacheMode dual-mode (cache-first/context-first) + runtime_state persistence + MessageMutationPolicy. CacheMode was removed in `b28a112` (#305) when context management system was replaced by LLMDecide. The `buildCacheFriendlyLLMContext` that exists today is a different, simpler concept — just prefix alignment for compaction LLM calls. |
-| `agent-debugger-design.md` | Design for benchmark debugger; `benchmark/` directory was moved out of this repo. Concepts partially live on in `scripts/evolve_loop.sh` and `agent/benchmarks/`. |
+| `agent-debugger-design.md` | Design for benchmark debugger; `benchmark/` directory was moved out of this repo. The evolve-loop consumers (`scripts/evolve_loop.sh`, `agent/benchmarks/`) were removed with the harness-evolve era. |
+| `planner-system-prompt.md` | Evolve-loop planner prompt for the autonomous harness-optimization loop (PRs #278/#279). The loop, its script and `agent/benchmarks/` artifacts are gone; kept because CHANGELOG cites it as archived here. |
 | `plan-format-analysis.md` | Decision record: YAML → Markdown plan format migration. Decision is final, no longer needs active maintenance. |
 | `test-analysis.md` | One-time test coverage snapshot (branch `test-infra`). Numbers are long outdated. See `docs/test-strategy.md` for current test guidance. |
 | `COMPACTION_ANALYSIS.md` | Dated incident/analysis snapshot pinned to `origin/main` @ `d7b44dc` (compaction failures, OOM chain, branch divergence). Evidence was a local snapshot of runs/traces at review time; not updated as code moves. |
