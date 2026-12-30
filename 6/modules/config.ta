@@ -679,27 +679,20 @@ pub fn load(env, fs) {
                   let warnings = list.append(json_warning(cfg_load),
         list.append(models_warnings(models_loaded),
           list.append(skills_warnings(skills_loaded), role_warning(role_loaded))))
-      match base {
-        Config(m, thinking, comp, conc, output, log, _, _, _, cpath, psrc, _) -> {
-          let from_role = role_thinking(role_loaded)
-          let effective_thinking = if str.length(from_role) == 0 { thinking } else { from_role }
-          result.Ok(Config(model: override_model(m, models_of(models_loaded), role_model(role_loaded)),
-            thinking: effective_thinking, compactor: comp,
-            concurrency: conc, toolOutput: output, log: log,
-            models: models_of(models_loaded), skills: skills_of(skills_loaded),
-            role: role_of(role_loaded), configPath: cpath, pathSource: psrc,
-            warnings: warnings))
-        }
-      }
+      let from_role = role_thinking(role_loaded)
+      let effective_thinking = if str.length(from_role) == 0 { base.thinking } else { from_role }
+      result.Ok(Config(
+        model: override_model(base.model, models_of(models_loaded), role_model(role_loaded)),
+        thinking: effective_thinking, compactor: base.compactor,
+        concurrency: base.concurrency, toolOutput: base.toolOutput, log: base.log,
+        models: models_of(models_loaded), skills: skills_of(skills_loaded),
+        role: role_of(role_loaded), configPath: base.configPath, pathSource: base.pathSource,
+        warnings: warnings))
     }
   }
 }
 
-pub fn find_model(cfg, id) {
-  match cfg {
-    Config(_, _, _, _, _, _, models, _, _, _, _, _) -> find_in(models, id)
-  }
-}
+pub fn find_model(cfg : Config, id) { find_in(cfg.models, id) }
 
 fn find_in(models, id) {
   match models {
@@ -710,22 +703,15 @@ fn find_in(models, id) {
   }
 }
 
-pub fn role_prompt(cfg) {
-  match cfg {
-    Config(_, _, _, _, _, _, _, _, Role(_, _, _, _, _, _, prompt), _, _, _) -> prompt
-  }
-}
+pub fn role_prompt(cfg : Config) { cfg.role.prompt }
 
-pub fn visible_tools(cfg) {
-  match cfg {
-    Config(_, _, _, _, _, _, _, _, Role(_, _, _, tools, order, _, _), _, _, _) ->
-      list.filter(fn(n) {
-        match dict.get(tools, n) {
-          option.Some(enabled) -> enabled
-          option.None -> false
-        }
-      }, order)
-  }
+pub fn visible_tools(cfg : Config) {
+  list.filter(fn(n) {
+    match dict.get(cfg.role.tools, n) {
+      option.Some(enabled) -> enabled
+      option.None -> false
+    }
+  }, cfg.role.toolOrder)
 }
 // 原版 models.go 的 proxy 归 provider，切换模型时按 provider 查找。
 pub fn provider_proxy(models_text, provider) {

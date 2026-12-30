@@ -1332,10 +1332,6 @@ fn id_path(home, id, explicit) {
   }
 }
 
-fn id_file_text(home, id, explicit) {
-  file.read(id_path(home, id, explicit))
-}
-
 fn addr_of(text) {
   match json.try_parse(text) {
     result.Err(_) -> ""
@@ -2166,15 +2162,12 @@ pub fn acp_sid_cell_new(initial) { spawn(fn { acp_sid_loop(initial) }) }
 pub fn acp_sid_cell_set(cell, sid) { let _ = send(cell, SetSid(sid)); 0 }
 pub fn acp_sid_cell_get(cell) { acp_current_sid(cell) }
 
-fn acp_models(cfg) {
-  match cfg {
-    config.Config(_, _, _, _, _, _, models, _, _, _, _, _) ->
-      list.map(fn(m) {
-        match m {
-          config.Model(id, provider, _, _, _, _, _, _, _) -> acp.ModelSpec(str.concat(provider, str.concat("/", id)), id, provider)
-        }
-      }, models)
-  }
+fn acp_models(cfg : config.Config) {
+  list.map(fn(m) {
+    match m {
+      config.Model(id, provider, _, _, _, _, _, _, _) -> acp.ModelSpec(str.concat(provider, str.concat("/", id)), id, provider)
+    }
+  }, cfg.models)
 }
 
 fn acp_active_models(models, agent_pid) {

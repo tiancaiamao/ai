@@ -492,20 +492,6 @@ fn run_serve_model_flag_sync() {
   let f3 = e_str(id, "cmd-side model id", seen, "m2")
   f1 + f2 + f3
 }
-// HistoryMessage 的确定性标签（测试用）：窗口相等性比较输入。
-fn hm_label(m) {
-  match m {
-    acp.HistoryUser(t) -> str.concat("user|", t)
-    acp.HistoryAgent(t) -> str.concat("agent|", t)
-    acp.HistoryThought(t) -> str.concat("thought|", t)
-    acp.HistoryTool(i, n, a, r, ok) -> str.concat("tool|", str.concat(i,
-      str.concat("|", str.concat(n, str.concat("|", str.from_int(if ok { 1 } else { 0 }))))))
-    acp.HistoryTurnEnd(r) -> str.concat("end|", r)
-    acp.HistorySkip -> "skip"
-    acp.CommandEntry(n, _) -> str.concat("cmd|", n)
-  }
-}
-
 // B 回归（run a1796906 修复）：acp_history_bounded 的回放有界化。
 // 故障模式：handle_load 在 acp-server actor 内全量物化 1109 条历史 → arena OOM。
 // 修复后：read_messages 在短命 worker 内跑，且 messages 先做尾部窗口截断

@@ -185,10 +185,6 @@ fn drop_n(n, xs) {
   }
 }
 
-fn catalog_models(msg) {
-  json.array_items(jobj(json.array_get(jobj(result(msg), "configOptions"), 0), "options"))
-}
-
 fn current_model(msg) {
   js(json.array_get(jobj(result(msg), "configOptions"), 0), "currentValue", "")
 }

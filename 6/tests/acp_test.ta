@@ -61,7 +61,6 @@ fn jbool(v, key, default) {
 fn jobj(v, key) { if json.is_object(v) { json.object_get(v, key) } else { nil } }
 fn jarr(v, key) { json.object_get(v, key) }
 
-fn msg_method(msg) { jstr(msg, "method", "") }
 fn msg_result(msg) { json.object_get(msg, "result") }
 fn msg_error(msg) { json.object_get(msg, "error") }
 fn err_code(msg) { jint(msg_error(msg), "code", 0) }

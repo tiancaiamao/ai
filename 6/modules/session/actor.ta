@@ -222,9 +222,7 @@ fn fs_list_dir(fs, p) {
   match fs { Fs(_, _, _, _, _, _, _, _, _, list_dir, _) -> list_dir(p) }
 }
 
-fn deps_home(deps) {
-  match deps { Deps(home, _, _, _, _, _, _, _, _) -> home }
-}
+fn deps_home(deps : Deps) { deps.home }
 
 fn deps_now(deps) {
   match deps { Deps(_, now, _, _, _, _, _, _, _) -> now() }
@@ -254,9 +252,7 @@ fn deps_stamp(deps) {
   match deps { Deps(_, _, _, _, _, _, _, _, stamp) -> stamp }
 }
 
-fn deps_fs(deps) {
-  match deps { Deps(_, _, _, _, fs, _, _, _, _) -> fs }
-}
+fn deps_fs(deps : Deps) { deps.fs }
 
 fn state_seq(s) { ji(s, "lastSeq", 0) }
 fn state_messages(s) { arr_of(s, "messages") }
@@ -264,13 +260,6 @@ fn state_messages(s) { arr_of(s, "messages") }
 fn state_last_id(s) {
   let v = json.object_get(s, "lastEntryId")
   if json.is_string(v) { json.string_value(v) } else { "" }
-}
-
-fn encode_line(e) {
-  match format.encode_entry(e) {
-    result.Ok(line) -> line
-    result.Err(_) -> str.concat(json.write(e), "\n")
-  }
 }
 
 fn encode_header(h) {
@@ -307,13 +296,6 @@ fn empty_state(id, ts, cwd) {
       dict.Entry("messages", json.JArr(nil)), dict.Entry("name", json.JStr("")),
       dict.Entry("title", json.JStr(""))
     ])
-  }
-}
-
-fn drop_entry_id(m) {
-  match m {
-    json.JObj(d) -> json.JObj(dict.remove(d, "entryId"))
-    _ -> m
   }
 }
 

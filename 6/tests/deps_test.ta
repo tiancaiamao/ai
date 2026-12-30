@@ -1188,9 +1188,7 @@ fn f3a_model(id, window, reasoning) {
   config.Model(id, "fake", "", "openai-completions", window, 100, reasoning, nil, "")
 }
 
-fn f3a_model_id(m) {
-  match m { config.Model(id, _, _, _, _, _, _, _, _) -> id }
-}
+fn f3a_model_id(m : config.Model) { m.id }
 
 fn f3a_tool_defs() { cons(ctx_types.ToolDef("bash", "run", json.JNull), nil) }
 fn f3a_tool_specs() { cons(llm.ToolSpec("bash", "run", json.JNull), nil) }
@@ -1228,11 +1226,7 @@ fn f3a_budget(window) {
   }
 }
 
-fn f3a_budget_hard(cfg) {
-  match cfg {
-    ctx_types.BudgetCfg(_, hard, _, _, _, _, _, _) -> hard
-  }
-}
+fn f3a_budget_hard(cfg : ctx_types.BudgetCfg) { cfg.hardLimit }
 
 fn f3a_repeat(n, msg) {
   if n <= 0 { nil } else { cons(msg, f3a_repeat(n - 1, msg)) }
@@ -3504,10 +3498,6 @@ fn w6g_kept_text(m) {
     nil -> ""
     cons(b, _) -> js(b, "text", "")
   }
-}
-
-fn w6g_kept_count(msgs, pred) {
-  list.length(list.filter(pred, msgs))
 }
 
 fn w6g_compact_kept_vector() {

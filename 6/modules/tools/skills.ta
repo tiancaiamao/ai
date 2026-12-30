@@ -24,12 +24,6 @@ fn skill_name(skill) {
   }
 }
 
-fn skill_desc(skill) {
-  match skill {
-    config.Skill(_, desc, _, _, _, _, _, _, _, _) -> desc
-  }
-}
-
 fn skill_path(skill) {
   match skill {
     config.Skill(_, _, skill_path, _, _, _, _, _, _, _) -> skill_path

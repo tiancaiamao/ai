@@ -170,10 +170,6 @@ fn request_id(v) {
   }
 }
 
-fn method_of(v) {
-  json.string_value(json.object_get(v, "method"))
-}
-
 fn rewrite_request(text, uid) {
   let v = json.parse(text)
   // main 线 json.parse 失败返回裸 nil（非 Json），非对象帧按原样透传。

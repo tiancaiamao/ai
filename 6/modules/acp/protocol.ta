@@ -114,13 +114,6 @@ fn js(v, key, default) {
 
 
 
-fn jint_of(v, key, default) {
-  if json.is_object(v) {
-    let x = json.object_get(v, key)
-    if json.is_int(x) { json.int_value(x) } else { default }
-  } else { default }
-}
-
 fn jb(v, key, default) {
   if json.is_object(v) {
     let x = json.object_get(v, key)

@@ -1,11 +1,11 @@
 // modules/common.ta — config 层的纯函数工具：字典读取、字符串切分、JSON 字段降级。
 // 不读真实文件、不写文件、不启动进程；假 FS 只是 path -> content 的 Dict。
 
-import "tinyactor:lib/dict" as dict
-import "tinyactor:lib/json" as json
-import "tinyactor:lib/list" as list
-import "tinyactor:lib/option" as option
-import "tinyactor:lib/str" as str
+import "tinyactor:lib/dict"
+import "tinyactor:lib/json"
+import "tinyactor:lib/list"
+import "tinyactor:lib/option"
+import "tinyactor:lib/str"
 
 pub fn dict_str(d, key, default) {
   match dict.get(d, key) {
@@ -14,20 +14,19 @@ pub fn dict_str(d, key, default) {
   }
 }
 
-pub fn dict_bool(d, key, default) {
-  match dict.get(d, key) {
-    option.Some(v) -> v
-    option.None -> default
-  }
-}
-
 // string_dict: JSON 对象 -> 字符串字典，供 env / 假 FS 使用；非字符串值降级为空串。
+// 非对象输入（如向量缺该键时 object_get 交回的 bare nil）降级为空字典——
+// 与 config/llm 测试本地副本的原语义一致。
 pub fn string_dict(v) {
-  dict.str_from_list(list.map(fn(f) {
-    let value = json.field_value(f)
-    dict.Entry(json.string_value(json.field_key(f)),
-      if json.is_string(value) { json.string_value(value) } else { "" })
-  }, json.object_fields(v)))
+  if json.is_object(v) {
+    dict.str_from_list(list.map(fn(f) {
+      let value = json.field_value(f)
+      dict.Entry(json.string_value(json.field_key(f)),
+        if json.is_string(value) { json.string_value(value) } else { "" })
+    }, json.object_fields(v)))
+  } else {
+    dict.str_new()
+  }
 }
 
 pub fn starts_with(s, prefix) {
@@ -49,15 +48,8 @@ pub fn strip_prefix(s, prefix) {
   }
 }
 
-pub fn first_segment(s) {
-  let i = str.index_of(s, "/")
-  if i < 0 { s } else { str.substr(s, 0, i) }
-}
-
-
-
 // strip_quotes: 去掉成对的 YAML 引号；原版 parser.go 对单双引号都做同样处理。
-pub fn strip_quotes(s) {
+fn strip_quotes(s) {
   let t = str.trim(s)
   let n = str.length(t)
   if n >= 2 {
@@ -127,6 +119,8 @@ pub fn json_bool(obj, key, default) {
   } else { default }
 }
 
+// json_strings: JSON 数组 -> 字符串列表；非字符串元素降级为空串，
+// 非数组输入（含缺键交回的 bare nil）降级为 nil。config 与测试共用此降级语义。
 pub fn json_strings(v) {
   if json.is_array(v) {
     list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))

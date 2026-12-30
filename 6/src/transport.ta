@@ -271,20 +271,6 @@ fn reader_loop(id, conn, dest, conns, reader) {
   }
 }
 
-fn target_send(t, line) {
-  match t {
-    TTarget(pid, pending) -> {
-      match pending {
-        nil -> {
-          let _ = send(pid, line)
-          TTarget(pid, nil)
-        }
-        _ -> TTarget(pid, list.append(pending, cons(line, nil)))
-      }
-    }
-  }
-}
-
 fn flush_target(t) {
   match t {
     TTarget(pid, pending) -> {

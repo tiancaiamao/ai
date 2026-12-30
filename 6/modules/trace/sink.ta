@@ -15,13 +15,6 @@ pub fn span_begin(new_id, name, cat, parent) {
   Span(new_id(), name, cat, parent)
 }
 
-pub fn span_end(span, fields) {
-  match span {
-    Span(id, name, cat, parent) ->
-      emit(types.event("", name, "E", "", id, parent, cat, fields))
-  }
-}
-
 pub fn emit(event) {
   let payload = types.to_payload(event)
   let phase = types.phase(event)
@@ -49,7 +42,6 @@ pub fn set_sink(dir) { ta_trace.set_sink(dir, 0, 0) }
 
 // runtime 组（sched/gc）由 C sink 自己过滤；业务组不进这里。
 pub fn set_runtime(names) { ta_trace.set(names) }
-pub fn is_runtime_enabled(name) { ta_trace.is_enabled(name) }
 pub fn dropped() { ta_trace.dropped() }
 
 // 仅测试断言前与 shutdown 调用；业务 turn 路径不 flush。

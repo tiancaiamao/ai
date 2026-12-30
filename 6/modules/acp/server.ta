@@ -86,12 +86,6 @@ fn rt_cancel(rt, agent) {
   match rt { Runtime(_, _, _, _, _, _, _, cancel, _, _, _, _, _) -> cancel(agent) }
 }
 
-fn rt_enqueue(rt, agent, text, source) {
-  match rt {
-    Runtime(_, _, _, _, _, _, _, _, enqueue, _, _, _, _) -> enqueue(agent, text, source)
-  }
-}
-
 fn rt_set_model(rt, id, value) {
   match rt { Runtime(_, _, _, _, _, _, _, _, _, set_model, _, _, _) -> set_model(id, value) }
 }
@@ -268,9 +262,7 @@ fn start_prompt(rt, conn, routing, state, env, text, params, source) {
   }
 }
 
-fn state_session_id(state) {
-  match state { State(sid, _, _, _, _, _, _, _, _, _) -> sid }
-}
+fn state_session_id(state : State) { state.session_id }
 
 fn handle_prompt(rt, conn, routing, state, env, source) {
   let params = protocol.envelope_params(env)
@@ -510,9 +502,7 @@ fn handle_turn_end(rt, conn, routing, state, reason) {
   }
 }
 
-fn tools_from_state(state) {
-  match state { State(_, _, _, _, _, _, _, tools, _, _) -> tools }
-}
+fn tools_from_state(state : State) { state.tools }
 
 fn handle_agent_event(rt, conn, routing, state, event) {
   match event {
@@ -555,9 +545,7 @@ fn emit_wake_end(conn, sid, id, reason) {
   }
 }
 
-fn state_turn(state) {
-  match state { State(_, _, _, _, _, _, _, _, turn, _) -> turn }
-}
+fn state_turn(state : State) { state.turn }
 
 fn loop(rt, conn, routing, state, routed_wakes, wake_opt_in) {
   let read = conn_read(conn)

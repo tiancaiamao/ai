@@ -82,18 +82,12 @@ pub type RealDeps {
   store : session_actor.Store)
 }
 
-pub fn deps_of(rd) {
-  match rd { RealDeps(d, _, _, _, _, _, _, _, _, _, _, _) -> d }
-}
-pub fn transport_of(rd) {
-  match rd { RealDeps(_, t, _, _, _, _, _, _, _, _, _, _) -> t }
-}
+pub fn deps_of(rd : RealDeps) { rd.ctl }
+pub fn transport_of(rd : RealDeps) { rd.transport }
 
 // W15-fix4：ACP turn 事件镜像需要 ctl server pid（ServerEvent 的唯一汇入点，
 // subscribe/broadcast 的数据源；见 modules/acp/turn_bridge.ta）。
-pub fn ctl_server_pid_of(rd) {
-  match rd { RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> server }
-}
+pub fn ctl_server_pid_of(rd : RealDeps) { rd.server }
 
 // #544：serve/ai acp 启动 ACP socket 后调用——把 legacy turn 事件面接到 acp_server。
 // 取回 holder pid（经 wrapper 一问一答）并登记 acp pid；此后 holder 每条 legacy
@@ -343,34 +337,20 @@ fn llm_close(sock) {
     llm.Secure(c) -> match tls.close(c) { _ -> 0 }
   }
 }
-pub fn agent_of(rd) {
-  match rd { RealDeps(_, _, a, _, _, _, _, _, _, _, _, _) -> a }
-}
+pub fn agent_of(rd : RealDeps) { rd.agent }
 // ctl server actor（legacy loopback 控制面）：watchdog monitor 用。
-pub fn server_of(rd) {
-  match rd { RealDeps(_, _, _, s, _, _, _, _, _, _, _, _) -> s }
-}
-pub fn home_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, h, _, _, _, _, _, _) -> h }
-}
+pub fn server_of(rd : RealDeps) { rd.server }
+pub fn home_of(rd : RealDeps) { rd.home }
 // ACP 复用同一份真实装配：agent deps 用于 run_turn，cfg 用于 catalog。
-pub fn agent_deps_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, d, _, _, _, _, _) -> d }
-}
+pub fn agent_deps_of(rd : RealDeps) { rd.adeps }
 // wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP turn / hydrate 逐次取它，避免旧模型快照。
-pub fn agent_deps_current(rd) {
-  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent_deps_of_pid(agent) }
-}
+pub fn agent_deps_current(rd : RealDeps) { agent_deps_of_pid(rd.agent) }
 // I-1（REPORT）：ACP Runtime 的闭包在 spawn 时被整树拷贝（val_deep_copy 不保共享），
 // 抓 `rd` 就是每闭包 4.4MB、7 个闭包 31MB —— acp-server actor 的 64MiB arena 起步
 // 就半满，之后任何几 MB 的波动都会撞上限（crash:oom）。下面这些入口让闭包只抓
 // box / store / agent pid 这类窄值。
-pub fn agent_pid_of(rd) {
-  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent }
-}
-pub fn sid_box_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> box }
-}
+pub fn agent_pid_of(rd : RealDeps) { rd.agent }
+pub fn sid_box_of(rd : RealDeps) { rd.sid_box }
 // set_session_id 的窄版：box/store/agent 由调用方先取好。
 pub fn session_switch(sid_box, store, agent, sid) {
   let switched = switch_session_id(sid_box, store, sid)
@@ -386,39 +366,27 @@ pub fn agent_deps_of_pid(agent) {
   receive { AgentDepsReply(d) -> d }
 }
 // serve 的 trace/registry run id；非 serve 装配为空字符串。
-pub fn run_id_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, rid, _, _) -> rid }
-}
+pub fn run_id_of(rd : RealDeps) { rd.run_id }
 
-pub fn command_deps_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> cd }
-}
+pub fn command_deps_of(rd : RealDeps) { rd.cmd }
 // W4-5：session/load 水合数据源；与 commands.Read 共享同一个 session actor。
-pub fn session_store_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, _, store) -> store }
-}
+pub fn session_store_of(rd : RealDeps) { rd.store }
 // ACP set_config_option 切模型时同步斜杠命令侧的活动模型（与 wrapper 同一 Model）。
 // cmd 未装配（L1 假 deps 用 nil 占位）时跳过，不炸 match。
-pub fn command_set_model(rd, model) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> commands_set_model(cd, model) }
-}
+pub fn command_set_model(rd : RealDeps, model) { commands_set_model(rd.cmd, model) }
 // 窄版：cd 由调用方先取好（不抓整份 rd）。
-pub fn commands_set_model(cd, model) {
+pub fn commands_set_model(cd, model : config.Model) {
   if null?(cd) {
     0
   } else {
     match cd {
       commands.Deps(_, commands.Effects(set_model, _, _, _, _, _, _, _, _, _,
-        _, _, _, _, _, _, _, _, _)) -> match model {
-        config.Model(id, _, _, _, _, _, _, _, _) -> set_model(id)
-      }
+        _, _, _, _, _, _, _, _, _)) -> set_model(model.id)
     }
   }
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
-pub fn model_of(adeps) {
-  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m }
-}
+pub fn model_of(adeps : agent_types.Deps) { adeps.model }
 pub fn session_turn_journal(store, sid_box) {
   fn(sid, action) {
     match action {
@@ -442,18 +410,7 @@ pub fn session_turn_journal(store, sid_box) {
   }
 }
 
-pub fn with_model(adeps, model) {
-  match adeps {
-    agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
-      wal_append, trace_emit, now, new_id, _, system, tool_names, exec_ctx,
-      budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
-      tool_specs, runtime_identity, runtime_state_lookup, turnJournal, taskInbox) ->
-      agent_types.Deps(llm_stream, tool_exec, ctx_build, ctx_compact, ctx_decide,
-        wal_append, trace_emit, now, new_id, model, system, tool_names, exec_ctx,
-        budget_cfg, ctx_tokens, ctx_compact_ctx, ctx_ask, events_mirror,
-        tool_specs, runtime_identity, runtime_state_lookup, turnJournal, taskInbox)
-  }
-}
+pub fn with_model(adeps : agent_types.Deps, model) { agent_types.Deps(..adeps, model: model) }
 // W6-F3a：deps 派生字段的只读观察面；生产装配与测试共用同一口径。
 type DepsParts {
   DepsParts(llmStream, toolExecute, ctxBuild, ctxCompact, ctxDecide,
@@ -470,9 +427,9 @@ fn deps_parts(d) {
   }
 }
 
-pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m } }
-pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _, _, _) -> s } }
-pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _, _, _) -> b } }
+pub fn deps_model(d : agent_types.Deps) { d.model }
+pub fn deps_system(d : agent_types.Deps) { d.system }
+pub fn deps_budget(d : agent_types.Deps) { d.budget }
 pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _, _, _) -> c } }
 pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _, _, _) -> t } }
 pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a } }
@@ -484,29 +441,19 @@ pub fn deps_now_fn(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, n, 
 
 // 只更新 wrapper 持有的 agent deps；wrapper 自身处理 model/凭据切换消息。
 
-pub fn set_agent_model(rd, model, warn_sink) {
-  match rd {
-    RealDeps(_, _, agent, _, _, home, _, _, _, _, _, _) ->
-      set_agent_model_pid(agent, home, model, warn_sink)
-  }
+pub fn set_agent_model(rd : RealDeps, model, warn_sink) {
+  set_agent_model_pid(rd.agent, rd.home, model, warn_sink)
 }
 // 窄版：agent pid/home 由调用方先取好。
-pub fn set_agent_model_pid(agent, home, model, warn_sink) {
-  let provider = match model {
-    config.Model(_, p, _, _, _, _, _, _, _) -> p
-  }
-  let key = resolve_api_key(home, provider, warn_sink)
+pub fn set_agent_model_pid(agent, home, model : config.Model, warn_sink) {
+  let key = resolve_api_key(home, model.provider, warn_sink)
   let _ = send(agent, SetAgentModel(model, key))
   0
 }
-pub fn config_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, c, _, _, _, _) -> c }
-}
+pub fn config_of(rd : RealDeps) { rd.cfg }
 // ACP session/new 必须返回 agent WAL 实际使用的 sessionId。
 // sid_box 与 session actor / commands.Read 共享：session/load 切换它即切换水合数据源。
-pub fn session_id(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> once_get(box) }
-}
+pub fn session_id(rd : RealDeps) { once_get(rd.sid_box) }
 // ACP session/load：把 session actor / sid_box / wrapper 派生字段一起切到目标 sid。
 pub fn set_session_id(rd, sid) {
   match rd {
@@ -761,11 +708,6 @@ fn skill_alias_env(candidates) {
   }, aliases), ":")
 }
 
-
-fn load_subdir_files(root) {
-  list.foldl(read_into, dict.str_new(),
-  list.map(fn(n) { path.join(root, n) }, dir_entries(root)))
-}
 
 fn config_files(home, override, role, candidates) {
   let ai_dir = path.join(home, ".ai")
@@ -1547,11 +1489,7 @@ fn idle_trace_fields(source, error, before, after) {
 }
 
 // A1（run a1796906 修复）：压缩摘要输入的 tool result 截断上限取 execCtx.maxChars。
-fn exec_ctx_max_chars(ctx) {
-  match ctx {
-    tools.ExecCtx(_, _, maxChars, _, _, _, _, _, _, _) -> maxChars
-  }
-}
+fn exec_ctx_max_chars(ctx : tools.ExecCtx) { ctx.maxChars }
 
 fn idle_trace_event(d, event) {
   let nowFn = deps_now_fn(d)
@@ -1772,15 +1710,12 @@ pub fn cmd_compact_manual(d, store, busy, flag, hydrate, emitEvent) {
   }
 }
 
-fn idle_model_json(m) {
-  match m {
-    config.Model(id, provider, _, _, _, _, _, _, name) ->
-      json.JObj(dict.str_from_list([
-        dict.Entry("id", json.JStr(id)),
-        dict.Entry("name", json.JStr(name)),
-        dict.Entry("provider", json.JStr(provider))
-      ]))
-  }
+fn idle_model_json(m : config.Model) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(m.id)),
+    dict.Entry("name", json.JStr(m.name)),
+    dict.Entry("provider", json.JStr(m.provider))
+  ]))
 }
 
 fn idle_deps_of(d, cfg) {
@@ -2155,19 +2090,15 @@ fn thinking_instruction(level) {
   }
 }
 
-pub fn system_with_thinking(model, system, level) {
-  match model {
-    config.Model(_, _, _, _, _, _, reasoning, _, _) -> {
-      if reasoning {
-        system
-      } else {
-        let instruction = thinking_instruction(level)
-        if str.length(str.trim(system)) == 0 {
-          instruction
-        } else {
-          str.concat(system, str.concat("\n\n", instruction))
-        }
-      }
+pub fn system_with_thinking(model : config.Model, system, level) {
+  if model.reasoning {
+    system
+  } else {
+    let instruction = thinking_instruction(level)
+    if str.length(str.trim(system)) == 0 {
+      instruction
+    } else {
+      str.concat(system, str.concat("\n\n", instruction))
     }
   }
 }
@@ -2392,16 +2323,13 @@ fn compact_usage_entries(usage) {
   }
 }
 
-fn compact_llm_fields(model, source, outcome, usage) {
-  match model {
-    config.Model(id, provider, _, api, _, _, _, _, _) ->
-      dict.str_from_list(list.append(compact_usage_entries(usage), [
-        dict.Entry("api", json.JStr(api)),
-        dict.Entry("model", json.JStr(id)),
-        dict.Entry("outcome", json.JStr(outcome)),
-        dict.Entry("provider", json.JStr(provider)),
-        dict.Entry("source", json.JStr(source))]))
-  }
+fn compact_llm_fields(model : config.Model, source, outcome, usage) {
+  dict.str_from_list(list.append(compact_usage_entries(usage), [
+    dict.Entry("api", json.JStr(model.api)),
+    dict.Entry("model", json.JStr(model.id)),
+    dict.Entry("outcome", json.JStr(outcome)),
+    dict.Entry("provider", json.JStr(model.provider)),
+    dict.Entry("source", json.JStr(source))]))
 }
 
 fn compact_llm_fields_no_usage(model, source, outcome) {
@@ -2475,27 +2403,25 @@ fn encoded_lcp(a, b) {
   }
 }
 
-fn compact_request_json(emit, now, shape, source, model, req, prevMsgs, ctx_build, system) {
+fn compact_request_json(emit, now, shape, source, model : config.Model, req, prevMsgs,
+    ctx_build, system) {
   let sid = compact.shape_session_id(shape)
   let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
-    match model {
-    config.Model(mid, _, _, api, _, _, _, _, _) -> {
-      let body = providers.encode_request(api, req)
-      let plain = dict.str_from_list([
-        dict.Entry("bytes", json.JInt(str.length(body))),
-        dict.Entry("json", json.JStr(body)),
-        dict.Entry("source", json.JStr(source)),
-        dict.Entry("actor_pid", json.JStr(pid_text(self())))])
-      // 请求体装不进事件（digest 路径）时补前缀判定 + 增量全文：perfetto 里直接
-      // 能看出「153 条是 215 条的截断、共享 152 条、新增就是这条 compact 指令」。
-      let fields = if trace_types.over_budget(plain) {
-        compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
-      } else { plain }
-      let _ = emit(trace_types.event(str.from_int(now()), "llm_request_json", "I", sid, span, "",
-        "llm", fields))
-      0
-    }
-  }
+  let api = model.api
+  let body = providers.encode_request(api, req)
+  let plain = dict.str_from_list([
+    dict.Entry("bytes", json.JInt(str.length(body))),
+    dict.Entry("json", json.JStr(body)),
+    dict.Entry("source", json.JStr(source)),
+    dict.Entry("actor_pid", json.JStr(pid_text(self())))])
+  // 请求体装不进事件（digest 路径）时补前缀判定 + 增量全文：perfetto 里直接
+  // 能看出「153 条是 215 条的截断、共享 152 条、新增就是这条 compact 指令」。
+  let fields = if trace_types.over_budget(plain) {
+    compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
+  } else { plain }
+  let _ = emit(trace_types.event(str.from_int(now()), "llm_request_json", "I", sid, span, "",
+    "llm", fields))
+  0
 }
 
 fn llm_text_once_traced(emit, now, shape, source, model, prevMsgs, ctx_build, system,
@@ -2668,23 +2594,14 @@ pub type RecomputeSpec {
     askCtx : Pid, llmStream, now)
 }
 
-fn model_window(model) {
-  match model {
-    config.Model(_, _, _, _, window, _, _, _, _) -> window
-  }
+fn model_window(model : config.Model) { model.contextWindow }
+
+fn model_token_limit(model : config.Model) {
+  budget.LimitCfg(model.contextWindow, F3A_RESERVE_TOKENS,
+    if model.maxTokens > 0 { model.maxTokens } else { F3A_MAX_TOKENS }, 0, 0)
 }
 
-fn model_token_limit(model) {
-  match model {
-    config.Model(_, _, _, _, window, maxTokens, _, _, _) ->
-      budget.LimitCfg(window, F3A_RESERVE_TOKENS,
-        if maxTokens > 0 { maxTokens } else { F3A_MAX_TOKENS }, 0, 0)
-  }
-}
-
-fn budget_hard_limit(cfg) {
-  match cfg { ctx_types.BudgetCfg(_, hard, _, _, _, _, _, _) -> hard }
-}
+fn budget_hard_limit(cfg : ctx_types.BudgetCfg) { cfg.hardLimit }
 
 // /model 与 session 切换都走这里：system/thinking、budget、compact_ctx、前缀一起重算。
 // 前缀本身沿用 W5 freeze（key=session+cwd，model 不重建内容），只把当刻冻结字节写进新 shape。
@@ -3007,15 +2924,10 @@ fn cmd_models(cfg, current_id, has_key) {
   }
 }
 
-fn cmd_model_id(model) {
-  match model { config.Model(id, _, _, _, _, _, _, _, _) -> id }
-}
+fn cmd_model_id(model : config.Model) { model.id }
 
-fn cmd_model_display(model) {
-  match model {
-    config.Model(id, _, _, _, _, _, _, _, name) ->
-      if str.length(name) > 0 { name } else { id }
-  }
+fn cmd_model_display(model : config.Model) {
+  if str.length(model.name) > 0 { model.name } else { model.id }
 }
 
 fn cmd_skills(cfg) {
@@ -3071,8 +2983,6 @@ fn cmd_skill_expand(cfg, name, args) {
     }
   }
 }
-
-fn cmd_not_impl(_) { result.Err("command not implemented") }
 
 // 命令状态放在专用 actor 内；commands 模块只拿到窄闭包，不持有可变状态。
 type CmdStateGet { CmdStateGet(reply : Pid) }
@@ -3339,10 +3249,6 @@ fn cmd_bool(value, current) {
   } else if value == "toggle" || value == "" {
     result.Ok(if current == "true" { "false" } else { "true" })
   } else { result.Err("usage: <on|off|toggle>") }
-}
-
-fn cmd_confirm(key, value) {
-  result.Ok(str.concat(key, str.concat(": ", value)))
 }
 
 fn cmd_set_value(state, cfg, agent, key, value) {
@@ -3922,11 +3828,6 @@ pub fn build_with_warn(role_override, warn_sink) {
 
 pub fn build_with_sinks(role_override, warn_sink, output_sink) {
   build_common(role_override, warn_sink, output_sink, 0, "", "")
-}
-
-// serve 专用：trace 目录按 run id 隔离（F-GS1-13）；id 为空时在此生成并回传。
-pub fn build_serve_with(role_override, requested_id) {
-  build_common(role_override, warn, print, 1, requested_id, "")
 }
 
 // --system-prompt 由 serve 透传；覆盖 role prompt 与内建 prompt。

@@ -69,10 +69,6 @@ const CANARY_HEAD = "<agent:canary value=\""
 const HINT_HEAD = "<agent:hint>"
 const SUMMARY_HEAD = "The conversation history before this point was compacted into the following summary:"
 
-pub fn canary_head() { CANARY_HEAD }
-pub fn hint_head() { HINT_HEAD }
-pub fn summary_head() { SUMMARY_HEAD }
-
 pub fn canary_message(value) {
   types.Message("user", cons(types.Text(str.concat(CANARY_HEAD,
     str.concat(value, "\"/>"))), nil), true)
