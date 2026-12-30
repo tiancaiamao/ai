@@ -9,7 +9,7 @@ description: 在 ai 仓库回收代码熵：查找、证明并安全删除无当
 
 **核心规则：扫描器只产生候选；只有消费方、所有权、历史、验证四类证据能证明删除。** 宁可少删几个证明过的，不要列一堆猜的。找到没有可安全删除的东西也是合法结果。
 
-**仓库坐标**：实现主体在 `6/`（TinyActor `.ta`），这是默认扫描对象。Go 树只存在于 `go` 分支（历史参考 commit `2868ba8`，仅修 blocking 问题）；文中出现的 `pkg/...` 路径、deadcode、`go build/test/vet` 等 Go 工具链只在操作该分支时适用。TA 契约文档在 `6/docs/`（design → DECISIONS → modules → `tests/ORIGIN.md`），行为向量的溯源以 ORIGIN 为准。
+**仓库坐标**：主要扫描仓库根目录的 `src/` 和 `modules/`（TinyActor `.ta`）。旧 Go agent 只存在于 `go` 分支（Go TUI 仍在 `main`）（历史参考 commit `2868ba8`，仅修 blocking 问题）；文中出现的 `pkg/...` 路径、deadcode、`go build/test/vet` 等 Go 工具链只在操作该分支时适用。TA 契约文档在 `docs/`（design → modules → `tests/ORIGIN.md`），行为向量的溯源以 ORIGIN 为准。
 
 ## 模式
 
@@ -21,20 +21,20 @@ description: 在 ai 仓库回收代码熵：查找、证明并安全删除无当
 
 没有用户明确推翻，以下不作为"低价值清理"候选：
 
-- **ACP 协议面（`6/modules/acp/protocol.ta`）**——对外契约，wire 字段由 `tests/vectors/acp/` 与 ORIGIN 钉死，不能靠仓库内消费计数判断
-- **session JSONL 持久化（`6/modules/session/format.ta`）**——sanitize/header/entry/`meta.json` 逐字对齐原版，ORIGIN 登记兼容义务
+- **ACP 协议面（`modules/acp/protocol.ta`）**——对外契约，wire 字段由 `tests/vectors/acp/` 与 ORIGIN 钉死，不能靠仓库内消费计数判断
+- **session JSONL 持久化（`modules/session/format.ta`）**——sanitize/header/entry/`meta.json` 逐字对齐原版，ORIGIN 登记兼容义务
 - **行为向量与 `tests/ORIGIN.md`**——每条行为规则的溯源证据；向量是证据不是冗余，不为省行数删（ORIGIN 规则：断言不得自洽但不等价）
-- **`docs/adr/`**——不可变。它是本技能的"决策记录"来源：判定 supersession 时以 ADR 为准；TA 侧对应 `6/docs/upstream/DECISIONS.md`（Q1–Q7，冲突以此为准）
-- **role allowlist（`roles/*/agent.yaml`）**——按目录名动态加载（`6/modules/config.ta`），删条目前必须查 role 消费方
-- **trace event（`6/modules/trace/`）**——读侧是 `tools/trace_decode` / Perfetto 导出等外部工具，不能靠仓库内 grep 判断无消费
+- **`docs/adr/`**——不可变。历史决策证据；当前 TA 行为和明确偏离以对应的 `docs/design/`、`docs/modules/` 契约及 `tests/ORIGIN.md` 为准。
+- **role allowlist（`roles/*/agent.yaml`）**——按目录名动态加载（`modules/config.ta`），删条目前必须查 role 消费方
+- **trace event（`modules/trace/`）**——读侧是 `tools/trace_decode` / Perfetto 导出等外部工具，不能靠仓库内 grep 判断无消费
 - **信任边界上的验证**：auth、权限、数据丢失防护、资源静默（quiescence）清理，一律不动
 
 ## 动态可达性清单（grep 会漏的地方，每个候选必须显式查过）
 
-- tools 在 `6/modules/tools/registry.ta` 注册、`6/src/deps.ta` 装配，role allowlist（`agent.yaml`）可按名过滤
+- tools 在 `modules/tools/registry.ta` 注册、`src/deps.ta` 装配，role allowlist（`agent.yaml`）可按名过滤
 - skills 按字符串/目录名加载（`~/.ai/skills/` + `.agents/skills/`）
 - 配置项可能由 `roles/*/agent.yaml`、flags 或环境变量注入，不只看 config 文件
-- CLI 子命令在 `6/src/main.ta` dispatch；`ai serve` / `ai acp` / `watch` / `send` / `kill` 是独立入口点，消费方不在主循环里
+- CLI 子命令在 `src/main.ta` dispatch；`ai serve` / `ai acp` / `watch` / `send` / `kill` 是独立入口点，消费方不在主循环里
 - 事件名、wire 字符串、run/session 元数据键：按字符串全仓搜，不按符号搜
 
 ## 候选扫描
@@ -107,12 +107,12 @@ verify: 最小决定性检查；净减少估算
 
 ```bash
 make build                              # 字节码 + wrapper 能重建
-make -C 6 test-module M=<name>          # 先跑被改模块
+make test-module M=<name>          # 先跑被改模块
 make test test-scenarios smoke origin-check   # 再全量
 git diff --check
 ```
 
-注意：`TA_LOOSE=1` 绿不算可复现证据（见 `6/AGENTS.md`）。`go` 分支的 Go 树用 `make fmt` / `go build ./...` / `go test ./...`。
+注意：`TA_LOOSE=1` 绿不算可复现证据（见 `AGENTS.md`）。`go` 分支的 Go 树用 `make fmt` / `go build ./...` / `go test ./...`。
 
 再全仓搜一遍被删的符号、字符串、路径和过期文档。验证失败时判定：候选其实是承重的 / 实施不完整 / 基线本来就是红的——只回滚当前批次或补证据，不削弱有意义的检查来强行通过。
 

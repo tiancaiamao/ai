@@ -32,4 +32,15 @@ coverage_new.out
 docs/refactor/
 results/
 
-# ai6 迁移子目录 6/ 已纳入版本管理（W11 PR）；其自身 .gitignore 排除跑生成产物。
+# 以下模式原属 6/.gitignore（ai6 子树扁平化后并入根，路径语义不变）。
+/build/
+/vendor/
+/tests/tmp/
+/tests/e2e/reports/
+*.tabc
+*.kl
+.DS_Store
+/agent-*/
+/23-uds-client.py
+/.pge/snap-*.tgz
+/*.log

@@ -186,7 +186,7 @@ with open("<path>/messages.jsonl", encoding="utf-8") as f:
 #### 模式 F: Trace 分析（可选）
 
 - Go 的 `~/.ai/traces/` 中 `pid<pid>-sess<session-id>.<N>.perfetto.json` 及同一 basename 的 `-part-<n>.perfetto.json` 是候选；以 session ID 匹配并核对 PID、时间等证据。resume 可能涉及多个 PID；只有 session ID 并不足以确定某次 run，归属不明则标记未知。对候选文件确认内容是带 `traceEvents` 的 JSON，再读取相关事件；命名不是内容格式的充分证明。
-- TA 的 `~/.ai/runs/<run-id>/trace-*.bin` 是该 run 的候选。`<repo-root>` 指包含 `6/` 的 ai 仓库根，不是会话工作目录；先确认已构建的 `<repo-root>/6/vendor/tinyactor/tools/trace_decode` 存在。优先使用与生成 trace 的 TA checkout / pinned TinyActor 对应的 decoder；若无法确认版本兼容，注明不确定，解码失败或格式不符时停止并报告不可用。对每个分片执行 `"<repo-root>/6/vendor/tinyactor/tools/trace_decode" --perfetto "<trace-file>" > "<local-temp.json>"`，不改源文件。`<repo-root>/6/tools/perfetto_view.py --run <run-dir> <local-temp.json> <local-view.json>` 会展开可能包含完整请求的 blob，仅在确有必要时本地使用。
+- TA 的 `~/.ai/runs/<run-id>/trace-*.bin` 是该 run 的候选。`<repo-root>` 指包含 `tinyactor.lock` 的 ai 仓库根，不是会话工作目录；先确认已构建的 `<repo-root>/vendor/tinyactor/tools/trace_decode` 存在。优先使用与生成 trace 的 TA checkout / pinned TinyActor 对应的 decoder；若无法确认版本兼容，注明不确定，解码失败或格式不符时停止并报告不可用。对每个分片执行 `"<repo-root>/vendor/tinyactor/tools/trace_decode" --perfetto "<trace-file>" > "<local-temp.json>"`，不改源文件。`<repo-root>/tools/perfetto_view.py --run <run-dir> <local-temp.json> <local-view.json>` 会展开可能包含完整请求的 blob，仅在确有必要时本地使用。
 - 事件名依实际版本和 trace 内容判断，不将 Go 的 `tool_output_truncated` 等事件名套用于 TA；TA 可观察到的事件包括 `compaction` 和 `compact_llm_decide_check`。trace 可能经过过滤、环形覆盖或缺少 blob；没有事件不等于行为未发生。
 
 ---

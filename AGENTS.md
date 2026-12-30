@@ -1,29 +1,33 @@
 # AGENTS.md
 
-`ai` is an ACP-first TinyActor agent with a Go `run6` TUI frontend. The maintained agent implementation is under `6/`; read `6/AGENTS.md` before changing it. The `go` branch preserves the former Go agent and receives blocking fixes only; new development belongs on `main`.
+`ai` is an ACP-first TinyActor agent (`src/`, `modules/`) with a Go TUI (`cmd/ai6-tui`). `airun` owns the interactive serve lifecycle; `ai run6` remains its installed alias. The former Go agent on `go` receives blocking fixes only. New development belongs on `main` via PRs.
 
-Language: code, comments, commits, `docs/` → English; chat/reviews → 中文. In `6/`, its guide wins.
+Use English for code, comments, commits and new docs; use Chinese for chat and reviews.
 
 ## Hard rules
 
-- Never commit to `main`. Branch from `origin/main` in a worktree (`<feat|fix|docs|test|analysis>/<slug>`), push, open a PR.
-- Preserve ACP and session compatibility; consult `6/docs/` and `6/tests/ORIGIN.md` before changing contracts. Historical Go source citations refer to commit `2868ba89ac56a6b334c1285406a5d20c914c814c` on the `go` branch.
-- Verify paths and names in current docs against code. `docs/archive/` is historical; `docs/adr/` is immutable.
-- Architecture changes require `README.md`, relevant docs, and `CHANGELOG.md` updates.
+- Never commit to `main`. Branch from `origin/main` in a worktree (`<feat|fix|docs|test|analysis>/<slug>`), push, and open a PR.
+- Preserve ACP and session compatibility. Before changing behavior, check the [relevant design and module contracts](docs/README.md) and [test provenance](tests/ORIGIN.md). Record new design decisions in the owning contract and update provenance with the implementation. Each behavior rule needs a test vector backed by source, measurement, or a specification.
+- ACP is the public protocol over stdio and Unix sockets; don't add another public wire protocol. Reuse the long-lived agent across turns; hydrate on session load rather than creating a fresh agent for each prompt. Keep one terminal event per turn and preserve the outer turn / inner tool-loop separation.
+- Preserve lazy linear JSONL sessions and recorded deviations, frozen prompt prefixes, and tested compaction behavior. Keep side effects behind narrow dependencies. Don't add generic middleware or hooks.
+- Verify docs against code. `docs/archive/` and upstream snapshots are historical; `docs/adr/` is immutable. Historical Go citations refer to commit `2868ba89ac56a6b334c1285406a5d20c914c814c` unless a citation specifies another revision. Architecture changes require README, relevant docs, and CHANGELOG updates.
 
-## Tests
+## Validation
+
+Run from the repository root:
 
 ```sh
-make -C 6 test-module M=<name>
-make -C 6 build test test-scenarios smoke origin-check
+make test-module M=agent
+make build test test-scenarios smoke origin-check
 sh scripts/test-install.sh
+go test -mod=mod ./...
 ```
 
-Real-model tests are opt-in. CI runs sharded TA tests, scenarios, offline smoke and installation verification. Run focused tests during iteration; report failures and skipped gates accurately.
+Use fake models and isolated sessions for regression tests. Real-model tests are opt-in; `test-corpus` reads real sessions. GNU `timeout` or `gtimeout` is required. Use unique paths under `tests/tmp/` for parallel tests; report failures and skipped gates accurately. A run under `TA_LOOSE=1` is not proof against the pin.
 
 ## Maintenance
 
-- TinyActor dependencies are pinned in `6/tinyactor.deps` and `6/tinyactor.lock`; vendor output is not committed.
-- Debug using this worktree's `6/bin/ai`; avoid real sessions for tests.
-- Periodic audit: `reclaim-entropy` skill; append deferred candidates to `docs/simplification-notes.md`. Clean only runs you created.
-- Sessions: `~/.ai/sessions/--<cwd>--/`; skills: `~/.ai/skills/` and `.agents/skills/`; traces: `~/.ai/traces/`.
+- Dependencies are pinned in `tinyactor.deps` and `tinyactor.lock`; `vendor/` is generated. Use `-mod=mod` for direct Go commands. Refresh the lock with `tinyactor vendor --update`; don't bypass a mismatched toolchain. Record TinyActor language/tooling friction upstream rather than accumulating local workarounds.
+- Debug with this worktree's `bin/ai` after `make build`; it resolves its own `build/ai6.tabc` and VM via `TINYACTOR_HOME`, PATH, or `vendor/tinyactor`. Avoid installed binaries or real sessions when comparing branches.
+- Use `reclaim-entropy` for audits and append deferred candidates to `docs/simplification-notes.md`. Keep edits attributable. Run at most five subagents concurrently; register and clean up only your own runs.
+- Sessions: `~/.ai/sessions/--<cwd>--/`; skills: `~/.ai/skills/` and `.agents/skills/`; runtime trace rings: `~/.ai/runs/<id>/trace-*.bin`.
