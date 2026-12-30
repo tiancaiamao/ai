@@ -82,18 +82,12 @@ pub type RealDeps {
   store : session_actor.Store)
 }
 
-pub fn deps_of(rd) {
-  match rd { RealDeps(d, _, _, _, _, _, _, _, _, _, _, _) -> d }
-}
-pub fn transport_of(rd) {
-  match rd { RealDeps(_, t, _, _, _, _, _, _, _, _, _, _) -> t }
-}
+pub fn deps_of(rd : RealDeps) { rd.ctl }
+pub fn transport_of(rd : RealDeps) { rd.transport }
 
 // W15-fix4：ACP turn 事件镜像需要 ctl server pid（ServerEvent 的唯一汇入点，
 // subscribe/broadcast 的数据源；见 modules/acp/turn_bridge.ta）。
-pub fn ctl_server_pid_of(rd) {
-  match rd { RealDeps(_, _, _, server, _, _, _, _, _, _, _, _) -> server }
-}
+pub fn ctl_server_pid_of(rd : RealDeps) { rd.server }
 
 // #544：serve/ai acp 启动 ACP socket 后调用——把 legacy turn 事件面接到 acp_server。
 // 取回 holder pid（经 wrapper 一问一答）并登记 acp pid；此后 holder 每条 legacy
@@ -343,34 +337,20 @@ fn llm_close(sock) {
     llm.Secure(c) -> match tls.close(c) { _ -> 0 }
   }
 }
-pub fn agent_of(rd) {
-  match rd { RealDeps(_, _, a, _, _, _, _, _, _, _, _, _) -> a }
-}
+pub fn agent_of(rd : RealDeps) { rd.agent }
 // ctl server actor（legacy loopback 控制面）：watchdog monitor 用。
-pub fn server_of(rd) {
-  match rd { RealDeps(_, _, _, s, _, _, _, _, _, _, _, _) -> s }
-}
-pub fn home_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, h, _, _, _, _, _, _) -> h }
-}
+pub fn server_of(rd : RealDeps) { rd.server }
+pub fn home_of(rd : RealDeps) { rd.home }
 // ACP 复用同一份真实装配：agent deps 用于 run_turn，cfg 用于 catalog。
-pub fn agent_deps_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, d, _, _, _, _, _) -> d }
-}
+pub fn agent_deps_of(rd : RealDeps) { rd.adeps }
 // wrapper 当前 deps（SetAgentModel 已应用后的活跃模型）；ACP turn / hydrate 逐次取它，避免旧模型快照。
-pub fn agent_deps_current(rd) {
-  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent_deps_of_pid(agent) }
-}
+pub fn agent_deps_current(rd : RealDeps) { agent_deps_of_pid(rd.agent) }
 // I-1（REPORT）：ACP Runtime 的闭包在 spawn 时被整树拷贝（val_deep_copy 不保共享），
 // 抓 `rd` 就是每闭包 4.4MB、7 个闭包 31MB —— acp-server actor 的 64MiB arena 起步
 // 就半满，之后任何几 MB 的波动都会撞上限（crash:oom）。下面这些入口让闭包只抓
 // box / store / agent pid 这类窄值。
-pub fn agent_pid_of(rd) {
-  match rd { RealDeps(_, _, agent, _, _, _, _, _, _, _, _, _) -> agent }
-}
-pub fn sid_box_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> box }
-}
+pub fn agent_pid_of(rd : RealDeps) { rd.agent }
+pub fn sid_box_of(rd : RealDeps) { rd.sid_box }
 // set_session_id 的窄版：box/store/agent 由调用方先取好。
 pub fn session_switch(sid_box, store, agent, sid) {
   let switched = switch_session_id(sid_box, store, sid)
@@ -386,22 +366,14 @@ pub fn agent_deps_of_pid(agent) {
   receive { AgentDepsReply(d) -> d }
 }
 // serve 的 trace/registry run id；非 serve 装配为空字符串。
-pub fn run_id_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, rid, _, _) -> rid }
-}
+pub fn run_id_of(rd : RealDeps) { rd.run_id }
 
-pub fn command_deps_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> cd }
-}
+pub fn command_deps_of(rd : RealDeps) { rd.cmd }
 // W4-5：session/load 水合数据源；与 commands.Read 共享同一个 session actor。
-pub fn session_store_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, _, store) -> store }
-}
+pub fn session_store_of(rd : RealDeps) { rd.store }
 // ACP set_config_option 切模型时同步斜杠命令侧的活动模型（与 wrapper 同一 Model）。
 // cmd 未装配（L1 假 deps 用 nil 占位）时跳过，不炸 match。
-pub fn command_set_model(rd, model) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, _, _, cd, _) -> commands_set_model(cd, model) }
-}
+pub fn command_set_model(rd : RealDeps, model) { commands_set_model(rd.cmd, model) }
 // 窄版：cd 由调用方先取好（不抓整份 rd）。
 pub fn commands_set_model(cd, model) {
   if null?(cd) {
@@ -416,9 +388,7 @@ pub fn commands_set_model(cd, model) {
   }
 }
 // ACP set_config_option 用：读/换 agent 的模型，凭据由同一 holder 同步切换。
-pub fn model_of(adeps) {
-  match adeps { agent_types.Deps(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m }
-}
+pub fn model_of(adeps : agent_types.Deps) { adeps.model }
 pub fn session_turn_journal(store, sid_box) {
   fn(sid, action) {
     match action {
@@ -470,9 +440,9 @@ fn deps_parts(d) {
   }
 }
 
-pub fn deps_model(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, m, _, _, _, _, _, _, _, _, _, _, _, _, _) -> m } }
-pub fn deps_system(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, s, _, _, _, _, _, _, _, _, _, _, _, _) -> s } }
-pub fn deps_budget(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, b, _, _, _, _, _, _, _, _, _) -> b } }
+pub fn deps_model(d : agent_types.Deps) { d.model }
+pub fn deps_system(d : agent_types.Deps) { d.system }
+pub fn deps_budget(d : agent_types.Deps) { d.budget }
 pub fn deps_compact_ctx(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, c, _, _, _, _, _, _, _) -> c } }
 pub fn deps_ctx_tokens(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, t, _, _, _, _, _, _, _, _) -> t } }
 pub fn deps_ctx_ask(d) { match deps_parts(d) { DepsParts(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, a, _, _, _, _, _, _) -> a } }
@@ -499,14 +469,10 @@ pub fn set_agent_model_pid(agent, home, model, warn_sink) {
   let _ = send(agent, SetAgentModel(model, key))
   0
 }
-pub fn config_of(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, c, _, _, _, _) -> c }
-}
+pub fn config_of(rd : RealDeps) { rd.cfg }
 // ACP session/new 必须返回 agent WAL 实际使用的 sessionId。
 // sid_box 与 session actor / commands.Read 共享：session/load 切换它即切换水合数据源。
-pub fn session_id(rd) {
-  match rd { RealDeps(_, _, _, _, _, _, _, _, box, _, _, _) -> once_get(box) }
-}
+pub fn session_id(rd : RealDeps) { once_get(rd.sid_box) }
 // ACP session/load：把 session actor / sid_box / wrapper 派生字段一起切到目标 sid。
 pub fn set_session_id(rd, sid) {
   match rd {

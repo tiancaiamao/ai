@@ -225,26 +225,20 @@ fn message_hashes(f) {
   match f { Fingerprint(_, _, _, messages) -> messages }
 }
 
-pub fn reason(v) {
-  match v { Verdict(r, _, _, _, _, _, _, _, _) -> r }
-}
+pub fn reason(v : Verdict) { v.reason }
 
-pub fn hit(v) {
-  match v { Verdict(_, _, h, _, _, _, _, _, _) -> h }
-}
+pub fn hit(v : Verdict) { v.hit }
 
 // shared_count: 上一次请求与本请求共享的前缀条数。Verdict 的九个字段逐字照原版，
 // 所以这里用 reason/diverge 反推 compare 内部算过的 lcp：appended → 上次的全部，
 // truncated → 本次的全部，messages_diverged → diverge_index，其余（cold_start /
 // model_changed / system_prompt_changed / tools_changed / compaction:*）无共享前缀。
-pub fn shared_count(v) {
-  match v {
-    Verdict(reason, diverge, _, prevCount, currCount, _, _, _, _) ->
-      if reason == "appended" { prevCount }
-      else {
-        if reason == "truncated" { currCount }
-        else { if diverge >= 0 { diverge } else { 0 } }
-      }
+pub fn shared_count(v : Verdict) {
+  let r = v.reason
+  if r == "appended" { v.prevMessages }
+  else {
+    if r == "truncated" { v.currMessages }
+    else { if v.divergeIndex >= 0 { v.divergeIndex } else { 0 } }
   }
 }
 
