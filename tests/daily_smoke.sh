@@ -478,6 +478,24 @@ def check_trace(run_dir, decoder, extra_turns=0):
     for pair in (('turn', 'B'), ('turn', 'E')):
         if pair not in names:
             stop('trace missing %r; got=%r' % (pair, sorted(names)))
+    #617: loop guard diagnostics reach the production ring by default (real serve
+    # + fake provider). When the ring wraps (EXTRA_TURNS forces it), early events may be
+    # evicted, so skip instead of false-alarming.
+    if not extra_turns:
+        want_guards = sorted([
+            ('detected 7 consecutive identical tool calls (read)', 1, False, 1),
+            ('detected 8 consecutive identical tool calls (read)', 1, False, 2),
+            ('detected 9 consecutive identical tool calls (read)', 1, True, 0)])
+        got_guards = sorted(
+            (e['fields'].get('reason'), e['fields'].get('call_count'),
+             e['fields'].get('hard_abort'), e['fields'].get('feedback_attempt'))
+            for e in payloads if e['name'] == 'tool_loop_guard_triggered')
+        if got_guards != want_guards:
+            stop('loop guard events (#617): got=%r\n     want=%r' % (got_guards, want_guards))
+        print('GUARD-OK events=%d fields=reason/call_count/hard_abort/feedback_attempt'
+              % len(got_guards))
+    else:
+        print('GUARD-SKIPPED ring wrapped (extra_turns=%d)' % extra_turns)
     perf = subprocess.run([decoder, '--perfetto'] + files, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True)
     if perf.returncode != 0:
@@ -780,7 +798,17 @@ cfg = {
       {'id': 'c2', 'name': 'edit', 'arguments': {
         'path': 'a.txt', 'oldText': 'SMOKE-BEFORE', 'newText': 'SMOKE-AFTER-P5T2B'}}]},
     {'text': 'TASK-DONE-L3'},
-    {'text': 'SECOND-TURN-DONE'}
+    {'text': 'SECOND-TURN-DONE'},
+    # #617: nine identical read calls (same name, same args) drive the loop guard —
+    # soft feedback on calls 7/8, hard abort on call 9, then the finale text. The guard
+    # diagnostics must land in the production trace ring (check-trace asserts).
+  ] + [
+    {'calls': [{'id': 'g%d' % (i + 1), 'name': 'read',
+                'arguments': {'path': 'a.txt'}}]} for i in range(9)
+  ] + [
+    # No compact ask fires at contextWindow=20000 (see STEP 2), so this slot is
+    # always the guard turn's recovery/finale request.
+    {'text': 'GUARD-DONE-L3'}
   ]
 }
 cfg['responses'].extend([{'text': 'LONG-TURN-DONE'}] * int(sys.argv[2]))
@@ -798,8 +826,15 @@ PY
 
   printf 'version: 1\nname: coder\n' > "$HOME_DIR/.ai/roles/coder/agent.yaml"
 
+  # The guard smoke never tests compaction: contextWindow 20000 puts the soft
+  # threshold (0.25×window = 5000, budget.decide) above every scripted-context
+  # estimate (recovery request measured 3976 tokens in CI job 52696522365 and
+  # 4015 locally), so decide is None everywhere and no optional compact ask
+  # consumes a response slot. At the previous 8000, tierHigh 4000 sat within
+  # ~25 tokens of that estimate and the ask appeared on one platform but not
+  # the other.
   cat > "$CFG" <<JSON
-{"model":{"id":"smoke-fake","provider":"fake","baseUrl":"http://127.0.0.1:$LLM_PORT/v1","api":"openai-completions","contextWindow":8000,"maxTokens":100}}
+{"model":{"id":"smoke-fake","provider":"fake","baseUrl":"http://127.0.0.1:$LLM_PORT/v1","api":"openai-completions","contextWindow":20000,"maxTokens":100}}
 JSON
   git init -q "$REPO"
   git -C "$REPO" config user.email smoke@example.invalid
@@ -1035,6 +1070,20 @@ PY
     python3 "$HELPER" check-usage "$WORK/send.log" send legacy "$FAKE_USAGE_VECTOR"
   echo "  second turn done: seq $FIRST_MAX -> $LAST_MAX"
 
+  # ---------- 4a. loop guard turn (#617) ----------
+  # Nine identical read calls → the production ring must carry exactly 3
+  # tool_loop_guard_triggered events; check-trace reads them back and asserts the four
+  # fields reason/call_count/hard_abort/feedback_attempt.
+  echo "STEP 4a/8: send guard prompt → tool_loop_guard_triggered 进生产 ring（#617）"
+  local guard_code
+  guard_code=$(run_cli "$(smoke_tmo 40)" "$WORK/guard.log" "$WORK/guard.exit" \
+    "$AI" send --id-file "$IDFILE" --wait 'GUARD PROMPT L3')
+  if [ "$guard_code" != 0 ]; then
+    echo "GUARD send output: $(cat "$WORK/guard.log")" >&2
+    die "guard send --wait exit: got=$guard_code want=0"
+  fi
+  assert_contains "$WORK/guard.log" 'GUARD-DONE-L3' 'guard turn final text'
+
   if [ "$EXTRA_TURNS" -gt 0 ]; then
     echo "STEP 4b/8: long run ($EXTRA_TURNS extra prompts) → ring wrap"
     local i=1 long_code long_log
@@ -1077,7 +1126,9 @@ PY
   python3 "$HELPER" check-wal "$WAL" TASK-DONE-L3 SECOND-TURN-DONE
   python3 "$HELPER" check-original-history "$WAL"
   python3 "$HELPER" check-trace "$TRACE_DIR" "$DECODER" "$EXTRA_TURNS"
-  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" "$((4 + EXTRA_TURNS))"
+  # 14 base fake responses (4 pre-guard + 9 guard reads + guard finale; no compact ask
+  # fires at contextWindow=20000, see STEP 2), plus one LONG-TURN-DONE per extra turn.
+  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" "$((14 + EXTRA_TURNS))"
   echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE_DIR"
 
   # ---------- 7. 冷启动空缓存：serve 无 input-file → watch --follow → send ----------
