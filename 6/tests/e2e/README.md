@@ -23,7 +23,7 @@ L1 向量 / L2 fake 场景测不出「机器绿灯但用户问题没被回答」
 
 ## 通用不变量（对所有 case 强制，无需在 case 里写）
 
-1. NDJSON 全部可解析；每个 prompt 恰一个 `TurnEnd(reason=done)`
+1. NDJSON 全部可解析；每个 prompt 恰一个 `TurnEnd(reason=end_turn)`
 2. 工具错误分类：参数误用类（模型发错参数名/缺参数，工具按原版同款文案拒绝、
    模型自行恢复——`invalid path/pattern/command argument`、`invalid arguments`、
    `X must be a string`、`missing string parameter`、`query parameter is required`）
@@ -31,7 +31,7 @@ L1 向量 / L2 fake 场景测不出「机器绿灯但用户问题没被回答」
    case 显式预期，否则 FAIL。工具契约本身由 L1 向量守
 3. 运行窗口内新建的 `~/.ai/sessions/<id>/` 必须有非空、UTF-8 可解码的
    messages.jsonl（防「空 session 目录」回归）
-4. 结束后 registry 中本 run 不是 running
+4. 结束后本 run 的 `run.json` 状态为 killed
 5. 每 case 收尾清理：`~/.ai/runs/<rid>` 与该 case 新建的 `~/.ai/sessions/<sid>`
    （e2e 是临时运行，不留用户数据）
 
@@ -43,7 +43,7 @@ python3 tests/e2e/run_cases.py cases/x.json    # 单个 case
 python3 tests/e2e/run_cases.py --model <m> ... # 换模型
 ```
 
-需要 `~/.ai/models.json` 可用的模型与 key（同 L3 smoke 前提）。
+需要 `~/.ai/models.json` 可用的模型与 key（同 L3 smoke 前提）。`E2E_AI_BIN` 可指定替代的 ai 可执行文件，用于运行插桩镜像；默认使用本工作树的 `bin/ai`。
 
 ## 纪律
 

@@ -195,6 +195,12 @@ test-module: vendor origin-check | toolchain ta-gate
 test-gate-integrity:
 	@./tests/gate-integrity.sh
 
+coverage-ta: vendor | toolchain ta-gate
+	@python3 tests/test_coverage_report.py
+	@if [ -z "$(TIMEOUT)" ]; then echo "FAIL - test watchdog: neither timeout nor gtimeout found" >&2; exit 1; fi
+	@mkdir -p build
+	@bash scripts/coverage_ta.sh $(TESTS)
+
 # L2：真实 agent loop + loopback fake LLM/工具/WAL/trace 的组合场景。
 test-scenarios: vendor origin-check | toolchain ta-gate
 	@set -e; \

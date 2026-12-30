@@ -12,15 +12,15 @@
     "turn_end": 3
   },
   "fixture": {
-    "/Users/genius/ai6-e2e-g46/order.txt": "ORDER-TOKEN-46\n"
+    "tests/tmp/e2e/g46/order.txt": "ORDER-TOKEN-46\n"
   },
   "cleanup_files": [
-    "/Users/genius/ai6-e2e-g46/order.txt"
+    "tests/tmp/e2e/g46/order.txt"
   ],
   "prompts": [
-    "精确调用 read(path=\"/Users/genius/ai6-e2e-g46/order.txt\") 一次，然后只回答一行：ORDER-46-FIRST。不要调用其他工具，不要补充解释。",
-    "精确调用 read(path=\"/Users/genius/ai6-e2e-g46/order.txt\") 一次，然后只回答一行：ORDER-46-SECOND。不要调用其他工具，不要补充解释。",
-    "精确调用 read(path=\"/Users/genius/ai6-e2e-g46/order.txt\") 一次，然后只回答一行：ORDER-46-THIRD。不要调用其他工具，不要补充解释。"
+    "精确调用 read(path=\"tests/tmp/e2e/g46/order.txt\") 一次，然后只回答一行：ORDER-46-FIRST。不要调用其他工具，不要补充解释。",
+    "精确调用 read(path=\"tests/tmp/e2e/g46/order.txt\") 一次，然后只回答一行：ORDER-46-SECOND。不要调用其他工具，不要补充解释。",
+    "精确调用 read(path=\"tests/tmp/e2e/g46/order.txt\") 一次，然后只回答一行：ORDER-46-THIRD。不要调用其他工具，不要补充解释。"
   ],
   "answer": {
     "must_contain": [],

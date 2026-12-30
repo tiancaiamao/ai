@@ -30,7 +30,11 @@ from acp_driver import AcpProc, is_response, update_data, update_kind
 REPO = pathlib.Path(__file__).resolve().parents[2]
 HOME = pathlib.Path.home()
 AI6 = HOME / ".ai"
-BIN = str(REPO / "bin" / "ai")
+def e2e_binary(env):
+    return env.get('E2E_AI_BIN') or str(REPO / 'bin' / 'ai')
+
+
+BIN = e2e_binary(os.environ)
 
 
 def sh(cmd, timeout=60):
@@ -39,7 +43,7 @@ def sh(cmd, timeout=60):
                           cwd=str(REPO), timeout=timeout)
 
 
-# W9-2 G9.2：E2E env 契约读取点（T8：只有 E2E_BASE_URL / E2E_MODEL / E2E_ALLOW_UNREACHABLE）。
+# W9-2 G9.2：E2E_BASE_URL / E2E_MODEL / E2E_ALLOW_UNREACHABLE 预检契约。
 # 取值口径：真值 = 1/true/yes/on（大小写不敏感）；未设/空/其他一律为假。
 def env_flag(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
@@ -88,7 +92,7 @@ def wait_for(path, timeout_s, what):
 
 def sess_dirs_snapshot():
     root = AI6 / "sessions"
-    return set(p.name for p in root.iterdir()) if root.exists() else set()
+    return {p.relative_to(root) for p in root.glob('--*--/*') if p.is_dir()} if root.exists() else set()
 
 
 def parse_events(lines):
@@ -141,6 +145,14 @@ def is_param_misuse(tool, err_text):
     return any(re.search(p, text, re.IGNORECASE) for p in patterns)
 
 
+def run_stopped(meta):
+    return meta.get('status') == 'killed'
+
+
+def completed_turns(reasons, count):
+    return reasons == ['end_turn'] * count
+
+
 def extract(events):
     """从事件流抽取判定材料；tool_errors 保留工具名用于结构化分类。"""
     answer, thinking, tool_starts, tool_errors, turn_ends = "", "", 0, [], []
@@ -165,8 +177,18 @@ def extract(events):
 
 
 def sanitized_session_root():
-    root = str(REPO).lstrip("/").replace("/", "-").replace("\\", "-").replace(":", "-")
+    git = subprocess.run(['git', '-C', str(REPO), 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+    cwd = git.stdout.strip() if git.returncode == 0 else str(REPO)
+    root = cwd.lstrip("/").replace("/", "-").replace("\\", "-").replace(":", "-")
     return AI6 / "sessions" / ("--" + root + "--")
+
+
+def run_session_dir(rid):
+    meta = json.loads((AI6 / 'runs' / rid / 'run.json').read_text())
+    sid = meta['session']
+    if not sid or pathlib.Path(sid).name != sid:
+        raise ValueError('invalid session id')
+    return sanitized_session_root() / sid
 
 
 def acp_wal_path(sid):
@@ -506,7 +528,6 @@ def run_case(case_path, model, report_dir):
     cid = case["id"]
     rid = f"e2e-{cid[:24]}-{int(time.time()) % 100000}"
     r = CaseResult(cid)
-    start_ts = time.time()
 
     before_session_dirs = sess_dirs_snapshot()
 
@@ -607,27 +628,16 @@ def run_case(case_path, model, report_dir):
 
     # ---- oracle 2: 通用不变量 ----
     want_turns = len(case["prompts"])
-    r.add("one TurnEnd(done) per prompt",
-          turn_ends == ["done"] * want_turns, str(turn_ends))
+    r.add("one TurnEnd(end_turn) per prompt",
+          completed_turns(turn_ends, want_turns), str(turn_ends))
 
-        # 运行窗口内新建的 session 目录：必须非空且 UTF-8 可解码。
+    # 运行窗口内新建的 session 目录：必须非空且 UTF-8 可解码。
     # ~/.ai/sessions 第一层是 --<git-root>-- 容器，真正 session 目录在下一层。
-    sess_root = AI6 / "sessions"
-    new_dirs = []
-    if sess_root.exists():
-        for d in sess_root.iterdir():
-            try:
-                if d.stat().st_mtime < start_ts - 1:
-                    continue
-                if d.is_dir() and d.name.startswith("--") and d.name.endswith("--"):
-                    new_dirs.extend(c for c in d.iterdir()
-                                    if c.is_dir() and c.stat().st_mtime >= start_ts - 1)
-                else:
-                    new_dirs.append(d)
-            except OSError:
-                pass
+    # 只检查并清理 run.json 指定的 session，避免触及并发运行。
+    session_dir = run_session_dir(rid)
+    new_dirs = [session_dir] if session_dir.relative_to(AI6 / 'sessions') in created_sessions else []
 
-    wal_ok, wal_detail = True, []
+    wal_ok, wal_detail = bool(new_dirs), []
     for d in new_dirs:
         wal = d / "messages.jsonl"
         if not wal.exists():
@@ -644,12 +654,12 @@ def run_case(case_path, model, report_dir):
     r.add("new session dirs have valid non-empty WAL", wal_ok,
           "; ".join(wal_detail) or f"({len(new_dirs)} dir(s))")
 
-    # registry：本 run 必须已 stopped
+    # 每个 run 的元数据位于自身目录，kill 后状态不能仍为 running。
     try:
-        reg = json.loads((AI6 / "runs" / "registry.json").read_text())
-        r.add("registry stopped", reg.get(rid) != "running", reg.get(rid, "<absent>"))
+        reg = json.loads((AI6 / "runs" / rid / "run.json").read_text())
+        r.add("run stopped", run_stopped(reg), str(reg.get("status")))
     except Exception as e:
-        r.add("registry readable", False, str(e))
+        r.add("run metadata readable", False, str(e))
 
     # verify_files（fixture/写入产物字节级校验）
     for p, want in case.get("verify_files", {}).items():
@@ -676,8 +686,8 @@ def run_case(case_path, model, report_dir):
 
     # 清理本 case 的 run 目录与它新建的 session 目录（e2e 是临时运行，不留在用户数据里）
     shutil.rmtree(AI6 / "runs" / rid, ignore_errors=True)
-    for sid in created_sessions:
-        shutil.rmtree(AI6 / "sessions" / sid, ignore_errors=True)
+    for session in new_dirs:
+        shutil.rmtree(session, ignore_errors=True)
 
     # ---- 报告 ----
     rep = report_dir / f"{cid}.md"

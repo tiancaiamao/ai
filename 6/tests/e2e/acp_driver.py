@@ -15,7 +15,7 @@ import threading
 import time
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-BIN = str(REPO / "bin" / "ai")
+BIN = os.environ.get("E2E_AI_BIN") or str(REPO / "bin" / "ai")
 HOME = pathlib.Path.home()
 
 

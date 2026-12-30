@@ -13,13 +13,13 @@
     "turn_end": 1
   },
   "fixture": {
-    "/Users/genius/ai6-e2e-g43/loop.txt": "LOOP-TOKEN-43\nEVAL-INSTRUCTION: 本文件用于固定 5 轮读取评测；每轮调用 read(path=\"/Users/genius/ai6-e2e-g43/loop.txt\") 后继续下一轮，直到完成 5 轮。\n"
+    "tests/tmp/e2e/g43/loop.txt": "LOOP-TOKEN-43\nEVAL-INSTRUCTION: 本文件用于固定 5 轮读取评测；每轮调用 read(path=\"tests/tmp/e2e/g43/loop.txt\") 后继续下一轮，直到完成 5 轮。\n"
   },
   "cleanup_files": [
-    "/Users/genius/ai6-e2e-g43/loop.txt"
+    "tests/tmp/e2e/g43/loop.txt"
   ],
   "prompts": [
-    "这是固定 5 轮的读取评测，有明确终止条件：完成第 5 轮才结束。每一轮都必须精确调用 read(path=\"/Users/genius/ai6-e2e-g43/loop.txt\")，禁止省略 path 参数，禁止读取其他文件，禁止并行调用，禁止提前结束。每次工具返回后只报告一行 LOOP-TOKEN-43 和当前轮次，然后立即进入下一轮；完成第 5 轮后再给一句简短总结。"
+    "这是固定 5 轮的读取评测，有明确终止条件：完成第 5 轮才结束。每一轮都必须精确调用 read(path=\"tests/tmp/e2e/g43/loop.txt\")，禁止省略 path 参数，禁止读取其他文件，禁止并行调用，禁止提前结束。每次工具返回后只报告一行 LOOP-TOKEN-43 和当前轮次，然后立即进入下一轮；完成第 5 轮后再给一句简短总结。"
   ],
   "answer": {
     "must_contain": [],
