@@ -48,10 +48,7 @@ selector 语法一套：组名、裸事件名与 `log:*` 动态名（与 tinyact
 | `sched` / `gc`（runtime 组） | C sink | external fn `trace.enable/disable` |
 | `llm/tool/event/log`（业务组） | TA 侧 emit 封装（序列化前过滤） | 业务 enabled 集（C 层对业务 payload 无知，门只能在调用侧） |
 
-**默认集**：业务组沿用现默认（仅 `tool_call_delta` 默认关，其余业务事件
-默认开，`default_state` 行为不变）；runtime 组**保持出厂关闭**，不默认
-开启——`/set trace-events enable sched` 随时可开，事件从 enable 时刻起
-记录。
+The business defaults are owned by [trace rule R8.16](../modules/08-trace.md). Runtime scheduler and GC events are off by default and require explicit enablement.
 
 实现注意：runtime 组走**独立目录**供 expand 单名展开与路由（`sched`/`gc`），
 **不并入 `known_events()`**——否则 `all`/`default` 会把 runtime 组打开，
@@ -84,6 +81,10 @@ R8.26 分段重建——连同其写放大问题一起消失）。
 - `actor_spawn {pid, role}` 登记事件在各模块 spawn 处发出（spawn 返回值
   即 pid），供人工在解码产物中把 runtime pid 对应到业务角色；runtime 零
   业务感知。
+
+### Serve and ACP stderr
+
+[`bin/ai`](../../bin/ai) captures `serve` and `acp` stderr without changing stdout or hiding diagnostics from the launcher’s stderr. While the VM is running, look for `~/.ai/runs/.ai-stderr-<pid>.log` using the PID in `run.json`. After the VM exits, the wrapper moves the file to the matching run’s `stderr.log` if it can identify the owner; an unmatched nonempty log stays at the live path. The wrapper bounds the drain so a descendant holding stderr cannot keep it alive indefinitely. Keep the capture FIFO in the system temporary directory, not under `HOME`, where a file scanner could block opening it.
 
 ## 6. 已知取舍
 

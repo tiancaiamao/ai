@@ -1,19 +1,6 @@
 # prompt-injection —— Prompt 注入与前缀缓存（设计契约）
 
-> **来源**：`docs/upstream/top/skill-progressive-disclosure.md`、`docs/upstream/adr/004-agents-instruction-loading.md`、
-> `docs/upstream/archive/cache-friendly-message-architecture.md`、`docs/upstream/top/planner-system-prompt.md`
-> （原版 ai @ `ae5b307`），核实见 `docs/upstream/analysis/skill-progressive-disclosure.md`、
-> `docs/upstream/analysis/adr-004-agents-instruction-loading.md`、
-> `docs/upstream/analysis/archive-cache-friendly-message-architecture.md`、
-> `docs/upstream/analysis/planner-system-prompt.md`。
->
-> **决定依据**：`docs/upstream/DECISIONS.md` Q7（前缀冻结 + skills 先于 instructions + 真实实现 `ctx_build`）、
-> Q8（`find_skill` 移植原版排序与统计）、Q9（AGENTS.md loader / role 装配）、附加硬约束 3（前缀缓存友好性是硬指标）。
-> 运行时架构见 `docs/design/architecture.md`，session 存储与 resume 见 `docs/design/session-and-resume.md`，本篇不重复。
->
-> 本文件是**契约**：只写可观察请求形态、冻结时机、注入内容与缓存指标，不写实现（实现见 `docs/modules/*`）。
-> 上游文档自身错误以**代码事实**为准（见 `docs/upstream/DECISIONS.md` P2 表）；archive 的「双模式 / 四工具 / 命中率 benchmark」
-> 与 planner 的 8KB 预算均属未实现计划，不进入本篇契约，只在 §10 登记。
+This contract describes the model-visible prefix and when it changes. See [roles and instructions](role-and-instructions.md) for configuration and [history](../README.md#history) for the Go comparison.
 
 ---
 
@@ -55,7 +42,7 @@
 - 能力过滤（如无 vision 模型去掉 `image_url` 内容块）在两条请求路径中**同序执行**，且在插入 prefix 之前完成，避免 ask / summary 与正常 turn 分叉。
   （`pkg/agent/llm_stream.go:42-49`、`pkg/compact/compact.go:763-774`）
 - 第 ③ 段不是系统提示的一部分：system 模板不内联任何工作区事实文件，`%PROJECT_CONTEXT%` 已移除。
-  （`docs/upstream/adr/004-agents-instruction-loading.md:28-31`；代码事实 `pkg/prompt/builder.go:182-220`）
+  （[historical `adr/004-agents-instruction-loading.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/adr/004-agents-instruction-loading.md#L28)；代码事实 `pkg/prompt/builder.go:182-220`）
 
 **首轮 / 第二轮的请求形状（规范例）**：
 
@@ -144,11 +131,13 @@ stats 默认路径 `~/.ai/skill-stats.json`；指定 role 时随 role 变化并�
 
 ---
 
+Duplicate skill names skipped during assembly are reported together in one warning rather than as one warning per duplicate. See the skill discovery wiring in [`src/deps.ta`](../../src/deps.ta).
+
 ## 5. AGENTS.md 加载与 instructions 注入
 
 1. **查找顺序**：先读 `<cwd>/.ai/AGENTS.md`（项目级，优先）；命中即返回，不再读根文件；否则读 `<cwd>/AGENTS.md`（工作区根）；两者都没有 → 空串。空文件内容等同「无 instructions」，不产出空标签。（`pkg/prompt/builder.go:182-205,207-219`、`pkg/prompt/builder_test.go:241-297`）
 2. **组合顺序**：instructions 拼在 skills **之后**，一起构成 §2 第 ③ 段；优先级 `system > AGENTS.md > user` 仅由消息顺序表达，没有独立仲裁逻辑。（`pkg/app/rpc_helpers.go:59-75`、`pkg/agent/llm_stream.go:77-82`）
-3. **唯一权威源**：`AGENTS.md` 是项目指令的唯一来源；prompt builder 不再内联 `TOOLS.md` / `IDENTITY.md` 等工作区事实文件，`%PROJECT_CONTEXT%` / `buildProjectContext` / `bootstrapFiles` 符号不存在。（`pkg/prompt/builder.go:182-220`、`docs/upstream/adr/004-agents-instruction-loading.md:28-31`）
+3. **唯一权威源**：`AGENTS.md` 是项目指令的唯一来源；prompt builder 不再内联 `TOOLS.md` / `IDENTITY.md` 等工作区事实文件，`%PROJECT_CONTEXT%` / `buildProjectContext` / `bootstrapFiles` 符号不存在。（`pkg/prompt/builder.go:182-220`、[historical `adr/004-agents-instruction-loading.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/adr/004-agents-instruction-loading.md#L28)）
 4. **对所有 system prompt 来源生效**：default / role template / custom / agent-config 都经同一 prefix 通道注入，不按 system 来源分支。（`pkg/agent/llm_stream.go:77-82`）
 5. **缺失行为**：找不到 `AGENTS.md` 时静默回退为「无 instructions」，不报错、不中断 turn；加载失败需可观测但不能变成空前缀以外的隐式行为。（`pkg/prompt/builder.go:214-218`、`pkg/prompt/builder_test.go:289-297`）
 6. **不向父目录递归**：原版代码只查上述两级；「向上查找超过工作区根」不在契约内（见 §10 A1 与待确认项）。
@@ -231,6 +220,6 @@ stats 默认路径 `~/.ai/skill-stats.json`；指定 role 时随 role 变化并�
 | A3 | 工具定义顺序显式固定，不依赖 map 迭代顺序。 | 原版 `Registry.All()` 用 map，顺序不稳会改变 tools hash（分析 C12）；这是缓存友好硬指标要求的超集。 |
 | A4 | 不实现 archive 设想的 `cache.mode` 双模式 / `persist_runtime_state` / `MessageMutationPolicy` / `truncate_messages` 等四工具。 | 核实报告标「仅是计划未实现」或「与代码冲突」；原版现行代码是单一冻结 append-only 路径。 |
 | A5 | 不把命中率 > 50%、evolve cache axis、benchmark baseline 对比写成契约。 | archive AS-5/AS-6 未实现（分析 D24/D25）；指标只到 span 字段与 cached token 上报。 |
-| A6 | 不实现 planner / evolve 全套；不采纳 8KB prompt 预算与 `thinking_level` YAML key。 | `docs/upstream/DECISIONS.md` P2「planner/evolve 不做」；8KB 仅 prompt 指令无代码校验，`thinking_level` 命名属 planner 旋钮。 |
-| A7 | skill 冷启动 topN=10（原版 `DefaultTopN`），而非上游文档写的 7 / 24。 | 上游文档与代码冲突（分析 D9/D13），DECISIONS Q8 明确以 10 为准。 |
+| A6 | 不实现 planner / evolve 全套；不采纳 8KB prompt 预算与 `thinking_level` YAML key。 | [historical `DECISIONS.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md) P2「planner/evolve 不做」；8KB 仅 prompt 指令无代码校验，`thinking_level` 命名属 planner 旋钮。 |
+| A7 | skill 冷启动 topN=10（原版 `DefaultTopN`），而非上游文档写的 7 / 24。 | 上游文档与代码冲突（分析 D9/D13），the implemented default is 10. |
 | A8 | stats / skill 根目录使用 `~/.ai`（与 `docs/design/session-and-resume.md` A6 一致），与原版共用 usage 统计与 skills 根。 | 共用 base 后两边的 skill 使用频次与 rank 继续累积，前缀候选集口径一致 |

@@ -1,13 +1,6 @@
 # test-strategy —— 三层验证门与「规则 → 向量」契约（设计契约）
 
-> **来源**：`docs/upstream/top/test-strategy.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/test-strategy.md`；决定依据见 `docs/upstream/DECISIONS.md` §P2
-> （「`test-strategy.md` 文件表大面积过时：`make test` 实为 `go test ./pkg/... -timeout 30s`；E2E 默认 provider 与文档写法冲突」）
-> 与仓库 `AGENTS.md`「验证纪律」。ai6 现状锚点：`docs/modules/09-test-harness.md`、`Makefile`、`tests/e2e/README.md`。
->
-> 本文件是**契约**：写测试分层目标形态、断言来源与门禁语义，不写测试实现。
-> 原版文档的文件表、命令表与 CI 阶段大面积过时，只取仍然成立的分层思想、fake 形态、smoke 覆盖项与 flaky 处理原则。
-> 有意偏离集中在 §7，并同步登记 `tests/ORIGIN.md`。
+Use the [module rules](../modules/README.md) and [provenance ledger](../../tests/ORIGIN.md) to connect behavior to its tests.
 
 ---
 
@@ -104,7 +97,7 @@ fake 契约（`docs/modules/09-test-harness.md:87-92`）：
 3. `maxTurns` 计内层工具回合数，默认 0 = 不限。
 4. steer = cancel 当前回合并把新 prompt 置于队首；follow-up 在 turn 结束后消费。
 5. 前缀缓存硬指标：同一 session 的请求前缀逐字相同；压缩 ask 的请求前缀与正常 turn 一致；
-   不在 turn 中途重排 system / 前缀内容（DECISIONS 附加约束）。
+   不在 turn 中途重排 system / 前缀内容。
 6. `/resume` 水合后第一条 LLM 请求带旧历史（`architecture.md I5`）。
 7. 工具输出截断/守卫：UTF-8 边界安全、marker 与原内容、退出码语义不变。
 8. trace 事件顺序与 WAL 落盘顺序（`architecture.md §7` 的三种投影）。
@@ -223,7 +216,7 @@ flaky 处理原则（对齐原版「不可达则 skip」而非「重试到绿」
 | O13 | 顺序断言不会因为归一化而被抹掉：把两条 `ToolStart` 对调必须 FAIL | 注入乱序事件 |
 | O14 | 工具请求体在并发回合后仍与 tool_call id 一一对应，不串位 | 2 个 tool_call 的 fake 记录 |
 | O15 | cancel/steer/follow-up 场景各自产生唯一的 `TurnEnd(reason)` | trace 事件序列 |
-| O16 | 同一 session 的请求前缀在工具回合前后逐字相同（DECISIONS 附加约束） | requests 记录 diff |
+| O16 | 同一 session 的请求前缀在工具回合前后逐字相同 | requests 记录 diff |
 | O17 | 报告目录含每个 case 的 markdown，且 `answer` 全文非空 | 检查 `tests/e2e/reports/<ts>/` |
 | O18 | 任一失败 case 的退出码非零，但其他 case 仍执行完并各自报告 | 注入一个必失败 case |
 | O19 | 临时 HOME / 工作目录在 case 之间不互相污染 | 在 case A 写文件，case B 看不到 |

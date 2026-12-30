@@ -594,7 +594,7 @@ bin/ai send --id X --wait "fix the bug"
 
 ### 阶段 3（当前）：契约 → 缺口表 → 实现
 
-1. **已完成**：`docs/design/*.md` 11 篇主题契约 + `docs/upstream/DECISIONS.md` 用户拍板表。
+1. **已完成**：`docs/design/*.md` 11 篇主题契约 + [historical porting decision log](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md)。
 2. **已完成**：`docs/design/GAPS.md` — 缺口总表（W1–W9 九个工作流、82 条施工项，
    含依赖序、验收向量、明确不做清单）。实现轮次以它排期。
 3. 按 `GAPS.md` §2 的依赖序动手（W1 会话存储 → W4 单内核 → W2 传输/ACP → W3 控制面 →

@@ -1,12 +1,6 @@
 # rpc-protocol —— ACP 协议契约（设计契约）
 
-> **来源**：`docs/upstream/top/rpc-protocol.md`、`docs/upstream/top/plan-acp-transport.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/rpc-protocol.md`、`docs/upstream/analysis/plan-acp-transport.md`；
-> 决定依据见 `docs/upstream/DECISIONS.md`（Q2 协议收敛、Q3 水合、Q14 catalog / `_turn_end` 契约）。
->
-> 本文件只定义**线上可观察的 ACP 协议**：帧、方法、通知、字段、错误码、顺序与多客户端路由。
-> 传输与分层见 `architecture.md` §2/§5，会话落盘与水合细节见 `session-and-resume.md` §1/§7，
-> CLI 如何作为 ACP client 使用这些方法见 `agent-control.md`。实现结构见 `docs/modules/10-acp.md`。
+This contract describes TinyActor’s public ACP wire behavior. See [local control](agent-control.md) for CLI behavior and [ACP module rules](../modules/10-acp.md) for test seams.
 
 ---
 
@@ -73,7 +67,7 @@
 4. 回放映射（顺序即历史顺序）：`user → user_message_chunk`、`assistant → agent_message_chunk` + 逐 tool call 的 `tool_call`、`toolResult → tool_call_update`；compaction summary / runtimeState 不外发；被中断的孤立 tool call 补发 `completed` 关闭（`pkg/protocol/acp.go:350-410`）。
 5. 回放结束后发 `available_commands_update`，再回 result（含三拼写 catalog）；**result 之前客户端必须已收完 replay**（`pkg/protocol/acp.go:340-347`、`pkg/transport/hub.go:172-188`）。
 
-> 这是 attach 与跨重启恢复的唯一入口：不存在单独的 resume / attach 协议（`docs/upstream/top/rpc-protocol.md:95-97`）。
+> 这是 attach 与跨重启恢复的唯一入口：不存在单独的 resume / attach 协议（[historical `rpc-protocol.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/top/rpc-protocol.md#L95)）。
 
 ### 3.3 `session/prompt` 与 slash 分流
 
@@ -137,7 +131,7 @@ catalog 是**一个 select 类型的 config option**，不是裸字符串列表�
 | `_compaction` | compaction start / end | `status:"start"|"end"`、`info`（CompactionInfo 形状 JSON，#518：字段序 type/auto/before/after/error/trigger/summary/tokens_before/tokens_after/truncated_count 全 omitempty，同原版 `pkg/agent/event.go:77-92`；失败带 `error`，in-loop 成功带 `type`/`after`/`summary`/`tokens_*`，手工/idle 成功为稀疏 `{auto?,before,after,trigger}`） | `pkg/protocol/acp.go:723-733` |
 | `_error` | `EventError`（流式失败 / 诊断） | `error`、`errorStack` | `pkg/protocol/acp.go:733-740` |
 | `_llm_retry` | LLM 重试 | 事件负载 | `pkg/protocol/acp.go:742-745` |
-| `_loop_guard` | loop guard 触发 | 事件负载 | `pkg/protocol/acp.go:747-750` |
+| `_loop_guard` | Reserved; TinyActor does not emit this update | — | [#617](https://github.com/tiancaiamao/ai/issues/617) |
 | `_tool_call_recovery` | tool call 恢复 | 事件负载 | `pkg/protocol/acp.go:752-755` |
 | `_turn_end` | `EventAgentEnd`，**每个 turn 恰一次，先于 prompt response** | 原版：`success` + 失败时 `error`；ai6 live 额外带 `reason`（`cancelled`/`error`/`end_turn`），回放沿用 `done`/`error` | `pkg/protocol/acp.go:757-790`、`modules/acp/protocol.ta#turn_end_update_ex` |
 

@@ -1,11 +1,6 @@
 # architecture —— 运行时架构（设计契约）
 
-> **来源**：`docs/upstream/top/architecture.md`、`docs/upstream/top/plan-acp-transport.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/architecture.md`、`docs/upstream/analysis/plan-acp-transport.md`；
-> 决定依据见 `docs/upstream/DECISIONS.md`（Q1 单内核长寿命、Q2 协议收敛、Q3 水合）。
->
-> 本文件是**契约**：只写可观察行为与不变量，不写实现（实现见 `docs/modules/*`）。
-> 与原版的有意偏离集中在 §8，并同步登记 `tests/ORIGIN.md`。
+This contract describes runtime ownership and lifecycle. For entry points and build artifacts, see the [runtime map](../architecture.md).
 
 ---
 
@@ -14,10 +9,10 @@
 | # | 不变量 | 原版锚点 |
 |---|---|---|
 | I1 | **一个进程 = 一个 `App` + 一个长寿命 `Agent`**。turn 只是该 agent 上的一次消息处理，**不创建、不销毁 agent**；跨 turn 的 messages / queue / cancel 状态同源。 | `pkg/app/protocol.go:26-45`、`subcommand/run/run.go:383-390` |
-| I2 | **ACP 是唯一协议**。`ai acp` / `ai serve` / `ai run` / `ai watch` / `ai send` / `ai kill` / `ai ls` 全部说 ACP；不存在第二套私有控制协议。 | `pkg/protocol/acp.go:231-252`、`subcommand/send/send.go:71-84` |
+| I2 | **ACP is the sole public protocol.** Local control prefers Unix ACP; the [local control contract](agent-control.md) describes legacy routing. | `pkg/protocol/acp.go:231-252`、`subcommand/send/send.go:71-84` |
 | I3 | **protocol 层只依赖 `Runtime` 与 `Conn` 两个窄接口**；分层源码里不出现 socket / 文件句柄 / 进程操作。 | `pkg/protocol/runtime.go:19-40`、`pkg/transport/transport.go:5-10` |
 | I4 | **turn 边界唯一为 `_turn_end`**，且在 `session/prompt` 的 response **之前**发出。工具回合（内层）不产生 `_turn_end`。 | `pkg/protocol/acp.go:772-788` |
-| I5 | **`session/load` 是「真水合」**：恢复 CWD → 重建 system prompt / agent-context prefix → 历史灌入 `RecentMessages` → 按新 session 目录重建 compactor，最后才向前端回放历史。忙时直接拒绝（`-32600`），不与在途 prompt 交错。 | `pkg/app/rpc_session_handlers.go:25-49`、`rpc_helpers.go:99-140`、`pkg/protocol/acp.go:325-333` |
+| I5 | **`session/load` 是「真水合」**：恢复 CWD → 重建 system prompt / agent-context prefix → 历史灌入 `RecentMessages` → 按新 session 目录重建 compactor，最后才向前端回放历史。During a turn, only current-session replay without hydration is allowed; loading a different session returns `-32600`. | `pkg/app/rpc_session_handlers.go:25-49`、`rpc_helpers.go:99-140`、`pkg/protocol/acp.go:325-333` |
 | I6 | **`ai acp` 不是裸管道**：它同样注册 run meta、events 镜像与 Unix control socket，因此可被 `ai ls/send/watch/kill` 管理与观察。 | `subcommand/acp/acp.go:5-8`、`subcommand/run/run.go:113-130` |
 | I7 | **进程常驻**：一个 turn 结束（`agent_end`）不退出进程；`serve`/`acp` 回到 idle，等待下一条 `session/prompt`。 | `subcommand/run/run.go:383-390` |
 | I8 | **优雅退出顺序**：先 `Cancel` → 等 `_turn_end` → 再 SIGTERM → 仍未退出才 SIGKILL。取消语义见 `04-session.md` R4.12 与 `07-ctl-subagent.md` R7.17。 | `subcommand/kill/kill.go:42-65` |
@@ -25,7 +20,7 @@
 ## 2. 分层
 
 ```
-CLI 子命令（cmd/ai）        ← 参数解析、run 注册、进程起停
+CLI entry points (src/main.ta)        ← 参数解析、run 注册、进程起停
       ↓
 transport（framing / stdio / unix socket / hub / dial）   ← 字节与连接
       ↓
@@ -51,11 +46,10 @@ agent core（loop / 工具路由 / 重试 / 遥测）+ context management + sess
 
 ## 4. 协议（ACP）
 
-- **方法面**：`initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/set_config_option`（+ 三个 alias：`session/set_config_options`、`session/set_model`、`config/set_option`）、`session/close`。
-- **通知面**：`session/update` 的各类 `agent_message_chunk` / 工具事件 / `_turn_end` / `_session_load_end` / `_request_error`。
+- **方法面**：`initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/set_config_option`（+ 三个 alias：`session/set_config_options`、`session/set_model`、`config/set_option`）。`session/close` is unsupported.
+- **通知面**：`session/update` 的各类 `agent_message_chunk` / 工具事件 / `_turn_end`。
 - **不 emit `config_option_update`**；模型 catalog 随 `session/new` / `session/load` / `set_config_option` 的 **result** 返回，三种拼写都要给：`configOptions`、`config_options`、`_meta.config_options`（宿主兼容面）。
 - **内部标记**（`_session_load_end`、`_request_error`）不是 wire update，不得出现在 `session/update` 流里。
-- `session/load` 与在途 prompt 冲突时返回 `-32600`。
 
 ## 5. 传输（`Conn` 可替换）
 
@@ -73,7 +67,7 @@ agent core（loop / 工具路由 / 重试 / 遥测）+ context management + sess
 |---|---|---|
 | O1 | 同一进程连续 3 个 turn：WAL 连续、trace 连续、`agent` 状态（如 model/session）保持 | `serve` + 三次 `send`，看 WAL/trace |
 | O2 | `session/load` 后第一条 prompt 能引用被加载的历史（LLM 请求里带旧消息） | fake LLM 记录请求体 |
-| O3 | `session/load` 忙时返回 `-32600`，不打断在途 turn | 并发 load + prompt |
+| O3 | Busy load of another session returns `-32600` without interrupting the active turn | 并发 load + prompt |
 | O4 | `_turn_end` 严格先于 `session/prompt` response，且每个 turn 恰一次 | ACP 客户端帧顺序断言 |
 | O5 | 两个客户端同时连 `serve`：notification 都收到，response 只回请求方 | 双连接 Hub 场景 |
 | O6 | `ai acp` 起的进程出现在 `ai ls` 里，`send` 能驱动、`kill` 能优雅停 | CLI smoke |
@@ -90,7 +84,7 @@ agent core（loop / 工具路由 / 重试 / 遥测）+ context management + sess
 | # | 偏离 | 理由 |
 |---|---|---|
 | A1 | **不实现 fork / rewind**；不实现 entry 树（`parentId` 链路、`branch_summary`、`leafID`）；`/fork` 返回明确 unsupported | 用户决定：实际使用中几乎不用，收益不抵复杂度 |
-| A2 | **删除 ctl JSONL 私有协议**，控制面收敛到 ACP | 双协议导致「前端和 CLI 看到的世界不一样」；单协议才可能单内核 |
+| A2 | No new legacy ctl surface; the existing compatibility path remains | 双协议导致「前端和 CLI 看到的世界不一样」；单协议才可能单内核 |
 | A3 | `session/new` 的 `cwd` 仍接受但忽略（与原版一致，非偏离，列出以防误改） | — |
 | A4 | `watch --since` 允许直接读 `events.jsonl`（原版事实的文件旁路），不进 ACP | 原版即如此；`--follow` 与 TUI 走 ACP |
 | A5 | 不实现 `middleware` / hooks 扩展点 | 与 `Deps` 注入模型重叠 |

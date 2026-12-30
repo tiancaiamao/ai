@@ -1,12 +1,6 @@
 # agent-control —— 控制面与 subagent 契约（设计契约）
 
-> **来源**：`docs/upstream/top/ai-agent-control.md`、`docs/upstream/top/plan-acp-transport.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/ai-agent-control.md`、`docs/upstream/analysis/plan-acp-transport.md`；
-> 决定依据见 `docs/upstream/DECISIONS.md`（Q1 长寿命 agent、Q2 协议收敛、Q14 `_turn_end`、Q15 `watch --since`）。
->
-> 本文件定义**CLI 可观察行为**：`ls/watch/send/kill`、run meta / events 镜像、slash 控制面、subagent 生命周期。
-> ACP 线上的方法/字段/错误码见 `rpc-protocol.md`，运行时分层与传输见 `architecture.md` §2/§5。
-> 原版文档中「文件 poll + `__offset` + `agent_end` 作为 `--follow`」的描述**与代码冲突**，本契约按代码事实写（§3.3）。
+Use this contract for local control of TinyActor runs. ACP wire behavior is specified in [ACP](rpc-protocol.md).
 
 ---
 
@@ -236,5 +230,5 @@ Q2 已拍板，迁移契约如下（协议面见 `rpc-protocol.md` §7）：
 | A4 | `ls` 保留文件扫描（不通过 ACP 查询 agent） | 原版事实；「CLI 变 ACP client」只约束交互式控制命令 |
 | A5 | 【W12-1 已移除】~~并发 subagent ≤ 5，第 6 个拒绝~~。曾为 ai6 运维约束（provider 限流），原版无代码证据；因启动性能（全盘 `scan_raw`）按用户决定移除，回归原版行为 | 来源与证据见 `tests/ORIGIN.md` W12-1 条目 |
 | A6 | run 目录 `<base>` 为 `~/.ai`，与原版共用 | 与 `session-and-resume.md` §9 A6 一致：对外接口不变则格式差异属内部实现，共用后原版 `ai ls`/`ai watch` 可直接读到 ai6 的 run |
-| A7 | 不实现 detached `ai run` 的 tmux 自动清理 / `start_subagent` / `wait_all_sessions` | ADR003 主体无原版实现证据（DECISIONS P2） |
+| A7 | 不实现 detached `ai run` 的 tmux 自动清理 / `start_subagent` / `wait_all_sessions` | ADR003 主体无原版实现证据 |
 | A8 | `/env` 补入但 secret 只回请求方、不入历史 | Q10；ai6 现把命令回复写进 replay，必须同时改掉 |

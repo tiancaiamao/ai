@@ -1,6 +1,6 @@
 # 设计契约 vs 现有实现 —— 缺口总表（施工单）
 
-> Historical porting checklist. See [current contracts](README.md) and GitHub issues for current work.
+> Historical porting checklist. See [current contracts](README.md) and GitHub issues for current work. Numbered decisions refer to the [historical porting decision log](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md).
 
 
 > 写于 2026-11-27，输入是 `docs/design/*.md` 11 篇契约（已由用户逐条确认）与当前 `modules/` `src/` 代码。
@@ -74,7 +74,7 @@ W9 测试门禁（覆盖率门、规则↔向量）   ← 贯穿；覆盖率门�
 
 | ID | 施工项 | 目标行为 | 现状锚点 | 验收向量 |
 |---|---|---|---|---|
-| G1.0 | **base 目录切到 `~/.ai`** | 会话根 / run 根 / skill-stats / skills 根全部用 `~/.ai`（与原版共用）；`src/` `modules/` 与 e2e 里的 `~/.ai6` 引用清零，只保留启动迁移提示 | 已实现（A2 base/paths/flags；A6 启动提示；A9 清理 e2e 与模块文档） | `src/ modules/` 活动路径 grep `~/.ai6` 仅剩 `src/deps.ta:324` 迁移提示一处；历史 fixture 与历史记录（`tests/e2e/FINDINGS.md`、`docs/upstream/**`、`docs/analysis-*` 等）按 `tests/ORIGIN.md` 登记保留。**注：原版 `ai ls` 看到 ai6 run 属控制面形制问题（G3.1 `run.json`），不属 W1** |
+| G1.0 | **base 目录切到 `~/.ai`** | 会话根 / run 根 / skill-stats / skills 根全部用 `~/.ai`（与原版共用）；`src/` `modules/` 与 e2e 里的 `~/.ai6` 引用清零，只保留启动迁移提示 | 已实现（A2 base/paths/flags；A6 启动提示；A9 清理 e2e 与模块文档） | `src/ modules/` 活动路径 grep `~/.ai6` 仅剩 `src/deps.ta:324` 迁移提示一处；历史 fixture 与历史记录（`tests/e2e/FINDINGS.md`、the porting study at the pinned revision、`docs/analysis-*` 等）按 `tests/ORIGIN.md` 登记保留。**注：原版 `ai ls` 看到 ai6 run 属控制面形制问题（G3.1 `run.json`），不属 W1** |
 | G1.1 | 目录 sanitize | `git rev-parse --show-toplevel` → `Clean` → 去前导 `/` → `/`/`\`/`:` 换 `-` → `--<path>--`；非 git 回退 cwd；linked worktree **各自**目录（原版实测行为，见契约 S3/O1） | 已实现（A2：`modules/session/wal/paths` 向量 + `src/deps.ta` git 根注入） | 向量：多组路径 → 目录名；同一 repo 两个 worktree → **不同**目录 |
 | G1.2 | header 行 + entry 形状 | 首行 header（含 version/id/timestamp/cwd），entry 用 `type/id/parentId/timestamp` + payload | 已实现（A3：`modules/session/format.ta` + `actor.ta`） | 原版 fixture 逐字段比对 |
 | G1.3 | 五类 entry | `session` / `message` / `compaction` / `branch_summary`（不产出，仅兼容读）/ `session_info` | 已实现（A3：五类 entry，`branch_summary` 仅兼容读） | 读原版会话不报错、写出的 entry 原版可读 |

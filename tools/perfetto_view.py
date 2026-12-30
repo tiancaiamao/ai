@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """perfetto_view.py —— 把 trace 里的 `llm_request_json` 展开成人能读的 perfetto args。
 
-背景（docs/upstream/DECISIONS.md D-18 / D-19；docs/modules/08-trace.md R8.13 / R8.13c）：
+背景（契约见 docs/modules/08-trace.md R8.13 / R8.13c；历史决策 D-18 / D-19 见
+  048082910b859c8d12e042c1f7e0cf208f27261d:6/docs/upstream/DECISIONS.md）：
   tinyactor 的 trace 记录有硬预算（每 worker 64 KiB 环、单条 payload ≤ 32752 B、
   整个 trace 4 × 1 MiB 轮转），请求体的**全文**永远不可能塞进事件。所以事件里只放
   指针：`body_sha256` + `json_blob`（内容寻址的旁路文件），外加形状摘要

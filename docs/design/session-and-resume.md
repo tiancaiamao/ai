@@ -1,10 +1,6 @@
 # session-and-resume —— 会话存储与恢复（设计契约）
 
-> **来源**：`docs/upstream/top/session-format.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/session-format.md`；决定见 `docs/upstream/DECISIONS.md`（Q4 折中、Q5 目录、`/resume` 必做）。
->
-> 本文件是**契约**：写磁盘格式、写入语义、恢复语义与可观察行为。实现结构见 `docs/modules/04-session.md`。
-> 有意偏离集中在 §9，并同步登记 `tests/ORIGIN.md`。
+This contract describes the linear JSONL session format, hydration, and compatibility. See [test provenance](../../tests/ORIGIN.md) for intentional differences from Go.
 
 ---
 
@@ -157,7 +153,7 @@ load(sessionID):
   全量状态含压缩前的全部 `message`（S6 保留的旧历史），拿它水合会让被压掉的旧历史整段复活
   （实测 `session-a1797427714702-15327-1`：WAL 340 条 message + 1 条 compaction，resume 后
   首个 `llm_request_json` 341 条 / 592060 B）；`/messages`、`ai history` 与 UI 的 history 回放
-  会把同一个 store 升级成全量，视图也不能因此改变。决定见 DECISIONS D-12。
+  会把同一个 store 升级成全量，视图也不能因此改变。
 - **快照可信度判据（读侧 `session/actor.ta snapshot_usable`）**：快照首条非空行**是摘要消息**
   （`metadata.kind` ∈ {`compactionSummary`,`branchSummary`}，或文本以
   `The conversation history before this point was compacted …` / `The following is a summary of a branch …` /
@@ -166,10 +162,10 @@ load(sessionID):
   退化成快照缺失分支（`[Previous conversation summary]\n\n` + `summary` + compaction 之后的 entry）。
   `summary` 为空时保守照用（无从区分「老格式」与「摘要缺失」，原版两者都无）。
   判据接在 `snapshot_join`（唯一的「快照 + compaction + 其后 entry」拼接点），
-  lazy 尾扫与 `visible_from_log` 都命中。决定见 DECISIONS D-13a/b/c。
+  lazy 尾扫与 `visible_from_log` 都命中。
 - **尾窗首行**：与 `pkg/session/lazy.go:141-147` 一致 —— 窗口起点落在行中间时首行是半行，
   **解析失败才丢**；起点恰好落在整行起点时保留该行（否则会丢掉该窗口里唯一的 compaction
-  entry，逼出一次多余的窗口翻倍读）。DECISIONS D-13d。
+  entry，逼出一次多余的窗口翻倍读）。
 - **不得**在全量路径之外读全文：常见 resume 的 IO 必须与文件总大小基本无关。
 - 全量加载只发生在上面第 2 步失败（无 compaction entry）或 `EnsureFullyLoaded` 被调用时。
 

@@ -1,14 +1,6 @@
 # history-cli —— 历史检索命令与 session-history skill（设计契约）
 
-> **来源**：`docs/upstream/top/design-history-cli.md`、`docs/upstream/top/session-history-skill-review.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/design-history-cli.md`、`docs/upstream/analysis/session-history-skill-review.md`；
-> 决定依据见 `docs/upstream/DECISIONS.md`（Q4 线性 WAL + 原版兼容外壳、Q5 目录/CWD、Q6 archived 分页、Q11 延后；
-> 附加 `/resume` 必做）。
->
-> 本文件是**契约**：写命令面、输出形状、寻址协议与错误路径，不写实现。
-> TinyActor ships `ai history windows/list/read/search`. Run `ai history help` for flags and see [CLI tests](../../tests/history_cli_test.ta) and [history tests](../../tests/history_test.ta) for tested behavior.
-> 会话目录与 entry 格式只引用 `session-and-resume.md §2–§7`，不在此重复；运行时协议见 `architecture.md §4`。
-> 有意偏离集中在 §7，并同步登记 `tests/ORIGIN.md`。
+This contract covers read-only history navigation in TinyActor. Run `ai history help` for the current flags. See [session persistence](session-and-resume.md) for the underlying format and the [CLI tests](../../tests/history_cli_test.ta) and [history tests](../../tests/history_test.ta) for tested behavior.
 
 ---
 
@@ -97,7 +89,7 @@ flag 支持矩阵（`subcommand/history/actions.go:24-126,147-205,211-298`；`se
   否则 `search` 只能看见当前窗口。
 - ai6 的对应文件由 `docs/design/session-and-resume.md` §2/§6 定义：快照文件名带 entry ID、归档分页 `archived_NNNNN.jsonl`、
   两者都随 `messages.jsonl` 的 append-only entry 引用。**命令可延后，落盘不可延后**（Q6/Q11）。
-- ai6 是有意线性链：无 entry 树、无 `leafID`、无 `branch_summary`（DECISIONS 附加约束）。因此原版「非当前 branch 不支持」
+- ai6 是有意线性链：无 entry 树、无 `leafID`、无 `branch_summary`。因此原版「非当前 branch 不支持」
   （`pkg/session/history.go:295`）在 ai6 退化为「只有线性前缀可达」；不要为本命令重新引入树语义。
 - session 目录按 git 根 sanitize、`meta.json.currentWorkdir` 在 `/resume` 时恢复（`session-and-resume.md §2/§4`），
   检索只消费结果，不负责恢复 CWD——那是 `session/load` 的职责（`architecture.md I5`）。
@@ -224,7 +216,7 @@ skill 的两条纪律必须能被 CLI 支撑：**0 命中不要加长 query**（
 
 | # | 偏离 | 理由 |
 |---|---|---|
-| A2 | **线性 WAL 取代 entry 树**：无 `parentId` 树遍历、`leafID`、`branch_summary`、`ForkSessionFrom`；`windows` 语义改为线性代际 | 用户决定不做 fork/rewind（DECISIONS 附加约束）；存储细节见 `session-and-resume.md §9 A1` |
+| A2 | **线性 WAL 取代 entry 树**：无 `parentId` 树遍历、`leafID`、`branch_summary`、`ForkSessionFrom`；`windows` 语义改为线性代际 | 用户决定不做 fork/rewind；存储细节见 `session-and-resume.md §9 A1` |
 | A3 | run ID 文本采用代码事实 `<agent:runtime_state/>` / `run_id:`，**不**采用上游设计稿的 `run id:` | 上游文档已过时（`design-history-cli.md:103` vs `pkg/agent/llm_stream.go:498-515`）；照抄会破坏注入闭环 |
 | A4 | 不实现 `--local` 时间戳列、`origin` 字段、inline `[id:]` 注入 | 均为评审建议或原版未实现（`session-history-skill-review.md:328-363,312-322`；`design-history-cli.md:147-151`），且 inline id 触及前缀缓存硬指标 |
 | A5 | 归档文件落 `~/.ai` 会话根目录（与原版共用） | `session-and-resume.md §9 A6`：共用 base 后原版 `ai history` 可直接检索 ai6 会话的 `archived_*.jsonl` |

@@ -9,7 +9,7 @@ description: 在 ai 仓库回收代码熵：查找、证明并安全删除无当
 
 **核心规则：扫描器只产生候选；只有消费方、所有权、历史、验证四类证据能证明删除。** 宁可少删几个证明过的，不要列一堆猜的。找到没有可安全删除的东西也是合法结果。
 
-**仓库坐标**：主要扫描仓库根目录的 `src/` 和 `modules/`（TinyActor `.ta`）。旧 Go agent 只存在于 `go` 分支（Go TUI 仍在 `main`）（历史参考 commit `2868ba8`，仅修 blocking 问题）；文中出现的 `pkg/...` 路径、deadcode、`go build/test/vet` 等 Go 工具链只在操作该分支时适用。TA 契约文档在 `docs/`（design → DECISIONS → modules → `tests/ORIGIN.md`），行为向量的溯源以 ORIGIN 为准。
+**仓库坐标**：主要扫描仓库根目录的 `src/` 和 `modules/`（TinyActor `.ta`）。旧 Go agent 只存在于 `go` 分支（Go TUI 仍在 `main`）（历史参考 commit `2868ba8`，仅修 blocking 问题）；文中出现的 `pkg/...` 路径、deadcode、`go build/test/vet` 等 Go 工具链只在操作该分支时适用。TA 契约文档在 `docs/`（design → modules → `tests/ORIGIN.md`），行为向量的溯源以 ORIGIN 为准。
 
 ## 模式
 
@@ -24,7 +24,7 @@ description: 在 ai 仓库回收代码熵：查找、证明并安全删除无当
 - **ACP 协议面（`modules/acp/protocol.ta`）**——对外契约，wire 字段由 `tests/vectors/acp/` 与 ORIGIN 钉死，不能靠仓库内消费计数判断
 - **session JSONL 持久化（`modules/session/format.ta`）**——sanitize/header/entry/`meta.json` 逐字对齐原版，ORIGIN 登记兼容义务
 - **行为向量与 `tests/ORIGIN.md`**——每条行为规则的溯源证据；向量是证据不是冗余，不为省行数删（ORIGIN 规则：断言不得自洽但不等价）
-- **`docs/adr/`**——不可变。它是本技能的"决策记录"来源：判定 supersession 时以 ADR 为准；TA 侧对应 `docs/upstream/DECISIONS.md`（Q1–Q7，冲突以此为准）
+- **`docs/adr/`**——不可变。历史决策证据；当前 TA 行为和明确偏离以对应的 `docs/design/`、`docs/modules/` 契约及 `tests/ORIGIN.md` 为准。
 - **role allowlist（`roles/*/agent.yaml`）**——按目录名动态加载（`modules/config.ta`），删条目前必须查 role 消费方
 - **trace event（`modules/trace/`）**——读侧是 `tools/trace_decode` / Perfetto 导出等外部工具，不能靠仓库内 grep 判断无消费
 - **信任边界上的验证**：auth、权限、数据丢失防护、资源静默（quiescence）清理，一律不动

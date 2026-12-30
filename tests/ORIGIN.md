@@ -1006,7 +1006,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `session/format/replay-compaction` | 规格推导 | `docs/design/session-and-resume.md` S6、§3.3、O6；原源码 `/Users/genius/project/ai/pkg/session/entries.go:152-166` | `sort: fields` | `tests/vectors/session/format/replay-compaction.json` | 旧消息留在 messages；compaction 只写 lastCompaction 指针，不读快照 |
 | `session/wal/paths` | 原源码+规格推导 | `/Users/genius/project/ai/pkg/session/session.go:785-824` `getSessionRoot`/`sanitizeSessionPath`；`docs/design/session-and-resume.md` §1 S3、§2 | `sort: fields` | `tests/vectors/session/wal/paths.json` | 五组路径锁死 `--<sanitized>--`：带点目录、Windows 盘符、非 git 回退；同一 git 根的两个 worktree 共用同一目录；base 为 `~/.ai` |
 | `session/wal/meta` | 原源码+实测 | `/Users/genius/project/ai/pkg/session/manager.go:14-29,391-405`；实测 `~/.ai/sessions/--Users-genius-project-ai6--/0138a219-96af-43aa-9ad8-1db411ba9804/meta.json`；`docs/design/session-and-resume.md` §3.4 | `sort: fields` | `tests/vectors/session/wal/meta.json` | 字段集与真实语料一致；`workspace` 有值才写；`currentWorkdir` 来自注入 cwd（A2 的 `change_workspace` 同步在 fake 里直接注入） |
-| `session/wal/legacy-load` | 实测+评测反馈+规格推导 | `docs/upstream/top/session-format.md` §历史语料；`.pge/eval-A1.md` 风险 3/4；`docs/design/session-and-resume.md` §3.3、§9 A2/A3 | `sort: fields` | `tests/vectors/session/wal/legacy-load.json` | 有意偏离：无 `id/parentId/timestamp` 的历史行跳过并 warn（不迁移、不丢整段会话）；快照**读**按 entry 的 `snapshotRef` 拼接，不按 entry ID 拼；ai6 **写**快照按 S7 用 entry ID 命名，与原版历史 `compaction_NNNNN.jsonl` 命名不同但读取兼容 |
+| `session/wal/legacy-load` | 实测+评测反馈+规格推导 | [historical session format](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/top/session-format.md) §历史语料；`.pge/eval-A1.md` 风险 3/4；`docs/design/session-and-resume.md` §3.3、§9 A2/A3 | `sort: fields` | `tests/vectors/session/wal/legacy-load.json` | 有意偏离：无 `id/parentId/timestamp` 的历史行跳过并 warn（不迁移、不丢整段会话）；快照**读**按 entry 的 `snapshotRef` 拼接，不按 entry ID 拼；ai6 **写**快照按 S7 用 entry ID 命名，与原版历史 `compaction_NNNNN.jsonl` 命名不同但读取兼容 |
 
 | `ctl/a2-meta-cwd-inline` | 原源码 + 规格推导 | `modules/tools/fs.ta` `change_workspace` 成功输出 `Workspace changed to: <path>\\nAll subsequent...`；`docs/design/session-and-resume.md` §3.4「currentWorkdir 是 resume 恢复工作目录的唯一来源」 | 无（内联精确字符串） | `tests/ctl_test.ta#a2_meta_cwd` | A2 新增：只断言注入层能把 change_workspace 成功输出解析为 metaCtx 的 cwd；失败输出回退空串，避免误改已有工作目录。 |
 
@@ -1105,7 +1105,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 - `tests/deps_test.ta:372`、`tests/vectors/session/wal/isolation.json` 的 `.ai6/sessions/legacy` 是刻意构造的旧目录 fixture，用来断言 ai6 零访问、零迁移；`tests/vectors/session/wal/isolation.json` 的 `forbidden_prefix` 同属该 fixture。
 - `tests/vectors/trace/per-run-isolation.json` 的 source 字段、`tests/e2e/FINDINGS.md`、`tests/e2e/plan-inputs/*.md` 中的 `.ai6` 是历史记录：记录 pre-A2 时的被测路径或当时文档原文，不能改写成当前 base，否则证据失真。
 - `docs/design/**` 中 `.ai6` 是契约里明确的历史遗留说明；`docs/modules/07-ctl-subagent.md` 的活动 base 已改为 `~/.ai`，仅 line 113 的旧 base fixture 描述仍保留 `~/.ai6`，并注明目录形制（`run.json` + `events.jsonl` + `control.sock`）仍待 W3/G3.1 对齐原版。
-- `docs/upstream/DECISIONS.md:82`、`docs/analysis-acp-context-loss-and-architecture-deviation.md:5,25,37`、`docs/audit-against-original.md:57,145` 中的 `.ai6` 是 pre-A2 会话/旧审计原样证据，按「有意保留」口径登记；不能改写成当前 base，否则证据失真。
+- [historical decision log, line 82](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md#L82)、`docs/analysis-acp-context-loss-and-architecture-deviation.md:5,25,37`、`docs/audit-against-original.md:57,145` 中的 `.ai6` 是 pre-A2 会话/旧审计原样证据，按「有意保留」口径登记；不能改写成当前 base，否则证据失真。
 
 ## B1 — 真实端点门禁 / stdout 不变量 / id-file 互操作（inline + 向量）
 
@@ -2935,7 +2935,7 @@ Go 版 `pkg/app/rpc_messages.go:10-62` + `pkg/app/rpc_message_handlers.go:123-13
 
 ## fix/ta-assistant-text-guard — P0-1（assistant 消息丢掉 text/thinking）+ P0-2（tool loop guard 移植）
 
-来源：施工单 `docs/design/2026-12-16-runaway-and-trace-fixes.md` P0-1 / P0-2；原版锚点
+Evidence for P0-1 and P0-2: the Go source anchors and vector results recorded below. Original source anchors:
 `/Users/genius/project/ai/pkg/agent/tool_guard.go`（`observe` :139-185、`step` :147-178、
 `recordSignature`/`observePattern` :188-228、`trigger` :234-274、`buildLoopGuardToolResults`
 :279-313、`sanitizeMessageForToolLoopGuard` :315-331、默认值 `loop.go:19` `defaultLoopMaxConsecutiveToolCalls=6`、
@@ -2974,7 +2974,7 @@ text/thinking/toolCalls，下一轮请求原样回灌）。规格：`docs/module
 | 输出哈希 | `pkg/context/message.go:172-191` FNV-1a **32** hex | `prefix_cache.hash_text`（FNV-1a **64**） | 只用于相等比较，不进任何载荷/trace/线协议 |
 | 阈值可配 | `LoopConfig.MaxConsecutiveToolCalls` / `MaxLoopGuardFeedback` 可调（`loop.go:19`、`tool_guard.go:66` 默认 6 / 2） | 常量 `MAX_CONSECUTIVE_DEFAULT=6` / `MAX_FEEDBACK_DEFAULT=2` | TA 的 `types.Prompt` 无 `LoopConfig` 载体，加字段会波及 `modules/acp/server.ta` 等并行批次的文件；只用原版默认值，行为等价于 Go 默认配置 |
 | trace 登记 | `tool_loop_guard_triggered` 在 `pkg/traceevent/config.go` 登记，生产 emit | TA 直接 `emit_trace`，**未**登记进 `modules/trace/config.ta#known_events()` | 该文件属并行批次（P0-3/P0-4）范围，本次禁改；生产 `prod_emit` 会把它过滤掉，fake sink 不过滤，向量可断言。后续需在 `trace/config.ta` 补登记才能在生产 trace 里看到 |
-| ACP 桥接 | 原版前端从 `TurnEvent` 得到守卫提示 | TA 只发 trace，不发 `types.TurnEvent` | 新增变体会破坏 `modules/acp/server.ta adapt_event` 的穷尽 match（并行批次文件，禁改）；ACP `_loop_guard` 桥接登记为后续工作 |
+| ACP 桥接 | 原版前端从 `TurnEvent` 得到守卫提示 | TA 只发 trace，不发 `types.TurnEvent` | 新增变体会破坏 `modules/acp/server.ta adapt_event` 的穷尽 match（并行批次文件，禁改）；ACP `_loop_guard` 桥接登记为后续工作（[#617](https://github.com/tiancaiamao/ai/issues/617)） |
 | 硬中断的 WAL 落盘时机 | 先 `appendMessage(assistant+toolCalls)` 再按 `StopReason` 走 `sanitizeMessageForToolLoopGuard` 改写并回写 | TA 在 R4.12 那条 assistant WAL 记录**写入之前**判定，直接落「修正版」单条 assistant（无 toolCalls、`stopReason=aborted`） | 最终持久态与 Go 一致（Go 也把改写后的消息回写进 session），TA 少一次「写后改」，WAL 里不出现带 toolCalls 又被撤销的中间态 |
 | 收尾轮的触发条件 | `hasMore == loopContinue`（`loop_state.go:236-244`） | 硬中断时若本 turn 尚未用过收尾轮就再请求一次 LLM，否则直接 `done` | 对齐 `loop.go:294-298` 的 `guardAbortRecovery` 一次性语义；两者在单次 turn 内结果相同 |
 | `abortRecovery` 载体 | `loop.go` 内层局部 `bool` | 放进 `Guard` 的末位字段 | TinyActor 无 record update，给 `St` 加第 17 字段要重刷 26 处位置式 pattern；语义相同（随守卫状态透传） |
@@ -3000,7 +3000,7 @@ assistant 消息在 `processToolCalls` **之前**就进 `RecentMessages`），�
 
 ## B 批（`fix/ta-trace-request-abort`）—— run-away 施工单 P0-3 / P0-4 / P1-1
 
-来源：`docs/design/2026-12-16-runaway-and-trace-fixes.md`（3 个跑疯 run 复盘：`a1797395073998-19230-1` 5.0h/329 步、`a1797336577107-63654-1` 21.2h/OOM、`a1797400602728-98482-1` 3h 卡死）。本批只动 `6/modules/trace/**` 与 `6/modules/acp/**`；agent loop（P0-1/P0-2）属 A 批，不动。取舍登记见 `docs/upstream/DECISIONS.md`「增补（2026-12-16）」D-1/D-2/D-3。
+Historical incident evidence (`a1797395073998-19230-1` 5.0h/329 步、`a1797336577107-63654-1` 21.2h/OOM、`a1797400602728-98482-1` 3h 卡死). 本批只动 `6/modules/trace/**` 与 `6/modules/acp/**`；agent loop（P0-1/P0-2）属 A 批，不动。取舍登记见 [historical porting decisions](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md)「增补（2026-12-16）」D-1/D-2/D-3。
 
 ### P0-3 · 超预算 `llm_request_json` 改发结构化摘要（R8.13 修订）
 
@@ -3101,8 +3101,7 @@ Go 锚点 `pkg/traceevent/config.go:241-283` `defaultEnabledEvents`：`text_delt
 ## D 批（`fix/ta-trace-record-ceiling`）—— `llm_request_json` 全量可观测（环外旁路 + compaction 请求体）
 
 来源：实测 run `a1797427714702-15327-1`（`~/.ai/runs/.../trace-000001.bin`） +
-`docs/design/2026-12-16-runaway-and-trace-fixes.md`。取舍登记见
-`docs/upstream/DECISIONS.md`「增补（2026-12-17）」D-4/D-5/D-6。
+the request-size and ring behavior recorded below. See [historical porting decisions](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md)「增补（2026-12-17）」D-4/D-5/D-6。
 
 ### D-a · 超预算请求体的原文走环外旁路（`6/modules/trace/blob.ta`，新文件）
 

@@ -1,15 +1,6 @@
 # role-and-instructions —— role 装配、AGENTS.md 与 `Deps` 注入边界（设计契约）
 
-> **来源**：`docs/upstream/top/role-design.md`、`docs/upstream/top/adr/004-agents-instruction-loading.md`、
-> `docs/upstream/top/simplification-notes.md`（原版 ai @ `ae5b307`）；核实见
-> `docs/upstream/analysis/role-design.md`、`docs/upstream/analysis/adr-004-agents-instruction-loading.md`、
-> `docs/upstream/analysis/simplification-notes.md`；决定见 `docs/upstream/DECISIONS.md`（Q7 前缀冻结与顺序、
-> Q9 role 装配 / hooks 不做、附加硬约束 #3 前缀缓存友好性）。
->
-> 本文件是**契约**：只写可观察行为与不变量，不写实现（实现见 `docs/modules/*`）。
-> skills 的发现 / topN / 渐进披露见 `docs/design/prompt-injection.md`；运行时分层、`Conn`、A5「不做 hooks」
-> 见 `docs/design/architecture.md`；会话存储与 `/resume` 水合见 `docs/design/session-and-resume.md`。
-> 有意偏离集中在 §7，并同步登记 `tests/ORIGIN.md`。
+This contract describes role configuration, instruction assembly, and dependency injection. See [prompt injection](prompt-injection.md) for request ordering.
 
 ---
 
@@ -32,7 +23,7 @@
 | I13 | **prefix 不持久化**：每次 LLM 调用重新注入，不写 `RecentMessages`；`runtime_state` 走另一条路，在 turn boundary 冻结成持久化消息。 | `pkg/agent/llm_stream.go:65-76` |
 | I14 | **64KB 截断只属于 CLI 的 `--system-prompt @file`**，不属于 AGENTS.md，也不属于 role 的 `system_prompt` 文件。 | `subcommand/helpers/helpers.go:12-35`、`pkg/agentconfig/config.go:97-118` |
 | I15 | **副作用经 `Deps` 注入**：agent 侧只持有窄接口；网络、文件、进程、session/WAL、trace、clock/id 都在 deps 构造期决定。 | `pkg/protocol/runtime.go:19-40`、`pkg/transport/transport.go:5-10` |
-| I16 | **ai6 不做 middleware / hooks**：YAML 里出现该字段不接任何中间件；原版对未知/构建失败的中间件也只是静默降级为无 hooks。 | `pkg/agentconfig/hooks.go:9-37`、`docs/upstream/DECISIONS.md` Q9 |
+| I16 | **ai6 不做 middleware / hooks**：YAML 里出现该字段不接任何中间件；原版对未知/构建失败的中间件也只是静默降级为无 hooks。 | `pkg/agentconfig/hooks.go:9-37` |
 
 ## 2. role 定义
 
@@ -142,7 +133,7 @@ system prompt 是**一条稳定的 system 消息**，由三层中的一层胜出
 
 AGENTS.md 与 skills **不进 system prompt**（ADR004 D1/D4；`pkg/prompt/builder.go:207-220`、
 `pkg/agent/llm_stream.go:65-83`）。「system > AGENTS.md > user」是消息顺序推导出的语义，不是独立的仲裁器
-（`docs/upstream/analysis/adr-004-agents-instruction-loading.md` §B D6）。
+（[historical `analysis/adr-004-agents-instruction-loading.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/analysis/adr-004-agents-instruction-loading.md) §B D6）。
 
 ### 4.2 AGENTS.md 加载细节
 
@@ -169,7 +160,7 @@ AGENTS.md 与 skills **不进 system prompt**（ADR004 D1/D4；`pkg/prompt/build
 - 注入：作为**一条 `Role: "user"` 消息**插在第一条用户消息之前；不写 `RecentMessages`，每次 LLM 调用重新注入
   （`pkg/agent/llm_stream.go:65-83`）。
 - 稳定性：压缩 ask 的请求前缀与正常 turn 逐字相同；不在 turn 中途重排 system / prefix 内容；请求只追加
-  （`docs/upstream/DECISIONS.md` 附加 #3）。`runtime_state` 在 turn boundary 冻结为持久化消息，不走 prefix，
+  。`runtime_state` 在 turn boundary 冻结为持久化消息，不走 prefix，
   否则会改写历史中间位置并破坏缓存（`pkg/agent/llm_stream.go:72-76`）。
 - 失败兜底：prefix 为空时不插入消息，不改变后续消息顺序（`pkg/agent/llm_stream.go:77`）。
 
@@ -203,7 +194,7 @@ frontmatter 解析、topN、relevance rank、usage 衰减与 `<agent:skills>` �
 | trace | 事件发到注入的 sink，agent 不直接写文件 / 网络 | `pkg/protocol/runtime.go:32` |
 | clock / id / 环境视图 | 时间与 id 由 deps 注入；bash env 视图由 env 注入器提供 | `pkg/tools/envinject.go:10-25` |
 | 文件与进程 | 只在 deps 边界发生；agent 不直接 `os.ReadFile` / `process.run` | `pkg/transport/transport.go:5-10` |
-| prefix 构建（skills + instructions） | 由注入的上下文构建能力在启动期产出，agent 只消费结果 | `pkg/app/rpc_helpers.go:46-81`、`docs/upstream/DECISIONS.md` Q7 |
+| prefix 构建（skills + instructions） | 由注入的上下文构建能力在启动期产出，agent 只消费结果 | `pkg/app/rpc_helpers.go:46-81` |
 
 ### 5.2 agent 源码禁止出现
 

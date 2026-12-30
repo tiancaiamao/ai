@@ -1,12 +1,6 @@
 # env-and-slash —— 斜杠命令与 `/env` 环境作用域（设计契约）
 
-> **来源**：`docs/upstream/top/design-env-slash-command.md`（原版 ai @ `ae5b307`），核实见
-> `docs/upstream/analysis/design-env-slash-command.md`、`docs/upstream/analysis/ai-agent-control.md`；
-> 决定见 `docs/upstream/DECISIONS.md`（Q2 ACP 单协议、Q10 `/env`、Q14 `_turn_end` 统一 turn 边界）。
->
-> 本文件是**契约**：只写可观察行为与不变量，不写实现（实现见 `docs/modules/*`）。
-> 单协议 / Hub / `_turn_end` 的运行时语义见 `docs/design/architecture.md`；会话历史的磁盘格式见
-> `docs/design/session-and-resume.md`。有意偏离集中在 §7，并同步登记 `tests/ORIGIN.md`。
+This contract covers operator commands and the child-process environment. See [ACP](rpc-protocol.md) for wire routing and [session persistence](session-and-resume.md) for history.
 
 ---
 
@@ -21,7 +15,7 @@
 | I5 | **agent 进程环境永不改变**：没有 `os.Setenv`；有效视图 = 启动时继承的环境 + 覆盖表 − 删除表。 | `pkg/tools/envinject.go:10-13,60-62` |
 | I6 | **作用域是「未来 bash 子进程」**：每次 bash 调用从有效视图重建 child env，`$NAME` 由 shell 展开，Go 侧不解析/替换 `$NAME`。 | `pkg/tools/envinject.go:60-95`、`pkg/tools/bash.go:267-268` |
 | I7 | **secret 值不回显**：set/unset 只回 `set NAME` / `unset NAME`；get/list 的明文只出现在命令回复通道，不进历史。 | `pkg/app/rpc_env_handlers.go:41-43,65-67`、`pkg/protocol/acp.go:565-575` |
-| I8 | **命令回复只回请求方**，且不进 replay entries / 广播给其他订阅者（Q10 收紧；原版 ACP 的 `agent_message_chunk` 走 session/update 通道）。 | `pkg/protocol/acp.go:571-575`、`docs/upstream/DECISIONS.md` Q10 |
+| I8 | **命令回复只回请求方**，且不进 replay entries / 广播给其他订阅者（Q10 收紧；原版 ACP 的 `agent_message_chunk` 走 session/update 通道）。 | `pkg/protocol/acp.go:571-575` |
 | I9 | **无持久化**：覆盖/删除表只存活于进程内存，进程退出即消失；不写磁盘、不写 session。 | `pkg/tools/envinject.go:13-25` |
 | I10 | **sudo 永不阻塞**：规范名只有 `SUDO_PASSWORD`；有密码 → `sudo -S -p ''` 且密码走 stdin pipe（不进命令行参数），无密码 → `sudo -n` 快速失败；不清 timestamp cache。 | `pkg/tools/bash.go:213-218,281-288`、`pkg/tools/sudo.go:35-82` |
 | I11 | **非法名字 / 格式只报错不改状态**：变量名必须符合 shell 标识符形式；`set NAME ""` 被拒；未知子命令给 usage 错误。 | `pkg/app/rpc_env_handlers.go:32-39,45-49,60-71` |
@@ -136,6 +130,10 @@
 - 命令文本不落盘；WAL / 快照格式见 `docs/design/session-and-resume.md`。
 - `/compact` 的三态与 canary 见 `docs/design/context-management.md`；本契约只规定它多一次命令文本回显。
 
+### Manual compaction reply
+
+When `/compact` runs compaction synchronously, its success reply is `compaction done: <before> -> <after> tokens`. Errors use the normal `/compact failed: …` command reply. See [`manual_compact_reply`](../../src/deps.ta).
+
 ## 4. `/env` 契约
 
 ### 4.1 命令面与输出形状
@@ -165,15 +163,15 @@ value 可含空格但不可为空；`get`/`unset` 对 rest 做 TrimSpace（`pkg/
   `unset` 只影响 bash 与其他读取该视图的工具，非 bash 子进程与父 shell 不受影响
   （`pkg/tools/bash.go:267-268`、`pkg/tools/envinject.go:36-43`）。
 - **模型侧约定**：agent 在 bash 里写 `$NAME`，不把值放进 tool 参数；这是 prompt 级约定而非强制机制
-  （`docs/upstream/top/design-env-slash-command.md:5`、`pkg/tools/bash.go:267-268`）。
+  （[historical `design-env-slash-command.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/top/design-env-slash-command.md#L5)、`pkg/tools/bash.go:267-268`）。
 
 ### 4.3 secret 与历史
 
 set/unset 不放值；get/list 的明文只作为命令回复给请求方（I7/I8）。任何路径都不得把命令文本、
 handler 输出、值写进 WAL、`events.jsonl`、replay entries 或 history 归档
-（`subcommand/run/run.go:398-400`、`docs/upstream/DECISIONS.md` Q10）。
+（`subcommand/run/run.go:398-400`）。
 **已接受风险**：若 agent 被诱导执行 `echo $NAME`，shell 展开后的值可能进入工具输出并回流到模型；
-本契约不做输出脱敏、egress 控制或 `SecretRef`（`docs/upstream/top/design-env-slash-command.md:8`）。
+本契约不做输出脱敏、egress 控制或 `SecretRef`（[historical `design-env-slash-command.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/top/design-env-slash-command.md#L8)）。
 原版日志只记变量**名字**不记值（`pkg/app/rpc_env_handlers.go:42,54,66`）；ai6 必须保持这一点。
 
 ### 4.4 sudo 路径
@@ -203,7 +201,7 @@ handler 输出、值写进 WAL、`events.jsonl`、replay entries 或 history 归
 分析报告或上游设想里出现、但 `ae5b307` 代码中不存在的能力：通用 secret 管理抽象
 （`SecretRef` / redaction / credential helper）、按工具分别注入 env、加密持久化 env store、
 跨进程共享注入值、`/env export` 或写 shell profile 的变体。原版把 `echo $NAME` 的泄露风险
-明确留给操作者（`docs/upstream/top/design-env-slash-command.md:8`）；ai6 不把它升级成
+明确留给操作者（[historical `design-env-slash-command.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/top/design-env-slash-command.md#L8)）；ai6 不把它升级成
 「必须脱敏」的承诺。
 
 ## 5. 可观察行为（验收向量来源）

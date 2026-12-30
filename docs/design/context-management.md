@@ -1,13 +1,6 @@
 # context-management —— 上下文管理与压缩（设计契约）
 
-> **来源**：`docs/upstream/top/context-management.md`、`docs/upstream/archive/cache-friendly-message-architecture.md`
-> （原版 ai @ `ae5b307`），核实见 `docs/upstream/analysis/context-management.md`、
-> `docs/upstream/analysis/archive-cache-friendly-message-architecture.md`；决定见
-> `docs/upstream/DECISIONS.md`（Q6 严格按原版、Q7 前缀冻结、附加「前缀缓存友好性是硬指标」）。
->
-> 本文件是**契约**：写可观察行为、触发时机与协议字段，不写实现（实现见 `docs/modules/05-context.md`）。
-> 会话落盘格式见 `session-and-resume.md` §2/§6；运行时分层与 turn 边界见 `architecture.md`。
-> 核实报告中判为「仅是计划未实现」「与代码冲突」的内容**不是契约**，集中列在 §10。
+This contract describes compaction and retained context. See [context module rules](../modules/05-context.md) for implementation tests and [historical porting notes](../README.md#history) for the Go comparison.
 
 ---
 
@@ -154,7 +147,7 @@ tokens = EstimateTokens()
 4. **cutoff**：可见 tool result 超过 10 时隐藏最旧的，同步删除 assistant 中对应 tool_call；若因此 assistant 只剩 thinking 则整体隐藏（`pkg/compact/compact_tools.go:26-96`）。
 5. **组装**：`RemoveAllCanaries` → runtime_state 清理（§10 A7）→ `[NewCompactionSummaryMessage(summaryText), ...recent]` → 最后追加 hint（`pkg/compact/compact.go:478-521`）。
 6. **摘要消息形状**：`role=user`、文本前缀 `[Previous conversation summary]`、`metadata.kind=compactionSummary`；session 回放用另一套 `<summary>` 包装，两套文本差异不是 bug（`pkg/context/message.go:145-154`、`pkg/session/entries.go:28-30`）。
-7. **`firstKeptEntryId`**：是 `compaction` entry 的**读取字段**，原版压缩路径无生产写入者；ai6 若写它属于超集，不能当作「与原版等价」的证据（`pkg/session/entries.go:59-67`；`docs/upstream/DECISIONS.md` P2 `session-format.md` 行）。真正的切分可观察量是快照内容与下一次 LLM 请求的尾部。
+7. **`firstKeptEntryId`**：是 `compaction` entry 的**读取字段**，原版压缩路径无生产写入者；ai6 若写它属于超集，不能当作「与原版等价」的证据（`pkg/session/entries.go:59-67`；[historical `DECISIONS.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md) P2 `session-format.md` 行）。真正的切分可观察量是快照内容与下一次 LLM 请求的尾部。
 8. **状态归零**：成功后 `ToolCallsSinceLastTrigger=0`、`llmDecideLastAskCount=0`；`compaction` span 与 `compaction_end` 事件记录 before/after/source/trigger（`pkg/compact/compact.go:511-513`、`pkg/agent/loop_state.go:108-119,172-195`）。
 
 ## 6. 压缩后的尾部与历史召回
@@ -183,7 +176,7 @@ tokens = EstimateTokens()
 
 ## 8. 前缀缓存硬不变量
 
-- 指纹逐条比较：model / system / tools 任一变化即整段 miss；消息前缀按 JSON 哈希逐条比较，命中形态仅两种——**纯尾部追加**（`appended`）或**缩为严格前缀**（`truncated`）；否则记 `messages_diverged` 与首个 `diverge_index`（`pkg/agent/llm_prefix_cache.go:83-134`）。价差以原版 archive 记录的约 35× 为量级依据（`docs/upstream/archive/cache-friendly-message-architecture.md:5-15`）。
+- 指纹逐条比较：model / system / tools 任一变化即整段 miss；消息前缀按 JSON 哈希逐条比较，命中形态仅两种——**纯尾部追加**（`appended`）或**缩为严格前缀**（`truncated`）；否则记 `messages_diverged` 与首个 `diverge_index`（`pkg/agent/llm_prefix_cache.go:83-134`）。价差以原版 archive 记录的约 35× 为量级依据（[historical `archive/cache-friendly-message-architecture.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/archive/cache-friendly-message-architecture.md#L5)）。
 - prefix 按 `sessionID + cwd` 冻结：skills 探索 rotation 每次重建都会变，因此**禁止**在 session 中途重算；顺序是 skills 先、instructions 后，拼成一条 user 消息插在第一条 user 之前（`pkg/app/rpc_helpers.go:37-80`、`pkg/agent/llm_stream.go:65-83`）。
 - `runtime_state` 在 turn 边界冻结为持久化 user 消息，内容仅身份信息（run_id/role/cwd/startup path），与上次文本相同则不追加；**禁止**每轮临时插入到历史中间（`pkg/agent/runtime_meta.go:78-102`、`pkg/agent/llm_stream.go:72-76,494-517`）。
 - 压缩 ask / summary 的 prefix 与正常 turn **逐字相同**（I3）；压缩是已知 reset：清指纹（`compaction:<trigger>`）并重种 canary，之后从新前缀重新累积（`pkg/agent/loop_state.go:152-170`）。
@@ -221,14 +214,14 @@ tokens = EstimateTokens()
 
 | # | 偏离 | 理由 |
 |---|---|---|
-| A1 | 不实现 archive 的**双模式**（cache-first / context-first）与按 model 名自动选择；只有一条压缩路径 | 核实 `D7`/`D8` 为「仅是计划未实现」（`docs/upstream/analysis/archive-cache-friendly-message-architecture.md` B 节）；原版代码只有单一决策流（`pkg/compact/compact.go:640-646`） |
+| A1 | 不实现 archive 的**双模式**（cache-first / context-first）与按 model 名自动选择；只有一条压缩路径 | 核实 `D7`/`D8` 为「仅是计划未实现」（[historical `analysis/archive-cache-friendly-message-architecture.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/analysis/archive-cache-friendly-message-architecture.md) B 节）；原版代码只有单一决策流（`pkg/compact/compact.go:640-646`） |
 | A2 | 不实现 `cache.mode` / `persist_runtime_state` 配置 | 同上 `D18`，配置解析处无此字段 |
 | A3 | 不实现 `MessageMutationPolicy` / `RuntimeStateStrategy` / `registry.Disable` | 同上 `D17`，全仓无该接口 |
 | A4 | 不实现 `truncate_messages` / `update_llm_context` / `compact` / `no_action` 四个「context management 工具」 | 同上 `D13` 与代码冲突：实际决策是阈值 + yes/no ask + `/compact` 命令（`pkg/compact/compact.go:640-729`、`pkg/app/rpc_message_handlers.go:17-30`） |
 | A5 | 不把 archive 的 AS-1~AS-6（双模式字节断言、>50% 命中率、evolve `cache_mode` axis）写成验收契约；只采用**已实现**的指纹可观测性 | 同上 `D24`/`D25` 为计划；`D20` 测的是文本前缀而非 wire bytes。ai6 把「前缀不变量 + trace」列为硬指标（§8），不照抄未实现的实验场景 |
 | A6 | 不写「消息发给 LLM 后永不改动」的绝对原则；只保证 turn 内不重排，压缩/visibility 软删除/thinking 原地替换是显式例外 | 同上 `D6` 与代码冲突（`pkg/compact/compact.go:495-505`、`pkg/compact/compact_tools.go:53-92`、`pkg/agent/llm_stream.go:276`） |
 | A7 | **不复制原版 `cleanOldRuntimeState` 的 bug**：原版匹配字面量 `runtime_state`，真实消息 Kind 是 `runtimeState`，因此旧快照实际不会被清理。ai6 按意图匹配 `runtimeState`，压缩后只保留最新一条 | 同上 `D23`（`pkg/compact/compact.go:537-557` vs `pkg/agent/runtime_meta.go:81,101`）；复制 bug 只会让陈旧 cwd 快照长期堆积 |
-| A8 | 不写 `llmDecideAnswer` 缓存、不写 `checkpoint_manager.go` 持久化，也不写「阈值完全不可配置」 | 原版文档过时（`docs/upstream/DECISIONS.md` P2 `context-management.md` 行）；实际靠 `lastAskCount` 间隔，`LLMDecideConfig` 可覆盖（`pkg/compact/compact.go:147-155,187-214`） |
+| A8 | 不写 `llmDecideAnswer` 缓存、不写 `checkpoint_manager.go` 持久化，也不写「阈值完全不可配置」 | 原版文档过时（[historical `DECISIONS.md`](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md) P2 `context-management.md` 行）；实际靠 `lastAskCount` 间隔，`LLMDecideConfig` 可覆盖（`pkg/compact/compact.go:147-155,187-214`） |
 | A9 | 不采用 ai6 现有「摘要失败仍保留最近 N 条继续」作为等价行为；按原版失败即内存 no-op | Q6 严格按原版；原版只在摘要成功后替换上下文（`pkg/compact/compact.go:470-505`） |
 | A10 | 不写原版文档中的 usage+尾部启发式 token 估算、`lastAPIUsageTotalTokens` | 原版文档与代码冲突；实际是纯 chars/4（`pkg/context/token_estimation.go:9-19`，analysis D15） |
 

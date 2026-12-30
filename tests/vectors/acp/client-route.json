@@ -1,7 +1,7 @@
 {
   "id": "acp/client-route",
   "module": "acp",
-  "source": "规格推导：docs/upstream/DECISIONS.md Q2；docs/modules/07-ctl-subagent.md §11",
+  "source": "规格推导：docs/design/agent-control.md §8；docs/modules/07-ctl-subagent.md §11",
   "normalize": [],
   "input": {
     "cases": [
