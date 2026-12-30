@@ -3670,10 +3670,14 @@ tool_loop_guard_triggered`). Expected CSVs updated in
 - `tests/daily_smoke.sh` STEP 4a (L3, real `serve` + fake provider): nine consecutive identical
   reads trigger the guard; `check-trace` uses the repo-pinned `trace_decode` to read the real ring
   and asserts exactly 3 `tool_loop_guard_triggered` with reason=7/8/9 consecutive, call_count=1,
-  hard_abort=F/F/T, feedback_attempt=1/2/0. A compact ask during the guard turn consumes one
-  response slot (answered `reject`, no compaction); when `EXTRA_TURNS>0` forces a ring wrap, early
-  events may be evicted, so the guard assertion runs only on the unwrapped-ring condition and
-  prints a skip otherwise.
+  hard_abort=F/F/T, feedback_attempt=1/2/0. In the [failing CI smoke](https://github.com/tiancaiamao/ai/actions/runs/52696522365/job/163085534625),
+  no compaction inquiry was sent, so the scripted `reject` intended for that inquiry answered
+  the guard recovery request instead. The fixture now uses `contextWindow=20000`, lifting
+  the soft threshold to 5000 tokens, above the context measured at the recovery boundary
+  on CI and locally. It scripts no compaction reply and asserts exactly 14 base requests
+  plus one per extra turn. Dedicated L1 vectors cover compaction inquiries. When
+  `EXTRA_TURNS>0` forces a ring wrap, early events may be evicted, so the guard assertion runs
+  only in the unwrapped case and prints a skip otherwise.
 
 **Red/green evidence** (`TINYACTOR_HOME=…/ta-root/vendor/tinyactor`, no `TA_LOOSE`): removing only
 the config.ta registration line → `make test-module M=deps` exit=2 (`FAIL - #617 guard event on by

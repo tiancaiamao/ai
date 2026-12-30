@@ -806,9 +806,8 @@ cfg = {
     {'calls': [{'id': 'g%d' % (i + 1), 'name': 'read',
                 'arguments': {'path': 'a.txt'}}]} for i in range(9)
   ] + [
-    # Context crosses the threshold during the guard turn → a compact ask consumes one
-    # response slot (answered `reject`, continues without compaction).
-    {'text': 'reject'},
+    # No compact ask fires at contextWindow=20000 (see STEP 2), so this slot is
+    # always the guard turn's recovery/finale request.
     {'text': 'GUARD-DONE-L3'}
   ]
 }
@@ -827,8 +826,15 @@ PY
 
   printf 'version: 1\nname: coder\n' > "$HOME_DIR/.ai/roles/coder/agent.yaml"
 
+  # The guard smoke never tests compaction: contextWindow 20000 puts the soft
+  # threshold (0.25×window = 5000, budget.decide) above every scripted-context
+  # estimate (recovery request measured 3976 tokens in CI job 52696522365 and
+  # 4015 locally), so decide is None everywhere and no optional compact ask
+  # consumes a response slot. At the previous 8000, tierHigh 4000 sat within
+  # ~25 tokens of that estimate and the ask appeared on one platform but not
+  # the other.
   cat > "$CFG" <<JSON
-{"model":{"id":"smoke-fake","provider":"fake","baseUrl":"http://127.0.0.1:$LLM_PORT/v1","api":"openai-completions","contextWindow":8000,"maxTokens":100}}
+{"model":{"id":"smoke-fake","provider":"fake","baseUrl":"http://127.0.0.1:$LLM_PORT/v1","api":"openai-completions","contextWindow":20000,"maxTokens":100}}
 JSON
   git init -q "$REPO"
   git -C "$REPO" config user.email smoke@example.invalid
@@ -1120,9 +1126,9 @@ PY
   python3 "$HELPER" check-wal "$WAL" TASK-DONE-L3 SECOND-TURN-DONE
   python3 "$HELPER" check-original-history "$WAL"
   python3 "$HELPER" check-trace "$TRACE_DIR" "$DECODER" "$EXTRA_TURNS"
-  # 15 base fake responses (4 pre-guard + 9 guard reads + compact-ask reject + guard
-  # finale), plus one LONG-TURN-DONE per extra turn.
-  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" "$((15 + EXTRA_TURNS))"
+  # 14 base fake responses (4 pre-guard + 9 guard reads + guard finale; no compact ask
+  # fires at contextWindow=20000, see STEP 2), plus one LONG-TURN-DONE per extra turn.
+  python3 "$HELPER" check-llm "$WORK/llm_requests.jsonl" "$((14 + EXTRA_TURNS))"
   echo "  artifacts: file=$REPO/a.txt wal=$WAL trace=$TRACE_DIR"
 
   # ---------- 7. 冷启动空缓存：serve 无 input-file → watch --follow → send ----------
