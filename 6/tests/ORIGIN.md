@@ -2854,7 +2854,7 @@ LLM 调用、错误是什么、耗时多少，正是该缺口。
 
 ## compaction-consolidate — WAL 压缩触发 / hydrate / ACP 崩溃止损修复
 
-来源：线上 `role invalid` 400、`socket read failed (errno 100)` 与 `crash:oom` 复盘，完整证据与更正见 `COMPACTION_ANALYSIS.md`。role 裸化已由 `465f477`（#510）合入 main，本 PR 不重复。原版没有 ai6 的 64MiB actor arena、WAL lazy 扫描和常驻 sid agent，下面的锚点与止损是 ai6 推导，不声称与原版逐字等价。
+来源：线上 `role invalid` 400、`socket read failed (errno 100)` 与 `crash:oom` 复盘，完整证据与更正见 `docs/archive/COMPACTION_ANALYSIS.md`。role 裸化已由 `465f477`（#510）合入 main，本 PR 不重复。原版没有 ai6 的 64MiB actor arena、WAL lazy 扫描和常驻 sid agent，下面的锚点与止损是 ai6 推导，不声称与原版逐字等价。
 
 | 向量 | 来源 | 期望 | 规范化 | 关键断言 | 文件 |
 |---|---|---|---|---|---|

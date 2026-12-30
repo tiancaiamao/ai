@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Documentation drift cleanup after the TinyActor-only cutover: `reclaim-entropy` skill coordinates now target `6/` (TA) with the Go toolchain scoped to the `go` branch; `docs/design-bash-task-lifecycle.md` marks its `pkg/...` paths as `go`-branch coordinates and fixes the dead task-guide link; the dated `COMPACTION_ANALYSIS.md` snapshot moves to `docs/archive/`.
+
 - `make` 在 vendor 工具链漂移时自愈：`ta-gate` 不再挂在 `vendor` target 前面（鸡生蛋死锁——pull 到新 pin 后旧树永远过不了 gate，只能手动 `./vendor/tinyactor/tinyactor vendor`）。现在 `vendor` target 先行重解析到 lock 的 sha，门禁照旧挡在 build/test 前；外部安装根/PATH 工具链的漂移报错语义不变。
 - `watch --pretty/--summary` now renders on the legacy ctl face too (issue #596): the renderer moved from `modules/acp/client.ta` to a shared `modules/ctl/render.ta`, and the ctl watch client reshapes ctl update events into ACP session/update frames (tracking tool id → name for `tool: <name> done` lines). On hosts where the ACP socket is unavailable, `ai watch --follow --pretty` no longer dumps raw ctl frames.
 - Fix a lost-prompt deadlock: `session_actor.visible_messages` used a bare `recv()` (any-message pop + `_ -> nil`), so a prompt enqueued concurrently with a turn-boundary store lookup — the exact window a steer/cancel creates, when the server launches the next prompt while the agent drains the steered turn — could be silently consumed and never processed, leaving the ACP server's busy flag stuck true so every later prompt hung. It now uses the W16-tagged selective receive; regression test drives the race deterministically.

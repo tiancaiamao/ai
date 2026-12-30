@@ -1,11 +1,13 @@
 # Session-owned tasks and asynchronous completion
 
-**Status:** Both runtimes persist complete tool batches before dispatch. Managed execution and completion delivery are enabled by default for persistent sessions that allow `bash` and both task controls. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** Go and TinyActor (TA), local Unix execution
+**Status:** Both runtimes persist complete tool batches before dispatch. Managed execution and completion delivery are enabled by default for persistent sessions that allow `bash` and both task controls. · **Issue:** [#558](https://github.com/tiancaiamao/ai/issues/558) · **Applies to:** TinyActor (TA) on `main`; the Go runtime was removed from `main` and lives on the [`go` branch](https://github.com/tiancaiamao/ai/tree/go) (commit `2868ba8`, blocking fixes only), local Unix execution
+
+> **Coordinate note:** `pkg/...` paths below refer to the `go` branch; `main` contains only the TA paths (`6/modules/`, `6/src/`). TA-side behavior contracts continue in [`6/docs/`](../6/docs/design/README.md).
 
 ## Delivery phases
 
 1. **Tool-batch durability (Go and TA).** Persist the whole batch before dispatch, repair interrupted batches without replay, and serialize recovery and compaction with active turns. No changes to `bash` deadlines or tool schemas.
-2. **Managed shell execution (Go and TA).** Run `bash` once with an independent worker and durable results. Expose wait and cancel through the existing role allowlist. See the [task guide](../pkg/tasks/README.md).
+2. **Managed shell execution (Go and TA).** Run `bash` once with an independent worker and durable results. Expose wait and cancel through the existing role allowlist. See the [task guide](https://github.com/tiancaiamao/ai/blob/go/pkg/tasks/README.md) (`go` branch).
 3. **Completion delivery (Go and TA).** Add receipts, safe idle wakeups and ACP turn correlation; migrate bundled skills before enabling automatic handoff.
 
 A foreground wait limit must not destroy work. A normal `bash` call runs once. If the command outlives the foreground budget, the tool returns a handle to the running command. A session can finish its current turn, perform unrelated work, or wait explicitly. Completion is delivered to that session even if no user prompt arrives.
