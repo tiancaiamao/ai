@@ -10,7 +10,7 @@
 
 ## 0. 一句话状态
 
-计划（覆盖矩阵）见 `tests/e2e/PLAN.md`，发现见 `tests/e2e/FINDINGS.md`；
+计划（覆盖矩阵）见 `e2e-test-plan-v3.md`，发现见 `e2e-findings.md`；
 已完成 **R1 → R5c 共 8 轮**修复+验证（含我每轮的独立核验）；**尚未做**：上下文压缩链路（原 R6 计划）、
 resume/fork/rewind（C6）、trace/日志专项（B3/B7/B8）、孙 agent（B6/G-S2）等；
 暂停原因与恢复前提见 §8。
@@ -19,7 +19,7 @@ resume/fork/rewind（C6）、trace/日志专项（B3/B7/B8）、孙 agent（B6/G
 
 ## 1. 任务目标与用户要求（原话要点）
 
-- 循环下去：**修复 → 场景验证 → 再修复**，扎扎实实推进 `tests/e2e/PLAN.md` 全部内容，
+- 循环下去：**修复 → 场景验证 → 再修复**，扎扎实实推进 `e2e-test-plan-v3.md` 全部内容，
   交付「用 TinyActor 重写、跟原版 ai 一样扎实」的实现。
 - **禁止「自洽但不等价」**：断言必须来自原版行为或明确写进设计文档的推导；测试失败不许改断言凑绿。
 - 覆盖要「矩阵 × 观察式真实驱动」：既不能只跑死 smoke，也不能靠运气撞。
@@ -150,8 +150,8 @@ Generator 自报 DONE 且门绿，但我还没做行为级核验。建议按下�
 ```sh
 # 1. 读状态
 cd /Users/genius/project/ai6
-sed -n '1,60p' tests/e2e/PLAN.md            # 覆盖矩阵与场景映射表
-tail -120 tests/e2e/FINDINGS.md             # 最近三轮（R5/R5b/R5c）的发现与结论
+sed -n '1,60p' e2e-test-plan-v3.md            # 覆盖矩阵与场景映射表
+tail -120 e2e-findings.md             # 最近三轮（R5/R5b/R5c）的发现与结论
 cat tests/ORIGIN.md                          # 所有有意的与原版偏离（重要！别把偏离当等价）
 cat docs/analysis-acp-context-loss-and-architecture-deviation.md
 

@@ -98,7 +98,7 @@ tests/
 | 层 | 命令 | 输入 | 通过条件 |
 |---|---|---|---|
 | L1 模块 | `make test-module M=<config\|llm\|tools\|session\|context\|agent\|ctl\|trace>` | 该模块的所有向量 | 全部 PASS；ORIGIN 交叉检查通过 |
-| L1 全量 | `make test` | 所有模块 + 故意注错的 3 个 sanity 向量 | 全部 PASS；任一模块失败只影响自身报告 |
+| L1 全量 | `make test` | 所有模块 + `tests/harness_test.ta`（基础设施自检：向量加载、断言失败检出、fake_llm 确定性） | 全部 PASS；任一模块失败只影响自身报告 |
 | L2 场景 | `make test-scenarios` | fake llm + fake tools + fake session 组合 | 06-agent.md 的 17 个向量 + 跨模块顺序断言 |
 | L3-offline | `make smoke` | 真 `serve/watch/send/kill` 流程 + **fake LLM** + 临时 HOME/git 仓库 | 离线机械回归；网络不可用/CI 用，**不是交付门禁** |
 | L3-real | `make smoke-real` | `tests/real_smoke.sh`：真模型 + 真实 HOME 的 `serve → send --wait（真改文件）→ WAL → watch → /compact → 归档 → 原版 history → ls → kill` | 每步断言 + 每个等待有 timeout；报告 `tests/tmp/real_smoke.log`；**交付门禁** |
@@ -159,7 +159,7 @@ bash ok 语义偏离、参数错误文案自拟），详见 README 战果记录�
 
 - 失败输出必须包含：`vector id`、`观测点`（events/requests/file/proc_calls）、`got`、`want`、`diff`。
 - 禁止自动重写期望值。若行为确实变更：改模块的 `source` 锚点 → 更新向量 → 在 ORIGIN.md 备注里写原因和日期 → 跑全量 `make test`。
-- 故意注错测试（P0 Feature 0 场景 3）：在 `tests/sanity/` 放 3 个已知 FAIL 的 fixture，`make test` 用它们验证「失败会被发现且只影响本模块」；sanity 不计入通过率。
+- 故意注错测试（harness 自检）：`tests/harness_test.ta` 用 `expect_xfail_str` / `wait_call_xfail` 等负例构造验证「失败会被发现且只影响本模块」；xfail 负例不计入 FAIL gate。
 
 ## 9. 与原版的锚点 / 反模式
 

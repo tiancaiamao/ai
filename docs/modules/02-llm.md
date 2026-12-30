@@ -111,7 +111,7 @@ fn stream(req: LLMRequest, caller: Pid, deps: LLMDeps) -> Pid
 | --- | --- | --- | --- |
 | `totalTimeoutMs=400`，首个 attempt 写 4MiB 给 no-read 对端，直到写出超时 | 只调用一次 `retry`（attempt=1）；因预算=0，`attempt_request` 直接发 `Error("timeout","total timeout")`，**不开第二条连接**；事件恰为 `start, error:timeout` | 每次 retry 用新 `attemptCtx`，第二次会重新连接并拿到接近满额的写时限 | `tests/vectors/llm/transport/write-no-read-timeout.json` + fake server 连接计数 |
 | 头阶段超时后总预算仍有剩余（如 `chunkTimeoutMs=5000,totalTimeoutMs=9000`） | 允许 1 次整流重试并换连接；第二次预算 = `start + total - now()`（注入假时钟下精确 4000ms），不是重新 9000ms（也不会重新拿到 chunk 上限5000ms） | 第二次 attempt 重新以约满额 deadline 发起，注入 read 的 ms 会回到 chunk 上限5000ms | `tests/vectors/llm/transport/head-timeout-shared-budget.json`：注入 fake clock（前三次 now=0、此后 5000）+ 立即超时的 `read_fn`，记录两次 `read_fn(ms)`，断言 `[5000, 3000..4800]` 与 `requests=2` |
-| 流中（已有 delta）超时 | 不重试，直接一个 `Error("timeout",...)`；预算耗尽时消息为 `total timeout` | 同样不重试，避免重复 delta | `tests/vectors/llm/transport/total-timeout.json` |
+| 流中（已有 delta）失败/超时 | `retry_stream` 恰一次恢复：`StreamReset` 丢弃部分输出，新 attempt 整段重发；恢复失败且预算耗尽 → `Retry(exhausted)` + 终态 `Error("timeout")`，不延长预算 | Go auto-retry 同样不复用部分输出（重复发射缺陷由 StreamReset 消除） | `tests/vectors/llm/transport/mid-stream-reset-retry.json`、`mid-stream-reset-exhausted.json` |
 
 
 ## 6. 错误与边界
@@ -148,7 +148,7 @@ issue #514 起，`llm/error/*` 与 `llm/transport/*` 的重试向量额外断言
 | `llm/cancel` | 无限流 + 中途 cancel | `Start..., Error("cancelled",...)`，socket 关闭 |
 | `llm/transport/head-chunk-timeout` | silent 服务器（不写任何字节）+ chunkTimeoutMs | 头阶段超时重试 1 次（2 条请求）后 `Error("timeout",...)` |
 | `llm/transport/head-timeout-shared-budget` | 两次 silent + chunk=5000ms / total=9000ms；注入确定性 fake clock 与立即超时 `read_fn`，记录 `read_fn(ms)` | 第一次 read 预算=5000，第二次=3000..4800（剩余精确 4000，非重新计满的5000）；2 条请求，事件 `start,error:timeout` |
-| `llm/transport/total-timeout` | 头+一帧后沉默 + totalTimeoutMs | `Start, TextDelta(tick), Error("timeout",...)`，恰好 1 条请求（不重试） |
+| `llm/transport/mid-stream-reset-exhausted` | 头+一帧后沉默（modes `mid-eof`/`silent`，chunk 200ms / total 100s） | attempt 1 发 h/e 后失败 → `retry:scheduled` + `stream_reset`；attempt 2 silent chunk 超时且恢复预算耗尽 → `retry:exhausted` + `error:timeout`；requests=2、connects=2、starts=1（取代原 `total-timeout`：budget≈0 形状因 ms 取整竞态不可确定性断言） |
 | `llm/transport/write-no-read-timeout` | 对端 accept 后永不读 + 4MiB 请求体 + totalTimeoutMs | `Start, Error("timeout",...)`，0 条请求记录（对端不读），collect 未超时（不悬挂） |
 
 运行：`make test-module M=llm`。断言函数：`assert_events(got, want)` 逐项比较事件类型与载荷；`assert_requests(recorded, want)` 比较请求体 JSON（归一化后）。
