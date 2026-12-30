@@ -39,7 +39,6 @@ type acpEventMsg struct {
 type watchModel struct {
 	viewport   viewport.Model
 	ready      bool
-	err        error
 	width      int
 	height     int
 	mode       string // "live"
@@ -357,20 +356,11 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncIfDirty()
 		m.updateStatus()
 		return m, nil
-
-	case errMsg:
-		m.err = msg.err
-		return m, tea.Quit
 	}
 
 	var cmd tea.Cmd
 	m.viewport, cmd = m.viewport.Update(msg)
 	return m, cmd
-}
-
-// errMsg is a tea.Msg delivered when the TUI hits a fatal error.
-type errMsg struct {
-	err error
 }
 
 func (m *watchModel) updateStatus() {

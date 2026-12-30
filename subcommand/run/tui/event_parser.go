@@ -10,7 +10,7 @@ import (
 	truncpkg "github.com/tiancaiamao/ai/internal/frontend/truncate"
 )
 
-func formatToolArgs(args map[string]any, _ string) string {
+func formatToolArgs(args map[string]any) string {
 	if args == nil {
 		return ""
 	}
@@ -47,8 +47,8 @@ func intFromMap(m map[string]any, key string) int {
 }
 
 // ParseACPUpdate converts an ACP session/update payload into a displayable
-// event. The five "_"-prefixed sessionUpdate kinds carry their payload in
-// Meta (a map).
+// event. The "_"-prefixed sessionUpdate kinds carry their payload in Meta
+// (a map).
 func ParseACPUpdate(u protocol.ACPUpdate) *FormattedEvent {
 	switch u.SessionUpdate {
 	case "agent_message_chunk":
@@ -70,7 +70,7 @@ func ParseACPUpdate(u protocol.ACPUpdate) *FormattedEvent {
 		}
 		return &FormattedEvent{Kind: KindText, Role: "user", Text: text}
 	case "tool_call":
-		detail := formatToolArgs(u.RawInput, u.Title)
+		detail := formatToolArgs(u.RawInput)
 		text := fmt.Sprintf("tool: %s start", u.Title)
 		if detail != "" {
 			text += fmt.Sprintf(" (%s)", strings.TrimSpace(detail))

@@ -38,6 +38,14 @@ func TestParseACPUpdate_TextAndThoughtChunks(t *testing.T) {
 	}
 
 	evt = ParseACPUpdate(protocol.ACPUpdate{
+		SessionUpdate: "user_message_chunk",
+		Content:       map[string]any{"type": "text", "text": "ping"},
+	})
+	if evt == nil || evt.Kind != KindText || evt.Role != "user" || evt.Text != "ping" {
+		t.Fatalf("unexpected event: %#v", evt)
+	}
+
+	evt = ParseACPUpdate(protocol.ACPUpdate{
 		SessionUpdate: "agent_thought_chunk",
 		Content:       map[string]any{"type": "text", "text": "musing"},
 	})
@@ -65,6 +73,10 @@ func TestParseACPUpdate_ToolCallUpdateStatuses(t *testing.T) {
 	if evt == nil || evt.Text != "tool: bash" {
 		t.Fatalf("unexpected event: %#v", evt)
 	}
+	evt = ParseACPUpdate(protocol.ACPUpdate{SessionUpdate: "tool_call_update", Title: "bash", Status: "in_progress", Content: []any{map[string]any{"content": "out"}}})
+	if evt == nil || evt.Text != "tool: bash: out" {
+		t.Fatalf("unexpected event: %#v", evt)
+	}
 }
 
 func TestParseACPUpdate_Compaction(t *testing.T) {
@@ -77,6 +89,12 @@ func TestParseACPUpdate_Compaction(t *testing.T) {
 	meta = map[string]any{"status": "done", "info": map[string]any{"before": float64(40), "after": float64(12)}}
 	evt = ParseACPUpdate(protocol.ACPUpdate{SessionUpdate: "_compaction", Meta: meta})
 	if evt == nil || !strings.Contains(evt.Text, "ai: compaction done (40 -> 12 messages)") {
+		t.Fatalf("unexpected event: %#v", evt)
+	}
+
+	meta = map[string]any{"status": "done", "info": map[string]any{"error": "ctx deadline"}}
+	evt = ParseACPUpdate(protocol.ACPUpdate{SessionUpdate: "_compaction", Meta: meta})
+	if evt == nil || !strings.Contains(evt.Text, "ai: compaction failed: ctx deadline") {
 		t.Fatalf("unexpected event: %#v", evt)
 	}
 }
