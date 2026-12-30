@@ -1489,11 +1489,7 @@ fn idle_trace_fields(source, error, before, after) {
 }
 
 // A1（run a1796906 修复）：压缩摘要输入的 tool result 截断上限取 execCtx.maxChars。
-fn exec_ctx_max_chars(ctx) {
-  match ctx {
-    tools.ExecCtx(_, _, maxChars, _, _, _, _, _, _, _) -> maxChars
-  }
-}
+fn exec_ctx_max_chars(ctx : tools.ExecCtx) { ctx.maxChars }
 
 fn idle_trace_event(d, event) {
   let nowFn = deps_now_fn(d)
@@ -1714,15 +1710,12 @@ pub fn cmd_compact_manual(d, store, busy, flag, hydrate, emitEvent) {
   }
 }
 
-fn idle_model_json(m) {
-  match m {
-    config.Model(id, provider, _, _, _, _, _, _, name) ->
-      json.JObj(dict.str_from_list([
-        dict.Entry("id", json.JStr(id)),
-        dict.Entry("name", json.JStr(name)),
-        dict.Entry("provider", json.JStr(provider))
-      ]))
-  }
+fn idle_model_json(m : config.Model) {
+  json.JObj(dict.str_from_list([
+    dict.Entry("id", json.JStr(m.id)),
+    dict.Entry("name", json.JStr(m.name)),
+    dict.Entry("provider", json.JStr(m.provider))
+  ]))
 }
 
 fn idle_deps_of(d, cfg) {
@@ -2097,19 +2090,15 @@ fn thinking_instruction(level) {
   }
 }
 
-pub fn system_with_thinking(model, system, level) {
-  match model {
-    config.Model(_, _, _, _, _, _, reasoning, _, _) -> {
-      if reasoning {
-        system
-      } else {
-        let instruction = thinking_instruction(level)
-        if str.length(str.trim(system)) == 0 {
-          instruction
-        } else {
-          str.concat(system, str.concat("\n\n", instruction))
-        }
-      }
+pub fn system_with_thinking(model : config.Model, system, level) {
+  if model.reasoning {
+    system
+  } else {
+    let instruction = thinking_instruction(level)
+    if str.length(str.trim(system)) == 0 {
+      instruction
+    } else {
+      str.concat(system, str.concat("\n\n", instruction))
     }
   }
 }
@@ -2334,16 +2323,13 @@ fn compact_usage_entries(usage) {
   }
 }
 
-fn compact_llm_fields(model, source, outcome, usage) {
-  match model {
-    config.Model(id, provider, _, api, _, _, _, _, _) ->
-      dict.str_from_list(list.append(compact_usage_entries(usage), [
-        dict.Entry("api", json.JStr(api)),
-        dict.Entry("model", json.JStr(id)),
-        dict.Entry("outcome", json.JStr(outcome)),
-        dict.Entry("provider", json.JStr(provider)),
-        dict.Entry("source", json.JStr(source))]))
-  }
+fn compact_llm_fields(model : config.Model, source, outcome, usage) {
+  dict.str_from_list(list.append(compact_usage_entries(usage), [
+    dict.Entry("api", json.JStr(model.api)),
+    dict.Entry("model", json.JStr(model.id)),
+    dict.Entry("outcome", json.JStr(outcome)),
+    dict.Entry("provider", json.JStr(model.provider)),
+    dict.Entry("source", json.JStr(source))]))
 }
 
 fn compact_llm_fields_no_usage(model, source, outcome) {
@@ -2417,27 +2403,25 @@ fn encoded_lcp(a, b) {
   }
 }
 
-fn compact_request_json(emit, now, shape, source, model, req, prevMsgs, ctx_build, system) {
+fn compact_request_json(emit, now, shape, source, model : config.Model, req, prevMsgs,
+    ctx_build, system) {
   let sid = compact.shape_session_id(shape)
   let span = str.concat("auto-compaction-", str.concat(sid, str.concat("-", source)))
-    match model {
-    config.Model(mid, _, _, api, _, _, _, _, _) -> {
-      let body = providers.encode_request(api, req)
-      let plain = dict.str_from_list([
-        dict.Entry("bytes", json.JInt(str.length(body))),
-        dict.Entry("json", json.JStr(body)),
-        dict.Entry("source", json.JStr(source)),
-        dict.Entry("actor_pid", json.JStr(pid_text(self())))])
-      // 请求体装不进事件（digest 路径）时补前缀判定 + 增量全文：perfetto 里直接
-      // 能看出「153 条是 215 条的截断、共享 152 条、新增就是这条 compact 指令」。
-      let fields = if trace_types.over_budget(plain) {
-        compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
-      } else { plain }
-      let _ = emit(trace_types.event(str.from_int(now()), "llm_request_json", "I", sid, span, "",
-        "llm", fields))
-      0
-    }
-  }
+  let api = model.api
+  let body = providers.encode_request(api, req)
+  let plain = dict.str_from_list([
+    dict.Entry("bytes", json.JInt(str.length(body))),
+    dict.Entry("json", json.JStr(body)),
+    dict.Entry("source", json.JStr(source)),
+    dict.Entry("actor_pid", json.JStr(pid_text(self())))])
+  // 请求体装不进事件（digest 路径）时补前缀判定 + 增量全文：perfetto 里直接
+  // 能看出「153 条是 215 条的截断、共享 152 条、新增就是这条 compact 指令」。
+  let fields = if trace_types.over_budget(plain) {
+    compact_delta_fields(plain, api, req, prevMsgs, ctx_build, system)
+  } else { plain }
+  let _ = emit(trace_types.event(str.from_int(now()), "llm_request_json", "I", sid, span, "",
+    "llm", fields))
+  0
 }
 
 fn llm_text_once_traced(emit, now, shape, source, model, prevMsgs, ctx_build, system,
@@ -2610,23 +2594,14 @@ pub type RecomputeSpec {
     askCtx : Pid, llmStream, now)
 }
 
-fn model_window(model) {
-  match model {
-    config.Model(_, _, _, _, window, _, _, _, _) -> window
-  }
+fn model_window(model : config.Model) { model.contextWindow }
+
+fn model_token_limit(model : config.Model) {
+  budget.LimitCfg(model.contextWindow, F3A_RESERVE_TOKENS,
+    if model.maxTokens > 0 { model.maxTokens } else { F3A_MAX_TOKENS }, 0, 0)
 }
 
-fn model_token_limit(model) {
-  match model {
-    config.Model(_, _, _, _, window, maxTokens, _, _, _) ->
-      budget.LimitCfg(window, F3A_RESERVE_TOKENS,
-        if maxTokens > 0 { maxTokens } else { F3A_MAX_TOKENS }, 0, 0)
-  }
-}
-
-fn budget_hard_limit(cfg) {
-  match cfg { ctx_types.BudgetCfg(_, hard, _, _, _, _, _, _) -> hard }
-}
+fn budget_hard_limit(cfg : ctx_types.BudgetCfg) { cfg.hardLimit }
 
 // /model 与 session 切换都走这里：system/thinking、budget、compact_ctx、前缀一起重算。
 // 前缀本身沿用 W5 freeze（key=session+cwd，model 不重建内容），只把当刻冻结字节写进新 shape。
@@ -2949,15 +2924,10 @@ fn cmd_models(cfg, current_id, has_key) {
   }
 }
 
-fn cmd_model_id(model) {
-  match model { config.Model(id, _, _, _, _, _, _, _, _) -> id }
-}
+fn cmd_model_id(model : config.Model) { model.id }
 
-fn cmd_model_display(model) {
-  match model {
-    config.Model(id, _, _, _, _, _, _, _, name) ->
-      if str.length(name) > 0 { name } else { id }
-  }
+fn cmd_model_display(model : config.Model) {
+  if str.length(model.name) > 0 { model.name } else { model.id }
 }
 
 fn cmd_skills(cfg) {

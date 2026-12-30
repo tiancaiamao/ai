@@ -97,7 +97,8 @@ type QueuedPrompt { QueuedPrompt(prompt : types.Prompt, sink : Pid) }
 fn queued_text(item) { match item { QueuedPrompt(p, _) -> prompt_text(p) } }
 
 type OuterState {
-  OuterState(deps, sink, queue : List(QueuedPrompt), cancelled : Bool,
+  OuterState(deps : types.Deps, sink : Pid,
+    queue : List(QueuedPrompt), cancelled : Bool,
     running : Bool, inner : Pid, streams : List(Pid), tools : List(Pid),
     messages : List(llm.Message), seq : Int, traceId : String,
     turnSpan : String, recovered : Bool, hydrated : Bool,
@@ -664,109 +665,53 @@ fn st_llm_start(st : St) { st.llmStart }
 
 fn st_with_llm_start(st : St, llmStart) { St(..st, llmStart: llmStart) }
 
-fn result_reason(r) {
-  match r { types.LoopResult(reason, _, _, _, _, _) -> reason }
-}
+fn result_reason(r : types.LoopResult) { r.reason }
 
-fn result_seq(r) {
-  match r { types.LoopResult(_, _, _, _, seq, _) -> seq }
-}
+fn result_seq(r : types.LoopResult) { r.seq }
 
-fn result_messages(r) {
-  match r { types.LoopResult(_, _, _, _, _, messages) -> messages }
-}
+fn result_messages(r : types.LoopResult) { r.messages }
 
 fn bump_step(st) {
   st_update(st, st_text(st), st_calls(st), st_messages(st), st_seq(st), st_steps(st) + 1)
 }
 
-fn os_deps(st) {
-  match st { OuterState(deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
-}
+fn os_deps(outer : OuterState) { outer.deps }
 
-fn os_sink(st) {
-  match st { OuterState(_, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
-}
+fn os_sink(outer : OuterState) { outer.sink }
 
-fn os_queue(st) {
-  match st { OuterState(_, _, queue, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> queue }
-}
+fn os_queue(st : OuterState) { st.queue }
 
-fn os_running(st) {
-  match st { OuterState(_, _, _, _, running, _, _, _, _, _, _, _, _, _, _, _, _, _) -> running }
-}
+fn os_running(st : OuterState) { st.running }
 
-fn os_cancelled(st) {
-  match st { OuterState(_, _, _, cancelled, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> cancelled }
-}
+fn os_cancelled(st : OuterState) { st.cancelled }
 
-fn os_inner(st) {
-  match st { OuterState(_, _, _, _, _, inner, _, _, _, _, _, _, _, _, _, _, _, _) -> inner }
-}
+fn os_inner(st : OuterState) { st.inner }
 
-fn os_streams(st) {
-  match st { OuterState(_, _, _, _, _, _, streams, _, _, _, _, _, _, _, _, _, _, _) -> streams }
-}
+fn os_streams(st : OuterState) { st.streams }
 
-fn os_tools(st) {
-  match st { OuterState(_, _, _, _, _, _, _, tools, _, _, _, _, _, _, _, _, _, _) -> tools }
-}
+fn os_tools(st : OuterState) { st.tools }
 
-fn os_messages(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, messages, _, _, _, _, _, _, _, _, _) -> messages }
-}
+fn os_messages(outer : OuterState) { outer.messages }
 
-fn os_seq(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, seq, _, _, _, _, _, _, _, _) -> seq }
-}
+fn os_seq(outer : OuterState) { outer.seq }
 
-fn os_trace_id(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, traceId, _, _, _, _, _, _, _) -> traceId }
-}
+fn os_trace_id(st : OuterState) { st.traceId }
 
-fn os_turn_span(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, turnSpan, _, _, _, _, _, _) -> turnSpan }
-}
+fn os_turn_span(outer : OuterState) { outer.turnSpan }
 
-fn os_recovered(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, recovered, _, _, _, _, _) -> recovered }
-}
+fn os_recovered(st : OuterState) { st.recovered }
 
-fn os_hydrated(st) {
-    match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, hydrated, _, _, _, _) -> hydrated }
-}
+fn os_hydrated(st : OuterState) { st.hydrated }
 
-fn os_meta(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, meta, _, _, _) -> meta }
-}
+fn os_meta(st : OuterState) { st.meta }
 
-fn os_fingerprint(st) {
-  match st { OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, _, _) -> fp }
-}
+fn os_fingerprint(outer : OuterState) { outer.fingerprint }
 
-fn os_set_fingerprint(st, fp) {
-  match st {
-    OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, _, pt, paused) ->
-      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
-  }
-}
+fn os_set_fingerprint(st : OuterState, fp) { OuterState(..st, fingerprint: fp) }
 
-fn os_prompt_trace(st) {
-  match st {
-    OuterState(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, pt, _) -> pt
-  }
-}
+fn os_prompt_trace(st : OuterState) { st.promptTrace }
 
-fn os_set_prompt_trace(st, pt) {
-  match st {
-    OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, _, paused) ->
-      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
-  }
-}
+fn os_set_prompt_trace(st : OuterState, pt) { OuterState(..st, promptTrace: pt) }
 
 // W13-M：只换 deps（模型/派生字段），不动会话状态（messages/queue/cancel 语义）。
 fn os_wake_paused(st, sid) {
@@ -784,27 +729,18 @@ fn os_pause_wake(st, sid, pause) {
   }
 }
 
-fn os_set_deps(st, next) {
-  match st {
-    OuterState(_, sink, queue, cancelled, running, inner, streams, tools,
-      messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused) ->
-      OuterState(next, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
-  }
-}
+fn os_set_deps(st : OuterState, next) { OuterState(..st, deps: next) }
 
 // 元数据快照只用于观测；复用 hydrate 的完整签名，确保 toolName/stopReason/isError/
 // 摘要/unknown 都可见。不参与 LLM 编码，也不回写 WAL。
 fn metas_snapshot(ms) { str.join(list.map(hydrate.signature, ms), "\n") }
 
-fn os_update(st, queue, cancelled, running, inner, streams, tools, messages,
-
+fn os_update(st : OuterState, queue, cancelled, running, inner, streams, tools, messages,
     seq, traceId, turnSpan, recovered, hydrated, meta) {
-  match st {
-    OuterState(deps, sink, _, _, _, _, _, _, _, _, _, _, _, _, _, fp, pt, paused) ->
-      OuterState(deps, sink, queue, cancelled, running, inner, streams, tools,
-        messages, seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
-  }
+  OuterState(..st, queue: queue, cancelled: cancelled, running: running,
+    inner: inner, streams: streams, tools: tools, messages: messages, seq: seq,
+    traceId: traceId, turnSpan: turnSpan, recovered: recovered,
+    hydrated: hydrated, meta: meta)
 }
 
 fn os_set_queue(st, queue) {
@@ -838,12 +774,9 @@ fn os_set_recovered(st, recovered) {
 }
 
 
-fn os_idle(st, result, seq) {
-  match st {
-    OuterState(deps, sink, _, _, _, inner, _, _, _, _, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused) ->
-      OuterState(deps, sink, nil, false, false, inner, nil, nil,
-        result_messages(result), seq, traceId, turnSpan, recovered, hydrated, meta, fp, pt, paused)
-  }
+fn os_idle(st : OuterState, result, seq) {
+  OuterState(..st, queue: nil, cancelled: false, running: false,
+    streams: nil, tools: nil, messages: result_messages(result), seq: seq)
 }
 
 fn prompt_text(p : types.Prompt) { p.text }

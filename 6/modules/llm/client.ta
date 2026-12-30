@@ -146,9 +146,9 @@ pub fn codex_headers(key) {
 }
 
 // auth_headers：原版 client.go:178 的 opencode session header。
-fn auth_headers(deps, api, provider, session_id) {
-  match deps {
-    types.LLMDeps(_, _, _, _, _, _, key, _, _) -> {
+fn auth_headers(deps : types.LLMDeps, api, provider, session_id) {
+  let key = deps.apiKey
+  {
       let anthropic = api == "anthropic" || api == "anthropic-messages"
       let auth = if anthropic {
         str.concat("x-api-key: ", str.concat(key,
@@ -162,7 +162,6 @@ fn auth_headers(deps, api, provider, session_id) {
       str.concat(str.concat(auth, session),
         if api == "openai-codex-responses" { codex_headers(key) } else { "" })
     }
-  }
 }
 
 fn http_request(req, deps) {

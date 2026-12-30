@@ -222,9 +222,7 @@ fn fs_list_dir(fs, p) {
   match fs { Fs(_, _, _, _, _, _, _, _, _, list_dir, _) -> list_dir(p) }
 }
 
-fn deps_home(deps) {
-  match deps { Deps(home, _, _, _, _, _, _, _, _) -> home }
-}
+fn deps_home(deps : Deps) { deps.home }
 
 fn deps_now(deps) {
   match deps { Deps(_, now, _, _, _, _, _, _, _) -> now() }
@@ -254,9 +252,7 @@ fn deps_stamp(deps) {
   match deps { Deps(_, _, _, _, _, _, _, _, stamp) -> stamp }
 }
 
-fn deps_fs(deps) {
-  match deps { Deps(_, _, _, _, fs, _, _, _, _) -> fs }
-}
+fn deps_fs(deps : Deps) { deps.fs }
 
 fn state_seq(s) { ji(s, "lastSeq", 0) }
 fn state_messages(s) { arr_of(s, "messages") }

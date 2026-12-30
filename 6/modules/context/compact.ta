@@ -137,15 +137,15 @@ pub fn make_shape(system, tools, thinking, prefix, sessionID, runID, sessionDir,
   RequestShape(system, tools, thinking, prefix, sessionID, runID, sessionDir, seed, limit)
 }
 
-pub fn shape_system(shape) { match shape { RequestShape(s, _, _, _, _, _, _, _, _) -> s } }
-pub fn shape_tools(shape) { match shape { RequestShape(_, t, _, _, _, _, _, _, _) -> t } }
-pub fn shape_thinking(shape) { match shape { RequestShape(_, _, t, _, _, _, _, _, _) -> t } }
-pub fn shape_prefix(shape) { match shape { RequestShape(_, _, _, p, _, _, _, _, _) -> p } }
-pub fn shape_session_id(shape) { match shape { RequestShape(_, _, _, _, s, _, _, _, _) -> s } }
-pub fn shape_run_id(shape) { match shape { RequestShape(_, _, _, _, _, r, _, _, _) -> r } }
-pub fn shape_session_dir(shape) { match shape { RequestShape(_, _, _, _, _, _, d, _, _) -> d } }
-pub fn shape_seed(shape) { match shape { RequestShape(_, _, _, _, _, _, _, s, _) -> s } }
-pub fn shape_limit(shape) { match shape { RequestShape(_, _, _, _, _, _, _, _, l) -> l } }
+pub fn shape_system(shape : RequestShape) { shape.system }
+pub fn shape_tools(shape : RequestShape) { shape.tools }
+pub fn shape_thinking(shape : RequestShape) { shape.thinking }
+pub fn shape_prefix(shape : RequestShape) { shape.prefix }
+pub fn shape_session_id(shape : RequestShape) { shape.sessionID }
+pub fn shape_run_id(shape : RequestShape) { shape.runID }
+pub fn shape_session_dir(shape : RequestShape) { shape.sessionDir }
+pub fn shape_seed(shape : RequestShape) { shape.seed }
+pub fn shape_limit(shape : RequestShape) { shape.limit }
 
 // with_shape: 旧 ContextDeps 调用点保持不变，需要完整形状时显式包装。
 pub fn with_shape(deps, shape) {
