@@ -188,10 +188,9 @@ fn openai_events(j) {
   let choice = if json.is_array(choices) { json.array_get(choices, 0) } else { nil }
   let delta = obj_get(choice, "delta")
   let texts = delta_event(delta, "content", false)
-  let thinks = list.append(list.append(
-    delta_event(delta, "reasoning_content", true),
-    delta_event(delta, "thinking", true)),
-    delta_event(delta, "reasoning", true))
+  let primary = delta_event(delta, "reasoning_content", true)
+  let secondary = if null?(primary) { delta_event(delta, "thinking", true) } else { primary }
+  let thinks = if null?(secondary) { delta_event(delta, "reasoning", true) } else { secondary }
   let tools = list.flat_map(tool_delta, arr_of(delta, "tool_calls"))
   list.append(texts, list.append(thinks, tools))
 }
