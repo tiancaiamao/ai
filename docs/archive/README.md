@@ -13,3 +13,4 @@ has been made and finalized. They will not be updated.
 | `agent-debugger-design.md` | Design for benchmark debugger; `benchmark/` directory was moved out of this repo. Concepts partially live on in `scripts/evolve_loop.sh` and `agent/benchmarks/`. |
 | `plan-format-analysis.md` | Decision record: YAML → Markdown plan format migration. Decision is final, no longer needs active maintenance. |
 | `test-analysis.md` | One-time test coverage snapshot (branch `test-infra`). Numbers are long outdated. See `docs/test-strategy.md` for current test guidance. |
+| `COMPACTION_ANALYSIS.md` | Dated incident/analysis snapshot pinned to `origin/main` @ `d7b44dc` (compaction failures, OOM chain, branch divergence). Evidence was a local snapshot of runs/traces at review time; not updated as code moves. |
