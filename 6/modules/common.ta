@@ -49,7 +49,7 @@ pub fn strip_prefix(s, prefix) {
 }
 
 // strip_quotes: 去掉成对的 YAML 引号；原版 parser.go 对单双引号都做同样处理。
-pub fn strip_quotes(s) {
+fn strip_quotes(s) {
   let t = str.trim(s)
   let n = str.length(t)
   if n >= 2 {

@@ -266,13 +266,6 @@ fn state_last_id(s) {
   if json.is_string(v) { json.string_value(v) } else { "" }
 }
 
-fn encode_line(e) {
-  match format.encode_entry(e) {
-    result.Ok(line) -> line
-    result.Err(_) -> str.concat(json.write(e), "\n")
-  }
-}
-
 fn encode_header(h) {
   match format.encode_header(h) {
     result.Ok(line) -> line
@@ -307,13 +300,6 @@ fn empty_state(id, ts, cwd) {
       dict.Entry("messages", json.JArr(nil)), dict.Entry("name", json.JStr("")),
       dict.Entry("title", json.JStr(""))
     ])
-  }
-}
-
-fn drop_entry_id(m) {
-  match m {
-    json.JObj(d) -> json.JObj(dict.remove(d, "entryId"))
-    _ -> m
   }
 }
 

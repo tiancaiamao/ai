@@ -1332,10 +1332,6 @@ fn id_path(home, id, explicit) {
   }
 }
 
-fn id_file_text(home, id, explicit) {
-  file.read(id_path(home, id, explicit))
-}
-
 fn addr_of(text) {
   match json.try_parse(text) {
     result.Err(_) -> ""

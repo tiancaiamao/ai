@@ -349,13 +349,6 @@ fn split_slash(t) {
   }
 }
 
-fn finish(r) {
-  match r {
-    result.Ok(text) -> Reply(text)
-    result.Err(msg) -> Fail(msg)
-  }
-}
-
 // 状态变更类命令只在此经注入的 Effects 执行；commands 本身不碰 IO/状态。
 fn run_effect(deps, name, args) {
   match deps {
