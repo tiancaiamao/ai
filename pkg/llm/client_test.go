@@ -676,6 +676,10 @@ func TestStreamLLMHandlesAllReasoningFields(t *testing.T) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"from reasoning_content\"}}]}\n\n")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"thinking\":\"from thinking\"}}]}\n\n")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"from reasoning\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"same\",\"reasoning\":\"same\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"first\",\"thinking\":\"second\",\"reasoning\":\"third\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"thinking\":\"fallback\",\"reasoning\":\"third\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"thinking\":\"\",\"reasoning\":\"legacy\"}}]}\n\n")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
@@ -709,8 +713,8 @@ func TestStreamLLMHandlesAllReasoningFields(t *testing.T) {
 		}
 	}
 
-	if len(thinkingDeltas) != 3 {
-		t.Fatalf("expected 3 thinking deltas (one per field), got %d: %v", len(thinkingDeltas), thinkingDeltas)
+	if len(thinkingDeltas) != 7 {
+		t.Fatalf("expected 7 thinking deltas, got %d: %v", len(thinkingDeltas), thinkingDeltas)
 	}
 	if thinkingDeltas[0] != "from reasoning_content" {
 		t.Fatalf("expected reasoning_content first, got %q", thinkingDeltas[0])
@@ -721,10 +725,15 @@ func TestStreamLLMHandlesAllReasoningFields(t *testing.T) {
 	if thinkingDeltas[2] != "from reasoning" {
 		t.Fatalf("expected reasoning third, got %q", thinkingDeltas[2])
 	}
+	for i, want := range []string{"same", "first", "fallback", "legacy"} {
+		if thinkingDeltas[i+3] != want {
+			t.Fatalf("delta %d: got %q, want %q", i+3, thinkingDeltas[i+3], want)
+		}
+	}
 	if doneEvent == nil {
 		t.Fatal("expected done event")
 	}
-	if doneEvent.Message.Thinking != "from reasoning_contentfrom thinkingfrom reasoning" {
+	if doneEvent.Message.Thinking != "from reasoning_contentfrom thinkingfrom reasoningsamefirstfallbacklegacy" {
 		t.Fatalf("unexpected accumulated thinking: %q", doneEvent.Message.Thinking)
 	}
 }

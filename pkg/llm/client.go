@@ -351,22 +351,17 @@ func StreamLLM(
 				stream.Push(LLMTextDeltaEvent{Delta: choice.Delta.Content})
 			}
 
-			// Reasoning delta (Z.AI uses reasoning_content)
-			if choice.Delta.ReasoningContent != "" {
-				partial.AppendThinking(choice.Delta.ReasoningContent)
-				stream.Push(LLMThinkingDeltaEvent{Delta: choice.Delta.ReasoningContent})
+			// Providers use alternative reasoning keys; prefer the first non-empty one.
+			reasoning := choice.Delta.ReasoningContent
+			if reasoning == "" {
+				reasoning = choice.Delta.Thinking
 			}
-
-			// Thinking delta
-			if choice.Delta.Thinking != "" {
-				partial.AppendThinking(choice.Delta.Thinking)
-				stream.Push(LLMThinkingDeltaEvent{Delta: choice.Delta.Thinking})
+			if reasoning == "" {
+				reasoning = choice.Delta.Reasoning
 			}
-
-			// Reasoning delta (Ollama OpenAI-compat uses reasoning)
-			if choice.Delta.Reasoning != "" {
-				partial.AppendThinking(choice.Delta.Reasoning)
-				stream.Push(LLMThinkingDeltaEvent{Delta: choice.Delta.Reasoning})
+			if reasoning != "" {
+				partial.AppendThinking(reasoning)
+				stream.Push(LLMThinkingDeltaEvent{Delta: reasoning})
 			}
 
 			// Tool calls
