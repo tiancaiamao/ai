@@ -49,6 +49,9 @@ ta-gate: | toolchain
 	if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ]; then \
 	  echo "make:   原因: vendor/ 是生成物不入 git；重解析未达 lock sha（网络/远端问题，或直接跑了 make ta-gate）" >&2; \
 	  echo "make:   修法: make build（vendor target 会自愈重解析到 lock 的 sha 并重建 tavm）" >&2; \
+	elif printf '%s\n' "$(TA)" | grep -q '/vendor/'; then \
+	  echo "make:   原因: TA 指向另一个 checkout 的 vendor 树——它和那棵树自己的 lock 一致（故报「已是最新」），与本仓 lock 不同" >&2; \
+	  echo "make:   修法: 让 TA 用本仓的 vendor/tinyactor（unset TINYACTOR_HOME/TA 即可回落到，vendor target 会自愈到 lock sha），或更新那个 checkout 的 pin" >&2; \
 	else \
 	  echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链（git clone https://github.com/tiancaiamao/tinyactor && git -C tinyactor checkout --detach $(TA_LOCK_SHA) && make -C tinyactor && make -C tinyactor install PREFIX=...，或 export TINYACTOR_HOME=<tinyactor 源码根>）" >&2; \
 	fi; \
