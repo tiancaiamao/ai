@@ -167,9 +167,7 @@ pub fn expand(selectors) {
             if is_known(key) || is_runtime(key) || is_dynamic(key) {
               add_name(acc, key)
             } else {
-              match acc {
-                Expanded(es, unk) -> Expanded(es, list.append(unk, cons(key, nil)))
-              }
+              Expanded(..acc, unknown: list.append(acc.unknown, cons(key, nil)))
             }
           }
         }
