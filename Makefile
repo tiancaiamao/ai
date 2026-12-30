@@ -290,9 +290,6 @@ test-corpus: vendor origin-check | toolchain ta-gate
 	fi
 
 
-
-
-# Repository-level installation (entrypoint + versioned bundle); unchanged
-# from the pre-flatten root Makefile.
+# Repository-level installation (entrypoint + versioned bundle).
 install:
 	sh scripts/install.sh
