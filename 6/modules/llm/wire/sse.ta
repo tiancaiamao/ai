@@ -48,19 +48,6 @@ pub fn state_new() -> SseState {
   SseState("", nil, "", "", 0, false)
 }
 
-fn buf_push(st, ch) {
-  match st {
-    SseState(buf, data, event, id, retry, pc) ->
-    SseState(str.concat(buf, ch), data, event, id, retry, pc)
-  }
-}
-
-fn clear_pending(st) {
-  match st {
-    SseState(buf, data, event, id, retry, _) -> SseState(buf, data, event, id, retry, false)
-  }
-}
-
 fn strip_space(s) {
   if str.length(s) > 0 {
     if str.char_at(s, 0) == ' ' { str.substr(s, 1, str.length(s) - 1) } else { s }
