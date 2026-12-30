@@ -882,10 +882,10 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 
 | 向量ID | 来源类型 | 来源锚点 | 归一化 | 向量文件 | 备注 |
 |---|---|---|---|---|---|
-| `ctl/subcommand-help` | 原源码 + 实测 | `subcommand/*/*.go`（flag.NewFlagSet + -h/--help → stdout usage/exit 0）；`tests/e2e/FINDINGS.md` F-GS1-1 | `trim:trailing` | `tests/vectors/ctl/subcommand-help.json` | 子命令 usage 含命令名/flag/默认值；dispatch 拦截 help 且不调用命令 handler，L1 fake 观察无 listen/id-file 写。 |
-| `ctl/id-resolution` | 原源码 + 实测 | `subcommand/helpers/helpers.go:37-57`（精确→前缀→`no running run found matching`）；`subcommand/kill/kill.go:20-21`（`--force`）；`tests/e2e/FINDINGS.md` F-GS1-3/F-GS1-11 | `trim:trailing` | `tests/vectors/ctl/id-resolution.json` | 显式 id-file 注册副本 + registry 解析（歧义/0 命中/双给）；kill --force 快杀路径。 |
-| `ctl/timeout-semantics` | 原源码 + 实测 | `subcommand/send/send.go:24,101-147`（4m/0 unlimited/STILL IN FLIGHT）；`subcommand/run/watch_model.go:413`（10m）；`tests/e2e/FINDINGS.md` F-GS1-4 | `trim:trailing` | `tests/vectors/ctl/timeout-semantics.json` | 默认 4m/10m、duration 解析、0=不限、超时 stderr 文案、断线重连从 lastSeq+1 续传。 |
-| `trace/per-run-isolation` | 规格推导 + 实测 | `docs/modules/08-trace.md` §4「多 run 各自写自己的 `~/.ai6/runs/<id>/trace.jsonl`；无共享文件」+ R8.1/R8.5；`tests/e2e/FINDINGS.md` F-GS1-13 | — | `tests/vectors/trace/per-run-isolation.json` | 两个 trace actor 分别写自己的目录；同 run 两次 flush 保留全部事件；Perfetto 也按 run 隔离。 |
+| `ctl/subcommand-help` | 原源码 + 实测 | `subcommand/*/*.go`（flag.NewFlagSet + -h/--help → stdout usage/exit 0）；`docs/archive/e2e-findings.md` F-GS1-1 | `trim:trailing` | `tests/vectors/ctl/subcommand-help.json` | 子命令 usage 含命令名/flag/默认值；dispatch 拦截 help 且不调用命令 handler，L1 fake 观察无 listen/id-file 写。 |
+| `ctl/id-resolution` | 原源码 + 实测 | `subcommand/helpers/helpers.go:37-57`（精确→前缀→`no running run found matching`）；`subcommand/kill/kill.go:20-21`（`--force`）；`docs/archive/e2e-findings.md` F-GS1-3/F-GS1-11 | `trim:trailing` | `tests/vectors/ctl/id-resolution.json` | 显式 id-file 注册副本 + registry 解析（歧义/0 命中/双给）；kill --force 快杀路径。 |
+| `ctl/timeout-semantics` | 原源码 + 实测 | `subcommand/send/send.go:24,101-147`（4m/0 unlimited/STILL IN FLIGHT）；`subcommand/run/watch_model.go:413`（10m）；`docs/archive/e2e-findings.md` F-GS1-4 | `trim:trailing` | `tests/vectors/ctl/timeout-semantics.json` | 默认 4m/10m、duration 解析、0=不限、超时 stderr 文案、断线重连从 lastSeq+1 续传。 |
+| `trace/per-run-isolation` | 规格推导 + 实测 | `docs/modules/08-trace.md` §4「多 run 各自写自己的 `~/.ai6/runs/<id>/trace.jsonl`；无共享文件」+ R8.1/R8.5；`docs/archive/e2e-findings.md` F-GS1-13 | — | `tests/vectors/trace/per-run-isolation.json` | 两个 trace actor 分别写自己的目录；同 run 两次 flush 保留全部事件；Perfetto 也按 run 隔离。 |
 | `ctl/serve-stale-view` | 实测 + 原源码（B2 更新） | 用户机器实测：`registry.json` 中 running 条目 PID 已死；原版无并发闸门（见 `ctl/no-run-limit`） | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/serve-stale-view.json` | 只读视图把 PID 已死的 running 标 stale，缓存/status.json 不被改写；新 run 正常启动。旧「serve 启动时收敛并释放槽」语义已撤销。 |
 | `ctl/registry-concurrent-merge` | 实测 | 实测（orchestrator 并发 serve 复现）：两个 serve 整文件读改写 registry.json 丢条目 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/registry-concurrent-merge.json` | 两个 run 各自写 status.json；终态 registry 并集两条都在、status 均 running。 |
 | `ctl/registry-lost-entry-reachable` | 用户验收场景（R2 更正） | registry 丢条目但进程活着时，run 必须能被 ls 看见并被 kill 定位；daemon 语义下不能运维失明 | `sort:fields`, `trim:trailing` | `tests/vectors/ctl/registry-lost-entry-reachable.json` | registry.json 为空但 runs/<id>/id.json+status.json 存在：ls 列出该 run，--id 解析成功，kill 收尾后状态 stopped。 A2 就地更新：base 从 `~/.ai6` 切到 `~/.ai`，fixture/期望路径随新 base 改变，行为断言不变。 |
@@ -897,7 +897,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 | `deps/kill-stderr-redirect` | 实测 | 实测（orchestrator P2）：stale 清理时 `/bin/kill -TERM` 与探活 `/bin/kill -0` 的 `No such process` 原文都泄漏到 CLI stderr | `trim:trailing` | `tests/vectors/deps/kill-stderr-redirect.json` | kill argv 与 alive argv 末尾都带 `2>/dev/null`。 |
 | `deps/bash-timeout-no-output` | 实测 | 实测（orchestrator 真 CLI 复现 F-R1-reg-1）：无输出 + timeout=2 必须等待约 2s 后进程组 kill；nil（暂无数据）不得当 EOF | `trim:trailing` | `tests/vectors/deps/bash-timeout-no-output.json` | 真进程：timed_out=true、stdout 为空、耗时 ≥1800ms、孙进程未写 marker。 |
 | `deps/bash-timeout-partial-hang` | 实测 | 实测（orchestrator 真 CLI 复现 F-R1-reg-1）：先输出后挂住 + timeout=2，保留 partial 并超时 kill | `trim:trailing` | `tests/vectors/deps/bash-timeout-partial-hang.json` | 真进程：timed_out=true、partial stdout 保留、耗时 ≥1800ms。 |
-| `deps/bash-timeout-process-group` | 原源码 + 实测 | `pkg/tools/bash.go:211-260`（timeout 秒数、0=不限时、Setpgid + kill(-pgid,SIGKILL)）；`tests/e2e/FINDINGS.md` F-GS1-2；tinyactor `docs/ux-log.md` §19 | `trim:trailing` | `tests/vectors/deps/bash-timeout-process-group.json` | 真进程执行 1s 超时：timedOut=true、非零退出、保留 partial stdout、2s 后孙进程未写 marker（证明整组 kill）；timeout=0 立即正常返回。 |
+| `deps/bash-timeout-process-group` | 原源码 + 实测 | `pkg/tools/bash.go:211-260`（timeout 秒数、0=不限时、Setpgid + kill(-pgid,SIGKILL)）；`docs/archive/e2e-findings.md` F-GS1-2；tinyactor `docs/ux-log.md` §19 | `trim:trailing` | `tests/vectors/deps/bash-timeout-process-group.json` | 真进程执行 1s 超时：timedOut=true、非零退出、保留 partial stdout、2s 后孙进程未写 marker（证明整组 kill）；timeout=0 立即正常返回。 |
 | `session/wal/explicit-ts` | 实测 | 实测（orchestrator R2 问题1）：assistant(toolCalls) 条目在工具完成后才写 WAL，但 ts 必须是工具回合开始时刻；否则 seq2→seq3 只有 2ms，无法证明工具真的等待 2s | `sort:fields` | `tests/vectors/session/wal/explicit-ts.json` | 显式 ts 的 append 原样落盘；未提供 ts 的 append 仍回退注入 now()。 |
 
 
@@ -1103,7 +1103,7 @@ P4-T1a 分段（agent 单turn 核心，5 个向量；text-only 行为见上面�
 
 - `src/deps.ta:324` 的 `.ai6` 是 A6 启动迁移提示，只检测并提示不迁移；不是当前 base。
 - `tests/deps_test.ta:372`、`tests/vectors/session/wal/isolation.json` 的 `.ai6/sessions/legacy` 是刻意构造的旧目录 fixture，用来断言 ai6 零访问、零迁移；`tests/vectors/session/wal/isolation.json` 的 `forbidden_prefix` 同属该 fixture。
-- `tests/vectors/trace/per-run-isolation.json` 的 source 字段、`tests/e2e/FINDINGS.md`、`tests/e2e/plan-inputs/*.md` 中的 `.ai6` 是历史记录：记录 pre-A2 时的被测路径或当时文档原文，不能改写成当前 base，否则证据失真。
+- `tests/vectors/trace/per-run-isolation.json` 的 source 字段、`docs/archive/e2e-findings.md`、`docs/archive/e2e-plan-inputs/*.md` 中的 `.ai6` 是历史记录：记录 pre-A2 时的被测路径或当时文档原文，不能改写成当前 base，否则证据失真。
 - `docs/design/**` 中 `.ai6` 是契约里明确的历史遗留说明；`docs/modules/07-ctl-subagent.md` 的活动 base 已改为 `~/.ai`，仅 line 113 的旧 base fixture 描述仍保留 `~/.ai6`，并注明目录形制（`run.json` + `events.jsonl` + `control.sock`）仍待 W3/G3.1 对齐原版。
 - [historical decision log, line 82](https://github.com/tiancaiamao/ai/blob/048082910b859c8d12e042c1f7e0cf208f27261d/6/docs/upstream/DECISIONS.md#L82)、`docs/analysis-acp-context-loss-and-architecture-deviation.md:5,25,37`、`docs/audit-against-original.md:57,145` 中的 `.ai6` 是 pre-A2 会话/旧审计原样证据，按「有意保留」口径登记；不能改写成当前 base，否则证据失真。
 
