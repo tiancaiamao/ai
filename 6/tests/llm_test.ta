@@ -3,23 +3,24 @@
 // 失败由 harness 打印 vector id + path + got/want。
 // start 由测试在流头补入，归一化理由写在 tests/ORIGIN.md「SSE 测试归一化说明」。
 
-import "ai6:modules/config" as config
-import "ai6:src/deps" as deps
-import "ai6:modules/llm/client" as client
-import "ai6:modules/llm/providers" as providers
-import "ai6:modules/llm/sse" as sse
+import "ai6:modules/common"
+import "ai6:modules/config"
+import "ai6:src/deps"
+import "ai6:modules/llm/client"
+import "ai6:modules/llm/providers"
+import "ai6:modules/llm/sse"
 
-import "ai6:modules/llm/types" as types
+import "ai6:modules/llm/types"
 import "ai6:tests/fake_llm" as fake
-import "ai6:tests/harness" as harness
-import "tinyactor:lib/json" as json
-import "tinyactor:lib/dict" as dict
-import "tinyactor:lib/list" as list
-import "tinyactor:lib/os" as os
-import "tinyactor:lib/result" as result
-import "tinyactor:lib/str" as str
-import "tinyactor:lib/tcp" as tcp
-import "tinyactor:lib/time" as time
+import "ai6:tests/harness"
+import "tinyactor:lib/json"
+import "tinyactor:lib/dict"
+import "tinyactor:lib/list"
+import "tinyactor:lib/os"
+import "tinyactor:lib/result"
+import "tinyactor:lib/str"
+import "tinyactor:lib/tcp"
+import "tinyactor:lib/time"
 
 // arr_of: nil-safe array reader — main-line json.array_items/object_get fail fast
 // on non-Json input, and a missing key hands back bare nil.
@@ -260,21 +261,11 @@ fn jint(obj, key) {
   json.int_value(json.object_get(obj, key))
 }
 
-fn string_dict(v) {
-  if json.is_object(v) {
-    dict.str_from_list(list.map(fn(f) {
-      let value = json.field_value(f)
-      dict.Entry(json.string_value(json.field_key(f)),
-        if json.is_string(value) { json.string_value(value) } else { "" })
-    }, json.object_fields(v)))
-  } else { dict.str_new() }
-}
-
 // P5/W5-9：system 文本分支由 deps 装配期算定；这里用向量驱动同一个纯函数，
 // 再用 provider 编码结果反查 wire 上的 system，确认 API 参数编码未跟着改。
 fn default_role_prompt(input) {
-  match config.load(string_dict(json.object_get(input, "default_role_env")),
-    string_dict(json.object_get(input, "default_role_files"))) {
+  match config.load(common.string_dict(json.object_get(input, "default_role_env")),
+    common.string_dict(json.object_get(input, "default_role_files"))) {
     result.Err(msg) -> str.concat("<config error: ", str.concat(msg, ">"))
     result.Ok(cfg) -> config.role_prompt(cfg)
   }
@@ -343,8 +334,8 @@ fn run_role_memory_case(vec, input, c) {
   let label = str.concat(harness.vector_id(vec), str.concat(" (",
     str.concat(jstr(c, "name"), "): ")))
   let model = model_from(json.object_get(input, "model"))
-  match config.load(string_dict(json.object_get(c, "env")),
-    string_dict(json.object_get(c, "files"))) {
+  match config.load(common.string_dict(json.object_get(c, "env")),
+    common.string_dict(json.object_get(c, "files"))) {
     result.Err(msg) -> {
       print(str.concat("FAIL - ", str.concat(label,
         str.concat("load returned Err: ", msg))))
