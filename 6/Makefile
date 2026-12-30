@@ -29,7 +29,8 @@ endif
 # order-only prerequisite：漂移时在真正编译/测试前 fail-closed，又不让 phony
 # 依赖把产物判成永远过期。临时对照别的工具链：TA_LOOSE=1 显式降级。
 # 漂移报错不改 fail-closed 语义，但按 TA 来源分支给出可照做的修法：
-# vendor 树 → 重新解析到 lock 的 sha；安装根/PATH → 按 sha 重装。
+# vendor 树 → build/test 前由 vendor target 自愈重解析到 lock 的 sha；
+# 仍漂移说明网络/远端问题；安装根/PATH → 按 sha 重装。
 TA_LOCK_SHA := $(shell awk '$$1 == "tinyactor" {print $$4; exit}' $(ROOT)tinyactor.lock 2>/dev/null)
 TA_SHA7 := $(word 1,$(shell echo $(TA_LOCK_SHA) | cut -c1-7))
 TA_ROOT := $(if $(wildcard $(TA)/tavm),$(TA),$(patsubst %/,%,$(dir $(TA))))
@@ -46,8 +47,11 @@ ta-gate: | toolchain
 	fi; \
 	echo "make: ERROR 工具链版本漂移 @ $(TA)（lock 要求 $(TA_SHA7)，实际: $${got:-MISSING}）" >&2; \
 	if [ "$(TA)" = "$(ROOT)vendor/tinyactor/tinyactor" ]; then \
-	  echo "make:   原因: vendor/ 是生成物不入 git，pull 到新的 tinyactor.lock 后本地旧树不会自动跟进" >&2; \
-	  echo "make:   修法: ./vendor/tinyactor/tinyactor vendor && make build（重解析 vendor 树并自举重建 tavm；再跑一次 make 会因 ta-gate 挡在 vendor 前面而卡住）" >&2; \
+	  echo "make:   原因: vendor/ 是生成物不入 git；重解析未达 lock sha（网络/远端问题，或直接跑了 make ta-gate）" >&2; \
+	  echo "make:   修法: make build（vendor target 会自愈重解析到 lock 的 sha 并重建 tavm）" >&2; \
+	elif printf '%s\n' "$(TA)" | grep -q '/vendor/'; then \
+	  echo "make:   原因: TA 指向另一个 checkout 的 vendor 树——它和那棵树自己的 lock 一致（故报「已是最新」），与本仓 lock 不同" >&2; \
+	  echo "make:   修法: 让 TA 用本仓的 vendor/tinyactor（unset TINYACTOR_HOME/TA 即可回落到，vendor target 会自愈到 lock sha），或更新那个 checkout 的 pin" >&2; \
 	else \
 	  echo "make:   修法: 按 6/tinyactor.lock 钉的 sha 重装工具链（git clone https://github.com/tiancaiamao/tinyactor && git -C tinyactor checkout --detach $(TA_LOCK_SHA) && make -C tinyactor && make -C tinyactor install PREFIX=...，或 export TINYACTOR_HOME=<tinyactor 源码根>）" >&2; \
 	fi; \
@@ -120,8 +124,13 @@ trace-decode: | vendor toolchain ta-gate
 	  $(MAKE) --no-print-directory -C vendor/tinyactor tools/trace_decode; \
 	fi
 
-vendor: | toolchain ta-gate
+# 漂移自愈（鸡生蛋）：ta-gate 只挂 build/test，不挂这里——否则旧树
+# 永远过不了 gate。重解析可能抹掉已有 tavm，而 order-only 依赖同一次
+# make 调用内只会跑一遍（先于本 recipe），所以 toolchain 自举必须紧跟
+# 在重解析后显式补跑一次；外部工具链来源是 no-op。
+vendor:
 	@$(TA) vendor
+	@$(MAKE) --no-print-directory toolchain
 
 	@mkdir -p build
 $(BUILD): $(BUILD_SRCS) | vendor toolchain ta-gate
