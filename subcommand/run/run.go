@@ -91,12 +91,8 @@ func (m runModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	// Delegate to watchModel for event processing and navigation.
-	// (Also closes the client when the ACP stream ends.)
 	w, cmd := m.watchModel.Update(msg)
 	m.watchModel = w.(watchModel)
-	if _, closed := msg.(acpStreamClosedMsg); closed {
-		m.client.Close()
-	}
 	return m, cmd
 }
 

@@ -16,10 +16,8 @@ import (
 // --- Styles ---
 
 var (
-	metaStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("243")).Italic(true)
 	toolStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("86")).Bold(true)
 	errStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
-	sessStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true).Underline(true)
 	thinkingStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("99")).Italic(true)
 	aiStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("243")).Italic(true)
 	statusBar     = lipgloss.NewStyle().
@@ -36,16 +34,11 @@ type acpEventMsg struct {
 	u protocol.ACPUpdate
 }
 
-// acpStreamClosedMsg is a tea.Msg delivered when the ACP connection is closed
-// (the agent process exited).
-type acpStreamClosedMsg struct{}
-
 // --- Model ---
 
 type watchModel struct {
 	viewport   viewport.Model
 	ready      bool
-	err        error
 	width      int
 	height     int
 	mode       string // "live"
@@ -74,7 +67,6 @@ type watchModel struct {
 	showPrefixes bool // whether to show "role: " prefixes (default true)
 	showThinking bool // whether to show thinking content
 	showTools    bool // whether to show tool content
-	quitOnStream bool // quit the TUI when the ACP stream closes (ai watch)
 }
 
 func newWatchModelForACP(label, runID string) watchModel {
@@ -364,24 +356,11 @@ func (m watchModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncIfDirty()
 		m.updateStatus()
 		return m, nil
-
-	case acpStreamClosedMsg:
-		// The agent process exited — leave the TUI.
-		return m, tea.Quit
-
-	case errMsg:
-		m.err = msg.err
-		return m, tea.Quit
 	}
 
 	var cmd tea.Cmd
 	m.viewport, cmd = m.viewport.Update(msg)
 	return m, cmd
-}
-
-// errMsg is a tea.Msg delivered when the TUI hits a fatal error.
-type errMsg struct {
-	err error
 }
 
 func (m *watchModel) updateStatus() {
@@ -400,9 +379,6 @@ func (m watchModel) View() string {
 func (m *watchModel) consumeACP(updates <-chan protocol.ACPUpdate, p *tea.Program) {
 	for u := range updates {
 		p.Send(acpEventMsg{u: u})
-	}
-	if m.quitOnStream {
-		p.Send(acpStreamClosedMsg{})
 	}
 }
 
@@ -433,27 +409,14 @@ func (m *watchModel) processEvent(f *tui.FormattedEvent) {
 		m.endInline()
 		m.appendContent(toolStyle.Render(f.Text))
 
-	case tui.KindResponse:
-		// Slash command response — one line
-		m.endInline()
-		if strings.Contains(f.Text, "failed") || strings.Contains(f.Text, "error") {
-			m.appendContent(errStyle.Render(f.Text))
-		} else {
-			m.appendContent(metaStyle.Render(f.Text))
-		}
-
 	case tui.KindMeta:
-		// System messages (ai: agent started, compaction, etc.)
+		// System messages (compaction, turn end, etc.)
 		m.endInline()
 		if strings.Contains(f.Text, "failed") || strings.Contains(f.Text, "error") {
 			m.appendContent(errStyle.Render(f.Text))
 		} else {
 			m.appendContent(aiStyle.Render(f.Text))
 		}
-
-	case tui.KindSessionSwitch:
-		m.endInline()
-		m.appendContent(sessStyle.Render(f.Text))
 
 	default:
 		m.endInline()

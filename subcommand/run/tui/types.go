@@ -4,15 +4,13 @@ package tui
 type EventKind string
 
 const (
-	KindText          EventKind = "text"
-	KindThinking      EventKind = "thinking"
-	KindTool          EventKind = "tool"
-	KindMeta          EventKind = "meta"
-	KindSessionSwitch EventKind = "session_switch"
-	KindResponse      EventKind = "response" // slash command response
+	KindText     EventKind = "text"
+	KindThinking EventKind = "thinking"
+	KindTool     EventKind = "tool"
+	KindMeta     EventKind = "meta"
 )
 
-// FormattedEvent is the result of parsing a raw JSON event line.
+// FormattedEvent is the display form of one ACP session/update.
 type FormattedEvent struct {
 	Kind   EventKind
 	Role   string // role prefix: "assistant", "thinking", "tool", "ai" for system messages

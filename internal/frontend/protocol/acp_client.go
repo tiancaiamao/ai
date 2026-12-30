@@ -9,10 +9,9 @@ import (
 )
 
 // ACP client: talks the ACP protocol to an agent hosted over any transport
-
 // (typically a unix socket served by `ai serve`). It is the local counterpart
-// of acpServer and is used by `ai run`, `ai watch` and `ai send` so that all
-// clients share one protocol with agent-shell and other ACP hosts.
+// of acpServer and is used by the `ai run` TUI so that it shares one protocol
+// with agent-shell and other ACP hosts.
 //
 // Concurrency model: one read loop owns conn.ReadMessage. Outbound messages
 // (requests + notifications) go through conn.WriteMessage, which serializes.
@@ -38,15 +37,7 @@ type ACPUpdate struct {
 	Meta any `json:"_meta,omitempty"`
 }
 
-// ACPUpdateSessionLoadEnd is an internal update emitted after a successful
-// session/load response. It is not sent on the wire and lets stream consumers
-// distinguish replay completion from a closed connection.
-const ACPUpdateSessionLoadEnd = "_session_load_end"
-
 const ACPUpdateRequestError = "_request_error"
-
-// ACPUpdatePromptResult is the response to a tracked asynchronous prompt.
-const ACPUpdatePromptResult = "_prompt_result"
 
 type ACPUpdateError struct {
 	Method  string `json:"method"`
@@ -56,10 +47,9 @@ type ACPUpdateError struct {
 
 // ACPClient is a single-connection ACP client.
 type pendingRequest struct {
-	ch          chan json.RawMessage
-	method      string
-	async       bool
-	trackPrompt bool
+	ch     chan json.RawMessage
+	method string
+	async  bool
 }
 
 type ACPClient struct {
@@ -111,11 +101,7 @@ func (c *ACPClient) Close() error {
 	return err
 }
 
-// Initialize performs the ACP handshake.
-func (c *ACPClient) Initialize() error {
-	return c.initializeWithTimeout(acpHandshakeTimeout)
-}
-
+// initializeWithTimeout performs the ACP handshake with a per-attempt bound.
 func (c *ACPClient) initializeWithTimeout(timeout time.Duration) error {
 	var raw json.RawMessage
 	if err := c.requestWithTimeout("initialize", map[string]any{
@@ -128,13 +114,9 @@ func (c *ACPClient) initializeWithTimeout(timeout time.Duration) error {
 	return nil
 }
 
-// NewSession returns the sessionId of the agent's current session. (The agent
-// binds one session per process; this call establishes the protocol-level
-// association and receives the available-commands catalog.)
-func (c *ACPClient) NewSession() (string, error) {
-	return c.newSessionWithTimeout(acpHandshakeTimeout)
-}
-
+// newSessionWithTimeout returns the sessionId of the agent's current session.
+// (The agent binds one session per process; this call establishes the
+// protocol-level association and receives the available-commands catalog.)
 func (c *ACPClient) newSessionWithTimeout(timeout time.Duration) (string, error) {
 	var raw json.RawMessage
 	if err := c.requestWithTimeout("session/new", map[string]any{}, &raw, timeout); err != nil {
@@ -149,44 +131,6 @@ func (c *ACPClient) newSessionWithTimeout(timeout time.Duration) (string, error)
 	return result.SessionID, nil
 }
 
-// LoadSession resumes a persisted session and blocks until the history
-// replay finishes. Replay updates are still pushed onto the Updates channel.
-func (c *ACPClient) LoadSession(sessionID string) error {
-	return c.request("session/load", map[string]any{
-		"sessionId": sessionID,
-	}, nil)
-}
-
-// Prompt sends a text prompt and blocks until the turn completes, returning
-// the stop reason ("end_turn" or "cancelled").
-func (c *ACPClient) Prompt(sessionID, text string) (string, error) {
-	result, err := c.PromptResult(sessionID, text)
-	if err != nil {
-		return "", err
-	}
-	var response struct {
-		StopReason string `json:"stopReason"`
-	}
-	if err := json.Unmarshal(result, &response); err != nil {
-		return "", fmt.Errorf("parse prompt result: %w", err)
-	}
-	return response.StopReason, nil
-}
-
-// PromptResult sends a text prompt and returns the raw ACP session/prompt
-// result. The standard result contains stopReason; implementation-specific
-// slash-command data is carried in its _meta.commandResult field.
-func (c *ACPClient) PromptResult(sessionID, text string) (json.RawMessage, error) {
-	var raw json.RawMessage
-	if err := c.request("session/prompt", map[string]any{
-		"sessionId": sessionID,
-		"prompt":    []acpContentBlock{{Type: "text", Text: text}},
-	}, &raw); err != nil {
-		return nil, err
-	}
-	return raw, nil
-}
-
 // PromptAsync sends a request without waiting for the turn to complete. A
 // server-side error is delivered as an ACPUpdateRequestError update.
 func (c *ACPClient) PromptAsync(sessionID, text string) error {
@@ -194,49 +138,6 @@ func (c *ACPClient) PromptAsync(sessionID, text string) error {
 		"sessionId": sessionID,
 		"prompt":    []acpContentBlock{{Type: "text", Text: text}},
 	})
-}
-
-// PromptAsyncTracked reports the prompt response through Updates, independently
-// of broadcast turn-end notifications from other prompts or internal wakes.
-func (c *ACPClient) PromptAsyncTracked(sessionID, text string) error {
-	id := atomic.AddInt64(&c.nextID, 1)
-	body, err := c.encodeRequest(id, "session/prompt", map[string]any{
-		"sessionId": sessionID, "prompt": []acpContentBlock{{Type: "text", Text: text}},
-	})
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.pending[id] = pendingRequest{method: "session/prompt", async: true, trackPrompt: true}
-	c.mu.Unlock()
-	if err := c.conn.WriteMessage(body); err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return err
-	}
-	return nil
-}
-
-// Cancel aborts the in-flight turn (notification; no response).
-func (c *ACPClient) Cancel(sessionID string) error {
-	return c.notify("session/cancel", map[string]any{"sessionId": sessionID})
-}
-
-// ConnectACP performs the ACP handshake on an already-established connection
-// and returns the client together with the agent's session id.
-func ConnectACP(conn Conn) (*ACPClient, string, error) {
-	c := NewACPClient(conn)
-	if err := c.Initialize(); err != nil {
-		c.Close()
-		return nil, "", err
-	}
-	sid, err := c.NewSession()
-	if err != nil {
-		c.Close()
-		return nil, "", err
-	}
-	return c, sid, nil
 }
 
 // ConnectACPResilient dials and performs the ACP handshake, retrying with a
@@ -277,8 +178,6 @@ func ConnectACPResilient(dial func() (Conn, error), attempts int, perTryTimeout 
 	return nil, "", fmt.Errorf("acp handshake failed after %d attempt(s): %w", attempts, lastErr)
 }
 
-const acpHandshakeTimeout = 60 * time.Second
-
 // --- internals ---
 
 type acpClientResponse struct {
@@ -289,11 +188,8 @@ type acpClientResponse struct {
 	} `json:"error"`
 }
 
-// request sends a request and blocks until the response arrives.
-func (c *ACPClient) request(method string, params any, result *json.RawMessage) error {
-	return c.requestWithTimeout(method, params, result, 0)
-}
-
+// requestWithTimeout sends a request and blocks until the response arrives
+// or timeout elapses.
 func (c *ACPClient) requestWithTimeout(method string, params any, result *json.RawMessage, timeout time.Duration) error {
 	id := atomic.AddInt64(&c.nextID, 1)
 
@@ -316,19 +212,15 @@ func (c *ACPClient) requestWithTimeout(method string, params any, result *json.R
 
 	var raw json.RawMessage
 	var ok bool
-	if timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case raw, ok = <-ch:
-		case <-timer.C:
-			c.mu.Lock()
-			delete(c.pending, id)
-			c.mu.Unlock()
-			return fmt.Errorf("timed out waiting %s for %s response", timeout, method)
-		}
-	} else {
-		raw, ok = <-ch
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case raw, ok = <-ch:
+	case <-timer.C:
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return fmt.Errorf("timed out waiting %s for %s response", timeout, method)
 	}
 	if !ok {
 		return fmt.Errorf("connection closed while waiting for %s", method)
@@ -371,19 +263,6 @@ func (c *ACPClient) encodeRequest(id int64, method string, params any) ([]byte, 
 		Method  string `json:"method"`
 		Params  any    `json:"params"`
 	}{JSONRPC: "2.0", ID: id, Method: method, Params: params})
-}
-
-// notify sends a fire-and-forget notification.
-func (c *ACPClient) notify(method string, params any) error {
-	body, err := json.Marshal(struct {
-		JSONRPC string `json:"jsonrpc"`
-		Method  string `json:"method"`
-		Params  any    `json:"params"`
-	}{JSONRPC: "2.0", Method: method, Params: params})
-	if err != nil {
-		return err
-	}
-	return c.conn.WriteMessage(body)
 }
 
 func (c *ACPClient) stopUpdates() {
@@ -496,20 +375,10 @@ func (c *ACPClient) readLoop() {
 				continue
 			}
 			if p.async {
-				if response.Error == nil && p.trackPrompt {
-					var result struct {
-						StopReason string `json:"stopReason"`
-					}
-					if json.Unmarshal(response.Result, &result) == nil && result.StopReason != "" {
-						c.enqueueUpdate(ACPUpdate{SessionUpdate: ACPUpdatePromptResult, Meta: result.StopReason})
-					}
-				} else if response.Error != nil {
+				if response.Error != nil {
 					c.enqueueUpdate(ACPUpdate{SessionUpdate: ACPUpdateRequestError, Meta: ACPUpdateError{Method: p.method, Code: response.Error.Code, Message: response.Error.Message}})
 				}
 				continue
-			}
-			if p.method == "session/load" && response.Error == nil {
-				c.enqueueUpdate(ACPUpdate{SessionUpdate: ACPUpdateSessionLoadEnd})
 			}
 			p.ch <- msg
 			continue

@@ -32,103 +32,6 @@ func TestACPClientInitializeTimesOut(t *testing.T) {
 	}
 }
 
-func TestACPClientLoadSessionSignalsReplayCompletionAfterUpdates(t *testing.T) {
-	server, clientConn := net.Pipe()
-	defer server.Close()
-	client := NewACPClient(transport.NewNetConn(clientConn))
-	defer client.Close()
-
-	serverDone := make(chan struct{})
-	go func() {
-		defer close(serverDone)
-		conn := transport.NewNetConn(server)
-		request, err := conn.ReadMessage()
-		if err != nil {
-			return
-		}
-		var envelope struct {
-			ID json.RawMessage `json:"id"`
-		}
-		if json.Unmarshal(request, &envelope) != nil {
-			return
-		}
-		if err := conn.WriteMessage([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replayed"}}}}`)); err != nil {
-			return
-		}
-		response := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`, envelope.ID)
-		_ = conn.WriteMessage([]byte(response))
-	}()
-
-	if err := client.LoadSession("sess"); err != nil {
-		t.Fatalf("LoadSession: %v", err)
-	}
-
-	updates := client.Updates()
-	select {
-	case update := <-updates:
-		if update.SessionUpdate != "agent_message_chunk" {
-			t.Fatalf("expected replay update first, got %q", update.SessionUpdate)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for replay update")
-	}
-	select {
-	case update := <-updates:
-		if update.SessionUpdate != ACPUpdateSessionLoadEnd {
-			t.Fatalf("expected replay completion marker, got %q", update.SessionUpdate)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for replay completion")
-	}
-	select {
-	case <-serverDone:
-	case <-time.After(time.Second):
-		t.Fatal("server did not finish")
-	}
-}
-
-func TestACPClientLoadSessionDoesNotSignalReplayCompletionOnError(t *testing.T) {
-	server, clientConn := net.Pipe()
-	defer server.Close()
-	client := NewACPClient(transport.NewNetConn(clientConn))
-	defer client.Close()
-
-	serverDone := make(chan struct{})
-	go func() {
-		defer close(serverDone)
-		conn := transport.NewNetConn(server)
-		request, err := conn.ReadMessage()
-		if err != nil {
-			return
-		}
-		var envelope struct {
-			ID json.RawMessage `json:"id"`
-		}
-		if json.Unmarshal(request, &envelope) != nil {
-			return
-		}
-		response := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"not found"}}`, envelope.ID)
-		_ = conn.WriteMessage([]byte(response))
-	}()
-
-	if err := client.LoadSession("sess"); err == nil {
-		t.Fatal("LoadSession unexpectedly succeeded")
-	}
-
-	select {
-	case update := <-client.Updates():
-		if update.SessionUpdate == ACPUpdateSessionLoadEnd {
-			t.Fatal("session/load error emitted replay completion marker")
-		}
-	case <-time.After(100 * time.Millisecond):
-	}
-	select {
-	case <-serverDone:
-	case <-time.After(time.Second):
-		t.Fatal("server did not finish")
-	}
-}
-
 func TestACPClientPromptAsyncReportsServerError(t *testing.T) {
 	server, clientConn := net.Pipe()
 	defer server.Close()
@@ -186,8 +89,8 @@ func TestACPClientResponseNotBlockedByFullUpdatesChannel(t *testing.T) {
 		_ = conn.WriteMessage([]byte(`{"jsonrpc":"2.0","id":2,"result":{}}`))
 	}()
 
-	if err := client.LoadSession("sess"); err != nil {
-		t.Fatalf("LoadSession blocked behind updates: %v", err)
+	if _, err := client.newSessionWithTimeout(5 * time.Second); err != nil {
+		t.Fatalf("session/new blocked behind updates: %v", err)
 	}
 	select {
 	case <-done:
