@@ -186,9 +186,7 @@ fn apply_prompt(agent, deps, entries, subscribers, busy, pending, pendingSteer,
     } else {
       // source=steer 让 agent 外层走 steer 路径：取消 in-flight 工具并写合成 toolResult，
       // 而不是普通取消 + 排队（原版 Steer 语义）。
-      let steer_prompt = match prompt {
-        types.Prompt(sid, text, role, ts, _) -> types.Prompt(sid, text, role, ts, "steer")
-      }
+      let steer_prompt = types.Prompt(..prompt, source: "steer")
       let _ = enqueue_prompt(agent, deps, steer_prompt)
       // #556：steer 生效（打断在跑 turn + 插队）时在回执标注，发送方可感知副作用。
       reply_line(deps, socket, protocol.result_json(id, obj([

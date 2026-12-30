@@ -56,10 +56,8 @@ fn after_prefix(prefix, s) {
 pub fn tool_call_id(m) { after_prefix("assistant:", role(m)) }
 pub fn tool_result_id(m) { after_prefix("toolResult:", role(m)) }
 
-pub fn with_visibility(m, v) {
-  match m {
-    types.Message(r, b, _) -> types.Message(r, b, v)
-  }
+pub fn with_visibility(m : types.Message, v) {
+  types.Message(..m, visible: v)
 }
 
 

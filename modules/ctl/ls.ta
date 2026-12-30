@@ -22,11 +22,9 @@ pub fn parse_flags(args) {
   list.foldl(fn(r, a) {
     match r {
       result.Err(_) -> r
-      result.Ok(o) -> match o {
-        LsOpts(all, js) -> if a == "--all" { result.Ok(LsOpts(true, js)) }
-          else if a == "--json" { result.Ok(LsOpts(all, true)) }
-          else { result.Err(str.concat("flag provided but not defined: -", a)) }
-      }
+      result.Ok(o) -> if a == "--all" { result.Ok(LsOpts(..o, all: true)) }
+        else if a == "--json" { result.Ok(LsOpts(..o, json: true)) }
+        else { result.Err(str.concat("flag provided but not defined: -", a)) }
     }
   }, result.Ok(LsOpts(false, false)), args)
 }

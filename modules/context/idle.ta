@@ -37,10 +37,8 @@ pub fn idle_delay_ms(provider) {
   if p == "anthropic" || p == "openai" || p == "zai" { IDLE_DELAY_MS } else { 0 }
 }
 
-pub fn epoch_of(state) {
-  match state {
-    IdleState(epoch, _, _, _, _) -> epoch
-  }
+pub fn epoch_of(state : IdleState) {
+  state.epoch
 }
 
 fn note(deps, text) {
@@ -49,27 +47,21 @@ fn note(deps, text) {
   }
 }
 
-fn cancel_timer(state, deps) {
-  match state {
-    IdleState(epoch, armed, running, auto, queued) -> {
-      if armed >= 0 {
-        let _ = match deps {
-          IdleDeps(_, cancel, _, _, _) -> cancel()
-        }
-        IdleState(epoch, -1, running, auto, queued)
-      } else {
-        state
-      }
+fn cancel_timer(state : IdleState, deps) {
+  if state.armedEpoch >= 0 {
+    let _ = match deps {
+      IdleDeps(_, cancel, _, _, _) -> cancel()
     }
+    IdleState(..state, armedEpoch: -1)
+  } else {
+    state
   }
 }
 
 // 生产 wrapper 同步执行压缩；回到邮箱后可直接准入，不再自投 release。
 pub fn invalidate(state, deps) {
-  match cancel_timer(state, deps) {
-    IdleState(epoch, armed, running, auto, queued) ->
-      IdleState(epoch + 1, armed, running, auto, queued)
-  }
+  let t = cancel_timer(state, deps)
+  IdleState(..t, epoch: t.epoch + 1)
 }
 
 // turn_end: epoch+1；先取消旧 timer，再按 delay 与 auto 决定是否安排一次。
@@ -107,17 +99,12 @@ pub fn prompt(state, text, deps) {
 }
 
 // set_config: auto=false 立即取消当前 idle 周期；重新 true 不安排 timer。
-pub fn set_config(state, auto, deps) {
-  match state {
-    IdleState(epoch, armed, running, oldAuto, queued) -> {
-      if auto || oldAuto == false {
-        IdleState(epoch, armed, running, auto, queued)
-      } else {
-        match cancel_timer(state, deps) {
-          IdleState(e, _, r, _, q) -> IdleState(e + 1, -1, r, auto, q)
-        }
-      }
-    }
+pub fn set_config(state : IdleState, auto, deps) {
+  if auto || state.auto == false {
+    IdleState(..state, auto: auto)
+  } else {
+    let t = cancel_timer(state, deps)
+    IdleState(..t, epoch: t.epoch + 1, armedEpoch: -1, auto: auto)
   }
 }
 

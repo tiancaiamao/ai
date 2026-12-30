@@ -240,9 +240,8 @@ fn encode_anthropic(req) {
     types.LLMRequest(model, system, messages, tools, thinking, _) -> match model {
       config.Model(id, _, _, _, _, max_tokens, _, _, _) -> {
         let sys = if system == "" { nil } else { cons(text_block(system), nil) }
-        let parts = match anthropic_msgs(messages, AnthropicParts(sys, nil)) {
-          AnthropicParts(s, ms) -> AnthropicParts(s, list.reverse(ms))
-        }
+        let built = anthropic_msgs(messages, AnthropicParts(sys, nil))
+        let parts = AnthropicParts(..built, messages: list.reverse(built.messages))
         let mt = if max_tokens > 0 { max_tokens } else { 65536 }
         let d0 = put(dict.str_new(), "model", text(id))
         let d1 = put(d0, "messages", json.JArr(parts_msgs(parts)))
@@ -382,9 +381,8 @@ pub fn encode_request(api : String, req : types.LLMRequest) -> String {
 // 上线的字节呈现出来。
 pub fn encode_messages(api : String, messages) {
   if is_anthropic(api) {
-    let parts = match anthropic_msgs(messages, AnthropicParts(nil, nil)) {
-      AnthropicParts(s, ms) -> AnthropicParts(s, list.reverse(ms))
-    }
+    let built = anthropic_msgs(messages, AnthropicParts(nil, nil))
+    let parts = AnthropicParts(..built, messages: list.reverse(built.messages))
     json.write(json.JArr(parts_msgs(parts)))
   } else {
     json.write(json.JArr(list.map(openai_msg, messages)))
