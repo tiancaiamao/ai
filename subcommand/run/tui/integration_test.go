@@ -280,10 +280,11 @@ func TestTUIHelp(t *testing.T) {
 		t.Skip("skipping on non-unix")
 	}
 
-	// Build the binary.
+	// Build the binary. -mod=mod: the root vendor/ tree is TinyActor's
+	// (no modules.txt), so Go must not switch into auto vendor mode.
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "ai6-tui-test")
-	cmd := exec.Command("go", "build", "-o", bin, "github.com/tiancaiamao/ai/cmd/ai6-tui")
+	cmd := exec.Command("go", "build", "-mod=mod", "-o", bin, "github.com/tiancaiamao/ai/cmd/ai6-tui")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
