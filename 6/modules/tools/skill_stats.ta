@@ -118,7 +118,6 @@ fn jint(v, key, default) {
 
 fn entry_name(e) { match e { Entry(n, _, _, _, _, _) -> n } }
 fn entry_count(e) { match e { Entry(_, c, _, _, _, _) -> c } }
-fn entry_last_decay(e) { match e { Entry(_, _, _, d, _, _) -> d } }
 fn entry_last_used(e) { match e { Entry(_, _, _, _, u, _) -> u } }
 fn entry_last_shown(e) { match e { Entry(_, _, _, _, _, s) -> s } }
 

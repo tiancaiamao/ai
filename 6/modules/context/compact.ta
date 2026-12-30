@@ -122,8 +122,6 @@ pub fn ask_prompt(tokens, hardLimit) {
         str.concat(" / ", str.concat(str.from_int(hardLimit), ASK_TAIL))))))
 }
 
-pub fn summary_prefix() { SUMMARY_PREFIX }
-pub fn summary_suffix() { SUMMARY_SUFFIX }
 pub fn new_state() { AskState(0) }
 
 // 对外读取接口（F3a 装配层用）：模板/计划/hint 都是稳定常量，不依赖 deps。
@@ -325,7 +323,6 @@ pub fn split_plan(msgs, budgetTokens) {
 pub fn split_noop(p) { match p { SplitPlan(noop, _, _, _) -> noop } }
 pub fn split_old_messages(p) { match p { SplitPlan(_, old, _, _) -> old } }
 pub fn split_recent_messages(p) { match p { SplitPlan(_, _, recent, _) -> recent } }
-pub fn split_budget_tokens(p) { match p { SplitPlan(_, _, _, b) -> b } }
 
 // soft_limit: 原版 Compactor.IdleCompactThreshold() 直接返回 llmDecideConfig.SoftThreshold。
 pub fn soft_limit(deps) {
@@ -510,15 +507,6 @@ pub fn state_last_count(state) {
   match state {
     AskState(last) -> last
     AskStateWithCanary(last, _, _) -> last
-  }
-}
-
-pub fn new_canary_state(expected) { AskStateWithCanary(0, expected, false) }
-
-pub fn state_expected(state) {
-  match state {
-    AskState(_) -> ""
-    AskStateWithCanary(_, expected, _) -> expected
   }
 }
 

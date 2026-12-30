@@ -55,10 +55,6 @@ pub fn deps_fs(d) {
   match d { CtlDeps(_, fs, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> fs }
 }
 
-pub fn deps_proc(d) {
-  match d { CtlDeps(_, _, proc, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> proc }
-}
-
 pub fn deps_now(d) {
   match d { CtlDeps(_, _, _, now, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> now() }
 }
@@ -167,10 +163,6 @@ pub fn fs_rename(fs, old, new) {
 
 pub fn fs_list_dir(fs, path) {
   match fs { Fs(_, _, _, _, list_dir) -> list_dir(path) }
-}
-
-pub fn proc_run(proc, call) {
-  match proc { Proc(run) -> run(call) }
 }
 
 // 统一错误出口：限流/参数错误都以 code + stderr 呈现给 CLI。

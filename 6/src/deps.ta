@@ -762,11 +762,6 @@ fn skill_alias_env(candidates) {
 }
 
 
-fn load_subdir_files(root) {
-  list.foldl(read_into, dict.str_new(),
-  list.map(fn(n) { path.join(root, n) }, dir_entries(root)))
-}
-
 fn config_files(home, override, role, candidates) {
   let ai_dir = path.join(home, ".ai")
   let config_path = if str.length(override) > 0 { override } else { path.join(ai_dir, "config.json") }
@@ -3072,8 +3067,6 @@ fn cmd_skill_expand(cfg, name, args) {
   }
 }
 
-fn cmd_not_impl(_) { result.Err("command not implemented") }
-
 // 命令状态放在专用 actor 内；commands 模块只拿到窄闭包，不持有可变状态。
 type CmdStateGet { CmdStateGet(reply : Pid) }
 type CmdStateSet { CmdStateSet(key : String, value : String) }
@@ -3339,10 +3332,6 @@ fn cmd_bool(value, current) {
   } else if value == "toggle" || value == "" {
     result.Ok(if current == "true" { "false" } else { "true" })
   } else { result.Err("usage: <on|off|toggle>") }
-}
-
-fn cmd_confirm(key, value) {
-  result.Ok(str.concat(key, str.concat(": ", value)))
 }
 
 fn cmd_set_value(state, cfg, agent, key, value) {
@@ -3922,11 +3911,6 @@ pub fn build_with_warn(role_override, warn_sink) {
 
 pub fn build_with_sinks(role_override, warn_sink, output_sink) {
   build_common(role_override, warn_sink, output_sink, 0, "", "")
-}
-
-// serve 专用：trace 目录按 run id 隔离（F-GS1-13）；id 为空时在此生成并回传。
-pub fn build_serve_with(role_override, requested_id) {
-  build_common(role_override, warn, print, 1, requested_id, "")
 }
 
 // --system-prompt 由 serve 透传；覆盖 role prompt 与内建 prompt。

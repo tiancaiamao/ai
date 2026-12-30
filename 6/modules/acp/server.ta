@@ -86,12 +86,6 @@ fn rt_cancel(rt, agent) {
   match rt { Runtime(_, _, _, _, _, _, _, cancel, _, _, _, _, _) -> cancel(agent) }
 }
 
-fn rt_enqueue(rt, agent, text, source) {
-  match rt {
-    Runtime(_, _, _, _, _, _, _, _, enqueue, _, _, _, _) -> enqueue(agent, text, source)
-  }
-}
-
 fn rt_set_model(rt, id, value) {
   match rt { Runtime(_, _, _, _, _, _, _, _, _, set_model, _, _, _) -> set_model(id, value) }
 }

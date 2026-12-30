@@ -3506,10 +3506,6 @@ fn w6g_kept_text(m) {
   }
 }
 
-fn w6g_kept_count(msgs, pred) {
-  list.length(list.filter(pred, msgs))
-}
-
 fn w6g_compact_kept_vector() {
   let probe = f3a_probe_new(cons(llm.TextDelta("SUMMARY-OK"), cons(f3a_done(), nil)))
   let stream = f3a_probe_stream(probe)

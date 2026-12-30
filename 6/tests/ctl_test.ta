@@ -705,13 +705,6 @@ fn view_status_checks(v, path, view, want) {
   }, 0, json.object_fields(want))
 }
 
-fn no_prefix_writes(v, path, calls, prefixes) {
-  list.foldl(fn(n, p) {
-    n + vec_int(v, path, str.concat("no write to ", p),
-      count_prefix(calls, str.concat("write|", p)), 0)
-  }, 0, strings(prefixes))
-}
-
 // D21：PID 死的 running 必须写穿 run.json，不是只读视图。
 fn write_through_checks(v, path, calls, prefixes) {
   list.foldl(fn(n, p) {

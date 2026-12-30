@@ -706,10 +706,6 @@ fn expect_if_requests(v, path, e, key, got) {
   } else { 0 }
 }
 
-fn expect_if_str(v, path, e, key, got) {
-  if has(e, key) { vec_str(v, path, key, got, js(e, key, "")) } else { 0 }
-}
-
 fn expect_if_int(v, path, e, key, got) {
   if has(e, key) { vec_int(v, path, key, got, ji(e, key, -1)) } else { 0 }
 }
