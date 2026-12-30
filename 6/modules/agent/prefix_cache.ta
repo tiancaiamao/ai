@@ -233,10 +233,6 @@ pub fn hit(v) {
   match v { Verdict(_, _, h, _, _, _, _, _, _) -> h }
 }
 
-pub fn diverge_index(v) {
-  match v { Verdict(_, i, _, _, _, _, _, _, _) -> i }
-}
-
 // shared_count: 上一次请求与本请求共享的前缀条数。Verdict 的九个字段逐字照原版，
 // 所以这里用 reason/diverge 反推 compare 内部算过的 lcp：appended → 上次的全部，
 // truncated → 本次的全部，messages_diverged → diverge_index，其余（cold_start /

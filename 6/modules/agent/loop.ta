@@ -1,6 +1,6 @@
 // modules/agent/loop.ta — P4-T1a/b/c：双层 loop 核心。
 // 外层 actor 独占 prompt 队列、cancel 标志、当前内层 Pid 与 LLM/工具句柄；
-// 内层 run_tool_call_loop 只持有单次工具回合状态，绝不发 TurnEnd。
+// 内层 run_loop_state 只持有单次工具回合状态，绝不发 TurnEnd。
 // 所有副作用走 Deps；本文件不出现文件/网络/进程调用，也不读时钟。
 
 import "ai6:modules/agent/types" as types
@@ -224,12 +224,6 @@ fn prompt_start(pt) {
 
 fn prompt_duration(pt, now) {
   str.to_int(now) - str.to_int(prompt_start(pt))
-}
-
-fn prompt_message(pt) {
-  match pt { PromptTrace(_, _, _, _, message, _, _) -> message
-    TaskWakeTrace(_) -> ""
-  }
 }
 
 fn turn_count(pt) {
@@ -709,10 +703,6 @@ fn st_deps(st) {
   match st { St(_, deps, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> deps }
 }
 
-fn st_sink(st) {
-  match st { St(_, _, sink, _, _, _, _, _, _, _, _, _, _, _, _, _) -> sink }
-}
-
 fn st_req(st) {
   match st { St(req, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _) -> req }
 }
@@ -1040,13 +1030,6 @@ fn append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls, emp
 fn append_wal_payload(deps, seq, role, text, thinking, toolCallId, calls, emptyMeta, metaKind) {
   append_wal_payload_at(deps, seq, role, text, thinking, toolCallId, calls,
     emptyMeta, metaKind, deps_now(deps)())
-}
-
-fn append_wal_at(st: St, role: String, text, thinking, toolCallId, calls,
-  emptyMeta: Bool, metaKind: String, ts) {
-  let nextSeq = append_wal_payload_at(st_deps(st), st_seq(st), role, text, thinking,
-    toolCallId, calls, emptyMeta, metaKind, ts)
-  st_update(st, st_text(st), st_calls(st), st_messages(st), nextSeq, st_steps(st))
 }
 
 // 工具结果统一形状：role=toolResult + toolName + toolCallId（R4.11）。
@@ -2375,18 +2358,6 @@ fn send_prepared_request(st, owner, synthetic, event, acknowledge) {
 // 内层入口：调用方（外层）已经写完 user WAL 并发出 TurnStart；本函数绝不发 TurnEnd。
 fn run_loop_state(st, owner, synthetic) {
     await_llm(st, owner, synthetic)
-}
-
-// 文档签名的公开入口；单独调用时同样假定 user WAL 已由外层写入。
-pub fn run_tool_call_loop(req, deps, sink) -> types.LoopResult {
-  match req {
-    types.Prompt(_, text, _, _, _) -> {
-      let user = llm.Message("user", text, "", nil, "")
-      run_loop_state(St(req, deps, sink, cons(user, nil), "", nil, 2, 0, 0, "",
-        option.None, prefix_cache.empty_verdict(), "", "", tool_guard.new(), ""),
-        self(), false)
-    }
-  }
 }
 
 // W5-11b：身份快照与去重都只在 turn 边界做；内层工具回合不调用此函数。
