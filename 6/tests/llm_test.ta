@@ -14,9 +14,7 @@ import "ai6:modules/llm/types"
 import "ai6:tests/fake_llm" as fake
 import "ai6:tests/harness"
 import "tinyactor:lib/json"
-import "tinyactor:lib/dict"
 import "tinyactor:lib/list"
-import "tinyactor:lib/os"
 import "tinyactor:lib/result"
 import "tinyactor:lib/str"
 import "tinyactor:lib/tcp"
@@ -854,8 +852,8 @@ fn run_error_integration(path) {
 
 // retry_wants：向量 retry_events（缺省 = 不产生重试事件）。
 fn retry_wants(expect) {
-  let v = json.object_get(expect, "retry_events")
-  if null?(v) { nil } else { common.json_strings(v) }
+  // common.json_strings 对 bare nil / 非数组本就回 nil，guard 冗余。
+  common.json_strings(json.object_get(expect, "retry_events"))
 }
 
 // run_retry_info_fields：整流重试事件的完整字段（issue #514）。

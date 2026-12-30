@@ -9,7 +9,6 @@ import "tinyactor:lib/dict"
 import "tinyactor:lib/json"
 import "tinyactor:lib/list"
 import "tinyactor:lib/option"
-import "tinyactor:lib/os"
 import "tinyactor:lib/result"
 import "tinyactor:lib/str"
 
