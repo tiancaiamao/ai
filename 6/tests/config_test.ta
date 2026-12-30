@@ -21,12 +21,6 @@ fn arr_of(v, key) {
 }
 
 
-fn strings(v) {
-  if json.is_array(v) {
-    list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))
-  } else { nil }
-}
-
 fn entry(k, v) {
   dict.Entry(k, v)
 }
@@ -187,7 +181,7 @@ fn check_expect(vec, path, expect, actual, n) {
     } else if json.is_bool(want) {
       acc + harness.expect_bool(label, json.bool_value(got), json.bool_value(want))
     } else if json.is_array(want) {
-      acc + harness.expect_list_str(label, strings(got), strings(want))
+      acc + harness.expect_list_str(label, common.json_strings(got), common.json_strings(want))
     } else {
       print(str.concat("FAIL - ", str.concat(label, ": unsupported expect type")))
       acc + 1

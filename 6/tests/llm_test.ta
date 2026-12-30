@@ -33,10 +33,6 @@ fn arr_of(v, key) {
 
 
 
-fn strings(v) {
-  list.map(json.string_value, json.array_items(v))
-}
-
 fn bool_str(b) { if b { "true" } else { "false" } }
 
 // retry_event_text：整流重试事件的紧凑文本（issue #514）。
@@ -213,11 +209,11 @@ fn check_oversized(label, input, expect) {
     let count = json.int_value(json.object_get(input, "oversized_frames"))
     let frames = classify_oversized(repeat(limit + 1, "x"), count, sse.state_new(), nil)
     harness.expect_list_str(str.concat(label, " oversized"),
-      list.map(event_text, events_for(frames)), strings(json.object_get(expect, "oversized_events")))
+      list.map(event_text, events_for(frames)), common.json_strings(json.object_get(expect, "oversized_events")))
   }
 }
 fn check_sizes(label, input, expect, text, want, sizes) {
-  let want_frames = strings(json.object_get(expect, "frames"))
+  let want_frames = common.json_strings(json.object_get(expect, "frames"))
   list.foldl(fn(acc, szv) {
     let size = json.int_value(szv)
     let tag = str.concat(label, str.concat(" size=", str.concat(str.from_int(size), " ")))
@@ -234,7 +230,7 @@ fn run_vector(path) {
   let input = json.object_get(vec, "input")
   let expect = json.object_get(vec, "expect")
   let text = json.string_value(json.object_get(input, "sse"))
-  let want = strings(json.object_get(expect, "events"))
+  let want = common.json_strings(json.object_get(expect, "events"))
   let frames = frames_for(text, str.length(text))
   let events = events_for(frames)
   let a = harness.expect_list_str(str.concat(label, " events"), list.map(event_text, events), want)
@@ -366,7 +362,7 @@ fn run_role_memory_case(vec, input, c) {
               str.substr(system, 0, str.length(prefix)) == prefix, true)
         }
                 let d = harness.expect_list_str(str.concat(label, "warnings"), warns,
-          strings(json.object_get(c, "expect_warnings")))
+          common.json_strings(json.object_get(c, "expect_warnings")))
         a + b + c2 + d
       }
     }
@@ -393,7 +389,7 @@ fn model_from(v) {
     baseUrl: jstr(v, "baseUrl"), api: jstr(v, "api"),
     contextWindow: jint(v, "contextWindow"), maxTokens: jint(v, "maxTokens"),
     reasoning: json.bool_value(json.object_get(v, "reasoning")),
-    input: strings(json.object_get(v, "input")), name: jstr(v, "name"))
+    input: common.json_strings(json.object_get(v, "input")), name: jstr(v, "name"))
 }
 
 fn toolcall_from(v) {
@@ -431,7 +427,7 @@ fn run_request(path) {
       let a = harness.expect_str(str.concat(label, " body"), rendered_parse(body),
         json.write(json.object_get(expect, "body")))
       let b = harness.expect_list_str(str.concat(label, " warnings"), warnings,
-        strings(json.object_get(expect, "warnings")))
+        common.json_strings(json.object_get(expect, "warnings")))
             let c = harness.expect_bool(str.concat(label, " no apiKey in body"),
         str.index_of(body, key) < 0, true)
       let d = harness.expect_str(str.concat(label, " encode_request"),
@@ -523,7 +519,7 @@ fn check_extra(label, input, expect) {
   } else {
     harness.expect_list_str(str.concat(label, " keyword kinds"),
       list.map(fn(x) { providers.classify_error(attempt_status(x), attempt_body(x)) }, cases),
-      strings(json.object_get(expect, "classify_kinds")))
+      common.json_strings(json.object_get(expect, "classify_kinds")))
   }
   let server = arr_of(input, "retryable_statuses")
   let b = if null?(server) {
@@ -563,7 +559,7 @@ fn run_error(path) {
     RetryRun(events, delays, retries, requests) -> {
       let a = harness.expect_str(str.concat(label, " kind"), kind, jstr(expect, "kind"))
       let b = harness.expect_list_str(str.concat(label, " events"), events,
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let c = harness.expect_list_str(str.concat(label, " delays"), ints_text(delays),
         int_strs(json.object_get(expect, "delays")))
       let d = harness.expect_int(str.concat(label, " retry_count"), retries, jint(expect, "retry_count"))
@@ -834,7 +830,7 @@ fn run_error_integration(path) {
           fake.stop(pid)
           // 纯函数向量的 events 用 request:/retry: 记账；actor 的对应可观察量是
           // 单次 Start、注入 sleep 的 delays（单独断言）与最终事件。
-          let want_terminal = car(list.reverse(strings(json.object_get(expect, "events"))))
+          let want_terminal = car(list.reverse(common.json_strings(json.object_get(expect, "events"))))
           let want_tail = if want_terminal == "done" {
             list.append(script_delta_events(success_sse), cons(want_terminal, nil))
           } else {
@@ -859,7 +855,7 @@ fn run_error_integration(path) {
 // retry_wants：向量 retry_events（缺省 = 不产生重试事件）。
 fn retry_wants(expect) {
   let v = json.object_get(expect, "retry_events")
-  if null?(v) { nil } else { strings(v) }
+  if null?(v) { nil } else { common.json_strings(v) }
 }
 
 // run_retry_info_fields：整流重试事件的完整字段（issue #514）。
@@ -1040,7 +1036,7 @@ fn run_cancel(path) {
           let a = harness.expect_bool(str.concat(label, " connection closed"), run_closed(run), true)
           fake.stop(pid)
           let b = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-            strings(json.object_get(expect, "events")))
+            common.json_strings(json.object_get(expect, "events")))
           let c = harness.expect_int(str.concat(label, " deltas after cancel"),
             count_token("text_delta:tick", cdr(cdr(run_events(run)))), jint(expect, "deltas_after_cancel"))
           let d = check_requests(label, key, 1, records_from_log(log))
@@ -1230,7 +1226,7 @@ fn run_timeout_vector(path) {
   let connects = if null?(modes_v) {
     if mode == "silent" { 2 } else { 1 }
   } else {
-    list.length(strings(modes_v))
+    list.length(common.json_strings(modes_v))
   }
   let payload = if mode == "silent" && null?(modes_v) { "" } else { file.read(jstr(input, "script_file")) }
     let scripts = if null?(modes_v) {
@@ -1242,7 +1238,7 @@ fn run_timeout_vector(path) {
     }
   } else {
     // 向量可用 modes 指定每次连接的 fake 模式序列（body 阶段零 delta 超时重试等）。
-    scripts_of(strings(modes_v), payload)
+    scripts_of(common.json_strings(modes_v), payload)
   }
   fake.clear_log(log)
   match fake.start(scripts, log, connects, self()) {
@@ -1255,7 +1251,7 @@ fn run_timeout_vector(path) {
       let run = collect(nil, nil, false, 5000)
       fake.stop(pid)
       let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let b = check_requests(label, key, jint(expect, "requests"), records_from_log(log))
             a + b + check_invariants(label, expect, run)
     }
@@ -1303,7 +1299,7 @@ fn run_budget_vector(path) {
       let requests = wait_request_count(log, jint(expect, "requests"), 100)
       fake.stop(pid)
       let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let b = harness.expect_int(str.concat(label, " http requests"),
         requests, jint(expect, "requests"))
 
@@ -1340,7 +1336,7 @@ fn run_write_no_read_vector(path) {
       let run = collect(nil, nil, false, 5000)
       fake.stop(pid)
       let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let b = harness.expect_int(str.concat(label, " http requests"),
         list.length(records_from_log(log)), jint(expect, "requests"))
       a + b + check_invariants(label, expect, run)
@@ -1391,7 +1387,7 @@ fn run_connect_retry_vector(path) {
       let calls = wait_calls()
       fake.stop(pid)
       let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let b = harness.expect_int(str.concat(label, " http requests"),
         list.length(records_from_log(log)), jint(expect, "requests"))
       let want = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
@@ -1421,7 +1417,7 @@ fn run_transport_retry_vector(path) {
   let modes = if null?(modes_v) {
     cons("reset", cons("sse", nil))
   } else {
-    strings(modes_v)
+    common.json_strings(modes_v)
   }
   fake.clear_log(log)
   match fake.start(scripts_of(modes, payload),
@@ -1451,7 +1447,7 @@ fn run_transport_retry_vector(path) {
       let calls = wait_calls()
       fake.stop(pid)
       let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let b = harness.expect_int(str.concat(label, " http requests"),
         list.length(records_from_log(log)), jint(expect, "requests"))
       let want = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
@@ -1535,7 +1531,7 @@ fn run_transport_vector(path) {
       let first = if null?(records) { json.JArr(nil) } else { car(records) }
       let want_connect = str.replace(jstr(expect, "connect"), "<PORT>", str.from_int(port))
       let a = harness.expect_list_str(str.concat(label, " events"), run_events(run),
-        strings(json.object_get(expect, "events")))
+        common.json_strings(json.object_get(expect, "events")))
       let b = harness.expect_str(str.concat(label, " request path"),
         record_str(first, "path"), jstr(expect, "path"))
       let c = harness.expect_str(str.concat(label, " session header"),

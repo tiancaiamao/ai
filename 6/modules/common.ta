@@ -119,6 +119,8 @@ pub fn json_bool(obj, key, default) {
   } else { default }
 }
 
+// json_strings: JSON 数组 -> 字符串列表；非字符串元素降级为空串，
+// 非数组输入（含缺键交回的 bare nil）降级为 nil。config 与测试共用此降级语义。
 pub fn json_strings(v) {
   if json.is_array(v) {
     list.map(fn(x) { if json.is_string(x) { json.string_value(x) } else { "" } }, json.array_items(v))

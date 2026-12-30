@@ -6,8 +6,6 @@ import "ai6:modules/common"
 import "ai6:tests/harness"
 import "tinyactor:lib/json"
 import "tinyactor:lib/list"
-import "tinyactor:lib/os"
-import "tinyactor:lib/option"
 import "tinyactor:lib/result"
 import "tinyactor:lib/str"
 
