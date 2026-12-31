@@ -3820,12 +3820,6 @@ pub fn build_with(role_override) {
   build_with_sinks(role_override, warn, print)
 }
 
-// warn_sink 改诊断去向，output_sink 只承载 CLI 结果（send/watch/ls NDJSON）。
-// ACP 用 build_with_warn 时两者都走 stderr，因为它的 stdout 只写协议帧。
-pub fn build_with_warn(role_override, warn_sink) {
-  build_common(role_override, warn_sink, warn_sink, 0, "", "")
-}
-
 // ACP 是常驻 agent 进程（与 serve 同类），不是纯客户端命令：它需要自己的 run 上下文
 // （run id + events.jsonl 镜像 + per-run trace 环），否则 `ai ls` 只能列出空 run、
 // `ai watch --since` 永远打不开 events.jsonl、turn 的 session/update 也无从旁路观察。
