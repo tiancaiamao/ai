@@ -1,5 +1,6 @@
 // tests/acp_hub_test.ta — W2-2：Hub 多连接路由 L1 向量入口。
-// 只用 fake Conn 驱动；六个向量逐条对应原版 pkg/transport/hub_test.go，另加写失败隔离。
+// 只用 fake Conn 驱动；六个向量逐条对应原版 pkg/transport/hub_test.go，另加写失败隔离，
+// 以及 #546 派生的 parse-error 回发起连接向量（规格见 docs/design/rpc-protocol.md §6 规则 5）。
 // 断言 FAIL 由 harness.finish 强制非零退出；gate-integrity 自动枚举该文件。
 
 import "ai6:modules/transport/conn" as conn
@@ -142,6 +143,31 @@ fn test_response_routing() {
   harness.expect_int("route: no cross talk to B", list.length(wb), 1)
 }
 
+
+// 无 id 的响应（parse 失败的 -32600）不是广播：只回发出坏行的连接，无主则丢。
+fn test_parse_error_back_to_sender() {
+  let v = harness.load_vector("tests/vectors/hub/parse-error-back.json")
+  let expect = json.object_get(v, "expect")
+  let h = hub.new()
+  let a = attach(h, "A")
+  let b = attach(h, "B")
+  let err = jstr(json.object_get(v, "input"), "error_frame", "")
+  feed_line(a, "not json")
+  let bad = hub_text(read_inbound(h))
+  let code = write_hub(h, err)
+  let wa = fake_conn.wait_writes(a, 1, 200)
+  let wb = fake_conn.wait_writes(b, 1, 30)
+  // 同一流上的第二条无主错误帧：哨兵已消费，必须被丢弃而不是再广播。
+  let code2 = write_hub(h, err)
+  let wa2 = fake_conn.wait_writes(a, 2, 30)
+  harness.check("parse error: vector id", harness.vector_id(v) == "transport/hub-parse-error-back") +
+    harness.expect_str("parse error: bad line passes through", bad, "not json") +
+    harness.expect_int("parse error: write ok", code, 0) +
+    harness.expect_str("parse error: frame back to sender", str.join(wa, "|"), jstr(expect, "frame_a", "")) +
+    harness.expect_int("parse error: peer gets nothing", list.length(wb), 0) +
+    harness.expect_int("parse error: second write ok", code2, 0) +
+    harness.expect_int("parse error: ownerless frame dropped", list.length(wa2), 1)
+}
 
 fn test_broadcast_notification() {
   let v = harness.load_vector("tests/vectors/hub/notification-broadcast.json")
@@ -425,7 +451,7 @@ fn test_failed_negotiation() {
 fn main() {
   let failed = test_wake_replay() + test_failed_negotiation() + test_wake_isolation() + test_response_routing() + test_broadcast_notification() + test_load_success() +
     test_load_failure_broadcasts() + test_load_disconnect_drops() + test_close_unblocks_read() +
-    test_write_failure_isolation() + test_write_stall_bounded() +
+    test_parse_error_back_to_sender() + test_write_failure_isolation() + test_write_stall_bounded() +
     case_mailbox_rpc_events("tests/vectors/acp/mailbox-rpc-events.json")
 
   if failed != 0 { harness.finish("acp_hub", failed) } else { print("acp_hub: PASS") }

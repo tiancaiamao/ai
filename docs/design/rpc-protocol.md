@@ -181,8 +181,11 @@ catalog 是**一个 select 类型的 config option**，不是裸字符串列表�
 2. **Live notifications** are broadcast to attached peers; task wakes are filtered by opt-in.
 3. **Load routing**: the Hub buffers updates during a load. On success, only the loader receives the replay, before its response. On failure, buffered updates are broadcast as live updates, subject to wake filtering. If the loader disconnects, the buffer is discarded (`modules/transport/hub.ta`, `route_out`; `tests/acp_hub_test.ta`).
 4. 连接断开时清理其 route；若断的是 load 请求方，replay 立即作废（`pkg/transport/hub.go:272-282`）。关闭单条连接不得消费 Hub 的其他消息或阻断后续连接读写。
+5. **无 id 的响应只回发起连接**：parse 失败回 `id=null` 的 `-32600`（§5），既不能按 id 路由也不得广播。Hub 在该行进入时登记哨兵 route（内部 uid `0`；真实请求 uid 从 1 起，不冲突），响应写回发出坏行的那一个连接后随即消费，其余连接零帧（`modules/transport/hub.ta` route_out；`tests/vectors/hub/parse-error-back.json`）。
 
 > 结论：两个客户端同时连 `serve` 时，文本/工具/`_turn_end` 两边都看得到；`session/prompt` 的 result 只回发 prompt 的那一边。
+>
+> #546 起 `ai acp` 也只有一个 Hub：stdio 注册为第一个 slot，`~/.ai/runs/<id>/control.sock` 上的旁路客户端与其共享同一份扇出，因此 stdio 发起的 turn 对 `ai watch` 同样可见（`docs/design/agent-control.md` §9 O18）。
 
 ---
 
@@ -218,6 +221,9 @@ Q2 已拍板：ctl JSONL 私有协议删除，`ls/send/watch/kill` 收敛到 ACP
 | O13 | 双客户端：update 两边都收到，`session/prompt` response 只回请求方 | 双连接 Hub 场景 |
 | O14 | load 失败时请求方不收到任何 replay，其他连接的 notification 不受影响 | 双连接 + 坏 sessionId |
 | O15 | 新 run 的 control socket 上说 ACP，不接受旧 ctl 方法 | 用 `{"method":"prompt"}` 探测得 `-32601` |
+| O16 | 坏 JSON 行回 `-32600` 且只回发出该行的连接；同一流上的第二条无主错误帧被丢弃 | `tests/acp_hub_test.ta#test_parse_error_back_to_sender` + `tests/acp_smoke.sh` |
+| O17 | `ai acp` 的 run 有 run 上下文：`run.json` + `events.jsonl`（每 turn 一条 `agent_end`）+ per-run trace 环 | `ai ls` 列出该 run；`ai watch --since 0` 能打开 `events.jsonl`；`tests/acp_smoke.sh` |
+| O18 | `ai acp` 的 stdio turn 在 `control.sock` 上可见：旁路连接收到同一 turn 的 `session/update` 与 `_turn_end` | `tests/acp_smoke.sh`（fake LLM + UDS 旁路）+ `make bench` 单 case 实测 |
 
 ---
 

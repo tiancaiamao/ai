@@ -121,7 +121,8 @@ srv_b = make_server(PB, [
     {'text': 'UDS-STEER'},
     {'text': 'UDS-FOLLOW'},
     {'text': 'UDS-ABORTED', 'delay_ms': 4000},
-    {'text': 'UDS-AFTER-ABORT'}
+    {'text': 'UDS-AFTER-ABORT'},
+    {'text': 'STDIO-OBSERVED'}
 ], 'llm-m2.jsonl')
 open(os.path.join(WORK, 'marker.txt'), 'w', encoding='utf-8').write('ACP-MARKER\n')
 
@@ -427,6 +428,46 @@ with open(stderr_path, 'wb') as err:
                 after, after_updates = response(obs, 21)
                 check('UDS prompt after abort completes', after.get('result', {}).get('stopReason') == 'end_turn'
                       and 'UDS-AFTER-ABORT' in json.dumps(after_updates), (after, after_updates))
+
+                # #546 回归：stdio 发起的 turn 必须在 control.sock 上可见。修前 stdio 与 UDS
+                # 各自一个 ACP server/hub，旁路 observer 对 stdio turn 一无所知。
+                stdio_mark = len(frames)
+                send({'jsonrpc': '2.0', 'id': 50, 'method': 'session/prompt',
+                      'params': {'sessionId': sid,
+                                  'prompt': [{'type': 'text', 'text': 'stdio observe'}]}})
+                stdio_answer = wait_response(50)
+                observed = []
+                try:
+                    deadline = time.monotonic() + 20
+                    while time.monotonic() < deadline:
+                        msg = json.loads(obs.readline())
+                        observed.append(msg)
+                        if 'STDIO-OBSERVED' in json.dumps(msg):
+                            break
+                except socket.timeout:
+                    pass
+                stdio_ends = turn_ends(stdio_mark)
+                check('stdio turn observable on control.sock',
+                      stdio_answer.get('result', {}).get('stopReason') == 'end_turn'
+                      and any(m.get('method') == 'session/update' for m in observed)
+                      and 'STDIO-OBSERVED' in json.dumps(observed)
+                      and any(e.get('reason') == 'end_turn' and e.get('origin') == 'user'
+                              for e in stdio_ends), (observed, stdio_ends))
+
+                run_dir = os.path.dirname(runs[0])
+                mirror = []
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        with open(os.path.join(run_dir, 'events.jsonl'), encoding='utf-8') as fh:
+                            mirror = [json.loads(x) for x in fh if x.strip()]
+                    except OSError:
+                        mirror = []
+                    if mirror:
+                        break
+                    time.sleep(0.2)
+                check('acp run mirrors agent_end to events.jsonl',
+                      bool(mirror) and all(m.get('type') == 'agent_end' for m in mirror), mirror)
 
         check('stdout every line is JSON', len(raw_lines) == len(frames) and bool(raw_lines))
         stderr_text = open(stderr_path, encoding='utf-8', errors='replace').read()

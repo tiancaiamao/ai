@@ -3686,3 +3686,73 @@ got=[]`); after restoring → `make test-module M=deps|M=trace|M=agent` exit=0 (
 PASS), `make smoke` exit=0 (`GUARD-OK events=3
 fields=reason/call_count/hard_abort/feedback_attempt`), `make origin-check` exit=0,
 `git diff --check` exit=0.
+
+## fix/acp-observability — #546 `ai acp` 单 Hub 化：stdio 的 turn 能被 `ai watch` 看到
+
+**现象**（用户验收场景，`~/project/ai-benchmark` 的 `make bench` 走 `ai acp`）：`ai ls` 能看到
+run，但 `ai watch --id <run>` 只有冷开场——stdio 侧 prompt 的 `session/update` 一条都到不了
+UDS 观察者；且该 run 没有 `events.jsonl`，非 follow 的 watch 连回放都没有。
+
+**根因**（原源码推导，`src/main.ta` 修前 `git show HEAD:src/main.ta`）：`real_acp` 先调
+`acp_register_and_listen(rd)`，后者 `hub.new_acp()` + `unix.listen(sock, h)` 建**第一个** Hub 与
+ACP server（`start_bound_acp(rd, rt, hub.conn_of(h), true)`），`run.json` 用的还是当场
+`ctl.deps_new_id(cdep)` 生成的新 id；紧接着 `real_acp` 又 `acp_runtime(rd, self())` +
+`start_bound_acp(rd, rt, acp_io.start_conn(), false)` 给 stdio **单独**起第二个 ACP server
+（不过 Hub）。两条入口各自一个 server 实例、stdio 连 Hub 都不经过，`route_update` 扇出只覆盖
+UDS 那批连接，因此 stdio prompt 的 `session/update`/`_turn_end` 对 `ai watch` 完全不可见。
+`deps.build_with_warn("", acp_io.log)` 走 `serve_mode=0`，不建 run 上下文（无 `run_id`、无
+`events.jsonl`、trace 落全局目录），且 run 目录名与 `run.json` 的 id 也不是同一个。
+
+**修法**：
+1. **单 Hub + 单 ACP server**（`src/main.ta`）：`acp_register_and_listen` 先 `unix.listen(sock, h)`，
+   再 `hub.add_conn(h, acp_io.start_conn())` 把 stdio 注册成**同一个 Hub** 的 slot（UDS 连接由
+   `unix.accept_loop` 自行 `hub.add_conn`），只 `start_bound_acp` 一次；stdio slot id 交给
+   `AcpStdioExit` 轮询 actor（100ms，Hub 无连接移除回调，轮询是必要的），stdio EOF/读失败即宿主
+   收尾。UDS 监听失败回落为「仅 stdio 直连一个 ACP server」的 `real_acp_stdio`，可用性不变。
+2. **ACP 也建 run 上下文**（`src/deps.ta` 新增 `build_acp`）：`serve_mode=2` → 建 run id、写
+   `run.json`、镜像 `events.jsonl`、挂 per-run trace 环（`build_common` 的条件由 `serve_mode == 1`
+   放宽为 `!= 0`）；`acp_register_and_listen` 的目录改用 `deps.run_id_of(rd)`，run 目录与
+   `run.json`/`events.jsonl` 落点一致。
+3. **无 id 响应回发起连接**（`modules/transport/hub.ta`）：parse 失败的 `-32600` 帧 id 为
+   `json.JNull`，按修前 `route_out` 的「无 id ⇒ 广播」分支会被丢掉/广播。`Inbound` 对非对象行登记
+   哨兵 `Route(0, idx, ...)`（请求 uid 从 1 起编号，0 不冲突），`route_out` 在 `id` 不可路由时查该
+   哨兵：只写回发出坏行的那一个连接、随即消费路由，其余连接零帧，响应文本原样不改写。
+
+**Test vectors**：
+
+- `tests/vectors/hub/parse-error-back.json`（id `transport/hub-parse-error-back`）+
+  `tests/acp_hub_test.ta#test_parse_error_back_to_sender`：A 发坏行、server 回无 id `-32600` →
+  只有 A 收到该帧、B 零帧；同一流再发一条无主错误帧必须被丢弃（哨兵已消费）。
+- `tests/acp_smoke.sh`：①「malformed JSON -> -32600」在修前 stdio 收不到响应（`read_frame timeout`）；
+  ②UDS 段新增「stdio turn observable on control.sock」——stdio 发 prompt、旁路 UDS observer 收到同一
+  turn 的 `agent_message_chunk`（fake 文本 `STDIO-OBSERVED`）与 `_turn_end`；③run 目录 `events.jsonl`
+  出现 `agent_end` 行。
+
+**Red/green 证据**：
+
+- Hub 规则：`git checkout modules/transport/hub.ta`（撤哨兵改动）后 `make test TESTS="tests/acp_hub_test.ta"`
+  exit=2 → `FAIL - parse error: frame back to sender: got , want {"error":{"code":-32600,...}}` 与
+  `FAIL - parse error: ownerless frame dropped: got 0, want 1`；恢复改动后同一命令 exit=0（`acp_hub: PASS`）。
+- 单 Hub / run 上下文：撤 `src/main.ta` + `src/deps.ta`（保留 hub 改动以隔离归因）后 `make build` +
+  `TMPDIR=/tmp/s bash tests/acp_smoke.sh` exit=1 → `CHECK-FAIL: stdio turn observable on control.sock`
+  （observer 侧 `observed=[]`，stdio 的 turn 一帧不达）；恢复后 49/49 checks passed。
+
+**门禁**：`make test-module M=agent` exit=0（34 vectors）、`make test` exit=0（5721 条 ok）、
+`make test-scenarios` exit=0（12 executed, 0 failed）、`make smoke` exit=0（8/8 + task wake）、
+`make test-acp`（`TMPDIR=/tmp/s`，macOS 默认 TMPDIR 使 sun_path 超限）exit=0（49/49 + task_wait_interrupt）、
+`make origin-check` exit=0（rule-vector-check 405 vectors / 112 rules covered）、
+`sh scripts/test-install.sh` exit=0、`go test -mod=mod ./...` exit=0。
+
+**实机验证**（`~/project/ai-benchmark`，`make bench-task AGENT=<本 worktree>/bin/ai`）：
+
+- `TASK=001_fix_off_by_one MODEL=ollama/local` → `passed: true` / `verify_exit_code: 0`；
+  `TASK=017_indentation_preservation MODEL=ollama/local` → `passed: true`；
+  `TASK=001_fix_off_by_one MODEL=zai/glm-5.3-flash` → `passed: true`。
+- `TASK=003_refactor_duplicated_code MODEL=zai/glm-5.3-flash`：`ai ls` 全程 `running`；
+  `ai watch --id <run> --follow --pretty` 挂上后实时收到用户 prompt 回显、30 条
+  `tool: … start/done`（read/bash/write）、最终 assistant 文本与 `ctl: ai: turn complete`，
+  以 `_turn_end` 干净收尾（末行 `__seq:1558`，watch exit 0）；bench 结果 `passed: true` /
+  `verify_exit_code: 0`。修前同场景 `ai watch` 只有冷开场、看不到任何 turn 内容。
+- 附带观察：默认模型（openai-codex）因 `usage_limit_reached` 无法跑（环境配额，与本修复无关）；
+  bench 结束后 runner 关闭 stdin，acp 进程退出但 run.json 不写最终状态，`ai ls --all` 收敛为
+  `failed`——这是修前就有的行为（`acp_finish` 从不写终态），本次未改。

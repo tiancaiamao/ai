@@ -3826,6 +3826,14 @@ pub fn build_with_warn(role_override, warn_sink) {
   build_common(role_override, warn_sink, warn_sink, 0, "", "")
 }
 
+// ACP 是常驻 agent 进程（与 serve 同类），不是纯客户端命令：它需要自己的 run 上下文
+// （run id + events.jsonl 镜像 + per-run trace 环），否则 `ai ls` 只能列出空 run、
+// `ai watch --since` 永远打不开 events.jsonl、turn 的 session/update 也无从旁路观察。
+// 两个 sink 都走 stderr：stdout 只写协议帧。
+pub fn build_acp(role_override, warn_sink) {
+  build_common(role_override, warn_sink, warn_sink, 2, "", "")
+}
+
 pub fn build_with_sinks(role_override, warn_sink, output_sink) {
   build_common(role_override, warn_sink, output_sink, 0, "", "")
 }
@@ -3975,8 +3983,8 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           let timers = spawn(fn { timer_loop(nil) })
           let sm = spawn(fn { sockmap_loop(dict.str_new()) })
           let sref = spawn(fn { serverref_loop(nil) })
-                    // serve 的 trace 落到本 run 目录；非 serve 装配保留全局目录（无 run 上下文）。
-          let run_id = if serve_mode == 1 {
+          // serve/acp 的 trace 落到本 run 目录；纯客户端命令保留全局目录（无 run 上下文）。
+          let run_id = if serve_mode != 0 {
             if str.length(requested_id) > 0 { requested_id } else { new_id(ids) }
           } else { "" }
           let trace_dir = if str.length(run_id) > 0 {
@@ -3984,7 +3992,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
           } else {
             path.join(path.join(home, ".ai"), "traces")
           }
-          // W3-2：events.jsonl 镜像落点；非 serve 装配无 run 上下文不落盘（agent 只在 serve 跑）。
+          // W3-2：events.jsonl 镜像落点；纯客户端命令无 run 上下文不落盘（agent 只在 serve/acp 跑）。
           let events_mirror_path = if str.length(run_id) > 0 {
             paths.events_path(paths.run_dir(home, run_id))
           } else { "" }
