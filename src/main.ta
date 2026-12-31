@@ -30,6 +30,7 @@ import "ai6:modules/trace/sink" as trace_sink
 import "ai6:src/acp_io" as acp_io
 import "ai6:src/deps" as deps
 import "ai6:src/transport" as transport
+import "ai6:modules/transport/conn" as conn
 import "ai6:modules/transport/hub" as hub
 import "ai6:modules/transport/unix" as unix
 
@@ -2624,10 +2625,30 @@ fn start_bound_acp(rd, rt, conn, routed_wakes) {
   acp_server.start_bound(rt, conn, deps.ctl_server_pid_of(rd), new_id, routed_wakes)
 }
 
-// `ai acp` 与 serve 同形制注册 run，再并行开 UDS ACP 入口；stdio 路径不动。
+// `ai acp` 的进程宿主：UDS server、hub、以及 stdio 在 hub 里的 slot id。
+type AcpHost { AcpHost(server : unix.Server, h : hub.Hub, stdio_id : String) }
+
+// stdio slot 消失（编辑器断开 / stdin EOF）→ 进程收口退出。
+type AcpStdioExit { AcpStdioExit }
+
+// hub 没有 slot 移除回调，只有 removed 快照，因此用专用 actor 轮询 stdio slot。
+fn acp_watch_stdio_exit(h, stdio_id, owner) {
+  if list.member(stdio_id, hub.removed(h)) {
+    let _ = send(owner, AcpStdioExit)
+    0
+  } else {
+    let _ = time.sleep(100)
+    acp_watch_stdio_exit(h, stdio_id, owner)
+  }
+}
+
+// `ai acp` 与 serve 同形制注册 run，再把 UDS 与 stdio 接进同一个 ACP server 实例。
+// #546：两个入口曾各自 start_bound_acp 一个实例，stdio 发起的 turn 只在自己的
+// conn 上出帧，control.sock 侧既看不到 session/update，`ai watch` 也无从观察；
+// 单实例后 hub 的 fanout 同时覆盖编辑器和旁路观察者。
 fn acp_register_and_listen(rd) {
   let cdep = deps.deps_of(rd)
-  let id = ctl.deps_new_id(cdep)
+  let id = deps.run_id_of(rd)
   let dir = paths.run_dir(deps.home_of(rd), id)
   let created_at = ctl.deps_now(cdep)
   let sock = paths.control_socket(dir)
@@ -2648,13 +2669,27 @@ fn acp_register_and_listen(rd) {
       let acp_pid = start_bound_acp(rd, rt, hub.conn_of(h), true)
       // #544：同 serve_acp_socket —— legacy 事件接入 ACP live 面。
       let _ = deps.wire_acp_event_fanout(rd, acp_pid)
+      // stdio 作为 hub 的第二个 slot 接同一个 server：帧的 id 重写/回路由 hub 负责。
+      let stdio_conn = acp_io.start_conn()
+      let stdio_id = conn.id(stdio_conn)
+      let _ = hub.add_conn(h, stdio_conn)
+      let owner = self()
+      let _ = spawn(fn { acp_watch_stdio_exit(h, stdio_id, owner) })
       let wd = watchdog.start_with_down(core_on_down(rd, acp_reg, crash_logger(dir)),
         core_on_crash(rd, cdep, id, acp_reg), crash_logger(dir),
         core_watches(rd, h, s, acp_pid))
       let _ = acp_agent_registry_watch(acp_reg, wd)
-      option.Some(s)
+      option.Some(AcpHost(s, h, stdio_id))
     }
   }
+}
+
+// UDS 入口起不来（home 路径过长等）：退回纯 stdio 直连一个 ACP server。
+fn real_acp_stdio(rd) {
+  let rt = acp_runtime(rd, self())
+  let stdio = start_bound_acp(rd, rt, acp_io.start_conn(), false)
+  let _ = deps.wire_task_wake_fanout(rd, stdio)
+  real_acp_wait(option.None)
 }
 
 fn real_acp(args) {
@@ -2662,37 +2697,29 @@ fn real_acp(args) {
     print(usage())
     0
   } else {
-    match deps.build_with_warn("", acp_io.log) {
+    match deps.build_acp("", acp_io.log) {
       result.Err(msg) -> {
         acp_io.log(str.concat("acp: config: ", msg))
         2
       }
-            result.Ok(rd) -> {
-        let socket_server = acp_register_and_listen(rd)
-        let rt = acp_runtime(rd, self())
-        let stdio = start_bound_acp(rd, rt, acp_io.start_conn(), false)
-        let _ = deps.wire_task_wake_fanout(rd, stdio)
-        // 只等 owner 面的收口信号（stdio EOF → rt_shutdown → Closed；ctl stop → 'stopped）。
-        // 通配 receive 会让任何误达消息（如 ctl 回执）提前触发进程退出。
-        receive {
-          Closed -> acp_finish(socket_server)
-          'stopped -> acp_finish(socket_server)
-          _ -> real_acp_wait(socket_server)
-        }
+      result.Ok(rd) -> match acp_register_and_listen(rd) {
+        option.Some(host) -> real_acp_wait(option.Some(host))
+        option.None -> real_acp_stdio(rd)
       }
     }
   }
 }
 
-fn real_acp_wait(socket_server) {
+fn real_acp_wait(host) {
   receive {
-    Closed -> acp_finish(socket_server)
-    'stopped -> acp_finish(socket_server)
-    _ -> real_acp_wait(socket_server)
+    Closed -> acp_finish(host)
+    'stopped -> acp_finish(host)
+    AcpStdioExit -> acp_finish(host)
+    _ -> real_acp_wait(host)
   }
 }
 
-fn acp_finish(socket_server) {
+fn acp_finish(host) {
   // stdio EOF is also an exit path: drain the async sink before the VM exits.
   let _ = trace_sink.flush()
   let dropped = trace_sink.dropped()
@@ -2700,9 +2727,9 @@ fn acp_finish(socket_server) {
     file.write("/dev/stderr", str.concat("ai: trace dropped ", str.concat(
       str.from_int(dropped), " event(s)\n")))
   } else { 0 }
-  match socket_server {
-    option.Some(s) -> {
-      let _ = unix.close(s)
+  match host {
+    option.Some(v) -> {
+      let _ = match v { AcpHost(s, _, _) -> unix.close(s) }
       0
     }
     option.None -> 0

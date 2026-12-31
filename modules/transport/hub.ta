@@ -462,8 +462,24 @@ fn route_out(s, text) {
     } else {
       let id = json.object_get(v, "id")
 
+      // id 不可路由的响应只有一种来源：acp server 对解析失败行回的 -32600
+      // （handle_line 以 json.JNull 作 id）。JSON-RPC 要求它回到发出坏行的连接，
+      // 故查 Inbound 记下的哨兵 route（uid 0；st_next 从 1 起编号，永不冲突）。
+      // 无哨兵即本帧无主：丢弃，绝不回给别的连接。
       if null?(id) || json.is_null(id) || json.is_int(id) == false {
-        Routed(s, 0, nil)
+        match find_route(0, st_routes(s)) {
+          option.None -> Routed(s, 0, nil)
+          option.Some(Route(_, idx, _, _, _, _)) -> match slot_of(idx, st_slots(s)) {
+            option.Some(Slot(_, _, c, alive, _)) -> if alive {
+              let s1 = keep(s, st_slots(s), remove_route(0, st_routes(s)), st_next(s),
+                st_target(s), st_queued(s), st_closed(s), st_removed(s))
+              Routed(s1, 0, [Target(idx, c, text)])
+            } else {
+              Routed(s, 0, nil)
+            }
+            option.None -> Routed(s, 0, nil)
+          }
+        }
       } else {
         let uid = json.int_value(id)
         match find_route(uid, st_routes(s)) {
@@ -527,7 +543,12 @@ fn loop(s, tagged) {
       let rewritten = rewrite_request(text, uid)
       let routes = st_routes(s)
       let routes1 = if null?(request_id(v)) {
-        routes
+        if json.is_object(v) {
+          routes
+        } else {
+          // 非对象行（解析失败）：记哨兵 route，让 server 的 id-less -32600 回到本连接。
+          list.append(remove_route(0, routes), [Route(0, idx, json.JNull, false, false, false)])
+        }
       } else {
       let is_load = match load_uid_of(text) { option.None -> false, option.Some(_) -> true }
         let method = object_field(v, "method")

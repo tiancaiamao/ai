@@ -1,0 +1,17 @@
+{
+  "id": "transport/hub-parse-error-back",
+  "module": "transport",
+  "source": "规格推导/设计推导：docs/design/rpc-protocol.md §6 规则 5（无 id 响应回发起连接、无主即丢）；wire 事实取自 modules/acp/server.ta handle_line 对 ParseFailed 以 json.JNull 作 id 回 -32600，修前 tests/acp_smoke.sh「malformed JSON -> -32600」在 stdio 上收不到响应（#546）",
+  "normalize": [],
+  "input": {
+    "conn_ids": [
+      "A",
+      "B"
+    ],
+    "bad_line": "not json",
+    "error_frame": "{\"error\":{\"code\":-32600,\"message\":\"failed to parse message: invalid JSON\"}}"
+  },
+  "expect": {
+    "frame_a": "{\"error\":{\"code\":-32600,\"message\":\"failed to parse message: invalid JSON\"}}\n"
+  }
+}

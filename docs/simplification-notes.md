@@ -46,3 +46,19 @@ revisit condition is met.
 - **Surface**: `modules/acp/client.ta` (`send_loop`), `modules/transport/hub.ta`
 - **Evidence**: A waiter completes on the next broadcast `_turn_end`, not necessarily its own. The legacy ctl fix in #595 intentionally did not change this ACP path.
 - **Revisit when**: An offline two-prompt test can verify that the waiter follows its own turn on the Unix ACP path without changing the public reply shape.
+
+## serve_acp_socket / acp_register_and_listen lifecycle duplication — deferred
+
+- **Status**: deferred
+- **Date**: 2026-12-31
+- **Surface**: `src/main.ta` (`serve_acp_socket` ~L1469, `acp_register_and_listen` ~L2649)
+- **Evidence**: Both entries now share the same shape from #546: `hub.new_acp` → `unix.listen` (+ identical long-TMPDIR fallback log) → `record_acp_socket` → `acp_runtime_with_registry` → `start_bound_acp(..., true)` → `wire_acp_event_fanout` → watchdog/registry wiring. They differ in the tail: serve blocks on `wait_stop` + `unix.close`; acp returns an `AcpHost` and adds the stdio slot + `acp_watch_stdio_exit` poller. Extracting a shared bind helper would shrink two copies of the assembly sequence, but it crosses two entry-point lifecycles in one change and #624 was already open — moving complexity, not deleting a contract, so it does not belong in that PR.
+- **Revisit when**: A third entry point needs the same bind sequence, or either entry gains a behavior the other must mirror again (third copy forces the extraction).
+
+## real_acp_wait `'stopped` branch — deferred (likely unreachable)
+
+- **Status**: deferred
+- **Date**: 2026-12-31
+- **Surface**: `src/main.ta` `real_acp_wait` (1 receive branch), fed by the `stop` actor in `deps.build_common` (`deps.ta` ~L3963) via `close_line` (~L4347)
+- **Evidence**: `'stopped` requires `close_line`, which only the ctl loopback server's `ServerShutdown`/busy-TurnEnd paths call. New `ai acp` runs register no ctl socket (ACP-only control plane), and the acp runtime maps `/quit` to `Closed` directly, so no in-process sender appears to exist. Not cut because: (a) the branch is 1 line of symmetry with serve's `wait_stop`, (b) deleting it changes the failure mode — if the "no ctl client" invariant ever breaks, today the host finishes gracefully, after the cut it would block on a selective receive forever. Net reduction too small against the robustness regression.
+- **Revisit when**: The ctl loopback server stops being spawned for `serve_mode=2`, or `wait_stop`/`'stopped` machinery is itself reworked.

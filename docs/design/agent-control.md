@@ -40,6 +40,7 @@ Use this contract for local control of TinyActor runs. ACP wire behavior is spec
 - `status` 取值：`running` / `done` / `failed` / `killed`；`run.json` 还含 `pid_start_time`（PID 复用检测）与 `session`（当前附加的 session UUID）（`subcommand/run/tui/meta.go:19-39`）。
 - `<base>` 与会话存储共用一个根：`~/.ai`（`session-and-resume.md` §2 A6），run 目录布局按本节形制。与原版共用同一根意味着原版 `ai ls` / `ai watch` 也能看到 ai6 起的 run。
 - `ai acp` 走同样注册路径：stdio 是主 ACP peer，control socket 接 hub 的其余 peer；stdio peer 断开或收到终止信号时退出并写最终状态（`subcommand/acp/acp.go:5-8`、`subcommand/run/run.go:113-130`）。
+  - #546：stdio 与 control socket 共用**同一个 Hub 与同一个 ACP server actor**（stdio 先 `hub.add_conn` 成第一个 slot，UDS 再挂同 Hub），所以 stdio 发起的 turn 对 `ai watch` 可见；`ai acp` 同时建 run 上下文（`run.json` + `events.jsonl` + per-run trace 环）。修前两者各自 `hub.new_acp()` + `AcpHost`，`ai ls` 能看到 run 但 `ai watch` 只能看到冷开场。UDS 监听失败时回落为仅 stdio 的 ACP（不因此拒绝启动）。
 
 ### 2.2 `ls`
 
@@ -217,6 +218,7 @@ Q2 已拍板，迁移契约如下（协议面见 `rpc-protocol.md` §7）：
 | O15 | 未注册 slash 仍作为 prompt 进入 agent；`/skill:x` 进入展开路径 | fake LLM 请求体 |
 | O16 | 【W12-1 已移除】~~第 6 个并发 run 被拒且未写 id-file~~；并发上限约束已删除，任意数量 live subagent 均放行 | 上限场景 |
 | O17 | 旧 ctl-only run 可被 `ls` 标 legacy、`watch --since` 读历史；`send` 明确报错 | 兼容期场景 |
+| O18 | `ai acp` 的 stdio turn 在 `control.sock` 上可见：旁路 `watch --follow` 收到同一 turn 的 `session/update` 与 `_turn_end`；`run.json`/`events.jsonl`/per-run trace 齐备（#546） | `tests/acp_smoke.sh`（fake LLM + UDS 旁路）+ `make bench` 单 case 实测 |
 
 ---
 
