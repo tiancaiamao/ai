@@ -61,21 +61,6 @@ pub type CliHandlers {
   CliHandlersAcp(serve, watch, send_cmd, kill, ls, acp, history, help, unknown)
 }
 
-fn usage() {
-  str.join([
-  "ai6 — TinyActor rewrite",
-  "usage: bin/ai <command> [options]",
-  "commands: serve, watch, send, kill, ls, acp, history",
-  "  --help, -h            print this help",
-  "  history <action>      read-only session history（见 ai history help）",
-    "  serve --id <id> --id-file <path> [--role coder] [--name n] [--input-file f] [--model provider/id]",
-  "  watch --id <id> [--follow] [--timeout 2m] [--pretty]",
-  "  send  --id <id> [--wait] <text>",
-  "  kill  <id>",
-  "  ls [--all] [--json]",
-  "  acp                   ACP JSON-RPC 2.0 over stdio (NDJSON)"], "\n")
-}
-
 // ---------- dispatch ----------
 
 fn flag_has_help(args) {
@@ -104,7 +89,12 @@ fn route(cmd, rest, serve_h, watch_h, send_h, kill_h, ls_h, acp_h, history_h,
 }
 
 pub fn dispatch(args, handlers) {
-  if null?(args) { 2 } else {
+  if null?(args) {
+    // Bare `ai`: same usage text as `ai --help`, on stderr with the non-zero exit
+    // (upstream main.go:17-19 prints usage for a missing subcommand too).
+    let _ = file.write("/dev/stderr", str.concat(flags.root_usage(), "\n"))
+    2
+  } else {
     match handlers {
       CliHandlers(serve_h, watch_h, send_h, kill_h, ls_h, history_h, help_h, unknown_h) ->
         route(car(args), cdr(args), serve_h, watch_h, send_h, kill_h, ls_h,
@@ -204,19 +194,6 @@ pub fn history_flags(action, args) {
     result.Err(flag) -> result.Err(history_flag_error(action, flag))
     result.Ok(f) -> result.Ok(f)
   }
-}
-
-pub fn history_usage() {
-  str.join([
-    "usage: ai history <windows|list|read|search> [flags]",
-    "  windows --id <run-id|prefix> [--limit N] [--oldest-first] [--json]",
-    "  list    --id <run-id|prefix> [--window <id>] [--role user|assistant|tool|system|developer]",
-    "          [--no-tool] [--entry <id>] [--limit N] [--max-chars N] [--oldest-first] [--json]",
-    "  read    --entry <entry-id> [--offset-chars N] [--max-chars N] --id <run-id|prefix> [--json]",
-    "  search  <query> --id <run-id|prefix> [--window <id>] [--role <role>] [--no-tool]",
-    "          [--limit N] [--case-sensitive] [--json]",
-    "  global: --id <run-id|prefix> (required; no cwd auto-select) | --session <dir> (escape hatch, wins over --id) | --json"
-  ], "\n")
 }
 
 // ---------- history 寻址（H2/H5） ----------
@@ -1850,16 +1827,16 @@ fn real_ls(args) {
 // P2-2：git root 不再取 CLI 调用时值，而是 history_run 内按命中 run 的 cwd 推导。
 fn real_history(args) {
   match args {
-    nil -> { print(history_usage()); 0 }
+    nil -> { print(flags.history_usage()); 0 }
     cons(action, rest) ->
       if action == "help" || action == "-h" {
         // skill 提示语 `ai history help` 口径：打印 per-action usage（F-GS1-1：不建 deps）。
-        print(history_usage())
+        print(flags.history_usage())
         0
       } else if list.member(action, HISTORY_ACTIONS) == false {
         let _ = file.write("/dev/stderr", str.concat(
           str.concat("ai: unknown history action: ", str.concat(action, "\n")),
-          history_usage()))
+          flags.history_usage()))
         2
       } else {
         match deps.build() {
@@ -2694,7 +2671,7 @@ fn real_acp_stdio(rd) {
 
 fn real_acp(args) {
   if list.member("--help", args) || list.member("-h", args) {
-    print(usage())
+    print(flags.root_usage())
     0
   } else {
     match deps.build_acp("", acp_io.log) {
@@ -2737,15 +2714,18 @@ fn acp_finish(host) {
 }
 
 fn real_help(cmd) {
-  // usage 只写 stdout，且在任何 deps.build() 之前返回（F-GS1-1）。
-  if cmd == "history" { print(history_usage()) } else { print(flags.usage(cmd)) }
+  // usage 只写 stdout，且在任何 deps.build() 之前返回（F-GS1-1）。顶层 help 与
+  // `ai --help`/`-h`/无参数同一段文本；子命令（含 history）各有自己的用法段。
+  if cmd == "--help" || cmd == "-h" { print(flags.root_usage()) } else {
+    print(flags.usage(cmd))
+  }
   0
 }
 
 fn real_unknown(name) {
   // 未知子命令：顶层 usage + 错误到 stderr、非零退出（原版 flag/usage 语义）。
   let _ = file.write("/dev/stderr", str.concat("ai: unknown command: ",
-    str.concat(name, str.concat("\n", flags.usage("")))))
+    str.concat(name, str.concat("\n", str.concat(flags.usage(""), "\n")))))
   2
 }
 

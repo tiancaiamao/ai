@@ -10,8 +10,7 @@
     "env": {
       "HOME": "/home/ai6",
       "AI_CWD": "/work",
-      "AI_SKILL_PATHS": "/extra/skills",
-      "AI_LEGACY_SKILLS": "1"
+      "AI_SKILL_PATHS": "/extra/skills"
     },
     "files": {
       "/home/ai6/.ai/config.json": "{}",
@@ -32,8 +31,6 @@
       "/home/ai6/.ai/skills/user-one/SKILL.md",
       "/work/.agents/skills/project-one/SKILL.md"
     ],
-    "warnings": [
-      "WARN legacy project skills directory .ai/skills is no longer loaded; move skills to .agents/skills"
-    ]
+    "warnings": []
   }
 }

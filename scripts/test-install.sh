@@ -7,7 +7,15 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/ai-install-test.XXXXXXXX")
 make -C "$root" install PREFIX="$tmp" >/dev/null
 cd "$tmp"
 output=$(env -u TINYACTOR_HOME "$tmp/bin/ai" --help)
-printf '%s\n' "$output" | grep -q 'serve, watch, send, kill, ls, acp'
+# Top-level help must name every installed subcommand and point at per-command help.
+for cmd in serve watch send kill ls acp history; do
+  printf '%s\n' "$output" | grep -q "^  $cmd " || {
+    printf '%s\n' "$output" >&2
+    echo "install smoke: --help is missing '$cmd'" >&2
+    exit 1
+  }
+done
+printf '%s\n' "$output" | grep -q 'per-command usage: ai <command> --help'
 airun_help=$(env -u TINYACTOR_HOME "$tmp/bin/airun" --help 2>&1)
 printf '%s\n' "$airun_help" | grep -q 'interactive TUI frontend'
 # "ai run6" stays a working alias for the airun launcher.
@@ -45,7 +53,7 @@ if [ "$rc" -eq 0 ] || [ -e "$tmp/git-calls" ]; then
   exit 1
 fi
 printf '%s\n' "$out" | grep -q 'no running run found'
-if printf '%s\n' "$out" | grep -Eq 'WARN (models|missing API key|legacy project skills)'; then
+if printf '%s\n' "$out" | grep -Eq 'WARN (models|missing API key)'; then
   printf '%s\n' "$out" >&2
   echo 'install smoke: watch must not initialize agent configuration' >&2
   exit 1
