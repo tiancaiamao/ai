@@ -403,14 +403,8 @@ fn load_skills(fs, env) {
   let scanned = list.foldl(fn(acc, sp) {
     match sp { ScannedPath(p, source) -> scan_one(fs, aliases, source, acc, p) }
   }, SkillScan(nil, nil, nil), paths)
-  let legacy_warning = "WARN legacy project skills directory .ai/skills is no longer loaded; move skills to .agents/skills"
-  let head = if common.dict_str(env, "AI_LEGACY_SKILLS", "") == "1" {
-    [legacy_warning]
-  } else {
-    nil
-  }
   SkillsResult(list.reverse(scan_skills(scanned)),
-    list.append(head, list.reverse(scan_warnings(scanned))))
+    list.reverse(scan_warnings(scanned)))
 }
 
 // ---------- skill-index.json（W14 Phase2 检索） ----------

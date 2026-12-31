@@ -117,12 +117,47 @@ pub fn usage(cmd) {
   } else if cmd == "acp" {
     str.join(["usage: ai acp [options]",
       "  --help, -h           print this help"], "\n")
+  } else if cmd == "history" {
+    history_usage()
   } else {
-    str.join(["ai6 — TinyActor rewrite",
-      "usage: bin/ai <command> [options]",
-      "commands: serve, watch, send, kill, ls, acp",
-      "  --help, -h           print this help"], "\n")
+    root_usage()
   }
+}
+
+// Top-level usage: every subcommand with a one-line summary plus the pointer to
+// per-command help, so neither an operator nor an agent has to guess a command
+// exists (anchor: upstream cmd/ai/usage.go "Subcommands" section).
+pub fn root_usage() {
+  str.join(["ai6 — TinyActor rewrite",
+    "",
+    "usage: ai <command> [options]",
+    "",
+    "commands:",
+    "  serve     start the agent as a background daemon (--id-file publishes its id)",
+    "  watch     attach to a running run (--follow waits for TurnEnd, --pretty renders)",
+    "  send      send a message to a running run (--wait blocks until TurnEnd)",
+    "  kill      stop a running run (--force skips graceful shutdown)",
+    "  ls        list running and recent runs (--all, --json)",
+    "  acp       speak ACP JSON-RPC 2.0 over stdio (NDJSON)",
+    "  history   read-only access to persisted session history",
+    "            (windows, list, read, search — recovers context lost to compaction)",
+    "",
+    "per-command usage: ai <command> --help"], "\n")
+}
+
+// The only history usage text: CLI help, `ai history` with no action and an
+// unknown action all print this (F-GS1-1: no deps, stdout only).
+pub fn history_usage() {
+  str.join([
+    "usage: ai history <windows|list|read|search> [flags]",
+    "  windows --id <run-id|prefix> [--limit N] [--oldest-first] [--json]",
+    "  list    --id <run-id|prefix> [--window <id>] [--role user|assistant|tool|system|developer]",
+    "          [--no-tool] [--entry <id>] [--limit N] [--max-chars N] [--oldest-first] [--json]",
+    "  read    --entry <entry-id> [--offset-chars N] [--max-chars N] --id <run-id|prefix> [--json]",
+    "  search  <query> --id <run-id|prefix> [--window <id>] [--role <role>] [--no-tool]",
+    "          [--limit N] [--case-sensitive] [--json]",
+    "  global: --id <run-id|prefix> (required; no cwd auto-select) | --session <dir> (escape hatch, wins over --id) | --json"
+  ], "\n")
 }
 
 pub fn string(f, key, default) {

@@ -723,14 +723,12 @@ fn config_files(home, override, role, candidates) {
 }
 
 fn env_files(home, override, role, cwd, candidates) {
-  let legacy = if is_dir(path.join(path.join(cwd, ".ai"), "skills")) { "1" } else { "" }
   dict.str_from_list([
   dict.Entry("HOME", home),
   dict.Entry("AI_CONFIG_PATH", override),
   dict.Entry("AI_ROLE", role),
   dict.Entry("AI_CWD", cwd),
-  dict.Entry("AI_SKILL_ALIASES", skill_alias_env(candidates)),
-  dict.Entry("AI_LEGACY_SKILLS", legacy)
+  dict.Entry("AI_SKILL_ALIASES", skill_alias_env(candidates))
   ])
 }
 
@@ -1957,13 +1955,9 @@ fn stats_rename(from, to) {
   true
 }
 
-// 只取 legacy 告警进 model 前缀（<agent:skills>），沿用 config.load 的原文案，不新造告警。
-// I-5：重名技能告警不进前缀——对齐 Go skillLoadWarnings：只认
-// DiagnosticCodeLegacyProjectSkills，名字冲突是 "collision" 诊断，不进模型上下文。
-fn skill_warning(w) {
-  if str.index_of(w, "WARN legacy project skills") == 0 { w } else { "" }
-}
-
+// I-5：重名技能告警不进前缀——对齐 Go skillLoadWarnings：名字冲突是 "collision"
+// 诊断。legacy `.ai/skills` 诊断已随 WARN 文案一起删除（cwd == $HOME 时它是假阳性：
+// `$HOME/.ai/skills` 正是 user 技能根），所以前缀里没有告警行可留。
 fn duplicate_skill_warning(w) {
   if str.index_of(w, "WARN skill ") == 0 && str.index_of(w, ": duplicate name ") > 0 {
     true
@@ -2029,13 +2023,13 @@ pub fn find_skill_runner(stats_path, stats_io, clock) {
 // 只在 build_prefix 的 miss 分支调用，命中同 key 不读也不写 stats。
 // #470：Selection.omitted 不再丢弃，按原版 formatter.go:148-176 追加 find_skill 提示。
 // now 是墙钟 unix 秒，与 Go 的 RecordShown(time.Now) 对齐；不再用 rotation 计数。
-pub fn skill_stats_prefix(skills, warnings, stats_path, stats_io, now) {
+pub fn skill_stats_prefix(skills, stats_path, stats_io, now) {
   let stats = skill_stats.load(stats_path, stats_io)
   match skill_stats.select(skills, stats) {
     skill_stats.Selection(names, omitted) -> {
       let shown = skill_stats.record_shown(stats, names, now)
       let _ = skill_stats.save(shown, stats_io)
-      skills_content(skills, warnings, names, omitted)
+      skills_content(skills, names, omitted)
     }
   }
 }
@@ -2047,11 +2041,9 @@ fn omitted_hint(omitted) {
   }
 }
 
-fn skills_content(skills, warnings, names, omitted) {
-  let alerts = list.filter(fn(w) { str.length(w) > 0 },
-    list.map(skill_warning, warnings))
+fn skills_content(skills, names, omitted) {
   let lines = list.map(fn(name) { skill_line(name, skills) }, names)
-  str.join(list.concat([alerts, lines, omitted_hint(omitted)]), "\n")
+  str.join(list.concat([lines, omitted_hint(omitted)]), "\n")
 }
 
 // W5-1 的两级加载：读文件发生在 deps 边界，agent 源码不碰文件系统。
@@ -3968,7 +3960,7 @@ fn build_common(role_override, warn_sink, output_sink, serve_mode, requested_id,
             config.Model(id, _, _, _, _, _, _, _, _) -> id
           }
           let build_prefix = fn(_sid, key_cwd) {
-            let skills_prefix = skill_stats_prefix(skills, warnings, stats_path,
+            let skills_prefix = skill_stats_prefix(skills, stats_path,
               stats_io, time.now_ms() / 1000)
             let instructions_prefix = instructions_content(key_cwd)
             prompt.prefix_text(skills_prefix, instructions_prefix)

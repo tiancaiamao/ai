@@ -95,7 +95,7 @@ turn 2:
 
 - `<agent:skills>\n<format>\n</agent:skills>` 作为**一条 user 消息**的前半段；`<agent:instructions>\n<content>\n</agent:instructions>` 为后半段，二者用 `\n\n` 拼接。（`pkg/app/rpc_helpers.go:59-81`、`pkg/prompt/builder.go:133-164,207-219`）
 - 空值不产生空标签：skills 为空且无加载告警时省略前半段，instructions 为空时省略后半段；两段都空则整个 prefix 为空，请求从第 ④/⑤ 段开始。（`pkg/prompt/builder.go:144-164,214-218`）
-- skill 加载告警（如遗留 `.ai/skills`）进入 `<agent:skills>` 块，模型可见。（`pkg/app/rpc_helpers.go:83-95`、`pkg/prompt/builder.go:155-160`）
+- skill 加载告警进入 `<agent:skills>` 块，模型可见；ai6 当前只可能产生重名诊断，而它按 I-5 留在 CLI stderr、**不进前缀**（`pkg/app/rpc_helpers.go:83-95`、`pkg/prompt/builder.go:155-160`）。原版的遗留 `.ai/skills` 告警已删除：`cwd == $HOME` 时 `$HOME/.ai/skills` 正是 user 技能根，该告警是假阳性且每条命令都刷一行（偏离登记在 `tests/ORIGIN.md` 的 `config/skill-discovery-sources`）。
 - prompt 内 description 截到 220 runes；被省略的 skill 名按分数排序，最多 10 个写入动态 footer：
   `*Additional skills are available via find_skill. Try names: ...*`。（`pkg/skill/formatter.go:12,145-173`）
 

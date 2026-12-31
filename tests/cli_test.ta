@@ -182,6 +182,12 @@ fn test_help() {
     }, 0, needles) + harness.check(str.concat(str.concat("help/", cmd), " includes command name"),
       str.index_of(usage_text, cmd) >= 0)
   }, 0, cmds)
+  // 顶层 usage：全部子命令都要出现在 `ai --help` / `ai <badcmd>` 的文本里。
+  let root_text = flags.usage("")
+  let root_checks = list.foldl(fn(failed, needle) {
+    failed + harness.check(str.concat("help/root usage contains ", needle),
+      str.index_of(root_text, needle) >= 0)
+  }, 0, strings(json.object_get(input, "root_needles")))
   let dispatched = list.foldl(fn(failed, arg) {
     let code = cli.dispatch(list.append(["serve"], [arg]), h)
     failed + harness.expect_int(str.concat("help/serve ", str.concat(arg, " exit")),
@@ -194,7 +200,7 @@ fn test_help() {
   let command_calls = list.foldl(fn(n, call) {
     n + if str.index_of(call, "serve|") == 0 { 1 } else { 0 }
   }, 0, harness.value(c2))
-  all_needles + dispatched + harness.failed(c1) + harness.failed(c2) + harness.failed(c3) +
+  all_needles + root_checks + dispatched + harness.failed(c1) + harness.failed(c2) + harness.failed(c3) +
   harness.expect_bool("help/no command handler called", command_calls == 0, true) +
   harness.expect_int("help/route count", list.length(harness.value(c3)),
     list.length(strings(json.object_get(input, "help_args"))))

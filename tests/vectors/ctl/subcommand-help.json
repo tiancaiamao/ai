@@ -1,7 +1,7 @@
 {
   "id": "ctl/subcommand-help",
   "module": "ctl",
-  "source": "原源码：/Users/genius/project/ai/subcommand/send/send.go:21-25、/Users/genius/project/ai/subcommand/kill/kill.go:18-21、/Users/genius/project/ai/subcommand/run/watch_model.go:412-415、/Users/genius/project/ai/subcommand/ls/ls.go:14-20、/Users/genius/project/ai/subcommand/acp/acp.go:20-25（flag.NewFlagSet + -h/--help → stdout usage / exit 0）；实测：/Users/genius/project/ai6/tests/e2e/FINDINGS.md F-GS1-1",
+  "source": "原源码：/Users/genius/project/ai/subcommand/send/send.go:21-25、/Users/genius/project/ai/subcommand/kill/kill.go:18-21、/Users/genius/project/ai/subcommand/run/watch_model.go:412-415、/Users/genius/project/ai/subcommand/ls/ls.go:14-20、/Users/genius/project/ai/subcommand/acp/acp.go:20-25（flag.NewFlagSet + -h/--help → stdout usage / exit 0）；实测：/Users/genius/project/ai6/tests/e2e/FINDINGS.md F-GS1-1；顶层 usage 另钉全部子命令 + `ai <command> --help` 指路（原版 cmd/ai/usage.go Subcommands 段）",
   "normalize": [
     "trim:trailing"
   ],
@@ -12,7 +12,8 @@
       "watch",
       "kill",
       "ls",
-      "acp"
+      "acp",
+      "history"
     ],
     "flags": {
       "serve": [
@@ -56,8 +57,26 @@
       ],
       "acp": [
         "--help"
+      ],
+      "history": [
+        "windows",
+        "list",
+        "read",
+        "search",
+        "--id",
+        "--json"
       ]
     },
+    "root_needles": [
+      "serve",
+      "watch",
+      "send",
+      "kill",
+      "ls",
+      "acp",
+      "history",
+      "ai <command> --help"
+    ],
     "help_args": [
       "-h",
       "--help"

@@ -1022,7 +1022,7 @@ fn skill_stats_freeze(v, home) {
   let skills = stats_skills(strings(json.object_get(f, "skills")))
   let cache = deps.prefix_cache_new()
   let build = fn(_sid, _cwd) {
-    deps.skill_stats_prefix(skills, nil, p, io,
+    deps.skill_stats_prefix(skills, p, io,
       json.int_value(json.object_get(f, "step")))
   }
   let sid = js(f, "sid", "")
@@ -3227,7 +3227,7 @@ fn progressive_wiring_vector(path) {
   let omitted_names = strings(json.object_get(input, "omittedSkills"))
   let want_omitted = strings(json.object_get(input, "wantOmitted"))
   let step = json.int_value(json.object_get(input, "omittedStep"))
-  let text = deps.skill_stats_prefix(stats_skills(omitted_names), nil, p, omitted_io, step)
+  let text = deps.skill_stats_prefix(stats_skills(omitted_names), p, omitted_io, step)
   let shown = skill_stats.load(p, omitted_io)
   let omitted_fails =
     harness.check(str.concat(label, "omitted: footer lists omitted names"),
